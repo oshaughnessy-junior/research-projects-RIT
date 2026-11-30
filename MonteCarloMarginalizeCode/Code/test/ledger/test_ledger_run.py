@@ -8,6 +8,7 @@ import glob
 import gzip
 import json
 import os
+import shlex
 import shutil
 import signal
 import subprocess
@@ -1098,10 +1099,10 @@ def test_pilots_sharing_a_directory_give_the_one_host_certificate(clean_run, tmp
 
 
 def test_a_pilot_that_vanishes_costs_no_point(clean_run, tmp_path):
-    """Protects: a pilot that dies with its engine and leaves no record is found by its
-    heartbeat; its lease is closed as stopped, no point gets a strike or a FAILED line, its
-    rows are kept, and the other pilot finishes the run with the same estimate.
-    Oracle: metamorphic, against the one-process run with the same seed."""
+    """Protects: a pilot killed alone takes its engine with it; it leaves no record and is found
+    by its heartbeat; its lease is closed as stopped, no point gets a strike or a FAILED line
+    (this engine names no key in flight), its rows are kept, and the other pilot finishes the
+    run with the same estimate.  Oracle: metamorphic, against the one-process run with the same seed."""
     run_dir = str(tmp_path / "vanish")
     victim, other = _pilots(run_dir, 2, ["--stale-after", "4"],
                             env_each=[dict(LEDGER_FAKE_SLEEP="0.05"), dict(LEDGER_FAKE_SLEEP="0.002")])
@@ -1119,13 +1120,16 @@ def test_a_pilot_that_vanishes_costs_no_point(clean_run, tmp_path):
     time.sleep(0.5)
     engines = [pid for pid, name in _engines_of(run_dir).items() if name == lease]
     assert len(engines) == 1
-    victim.send_signal(signal.SIGKILL)
+    victim.send_signal(signal.SIGKILL)                     # the pilot alone: nothing here signals its engine
     victim.wait()
-    for pid in engines:                                    # a node that dies takes its engine along
+    for _ in range(100):
         try:
-            os.killpg(pid, signal.SIGKILL)
+            os.killpg(engines[0], 0)
         except OSError:
-            pass
+            break
+        time.sleep(0.1)
+    else:
+        pytest.fail("the engine of a pilot that was killed ran on for 10 s")
     assert other.wait(timeout=400) == 0
     a, b = (json.load(open(os.path.join(d, "certificate.json"))) for d in (clean_run, run_dir))
     assert a["estimate"] == b["estimate"] and b["failed_rows"] == 0
@@ -1346,13 +1350,59 @@ def _record(sp, run_dir, ticket, status=0, killed=False):
 
 
 def test_a_stopped_launch_is_evidence_of_nothing():
-    """Protects: a launch that its supervisor or pilot stopped, or that was closed as stale,
-    charges no strike and puts no key last, whatever it left behind; the same launch ended by
-    itself charges one strike.  Oracle: analytic."""
+    """Protects: a launch that its supervisor or pilot stopped charges no strike and puts no
+    key last, whatever it left behind; the same launch ended by itself charges one strike.
+    Oracle: analytic."""
     rec = dict(killed=True, missing=3, rows=5, in_flight=[1, 0, 7], shard="shard-x.jsonl")
     state = dict(strikes={})
     assert inproc.settle(state, dict(rec)) is None and state == dict(strikes={})
     assert inproc.settle(state, dict(rec, killed=False)) == "worked" and state["strikes"] == {"1/0/7": 1}
+
+
+def test_two_hosts_must_lose_a_pilot_on_a_point_to_fail_it(tmp_path):
+    """Protects: a launch whose pilot was lost puts the key in flight last; it charges a strike
+    only if it wrote a row first and no pilot of that host was lost on the key before, so one
+    node that loses every pilot cannot fail a point, and two hosts can.  The second strike
+    writes the key's FAILED line.  Oracle: analytic."""
+    shard = str(tmp_path / "shard-v01-n0000.jsonl")
+    lost = dict(killed=True, stale=True, missing=3, rows=5, in_flight=[1, 0, 7], shard=shard, host="n1")
+    state = dict(strikes={})
+    assert inproc.settle(state, dict(lost, in_flight=None)) is None and state == dict(strikes={})
+    assert inproc.settle(state, dict(lost, rows=0)) is None           # no row first: this host showed nothing
+    assert state["strikes"] == {} and state["defer"] == [[1, 0, 7]]
+    for host, strikes in (("n1", 1), ("n1", 1), ("n2", 2)):
+        assert inproc.settle(state, dict(lost, host=host)) is None
+        assert state["strikes"] == {"1/0/7": strikes} and state["defer"] == [[1, 0, 7]]
+        assert os.path.exists(shard[:-6] + "-ctl.jsonl") == (strikes == 2)
+    line = json.loads(open(shard[:-6] + "-ctl.jsonl").read())
+    assert (line["v"], line["s"], line["i"], line["status"], line["lnL"]) == (1, 0, 7, "FAILED", None)
+    assert state["lost_on"] == {"1/0/7": ["n1", "n2"]}
+
+
+def test_a_lease_closed_as_stale_carries_the_key_in_flight_and_its_pilots_host(tmp_path):
+    """Protects: the tick that closes a lost pilot's lease records the key that was in flight
+    and the host of the lost pilot, charges the strike, and puts the key last in the lease that
+    covers the missing rows.  Oracle: analytic (three rows and one key in flight are written here)."""
+    run_dir, a, b = _two_leases(tmp_path)
+    t = [1000.0]
+    a.clock = lambda: t[0]
+    ticket, _ = b.claim()
+    b.beat([ticket["base"]])
+    _engine_here(run_dir, ticket)
+    rows = open(ticket["shard"]).read().split("\n")
+    open(ticket["shard"], "w").write("\n".join(rows[:3]) + "\n")
+    s, i = json.load(open(ticket["keys"]))["keys"][3]
+    json.dump(dict(key=[ticket["version"], s, i], phase="sampler"), open(ticket["shard"] + ".inflight", "w"))
+    assert a.tick(2, 32) is None                           # a has now seen b's card
+    t[0] += 91.0
+    assert a.tick(2, 32) == "run"
+    (rec,) = [r for r in _records(run_dir) if r.get("stale")]
+    name = "%d/%d/%d" % (ticket["version"], s, i)
+    assert (rec["rows"], rec["in_flight"], rec["host"]) == (3, [ticket["version"], s, i], "b")
+    state = spool.read_json(os.path.join(run_dir, "ctl", "supervisor_state.json"))
+    assert state["strikes"] == {name: 1} and state["defer"] == [[ticket["version"], s, i]]
+    again = [json.load(open(json.load(open(a.p("open", n)))["keys"]))["keys"] for n in a.names("open")]
+    assert sum([s, i] in keys for keys in again) == 1 and all(keys[-1] == [s, i] for keys in again if [s, i] in keys)
 
 
 @pytest.mark.parametrize("case", ["stopped", "landing", "settled"])
@@ -1536,3 +1586,120 @@ def test_a_lock_goes_to_one_pilot_and_a_name_never_shows_without_its_content(tmp
     assert spool.create_exclusive(record, "whole") and not spool.create_exclusive(record, "another")
     assert seen == [("whole", False), ("another", True)] and open(record).read() == "whole"
     assert os.listdir(str(tmp_path)) == ["lease.json"]
+
+
+def test_an_engine_is_hung_when_its_watcher_has_seen_nothing_change(tmp_path):
+    """Protects: an engine's signs of work are the sizes of its shard and log and the content of
+    its in-flight file, and no file time; the time an engine has stood still is counted on the
+    watcher's clock, and starts again when the watcher itself did not look for `gap` seconds,
+    as after a job was suspended with its engines.  Oracle: analytic."""
+    shard, logf, t = str(tmp_path / "shard.jsonl"), str(tmp_path / "e.log"), [0.0]
+    still = inproc.Still(50.0, clock=lambda: t[0])
+
+    def look(seconds):
+        t[0] += seconds
+        return still.seconds("e", inproc.engine_signs(shard, logf))
+
+    assert look(0.0) == 0.0 and look(30.0) == 30.0
+    for path, text in ((shard, "{}\n"), (logf, "x"), (shard + ".inflight", '{"key": [1, 0, 1]}'),
+                       (shard + ".inflight", '{"key": [1, 0, 2]}')):          # the last: same size, other content
+        open(path, "a" if path != shard + ".inflight" else "w").write(text)
+        assert look(30.0) == 0.0 and look(30.0) == 30.0
+    os.utime(shard, (1.0, 1.0))                            # a file time is not a sign
+    assert look(30.0) == 60.0 and look(40.0) == 100.0
+    assert look(51.0) == 0.0 and look(40.0) == 40.0        # the watcher was away for more than `gap`
+
+
+@pytest.mark.parametrize("transport", ["inproc", "spool"])
+def test_an_engine_that_hangs_on_a_point_is_closed_and_the_point_is_failed(clean_run, tmp_path, transport):
+    """Protects: an engine that stops making progress on one point is killed after
+    --engine-idle seconds and its end is judged as its own death: the point gets two strikes
+    and a FAILED line, no other point does, and the run goes on to its certificate.
+    Oracle: analytic (the test names the point)."""
+    v, s, i = sorted(k for k in controller.Run(clean_run).ledger()[0] if k[0] == 1)[3]
+    run_dir = str(tmp_path / "hang")
+    extra = ["--engine-idle", "1.5"] + (["--transport", "spool", "--poll", "0.2"] if transport == "spool" else [])
+    cmd, env = _command(run_dir, extra)
+    assert run_bounded(cmd, env=dict(env, LEDGER_FAKE_HANG="%d/%d/%d" % (v, s, i)), timeout=200).returncode == 0
+    rows = controller.Run(run_dir).ledger()[0]
+    assert [k for k, r in rows.items() if r["status"] != "OK"] == [(v, s, i)]
+    state = json.load(open(os.path.join(run_dir, "ctl", "supervisor_state.json")))
+    assert state["strikes"] == {"%d/%d/%d" % (v, s, i): 2}
+    recs = [json.loads(x) for x in open(os.path.join(run_dir, "ctl", "leases.jsonl"))]
+    hung = [r for r in recs if r.get("hung")]
+    assert len(hung) >= 2 and not any(r["killed"] for r in hung) and all(r["in_flight"] == [v, s, i] for r in hung)
+    assert json.load(open(os.path.join(run_dir, "certificate.json")))["failed_rows"] == 0   # the point was of a learning version
+
+
+def test_a_pilot_stops_the_engine_of_a_lease_another_pilot_closed(tmp_path):
+    """Protects: when a record of its lease appears that it did not write, a pilot kills that
+    lease's engine and leaves the record as it is.  Oracle: analytic."""
+    run_dir = str(tmp_path / "closed")
+    (pilot,) = _pilots(run_dir, 1, env_each=[dict(LEDGER_FAKE_SLEEP="0.05")])
+    for _ in range(200):
+        time.sleep(0.1)
+        if _engines_of(run_dir):
+            break
+    else:
+        pytest.fail("the pilot started no engine: its exit status is %r, pilots did %r" % (pilot.poll(), _pilot_logs(run_dir)))
+    ((pid, lease),) = _engines_of(run_dir).items()
+    other = spool.Spool(run_dir, "other", 90.0)
+    (name,) = [n for n in other.names("claimed") if n.startswith(lease + ".")]
+    rec = _record(other, run_dir, json.load(open(other.p("claimed", name))), status=None, killed=True)
+    try:
+        for _ in range(100):
+            try:
+                os.killpg(pid, 0)
+            except OSError:
+                break
+            time.sleep(0.1)
+        else:
+            pytest.fail("the engine of a closed lease ran on for 10 s: pilots did %r" % _pilot_logs(run_dir))
+    finally:
+        pilot.send_signal(signal.SIGTERM)
+        assert pilot.wait(timeout=60) == 3
+    assert json.load(open(other.p("done", lease + ".json"))) == json.loads(json.dumps(rec))
+
+
+def test_an_engine_under_its_leash_ends_with_its_pilot_and_keeps_its_status(tmp_path):
+    """Protects: the program a pilot starts an engine under ends with the engine's status or
+    signal; it ends the engine's whole process group when the pilot's end of the pipe closes,
+    and when it alone is told to stop.  Oracle: analytic."""
+    up = str(tmp_path / "up")
+
+    def leashed(command):
+        r, w = os.pipe()
+        p = subprocess.Popen([sys.executable, "-c", spool.LEASH, str(r), command], start_new_session=True, pass_fds=(r,))
+        os.close(r)
+        return p, w
+
+    def running(command):
+        if os.path.exists(up):
+            os.remove(up)
+        p, w = leashed("echo up > %s; %s" % (shlex.quote(up), command))
+        for _ in range(300):
+            if os.path.exists(up):
+                return p, w
+            time.sleep(0.1)
+        pytest.fail("the leashed command did not start")
+
+    def group_gone(pid):
+        for _ in range(100):
+            try:
+                os.killpg(pid, 0)
+            except OSError:
+                return True
+            time.sleep(0.1)
+        return False
+
+    for command, status in (("exit 7", 7), ("kill -9 $$", -signal.SIGKILL)):
+        p, w = leashed(command)
+        assert p.wait(timeout=60) == status
+        os.close(w)
+    p, w = running("sleep 60")
+    os.close(w)                                            # the pilot is gone
+    assert p.wait(timeout=60) == -signal.SIGKILL and group_gone(p.pid)
+    p, w = running("sleep 60")
+    p.send_signal(signal.SIGTERM)                          # the leash alone is told to stop
+    assert p.wait(timeout=60) == -signal.SIGTERM and group_gone(p.pid)
+    os.close(w)

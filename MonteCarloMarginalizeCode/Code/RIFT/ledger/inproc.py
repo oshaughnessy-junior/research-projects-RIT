@@ -11,6 +11,9 @@ After an engine exits, by what its shard and its in-flight file hold:
   died on a key, engine known good a strike against that key; two strikes make it FAILED (L = 0)
   anything else with rows missing  the engine is not working: no row is marked
 
+An engine whose shard, in-flight file and log all stand still for `engine_idle` seconds is
+hung.  The supervisor kills it, and that end is judged as the engine's own death.
+
 A launch is one round of engines, one per lease.  Three launches in a row in which no
 engine finished its lease or earned a strike end the supervisor with exit status 6.
 
@@ -119,25 +122,83 @@ def lease_record(lease, base, logf, status, killed, wall, cleanup=None):
     return rec
 
 
+def _strike(state, rec, key, reason):
+    """One strike against `key`; the second writes its FAILED line."""
+    name = "%d/%d/%d" % tuple(key)
+    state["strikes"][name] = state["strikes"].get(name, 0) + 1
+    rec["strike"] = name
+    if state["strikes"][name] >= 2:
+        with open(rec["shard"][:-6] + "-ctl.jsonl", "a") as f:
+            f.write(json.dumps(dict(v=key[0], s=key[1], i=key[2], status="FAILED", lnL=None, reason=reason)) + "\n")
+        rec["recorded_failed"] = 1
+
+
+def engine_signs(shard, logf):
+    """What a working engine changes: the sizes of its shard and of its log, and its in-flight
+    file.  No file time is read."""
+    out = []
+    for f in (shard, logf):
+        try:
+            out.append(os.stat(f).st_size)
+        except OSError:
+            out.append(None)
+    try:
+        with open(shard + ".inflight") as f:
+            out.append(f.read())
+    except OSError:
+        out.append(None)
+    return tuple(out)
+
+
+class Still:
+    """For how long has this process watched each engine show no sign of work (engine_signs)?
+    The time is this process's own clock.  Every watch starts again when the watcher itself
+    did not look for `gap` seconds: it was stopped or busy, and its engines may have been
+    stopped with it."""
+
+    def __init__(self, gap, clock=time.monotonic):
+        self.gap, self.clock, self.seen, self.last = gap, clock, {}, None
+
+    def seconds(self, name, signs):
+        now = self.clock()
+        if self.last is not None and now - self.last > self.gap:
+            self.seen.clear()
+        self.last = now
+        if name not in self.seen or self.seen[name][0] != signs:
+            self.seen[name] = (signs, now)
+        return now - self.seen[name][1]
+
+
 def settle(state, rec):
     """Apply one launch's record to the supervisor state, by the rules in the module text.
     Returns "worked" (the lease was finished, or the launch earned a strike), "idle" (rows
     missing and no evidence against one point) or None (the launch was stopped by its
-    supervisor, which is evidence of nothing).  Two strikes write the key's FAILED line."""
+    supervisor, which is evidence of nothing, or its pilot was lost).  Two strikes write the
+    key's FAILED line.
+
+    A record marked `stale` is of a launch whose pilot was lost without a word (the spool
+    transport).  The key in flight then goes last in its next lease, so the rows beside it do
+    not wait for it.  It earns a strike if the launch wrote a row first and no pilot of the
+    same host was lost on that key before: a node that loses every pilot it is given can so
+    charge one strike to a point and never two."""
+    if rec.get("stale"):
+        key = rec.get("in_flight")
+        if key is None:
+            return None
+        if list(key) not in state.setdefault("defer", []):
+            state["defer"].append(list(key))
+        hosts = state.setdefault("lost_on", {}).setdefault("%d/%d/%d" % tuple(key), [])
+        if rec["rows"] and rec.get("host") is not None and rec["host"] not in hosts:
+            hosts.append(rec["host"])
+            _strike(state, rec, key, "two launches died on this point, the last with its pilot")
+        return None
     if rec["killed"]:
         return None
     if not rec["missing"]:
         return "worked"
     key = rec.get("in_flight")
     if key is not None and rec["rows"]:               # it wrote a row first, so this engine works
-        name = "%d/%d/%d" % tuple(key)
-        state["strikes"][name] = state["strikes"].get(name, 0) + 1
-        rec["strike"] = name
-        if state["strikes"][name] >= 2:
-            with open(rec["shard"][:-6] + "-ctl.jsonl", "a") as f:
-                f.write(json.dumps(dict(v=key[0], s=key[1], i=key[2], status="FAILED", lnL=None,
-                                        reason="the engine died twice on this point")) + "\n")
-            rec["recorded_failed"] = 1
+        _strike(state, rec, key, "the engine died twice on this point")
         return "worked"
     rec["not_working"] = True
     if key is not None and list(key) not in state.setdefault("defer", []):
@@ -174,9 +235,11 @@ def _reap_orphans(run_dir):
 
 
 def run(run_dir, engine_command, cwd=None, engines=1, gpus=None, budget=float("inf"), chaos="", min_left=30.0,
-        cleanup=None):
+        cleanup=None, engine_idle=3600.0):
     """Drive the run.  engine_command is a shell template with {lease} {keys} {shard} {n} {log} {base}.
-    cleanup is a glob template in {base}: files an engine leaves that are removed after its lease."""
+    cleanup is a glob template in {base}: files an engine leaves that are removed after its lease.
+    An engine that shows no sign of work for engine_idle seconds is killed, and its end is
+    judged as its own (0: never)."""
     os.makedirs(os.path.join(run_dir, "ctl"), exist_ok=True)
     os.makedirs(os.path.join(run_dir, "logs"), exist_ok=True)
     lock = open(os.path.join(run_dir, "ctl", "lock"), "w")
@@ -247,6 +310,7 @@ def run(run_dir, engine_command, cwd=None, engines=1, gpus=None, budget=float("i
             controller.write_atomic(os.path.join(run_dir, "ctl", "engines.json"), json.dumps(
                 [dict(host=socket.gethostname(), pgid=eng.pid, lease=lease["lease"]) for lease, _, _, _, eng in jobs]))
             why = None
+            still, next_look, hung = Still(engine_idle / 2.0), 0.0, set()
             deadline = t0 + (min(left, kill_at) if kill_at is not None else left)
             while any(eng.poll() is None for _, _, _, _, eng in jobs):
                 by_rows = (kill_rows is not None and jobs[0][4].poll() is None
@@ -271,6 +335,15 @@ def run(run_dir, engine_command, cwd=None, engines=1, gpus=None, budget=float("i
                                                            in_flight=list(miss[0]) if miss else None))
                         continue
                     break
+                if engine_idle and time.time() >= next_look:
+                    next_look = time.time() + min(2.0, engine_idle / 8.0)
+                    for lease, base, logf, _, eng in jobs:
+                        if eng.poll() is None and still.seconds(base, engine_signs(lease["shard"], logf)) > engine_idle:
+                            hung.add(base)                # its own failure: the pid is not added to `ours`
+                            try:
+                                os.killpg(eng.pid, signal.SIGKILL)
+                            except OSError:
+                                pass
                 time.sleep(0.05)
             off, worked, idle = 0, False, False
             for slot, (lease, base, logf, lf, eng) in enumerate(jobs):
@@ -278,6 +351,8 @@ def run(run_dir, engine_command, cwd=None, engines=1, gpus=None, budget=float("i
                 lf.close()
                 live.remove(eng)
                 rec = lease_record(lease, base, logf, eng.returncode, eng.pid in ours, time.time() - t0, cleanup)
+                if base in hung:
+                    rec["hung"] = True
                 off += rec["off_noloop"]
                 outcome = settle(state, rec)
                 worked, idle = worked or outcome == "worked", idle or outcome == "idle"

@@ -56,6 +56,8 @@ def parse():
     ap.add_argument("--engines", type=int, default=1, help="engine processes run side by side")
     ap.add_argument("--engine-gpus", help="comma list; engine k gets CUDA_VISIBLE_DEVICES of entry k")
     ap.add_argument("--budget", type=float, default=float("inf"), help="seconds; engines are stopped when it ends")
+    ap.add_argument("--engine-idle", type=float, default=3600.0, help="seconds; an engine whose rows, in-flight file and "
+                    "log all stand still for this long is killed as hung, and judged as an engine that died (0: never)")
     ap.add_argument("--set", action="append", default=[], metavar="KEY=VALUE",
                     help="configuration value at the first start (see RIFT.ledger.controller.DEFAULTS)")
     ap.add_argument("--chaos", default="", help="testing: engine=N kills N engines on purpose, after lo=SEC to hi=SEC (seed=S) or at rows=K lines")
@@ -130,13 +132,15 @@ def main():
                 controller.engine_history(opts.run_dir, accept_change=opts.accept_engine_change, record=True)
             return spool.run(os.path.abspath(opts.run_dir), engine["command"], cwd=engine["cwd"], engines=opts.engines,
                              gpus=gpus, budget=opts.budget, fleet=opts.fleet, stale_after=opts.stale_after,
-                             min_lease_rows=opts.min_lease_rows, poll=opts.poll, cleanup=engine.get("cleanup"))
+                             min_lease_rows=opts.min_lease_rows, poll=opts.poll, cleanup=engine.get("cleanup"),
+                             engine_idle=opts.engine_idle)
         if not os.path.exists(os.path.join(opts.run_dir, "config.json")):
             first_start(opts)
         engine = load_engine(opts.run_dir)
         controller.engine_history(opts.run_dir, accept_change=opts.accept_engine_change, record=True)
         return inproc.run(os.path.abspath(opts.run_dir), engine["command"], cwd=engine["cwd"], engines=opts.engines,
-                          gpus=gpus, budget=opts.budget, chaos=opts.chaos, cleanup=engine.get("cleanup"))
+                          gpus=gpus, budget=opts.budget, chaos=opts.chaos, cleanup=engine.get("cleanup"),
+                          engine_idle=opts.engine_idle)
     run = controller.Run(os.path.abspath(opts.run_dir))
     if opts.command == "status":
         print(json.dumps(controller.status(run), indent=1))

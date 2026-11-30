@@ -10,6 +10,8 @@ so a test can kill the process inside a lease.  LEDGER_FAKE_UNKEYED=1 draws the 
 from the clock: the mutant a kill test must catch.  LEDGER_FAKE_FAIL=f reports a fraction f
 of the keys as FAILED.  LEDGER_FAKE_COLLAPSED=f marks a fraction f of the rows as collapsed.
 LEDGER_FAKE_BROKEN=1 exits with status 7 before any row, as an engine on a bad node does.
+LEDGER_FAKE_HANG=v/s/i names one key: the engine writes its in-flight file there and never
+goes on, in every lease that holds the key.
 """
 import json
 import os
@@ -52,6 +54,11 @@ def main():
         for (s, i), ver, g, v in zip(meta["keys"], versions, grid, val):
             if pause:
                 time.sleep(pause)
+            if os.environ.get("LEDGER_FAKE_HANG") == "%d/%d/%d" % (ver, s, i):
+                f.flush()
+                with open(shard + ".inflight", "w") as flight:
+                    json.dump(dict(key=[ver, s, i], phase="sampler"), flight)
+                time.sleep(1e6)
             if FAIL and np.random.default_rng([meta["seed"], 88, ver, s, i]).random() < FAIL:
                 f.write(json.dumps(dict(v=ver, s=s, i=i, status="FAILED", lnL=None)) + "\n")
                 continue

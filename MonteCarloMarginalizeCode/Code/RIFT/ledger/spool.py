@@ -40,6 +40,17 @@ A pilot whose leases end three times
 in a row with rows missing and no evidence against one point leaves with status 6, so a
 node with a bad device takes three leases at most.
 
+An engine ends with its lease.  A pilot kills an engine that shows no sign of work for
+`engine_idle` seconds, and records that as the engine's own death (inproc.settle).  It kills
+the engine of a lease that another pilot closed.  And an engine runs under a leash (LEASH)
+that kills it when its pilot is gone, whatever ended the pilot.
+
+A lease closed because its pilot was lost carries the key that was in flight and the lost
+pilot's host.  Such a key goes last in its next lease.  It earns a strike when the launch had
+written a row and no pilot of that host was lost on it before, so two hosts must lose a
+pilot on one point to fail it.  A scheduler's stop that reaches the pilot is never such a
+loss: the job script must pass the signal on.
+
 Nothing here uses flock, a process id of another host, a signal to another pilot, or a
 clock of another host.  Nor does it read a file time that another pilot set: an NFS 4.2
 client can keep the times it sets on a file it created to itself, and at CIT on 2026-11-26
@@ -59,14 +70,40 @@ import shlex
 import signal
 import socket
 import subprocess
+import sys
 import time
 
 from . import controller
-from .inproc import (BARREN_LIMIT, EXIT_BUDGET, EXIT_DONE, EXIT_ENGINE, EXIT_FAILED, EXIT_REDLINE, _log, _off_noloop,
-                     _stop_off_noloop, lease_record, settle)
+from .inproc import (BARREN_LIMIT, EXIT_BUDGET, EXIT_DONE, EXIT_ENGINE, EXIT_FAILED, EXIT_REDLINE, Still, _log, _off_noloop,
+                     _stop_off_noloop, engine_signs, lease_record, settle)
 
 LOCK_STALE = 120.0        # seconds; a tick takes a few
 IO_ERRORS = 10            # passes of a pilot's loop in a row that may end on an OSError
+
+# A pilot starts each engine under this program, which leads the engine's process group and
+# ends with the engine's status.  It reads a pipe whose other end only the pilot holds.  The
+# read returns when that end closes, which is when the pilot is gone, however it went; the
+# whole group is killed then.  A SIGTERM to this program goes to the group, so the engine
+# never runs on without it.
+LEASH = r"""
+import os, signal, subprocess, sys, threading
+def gone():
+    os.read(int(sys.argv[1]), 1)
+    os.killpg(0, signal.SIGKILL)
+def stop(n, frame):
+    signal.signal(n, signal.SIG_DFL)
+    os.killpg(0, n)
+threading.Thread(target=gone, daemon=True).start()
+signal.signal(signal.SIGTERM, stop)
+rc = subprocess.call(sys.argv[2], shell=True)
+if rc < 0:
+    try:
+        signal.signal(-rc, signal.SIG_DFL)
+    except (OSError, ValueError):
+        pass
+    os.killpg(0, -rc)
+sys.exit(rc if rc >= 0 else 128 - rc)
+"""
 
 
 def create_exclusive(path, text):
@@ -352,7 +389,7 @@ class Spool:
                 ticket = read_json(path)
                 if age > self.stale_after and ticket is not None:
                     rec = lease_record(ticket, base, os.path.join(self.run_dir, "logs", base + ".log"), None, True, age, cleanup)
-                    rec.update(pilot=pilot, stale=True)
+                    rec.update(pilot=pilot, host=pilot.rsplit("-", 2)[0], stale=True)
                     create_exclusive(self.p("done", base + ".json"), json.dumps(rec))
             # records not yet settled, each once; lines off the NoLoop path over every record
             off = 0
@@ -419,11 +456,13 @@ class Spool:
 
 
 def run(run_dir, engine_command, cwd=None, engines=1, gpus=None, budget=float("inf"), fleet=1, stale_after=180.0,
-        min_lease_rows=32, poll=2.0, min_left=30.0, cleanup=None):
-    """One pilot.  engine_command and cleanup are as in inproc.run.  `fleet` is the number of
-    engine slots expected over all pilots: a version's rows are cut into at least that many
-    leases, and a pilot that arrives late finds the ones not yet claimed."""
+        min_lease_rows=32, poll=2.0, min_left=30.0, cleanup=None, engine_idle=3600.0):
+    """One pilot.  engine_command, cleanup and engine_idle are as in inproc.run.  `fleet` is
+    the number of engine slots expected over all pilots: a version's rows are cut into at
+    least that many leases, and a pilot that arrives late finds the ones not yet claimed."""
     me = pilot_id()
+    leash_r, leash_w = os.pipe()              # this pilot alone holds leash_w, and never writes to it
+    still = Still(engine_idle / 2.0)
     sp = Spool(run_dir, me, stale_after, card=dict(host=socket.gethostname(), slots=int(engines), pid=os.getpid()))
     sp.beat()
     sp.event("start", host=socket.gethostname(), slots=int(engines), fleet=int(fleet), stale_after=stale_after)
@@ -457,7 +496,8 @@ def run(run_dir, engine_command, cwd=None, engines=1, gpus=None, budget=float("i
         job["lf"].close()
         rec = lease_record(job["ticket"], job["base"], job["logf"], job["eng"].returncode, stopped,
                            time.time() - job["t0"], cleanup)
-        rec.update(pilot=me, host=socket.gethostname())
+        rec.update(pilot=me, host=socket.gethostname(), **(dict(hung=True) if job.get("hung") else {}))
+        still.seen.pop(job["base"], None)
         kept = create_exclusive(sp.p("done", job["base"] + ".json"), json.dumps(rec))   # a record of a lease closed as stale stays
         del slots[slot]
         sp.event("engine ended", lease=job["base"], status=rec["status"], stopped=bool(stopped), rows=rec["rows"],
@@ -474,6 +514,21 @@ def run(run_dir, engine_command, cwd=None, engines=1, gpus=None, budget=float("i
                     sp.beat(job["base"] for job in slots.values())
                     sp.idle(sp.outstanding()[0])      # a pilot with no free slot watches the others too
                     last_beat = time.monotonic()
+                if slots:
+                    # A lease of this pilot that has a record was closed by another pilot, which
+                    # could not see this one for stale_after seconds.  Its rows are leased again.
+                    closed = set(n[:-5] for n in sp.names("done"))
+                    for slot in [s for s, job in slots.items() if job["base"] in closed]:
+                        finish(slot, True)
+                for slot, job in list(slots.items()):
+                    if (engine_idle and job["eng"].poll() is None
+                            and still.seconds(job["base"], engine_signs(job["ticket"]["shard"], job["logf"])) > engine_idle):
+                        job["hung"] = True                # its own failure, judged like any other death
+                        try:
+                            os.killpg(job["eng"].pid, signal.SIGKILL)
+                        except OSError:
+                            pass
+                        finish(slot, False)
                 for slot in [s for s, job in slots.items() if job["eng"].poll() is not None]:
                     finish(slot, False)
                 head = listed_json(os.path.join(run_dir, "HEAD.json"))[1]
@@ -514,8 +569,9 @@ def run(run_dir, engine_command, cwd=None, engines=1, gpus=None, budget=float("i
                         env["CUDA_VISIBLE_DEVICES"] = str(gpus[slot % len(gpus)])
                     try:
                         lf = open(logf, "ab")
-                        eng = subprocess.Popen(cmd, shell=True, stdout=lf, stderr=subprocess.STDOUT,
-                                               start_new_session=True, cwd=cwd, env=env)
+                        eng = subprocess.Popen([sys.executable, "-c", LEASH, str(leash_r), cmd], stdout=lf,
+                                               stderr=subprocess.STDOUT, start_new_session=True, cwd=cwd, env=env,
+                                               pass_fds=(leash_r,))
                     except OSError as err:        # not a pass to make again: each would take one more lease
                         raise SystemExit("ledger run: this pilot cannot start an engine: %s" % err)
                     slots[slot] = dict(ticket=ticket, path=path, base=base, logf=logf, lf=lf, eng=eng, t0=time.time())
@@ -545,6 +601,8 @@ def run(run_dir, engine_command, cwd=None, engines=1, gpus=None, budget=float("i
             except OSError:
                 pass
         signal.signal(signal.SIGTERM, old)
+        os.close(leash_w)
+        os.close(leash_r)
         try:
             os.remove(sp.card)
         except OSError:
