@@ -1333,13 +1333,16 @@ _add_hpip_condor_env(cip_job)
 cip_job.write_sub_file()
 if opts.cip_explode_jobs:
     print(" Exploding stage 1, with  ",opts.cip_explode_jobs, " workers producing samples ")
-    cip_args_base = cip_args_base.replace('fit-save-gp','fit-load-gp')
+    # The saved stage can request its own fit output. Only the builder's
+    # shared fit should turn into a worker input.
+    cip_args_base = cip_args
+    if not opts.cip_explode_jobs_flat:
+        cip_args_base += " --fit-load-gp " + out_dir_inside_cip + "/my_fit.pkl"
     n_explode =opts.cip_explode_jobs
     fname_out = 'overlap-grid-$(macroiterationnext)-$(process)'
     if opts.cip_explode_jobs_dag:
         n_explode=1
         fname_out = 'overlap-grid-$(macroiterationnext)-$(cluster)'
-    cip_args_base = cip_args_base.replace('my_fit', 'my_fit.pkl')  # yes, asymmetric arguments
     transfer_files_cip =['../all.net']
     if opts.use_osg_cip and 'fit-method gp' in cip_args_base and not opts.cip_explode_jobs_flat:
         transfer_files_cip += ['my_fit.pkl']  # transfer current working directory fit; flat mode has no shared fit to transfer
