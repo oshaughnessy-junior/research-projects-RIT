@@ -1666,6 +1666,8 @@ for it in np.arange(it_start,opts.n_iterations):
                 cmd += " --use-meanPerAno "
         if opts.cip_explode_jobs:
             cmd += " --cip-explode-jobs {} ".format(opts.cip_explode_jobs)
+            if opts.cip_explode_jobs_flat:
+                cmd += " --cip-explode-jobs-flat "
         if opts.cip_explode_jobs_dag:   # should be deafult
             cmd += " --cip-explode-jobs-dag "  
         if opts.cip_explode_jobs_subdag:   # should be deafult

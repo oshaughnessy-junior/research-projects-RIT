@@ -102,12 +102,13 @@ def test_convergence_subdag_before_extrinsic_group_uses_target_prior():
     assert priors(result) == ['uniform', 'log_uniform', 'log_uniform']
 
 
-@pytest.mark.parametrize('final_prior,extrinsic,worker_subdag', [
-    ('log_uniform', True, False), ('log_uniform', True, True),
-    ('uniform', True, False), ('log_uniform', False, False),
+@pytest.mark.parametrize('final_prior,extrinsic,worker_subdag,phase_coordinates', [
+    ('log_uniform', True, False, False), ('log_uniform', True, True, False),
+    ('uniform', True, False, False), ('log_uniform', False, False, False),
+    ('log_uniform', False, True, True),
 ])
-def test_real_build_convergence_children_keep_target_prior(tmp_path, final_prior,
-                                                          extrinsic, worker_subdag):
+def test_real_build_convergence_children_keep_target_prior(tmp_path, final_prior, extrinsic,
+                                                          worker_subdag, phase_coordinates):
     """Build real parent/child DAGs and inspect actual CIP submit arguments."""
     import os
     import re
@@ -156,6 +157,9 @@ def test_real_build_convergence_children_keep_target_prior(tmp_path, final_prior
                '--internal-n-iterations-subdag-max', '2']
     if worker_subdag:
         command += ['--cip-explode-jobs-dag', '2']
+    if phase_coordinates:
+        command += ['--use-meanPerAno', '--eccentric-phase-coordinates',
+                    '--eccentric-phase-target-frequency', '20']
     result = subprocess.run(command, cwd=tmp_path, env=env, text=True,
                             stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
                             timeout=120)
@@ -175,6 +179,13 @@ def test_real_build_convergence_children_keep_target_prior(tmp_path, final_prior
         assert priors(child.read_text().splitlines()) == [final_prior]
         subs = list(child.parent.glob('CIP*.sub'))
         assert subs, result.stdout[-8000:]
+        if phase_coordinates:
+            worker = child.parent / 'CIP_worker.sub'
+            arguments = next(line.split('=', 1)[1].strip() for line in worker.read_text().splitlines()
+                             if line.lower().startswith('arguments'))
+            tokens = shlex.split(arguments.strip('"'))
+            assert '--eccentric-phase-coordinates' in tokens
+            assert '--fit-load-gp' not in tokens
         for sub in subs:
             arguments = next(line.split('=', 1)[1].strip() for line in sub.read_text().splitlines()
                              if line.lower().startswith('arguments'))
