@@ -178,9 +178,9 @@ def settle(state, rec):
 
     A record marked `stale` is of a launch whose pilot was lost without a word (the spool
     transport).  The key in flight then goes last in its next lease, so the rows beside it do
-    not wait for it.  It earns a strike if the launch wrote a row first and no pilot of the
-    same host was lost on that key before: a node that loses every pilot it is given can so
-    charge one strike to a point and never two."""
+    not wait for it, and the lost pilot's host is listed under the key in `lost_on`.  It earns
+    no strike: a scheduler may end a job without a signal (a priority preemption at CIT on
+    2026-12-01 did), and such an end says nothing about the point."""
     if rec.get("stale"):
         key = rec.get("in_flight")
         if key is None:
@@ -188,9 +188,8 @@ def settle(state, rec):
         if list(key) not in state.setdefault("defer", []):
             state["defer"].append(list(key))
         hosts = state.setdefault("lost_on", {}).setdefault("%d/%d/%d" % tuple(key), [])
-        if rec["rows"] and rec.get("host") is not None and rec["host"] not in hosts:
+        if rec.get("host") is not None and rec["host"] not in hosts:
             hosts.append(rec["host"])
-            _strike(state, rec, key, "two launches died on this point, the last with its pilot")
         return None
     if rec["killed"]:
         return None

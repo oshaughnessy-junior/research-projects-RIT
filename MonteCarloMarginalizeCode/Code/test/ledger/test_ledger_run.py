@@ -6,8 +6,10 @@ that Gaussian and the evidence is 1.  No real likelihood is involved.
 import contextlib
 import glob
 import gzip
+import hashlib
 import json
 import os
+import platform
 import shlex
 import shutil
 import signal
@@ -1359,29 +1361,26 @@ def test_a_stopped_launch_is_evidence_of_nothing():
     assert inproc.settle(state, dict(rec, killed=False)) == "worked" and state["strikes"] == {"1/0/7": 1}
 
 
-def test_two_hosts_must_lose_a_pilot_on_a_point_to_fail_it(tmp_path):
-    """Protects: a launch whose pilot was lost puts the key in flight last; it charges a strike
-    only if it wrote a row first and no pilot of that host was lost on the key before, so one
-    node that loses every pilot cannot fail a point, and two hosts can.  The second strike
-    writes the key's FAILED line.  Oracle: analytic."""
+def test_a_lost_pilot_charges_its_point_nothing_on_any_number_of_hosts(tmp_path):
+    """Protects: a launch whose pilot was lost puts the key in flight last and lists the host
+    under the key, and it charges no strike and writes no FAILED line, with a row first or
+    without, on one host or on three: a scheduler may end a job with no signal.  The same
+    launch ended by the engine alone does charge one.  Oracle: analytic."""
     shard = str(tmp_path / "shard-v01-n0000.jsonl")
     lost = dict(killed=True, stale=True, missing=3, rows=5, in_flight=[1, 0, 7], shard=shard, host="n1")
     state = dict(strikes={})
     assert inproc.settle(state, dict(lost, in_flight=None)) is None and state == dict(strikes={})
-    assert inproc.settle(state, dict(lost, rows=0)) is None           # no row first: this host showed nothing
-    assert state["strikes"] == {} and state["defer"] == [[1, 0, 7]]
-    for host, strikes in (("n1", 1), ("n1", 1), ("n2", 2)):
-        assert inproc.settle(state, dict(lost, host=host)) is None
-        assert state["strikes"] == {"1/0/7": strikes} and state["defer"] == [[1, 0, 7]]
-        assert os.path.exists(shard[:-6] + "-ctl.jsonl") == (strikes == 2)
-    line = json.loads(open(shard[:-6] + "-ctl.jsonl").read())
-    assert (line["v"], line["s"], line["i"], line["status"], line["lnL"]) == (1, 0, 7, "FAILED", None)
-    assert state["lost_on"] == {"1/0/7": ["n1", "n2"]}
+    for host, rows in (("n1", 0), ("n1", 5), ("n2", 5), ("n1", 5), ("n3", 5)):
+        assert inproc.settle(state, dict(lost, host=host, rows=rows)) is None
+        assert state["strikes"] == {} and state["defer"] == [[1, 0, 7]]
+    assert state["lost_on"] == {"1/0/7": ["n1", "n2", "n3"]}
+    assert not os.path.exists(shard[:-6] + "-ctl.jsonl")
+    assert inproc.settle(state, dict(lost, stale=False, killed=False)) == "worked" and state["strikes"] == {"1/0/7": 1}
 
 
 def test_a_lease_closed_as_stale_carries_the_key_in_flight_and_its_pilots_host(tmp_path):
     """Protects: the tick that closes a lost pilot's lease records the key that was in flight
-    and the host of the lost pilot, charges the strike, and puts the key last in the lease that
+    and the host of the lost pilot, charges no strike, and puts the key last in the lease that
     covers the missing rows.  Oracle: analytic (three rows and one key in flight are written here)."""
     run_dir, a, b = _two_leases(tmp_path)
     t = [1000.0]
@@ -1400,9 +1399,67 @@ def test_a_lease_closed_as_stale_carries_the_key_in_flight_and_its_pilots_host(t
     name = "%d/%d/%d" % (ticket["version"], s, i)
     assert (rec["rows"], rec["in_flight"], rec["host"]) == (3, [ticket["version"], s, i], "b")
     state = spool.read_json(os.path.join(run_dir, "ctl", "supervisor_state.json"))
-    assert state["strikes"] == {name: 1} and state["defer"] == [[ticket["version"], s, i]]
+    assert state["strikes"] == {} and state["defer"] == [[ticket["version"], s, i]]
+    assert state["lost_on"] == {name: ["b"]}
     again = [json.load(open(json.load(open(a.p("open", n)))["keys"]))["keys"] for n in a.names("open")]
     assert sum([s, i] in keys for keys in again) == 1 and all(keys[-1] == [s, i] for keys in again if [s, i] in keys)
+
+
+def _publish_fits_again(run_dir, change, rename=True):
+    """Rewrite every fitted artifact of a certified run with `change` applied, as its host would
+    have published it: under the name of its hash, with the certificate's copy of the fit
+    records and its list of artifacts following.  With rename False the old name is kept."""
+    cert = json.load(open(os.path.join(run_dir, "certificate.json")))
+    cert["fits"] = []
+    for f in sorted(glob.glob(os.path.join(run_dir, "artifacts", "proposal-v??-*.json"))):
+        art = json.load(open(f))
+        if art["fit"] is None:
+            continue
+        change(art)
+        text = controller.canonical(art)
+        os.remove(f)
+        sha = hashlib.sha256(text.encode()).hexdigest()[:16]
+        open(os.path.join(os.path.dirname(f), "proposal-v%02d-%s.json" % (art["version"], sha)) if rename else f, "w").write(text)
+        cert["fits"].append(art["fit"])
+    cert["proposals"] = sorted(os.listdir(os.path.join(run_dir, "artifacts")))
+    json.dump(cert, open(os.path.join(run_dir, "certificate.json"), "w"))
+
+
+def test_verify_compares_a_fit_only_on_the_cpu_model_that_made_it(clean_run, tmp_path):
+    """Protects: a fit names the CPU model of the host that made it.  `rift-run verify` refits
+    and compares a fit of this host's model and a fit that names none; it exits 1 for a fit
+    that differs and for an artifact that is not the file its name says; and it exits 2, with
+    the fit listed as not compared, for a fit that another model made.  Oracle: analytic (the
+    artifacts are edited here).  Why: at CIT on 2026-12-01 an AMD EPYC 9554 refitted to other
+    bytes a fit made on a Xeon E5-2670."""
+    env = dict(os.environ, PYTHONPATH=os.pathsep.join([CODE, os.environ.get("PYTHONPATH", "")]))
+    here, other, n = controller.cpu_model(), "x86_64 a CPU model that is not this one", [0]
+
+    def check(change=None, rename=True):
+        n[0] += 1
+        run_dir = str(tmp_path / ("copy%d" % n[0]))
+        shutil.copytree(clean_run, run_dir)
+        if change:
+            _publish_fits_again(run_dir, change, rename)
+        out = run_bounded([sys.executable, "-B", RIFT_RUN, "verify", "--run-dir", run_dir], env=env,
+                          stdout=subprocess.PIPE, text=True)
+        said = json.loads(out.stdout)
+        assert said["verified_on"] == here and said["certificate"]["same_result"]
+        return out.returncode, said["fits"]
+
+    assert here.startswith(platform.machine() + " ") and len(here) > len(platform.machine()) + 1
+    status, fits = check()
+    assert status == 0 and len(fits) >= 2
+    assert all(f["compared"] and f["same_bytes"] and f["name_is_hash"] and f["fitted_on"] == here for f in fits)
+    status, fits = check(lambda art: art["fit"].pop("fitted_on"))        # a run made before the model was recorded
+    assert status == 0 and all(f["compared"] and f["same_bytes"] and f["fitted_on"] is None for f in fits)
+    status, fits = check(lambda art: art["fit"].update(fitted_on=other))
+    assert status == 2 and all(f["name_is_hash"] and f["fitted_on"] == other for f in fits)
+    assert not any(f["compared"] for f in fits) and all(f["same_bytes"] is None for f in fits)
+    status, fits = check(lambda art: art["fit"].update(n_fit=art["fit"]["n_fit"] * (1 + 1e-12)))
+    assert status == 1 and not any(f["same_bytes"] for f in fits) and all(f["compared"] and f["name_is_hash"] for f in fits)
+    status, fits = check(lambda art: art["fit"].update(fitted_on=other), rename=False)
+    assert status == 1 and not any(f["name_is_hash"] for f in fits)
 
 
 @pytest.mark.parametrize("case", ["stopped", "landing", "settled"])

@@ -20,7 +20,8 @@ Exit status: 0 certified; 3 time budget spent (start again to resume); 4 stopped
 a certificate; 5 an engine left the NoLoop likelihood path; 6 the engine is not working
 (in three launches in a row no engine finished its lease or gave evidence against one
 point).  `verify`, `replay` and `replay-check` exit 1 when what they recompute differs;
-`verify` also when a finished run has no certificate.
+`verify` also when a finished run has no certificate.  `verify` exits 2 when nothing differs
+and it left a fit uncompared, because another CPU model than this host's made that fit.
 """
 import argparse
 import json
@@ -148,9 +149,9 @@ def main():
         out = controller.verify(run)
         print(json.dumps(out, indent=1))
         cert = out["certificate"] or dict(same_result=True, plans_match={}, tables_match={})
-        same = (all(f["same_bytes"] for f in out["fits"]) and cert["same_result"]
-                and all(cert["plans_match"].values()) and all(cert["tables_match"].values()))
-        return 0 if same else 1
+        same = (all(f["name_is_hash"] and (f["same_bytes"] or not f["compared"]) for f in out["fits"])
+                and cert["same_result"] and all(cert["plans_match"].values()) and all(cert["tables_match"].values()))
+        return 1 if not same else 0 if all(f["compared"] for f in out["fits"]) else 2
     elif opts.command == "replay":
         import subprocess
         lease = controller.replay_lease(run, opts.replay_keys)

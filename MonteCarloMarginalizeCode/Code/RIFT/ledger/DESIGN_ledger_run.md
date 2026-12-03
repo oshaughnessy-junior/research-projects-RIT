@@ -53,7 +53,7 @@ rounds without a heavy draw and made the certified ln Z worse.
 |---|---|
 | `config.json`, `config.sha256` | seed, sizes, stop rule, prior box, grid header; fixed at the first start |
 | `engine.json`, `engine_history.jsonl` | the engine command and its working directory; the hash of each version a start accepted |
-| `artifacts/proposal-vNN-<sha16>.json` | one proposal per version, never rewritten |
+| `artifacts/proposal-vNN-<sha16>.json` | one proposal per version, never rewritten; a fitted one names the CPU model of its host (`fitted_on`), `verify` refits it only on that model, and with a fit not compared and nothing differing `verify` exits 2 |
 | `plans/plan-vNN-iA-iB.dat` | draws A to B of every stream: point, support flag, `ln p - ln q` |
 | `HEAD.json` | state, current version, draws planned per stream |
 | `leases/lease-vNN-nK.{dat,json}` | points for one engine process, and their keys |

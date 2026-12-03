@@ -46,10 +46,11 @@ the engine of a lease that another pilot closed.  And an engine runs under a lea
 that kills it when its pilot is gone, whatever ended the pilot.
 
 A lease closed because its pilot was lost carries the key that was in flight and the lost
-pilot's host.  Such a key goes last in its next lease.  It earns a strike when the launch had
-written a row and no pilot of that host was lost on it before, so two hosts must lose a
-pilot on one point to fail it.  A scheduler's stop that reaches the pilot is never such a
-loss: the job script must pass the signal on.
+pilot's host.  Such a key goes last in its next lease and earns no strike, and the state
+file lists the hosts that lost a pilot on it (`lost_on`).  A scheduler may end a job with no
+signal, so a lost pilot is evidence of nothing about its point.  A point that takes its
+whole job down each time is therefore never failed: each try costs a pilot, and `lost_on`
+names the point.
 
 Nothing here uses flock, a process id of another host, a signal to another pilot, or a
 clock of another host.  Nor does it read a file time that another pilot set: an NFS 4.2

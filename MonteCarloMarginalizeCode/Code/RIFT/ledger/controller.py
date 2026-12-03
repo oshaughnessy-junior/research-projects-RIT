@@ -4,7 +4,8 @@ A run directory holds
 
     config.json, config.sha256               seed, sizes, stop rule, prior box, grid header; fixed at the first start
     engine.json, engine_history.jsonl        the engine command, and the hash of each version of it a start accepted
-    artifacts/proposal-vNN-<sha16>.json      one proposal per version, never rewritten
+    artifacts/proposal-vNN-<sha16>.json      one proposal per version, never rewritten; a fitted one names
+                                             the CPU model of the host that fitted it (`fitted_on`)
     plans/plan-vNN-iAAAAAA-iBBBBBB.dat       draws [A, B) of every stream of version NN, and its .sha256
     HEAD.json                                state, current version, draws planned per stream
     leases/lease-vNN-nKKKK.{dat,json}        points for one engine process, and their keys
@@ -27,7 +28,9 @@ import glob
 import hashlib
 import json
 import os
+import platform
 import socket
+import subprocess
 
 import numpy as np
 
@@ -59,6 +62,28 @@ def write_atomic(path, text):
 
 def canonical(obj):
     return json.dumps(obj, sort_keys=True, separators=(",", ":"))
+
+
+def cpu_model():
+    """This host's architecture and CPU model, as a fit records it.  A fit is an iteration that
+    stops on a threshold, and two CPU models round its steps differently: at CIT on 2026-12-01
+    an AMD EPYC 9554 refitted to other bytes a fit that a Xeon E5-2670 had made."""
+    name = ""
+    try:
+        with open("/proc/cpuinfo") as f:
+            lines = [x.split(":", 1) for x in f.read().split("\n") if ":" in x]
+        seen = {}
+        for k, v in lines:
+            seen.setdefault(k.strip(), v.strip())
+        name = seen.get("model name") or " ".join(
+            "%s %s" % (k, seen[k]) for k in ("CPU implementer", "CPU part") if k in seen)
+    except OSError:
+        try:
+            name = subprocess.run(["sysctl", "-n", "machdep.cpu.brand_string"], capture_output=True, text=True,
+                                  timeout=10).stdout.strip()
+        except (OSError, subprocess.SubprocessError):
+            pass
+    return ("%s %s" % (platform.machine(), name or platform.processor())).strip()
 
 
 def sha256_file(path):
@@ -376,6 +401,7 @@ def tick(run, engines=1, defer=(), busy=(), min_lease_rows=1, hold=False):
         prop, info = fit_next(run, hist)
         is_frozen = adapt.frozen([h["fit"] for h in hist if h["fit"]] + [info])
         info["frozen"] = bool(is_frozen)
+        info["fitted_on"] = cpu_model()
         sha = run.publish(v + 1, "frozen" if is_frozen else "learn", prop, info)
         run.set_head(state="FROZEN" if is_frozen else "LEARN", version=v + 1, proposal_sha=sha,
                      per_stream=cfg["frozen_per_stream"] if is_frozen else cfg["learn_per_stream"])
@@ -486,18 +512,31 @@ def _held_in(old, new):
 
 def verify(run):
     """Refit each proposal from the ledger and the recorded plans; compare with the
-    published artifact.  Also build the certificate and its two tables again from the same
+    published artifact.  A fit that names another CPU model than this host's (`fitted_on`)
+    is not refitted and is listed as not compared; one that names none is compared.  Every
+    artifact must be the file its name says: the name holds the hash of its content.
+    Also build the certificate and its two tables again from the same
     files, and compare every field and both tables with what the directory holds.  A
     certificate of another format is compared on the fields it holds, texts apart, and the
     fields it lacks are listed.  A finished run without a certificate does not verify."""
     arts, (rows, stat) = run.artifacts(), run.ledger()
     hist = load_history(run, arts, rows)
-    out = dict(fits=[], certificate=None)
+    here = cpu_model()
+    out = dict(fits=[], certificate=None, verified_on=here)
+    files = sorted(glob.glob(run.p("artifacts", "proposal-v??-*.json")))
     for n in range(1, len(arts)):
+        made = arts[n]["fit"].get("fitted_on")
+        named = os.path.basename(files[n])[len("proposal-v00-"):-len(".json")] == sha256_file(files[n])[:16]
+        if made is not None and made != here:
+            out["fits"].append(dict(version=n + 1, compared=False, same_bytes=None, fitted_on=made, name_is_hash=named))
+            continue
         prop, info = fit_next(run, hist[:n])
         info["frozen"] = bool(adapt.frozen([h["fit"] for h in hist[:n] if h["fit"]] + [info]))
+        if made is not None:
+            info["fitted_on"] = made
         text = canonical(dict(version=n + 1, kind=arts[n]["kind"], proposal=prop.to_json(), fit=info))
-        out["fits"].append(dict(version=n + 1, same_bytes=canonical(arts[n]) == text))
+        out["fits"].append(dict(version=n + 1, compared=True, same_bytes=canonical(arts[n]) == text, fitted_on=made,
+                                name_is_hash=named))
     if os.path.exists(run.p("certificate.json")):
         cert = json.load(open(run.p("certificate.json")))
         res, tables = certificate(run, hist, rows, stat)
