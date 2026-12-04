@@ -23,6 +23,13 @@ development tree is rift_O4d; PRs refer to oshaughn/research-projects-RIT.
    - Anchor the multi-approximant per-model unify glob at _consolidated_.  It also matched models
      whose name extends the model's own (IMRPhenomPv2, IMRPhenomPv2_NRTidal), so the shorter model's
      terminal CIP fit both.  Other model pairs do not change (fork PR #526).
+   - Set the ChooseFDModes epoch in hlmoft from the integer roll it applies.  When the
+     centering fraction is not a whole number of samples, the template time was mislabelled by
+     up to one sample.  Production ILE passes fd_alignment_postevent_time=2, so only its buffers
+     of 4 s or less were affected (97.7 us at 4 s and 4096 Hz).  Callers using the default
+     fd_centering_factor=0.9 (util_LALWriteFrame --use-hlms-as-injections, ile_postproc_add_time)
+     were affected at every length, e.g. 195 us at 8 s.  The error is a common time shift:
+     intrinsic posteriors and time-marginalized lnL do not change (fork PR #561, issue #559).
 
    - (rc0) O4d base refresh: modern Python/numpy support, portable GPU execution, generic workflow
      backends, hyperpipe and simulation-manager support; distance-likelihood export, parsimonious

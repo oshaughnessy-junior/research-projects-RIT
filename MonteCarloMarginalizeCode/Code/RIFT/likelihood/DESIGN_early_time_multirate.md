@@ -53,10 +53,9 @@ open item (A's `development/OPEN_fmax_convergence_full_rate.md`).
 ## Time convention
 
 RIFT's FD branch (`lalsimutils.py:3796-3870`) rolls each mode by an integer number of samples
-and sets the epoch from the exact centering fraction. Without `fd_alignment_postevent_time`
-the fraction is 0.9, so sample k sits at `epoch + (k - frac(0.1 N)) dt`. Direct calls of
-different N then disagree by up to one sample (0.42 rad in (2,2) between 128 Hz and 4096 Hz;
-B's `wf_pair.py`). ILE passes `fd_alignment_postevent_time=2`
+and since #559 sets the epoch from that roll. It formerly used the exact fraction (0.9
+without `fd_alignment_postevent_time`), so calls of different N disagreed by up to one
+sample (0.42 rad in (2,2) between 128 Hz and 4096 Hz; B's `wf_pair.py`). ILE passes `fd_alignment_postevent_time=2`
 (`integrate_likelihood_extrinsic_batchmode:3737`). The roll is then 2 s x srate, a whole
 number of samples, and the epoch is exact for segments of at least 8 s. The t_c
 investigation (RIFT_roboto_paper `5eabd7022`) measured 0.00 us at T = 8, 12 and 16 s.
