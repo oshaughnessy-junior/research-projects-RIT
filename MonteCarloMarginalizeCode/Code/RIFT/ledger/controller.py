@@ -10,7 +10,8 @@ A run directory holds
     HEAD.json                                state, current version, draws planned per stream
     leases/lease-vNN-nKKKK.{dat,json}        points for one engine process, and their keys
     ledger/shard-vNN-nKKKK*.jsonl            rows, one line per finished key
-    certificate.json                         the reported estimate, written once at the stop
+    certificate.json                         the reported estimate, written once at the stop; it names the CPU
+                                             model of the host that wrote it (`certified_on`)
     posterior_weighted.dat, posterior_samples.dat
 
 A key is (version, stream, index).  Its point is draw `index` of stream `stream` from the
@@ -47,7 +48,7 @@ PLAN_COLUMNS = ("stream", "index", "ok", "ln_pq", "mc", "delta", "s1z", "s2z") +
 STATES_OVER = ("DONE", "FAILED")
 # The certificate's format.  Raise it when a field is added or a fixed text changes: `verify`
 # compares a certificate of another format on the fields it holds, and not on its texts.
-CERT_FORMAT = 2
+CERT_FORMAT = 3
 CERT_TEXTS = ("reading", "note")
 
 
@@ -434,7 +435,8 @@ def certificate(run, hist, rows, stat):
     per_stream = int(len(cur["plan"]["ok"]) // cfg["n_streams"])
     res = estimator.frozen_estimate(cfg, cur["plan"], cur["lnl"])
     engine_file = run.p("engine.json")
-    res.update(format=CERT_FORMAT, version=v, per_stream=per_stream, draws=int(len(cur["plan"]["ok"])), ledger=stat,
+    res.update(format=CERT_FORMAT, certified_on=cpu_model(), version=v, per_stream=per_stream,
+               draws=int(len(cur["plan"]["ok"])), ledger=stat,
                open_indices=int((cur["plan"]["ok"] & np.isnan(cur["lnl"])).sum()), certified=res["stop"],
                proposals=[os.path.basename(f) for f in sorted(glob.glob(run.p("artifacts", "proposal-v??-*.json")))],
                plans={os.path.basename(f): sha256_file(f) for f in run.plan_files(v)[0]},
@@ -510,6 +512,34 @@ def _held_in(old, new):
     return canonical(old) == canonical(new)
 
 
+def _apart_from_floats(a, b):
+    """(a and b agree in everything but the values of their floating-point numbers, the largest
+    relative difference between two such numbers).  A nan or an infinity against any other
+    value is a disagreement, with a difference of inf."""
+    if isinstance(a, dict) and isinstance(b, dict):
+        if set(a) != set(b):
+            return False, 0.0
+        parts = [_apart_from_floats(a[k], b[k]) for k in a]
+    elif isinstance(a, list) and isinstance(b, list):
+        if len(a) != len(b):
+            return False, 0.0
+        parts = [_apart_from_floats(x, y) for x, y in zip(a, b)]
+    elif isinstance(a, float) and isinstance(b, float):
+        if a == b or (a != a and b != b):
+            return True, 0.0
+        if not (np.isfinite(a) and np.isfinite(b)):
+            return False, float("inf")
+        return True, abs(a - b) / max(abs(a), abs(b))
+    else:
+        return canonical(a) == canonical(b), 0.0
+    return all(p[0] for p in parts), max([p[1] for p in parts] + [0.0])
+
+
+def _has_float(a):
+    return isinstance(a, float) or any(_has_float(v) for v in (a.values() if isinstance(a, dict) else a
+                                                                 if isinstance(a, list) else ()))
+
+
 def verify(run):
     """Refit each proposal from the ledger and the recorded plans; compare with the
     published artifact.  A fit that names another CPU model than this host's (`fitted_on`)
@@ -518,7 +548,15 @@ def verify(run):
     Also build the certificate and its two tables again from the same
     files, and compare every field and both tables with what the directory holds.  A
     certificate of another format is compared on the fields it holds, texts apart, and the
-    fields it lacks are listed.  A finished run without a certificate does not verify."""
+    fields it lacks are listed.  A finished run without a certificate does not verify.
+
+    A certificate that names another CPU model than this host's (`certified_on`) is not
+    compared bit for bit (`exact` is False).  Counts, flags, names and hashes of plans are
+    compared as on any host.  So is the table of weighted rows, whose numbers are recorded
+    ones and their sums and differences.  The floating-point numbers of the certificate are
+    not compared: the fields that hold them are listed, with the largest relative difference
+    found.  The table of posterior samples is a draw made with such numbers; here the file
+    must be the one whose hash the certificate records."""
     arts, (rows, stat) = run.artifacts(), run.ledger()
     hist = load_history(run, arts, rows)
     here = cpu_model()
@@ -541,24 +579,37 @@ def verify(run):
         cert = json.load(open(run.p("certificate.json")))
         res, tables = certificate(run, hist, rows, stat)
         res = json.loads(canonical(res))
-        if cert.get("format", 1) == CERT_FORMAT:
+        made, exact, apart, drawn = cert.get("certified_on"), True, 0.0, "posterior_samples.dat"
+        if cert.get("format", 1) == CERT_FORMAT and made is not None and made != here:
+            exact, mine, theirs = False, dict(res, certified_on=made), json.loads(canonical(cert))
+            for c in (mine, theirs):
+                (c.get("products") or {}).get("sha256", {}).pop(drawn, None)
+            parts = {k: _apart_from_floats(mine.get(k), theirs.get(k)) for k in set(mine) | set(theirs)}
+            differs = sorted(k for k, (same, _) in parts.items() if not same)
+            skipped = sorted(k for k in parts if _has_float(mine.get(k)) or _has_float(theirs.get(k))) + [drawn]
+            apart = max(d for _, d in parts.values())
+        elif cert.get("format", 1) == CERT_FORMAT:
             differs = sorted(k for k in set(res) | set(cert) if canonical(res.get(k)) != canonical(cert.get(k)))
             skipped = []
         else:
-            differs = sorted(k for k in cert if k not in CERT_TEXTS and not (k in res and _held_in(cert[k], res[k])))
+            differs = sorted(k for k in cert if k not in CERT_TEXTS + ("format",)
+                             and not (k in res and _held_in(cert[k], res[k])))
             skipped = sorted((set(res) - set(cert)) | (set(cert) & set(CERT_TEXTS)))
         out["certificate"] = dict(
             same_result=not differs, differs=differs, format=cert.get("format", 1), not_compared=skipped,
+            certified_on=made, exact=exact, largest_float_difference=apart,
             lnZ_difference=res["estimate"]["lnZ"] - cert["estimate"]["lnZ"],
             n_eff_difference=res["estimate"]["n_eff"] - cert["estimate"]["n_eff"],
             plans_match={os.path.basename(f): sha256_file(f) == cert["plans"].get(os.path.basename(f))
                          for f in run.plan_files(len(arts))[0]},
             tables_match={name: os.path.exists(run.p(name))
-                          and sha256_file(run.p(name)) == hashlib.sha256(text.encode()).hexdigest()
+                          and sha256_file(run.p(name)) == (
+                              hashlib.sha256(text.encode()).hexdigest() if exact or name != drawn
+                              else (cert.get("products") or {}).get("sha256", {}).get(name))
                           for name, text in tables.items()})
     elif (run.head() or {}).get("state") == "DONE":
         out["certificate"] = dict(same_result=False, differs=["certificate.json is missing"], plans_match={},
-                                  tables_match={})
+                                  tables_match={}, exact=True)
     return out
 
 

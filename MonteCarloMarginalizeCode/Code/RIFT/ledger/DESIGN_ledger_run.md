@@ -58,7 +58,7 @@ rounds without a heavy draw and made the certified ln Z worse.
 | `HEAD.json` | state, current version, draws planned per stream |
 | `leases/lease-vNN-nK.{dat,json}` | points for one engine process, and their keys |
 | `ledger/shard-vNN-nK*.jsonl` | one line per finished key |
-| `certificate.json` | the estimate, checks, proposals, plan hashes and configuration |
+| `certificate.json` | the estimate, checks, proposals, plan hashes and configuration; from format 3 the CPU model of the host that wrote it (`certified_on`). On another model `verify` compares what is not a floating-point number, builds the weighted table again, reports the largest difference between the numbers, and exits 2 with nothing differing |
 | `posterior_weighted.dat`, `posterior_samples.dat` | the frozen round as hyperpipeline grids: every weighted row, and equal-weight draws |
 
 The controller (`controller.py`) is a function of these files. One tick reads them and
@@ -79,8 +79,8 @@ draw's last bits. The plan file written when a draw is first made is therefore t
 record, with its weight, and its hash is recorded. Later ticks read it and never redraw a key.
 `rift-run verify` builds the certificate and both posterior tables again from the plan
 files and the ledger, and exits 1 if any field or table differs. A certificate of an earlier format is compared
-on the fields it holds. `verify` needs the environment that made the run: on another
-machine the refits and the last bits of the estimate differ.
+on the fields it holds. On another CPU model the refits differ, and `verify` compares neither them nor the
+certificate's floating-point numbers.
 
 The engine reseeds every random stream from (run seed, key) before it evaluates a
 point. A row then does not depend on which process produced it or what that

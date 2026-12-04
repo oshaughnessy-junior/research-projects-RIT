@@ -1462,6 +1462,96 @@ def test_verify_compares_a_fit_only_on_the_cpu_model_that_made_it(clean_run, tmp
     assert status == 1 and not any(f["name_is_hash"] for f in fits)
 
 
+def test_verify_compares_a_certificate_bit_for_bit_only_on_the_cpu_model_that_wrote_it(clean_run, tmp_path):
+    """Protects: a certificate names the CPU model of the host that wrote it.  On that model
+    `rift-run verify` compares every field bit for bit.  On another it exits 2 when nothing else
+    differs: it does not compare the floating-point numbers, and reports the largest difference
+    among them.  There it still exits 1 for a count, a flag or a set of fields that differs, for a
+    nan against a number, for a ledger row changed since the stop, and for a table of samples
+    that is not the file the certificate records.  A certificate of format 2 names no model and is compared on any host.
+    Oracle: analytic (the certificate and the files are edited here)."""
+    env = dict(os.environ, PYTHONPATH=os.pathsep.join([CODE, os.environ.get("PYTHONPATH", "")]))
+    here, other, n = controller.cpu_model(), "x86_64 a CPU model that is not this one", [0]
+    weighted, drawn = "posterior_weighted.dat", "posterior_samples.dat"
+
+    def check(change=None, on=other):
+        n[0] += 1
+        run_dir = str(tmp_path / ("copy%d" % n[0]))
+        shutil.copytree(clean_run, run_dir)
+        cert = json.load(open(os.path.join(run_dir, "certificate.json")))
+        cert["certified_on"] = on
+        cert = (change(cert, run_dir) if change else None) or cert
+        json.dump(cert, open(os.path.join(run_dir, "certificate.json"), "w"))
+        out = run_bounded([sys.executable, "-B", RIFT_RUN, "verify", "--run-dir", run_dir], env=env,
+                          stdout=subprocess.PIPE, text=True)
+        said = json.loads(out.stdout)
+        assert all(f["compared"] and f["same_bytes"] for f in said["fits"])
+        return out.returncode, said["certificate"]
+
+    def more_n_eff(cert, run_dir):
+        return dict(cert, estimate=dict(cert["estimate"], n_eff=cert["estimate"]["n_eff"] * (1 + 1e-6)))
+
+    def other_row(cert, run_dir):                  # one row of the frozen round, changed after the stop
+        for f in sorted(glob.glob(os.path.join(run_dir, "ledger", "shard-*.jsonl"))):
+            lines = open(f).read().split("\n")
+            for k, line in enumerate(lines):
+                r = json.loads(line) if line else {}
+                if r.get("v") == cert["version"] and isinstance(r.get("lnL"), float) and np.isfinite(r["lnL"]):
+                    lines[k] = json.dumps(dict(r, lnL=r["lnL"] * (1 + 1e-9)))
+                    return open(f, "w").write("\n".join(lines)) and None
+        raise AssertionError("no row of the frozen round")
+
+    def other_draw(cert, run_dir):                 # another draw of samples, recorded as the host's own
+        path = os.path.join(run_dir, drawn)
+        lines = open(path).read().split("\n")
+        lines[-2] = [x for x in lines[:-2] if x != lines[-2]][-1]
+        open(path, "w").write("\n".join(lines))
+        cert["products"]["sha256"][drawn] = controller.sha256_file(path)
+
+    def longer_table(cert, run_dir):
+        open(os.path.join(run_dir, drawn), "a").write("\n")
+
+    made = json.load(open(os.path.join(clean_run, "certificate.json")))
+    assert made["format"] == 3 and made["certified_on"] == here
+    status, said = check(on=here)
+    assert status == 0 and said["exact"] and said["certified_on"] == here and said["not_compared"] == []
+    assert check(more_n_eff, on=here)[0] == 1
+    assert check(other_draw, on=here)[0] == 1
+
+    status, said = check()
+    assert status == 2 and said["same_result"] and not said["exact"] and said["certified_on"] == other
+    assert said["largest_float_difference"] == 0.0 and all(said["tables_match"].values())
+    assert {"estimate", "groups", "efficiency", drawn} <= set(said["not_compared"])
+    assert not {"draws", "checks", "plans", "certified", "proposals"} & set(said["not_compared"])
+    status, said = check(more_n_eff)
+    assert status == 2 and 0.9e-6 < said["largest_float_difference"] < 1.1e-6 and said["n_eff_difference"] != 0
+    status, said = check(other_draw)
+    assert status == 2 and said["same_result"] and all(said["tables_match"].values())
+
+    status, said = check(lambda c, d: dict(c, draws=c["draws"] + 4))
+    assert status == 1 and said["differs"] == ["draws"]
+    status, said = check(lambda c, d: dict(c, checks=dict(c["checks"], tail=not c["checks"]["tail"])))
+    assert status == 1 and said["differs"] == ["checks"]
+    assert check(lambda c, d: dict(c, checks=dict(c["checks"], more=True)))[0] == 1
+    assert check(lambda c, d: dict(c, groups=c["groups"][:-1]))[0] == 1
+    status, said = check(lambda c, d: dict(c, estimate=dict(c["estimate"], lnZ_err=float("nan"))))
+    assert status == 1 and said["differs"] == ["estimate"] and said["largest_float_difference"] == float("inf")
+    assert check(lambda c, d: dict(c, extra=1))[0] == 1
+    assert check(lambda c, d: {k: v for k, v in c.items() if k != "collapsed"})[0] == 1
+    status, said = check(other_row)
+    assert status == 1 and not said["tables_match"][weighted] and said["tables_match"][drawn]
+    status, said = check(longer_table)
+    assert status == 1 and said["same_result"] and not said["tables_match"][drawn] and said["tables_match"][weighted]
+
+    def format_2(cert, run_dir):
+        return {k: v for k, v in dict(cert, format=2).items() if k != "certified_on"}
+
+    status, said = check(format_2)
+    assert status == 0 and said["format"] == 2 and said["exact"] and "certified_on" in said["not_compared"]
+    assert check(lambda c, d: format_2(more_n_eff(c, d), d))[0] == 1
+    assert check(lambda c, d: {k: v for k, v in c.items() if k != "certified_on"})[0] == 1, "format 3 with no model"
+
+
 @pytest.mark.parametrize("case", ["stopped", "landing", "settled"])
 def test_a_line_off_the_noloop_path_stops_the_run_whichever_tick_reads_it(tmp_path, monkeypatch, case):
     """Protects: no version closes on the rows of an engine off the NoLoop path.  The record that
