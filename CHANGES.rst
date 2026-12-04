@@ -23,6 +23,10 @@ development tree is rift_O4d; PRs refer to oshaughn/research-projects-RIT.
    - Anchor the multi-approximant per-model unify glob at _consolidated_.  It also matched models
      whose name extends the model's own (IMRPhenomPv2, IMRPhenomPv2_NRTidal), so the shorter model's
      terminal CIP fit both.  Other model pairs do not change (fork PR #526).
+   - Set the ChooseFDModes epoch in hlmoft from the integer roll it applies.  With the 0.9
+     centering fallback (buffers of 4 s or less) the template time was mislabelled by a fraction
+     of a sample: 97.7 us at 4 s and 4096 Hz.  Geocenter time samples of those runs move by that
+     amount; intrinsic posteriors and time-marginalized lnL do not change (fork issue #559).
 
    - (rc0) O4d base refresh: modern Python/numpy support, portable GPU execution, generic workflow
      backends, hyperpipe and simulation-manager support; distance-likelihood export, parsimonious
