@@ -106,6 +106,11 @@ def check_ile_arguments(argv, script=None):
     return opts
 
 
+def derive_key_seed(run_seed, version, stream, index):
+    """Deterministic per-key RNG seed shared by batchmode and resident engines."""
+    return int(np.random.SeedSequence([int(run_seed), int(version), int(stream), int(index)]).generate_state(1)[0])
+
+
 class Engine:
     def __init__(self, lease_keys, shard):
         self.lease = json.load(open(lease_keys))
@@ -237,7 +242,7 @@ class Engine:
             sys.stderr.flush()
             os._exit(EXIT_DOUBLE_CALL)
         version, stream, index = self.key(idx)
-        seed = int(np.random.SeedSequence([int(self.lease["seed"]), version, stream, index]).generate_state(1)[0])
+        seed = derive_key_seed(self.lease["seed"], version, stream, index)
         seed_everything(seed, verbose=False)
         t_pre = time.time() - self.t_last
         acc = [0.0, 0]

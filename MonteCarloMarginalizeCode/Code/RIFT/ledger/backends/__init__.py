@@ -1,0 +1,94 @@
+"""Lazy backend registry for resident ledger execution.
+
+Importing ``RIFT.ledger.backends`` never imports ``cupy`` or ``jax``.
+"""
+from __future__ import annotations
+
+import importlib
+from typing import Callable, Union
+
+from .base import ResidentBackend, assert_single_gpu_stack
+
+Loader = Union[type[ResidentBackend], Callable[[], object], str]
+
+_REGISTRY: dict[str, Loader] = {}
+
+
+def register_backend(name: str, loader: Loader) -> None:
+    """Register a backend class, zero-arg loader callable, or ``module:attr`` path."""
+    if not isinstance(name, str) or not name:
+        raise ValueError(f"Invalid backend name {name!r}")
+    _REGISTRY[name] = loader
+
+
+def list_backends() -> list[str]:
+    """Return registered backend names without invoking lazy loaders."""
+    return sorted(_REGISTRY)
+
+
+def _resolve_spec(spec: str):
+    module_name, _, attr_name = spec.partition(":")
+    if not module_name or not attr_name:
+        raise ValueError(f"Invalid lazy backend spec {spec!r}; expected 'module:attr'")
+    module = importlib.import_module(module_name)
+    return getattr(module, attr_name)
+
+
+def get_backend(name: str) -> ResidentBackend:
+    """Resolve and instantiate the registered backend for ``name``."""
+    if name not in _REGISTRY:
+        raise KeyError(f"Unknown resident backend {name!r}; registered: {list_backends()}")
+    target = _REGISTRY[name]
+    if isinstance(target, str):
+        target = _resolve_spec(target)
+    elif callable(target) and not (isinstance(target, type) and issubclass(target, ResidentBackend)):
+        target = target()
+    if isinstance(target, type) and issubclass(target, ResidentBackend):
+        return target()
+    if isinstance(target, ResidentBackend):
+        return target
+    raise TypeError(f"Backend {name!r} resolved to {target!r}, expected ResidentBackend")
+
+
+def _load_cupy_noloop():
+    assert_single_gpu_stack("cupy")
+    try:
+        return _resolve_spec("RIFT.ledger.backends.cupy_noloop:CupyNoLoop2DSkyBackend")
+    except ModuleNotFoundError as exc:
+        raise NotImplementedError(
+            "Backend 'cupy-noloop-2dsky' is not available in this build"
+        ) from exc
+
+
+def _load_jax_distmarg():
+    assert_single_gpu_stack("jax")
+    try:
+        return _resolve_spec("RIFT.ledger.backends.jax_distmarg:JaxDistMarg2DSkyBackend")
+    except ModuleNotFoundError as exc:
+        raise NotImplementedError(
+            "Backend 'jax-distmarg-2dsky' is not available in this build"
+        ) from exc
+
+
+def _load_jax_distphipsimarg():
+    assert_single_gpu_stack("jax")
+    try:
+        return _resolve_spec("RIFT.ledger.backends.jax_distphipsimarg:JaxDistPhiPsiMarg2DSkyBackend")
+    except ModuleNotFoundError as exc:
+        raise NotImplementedError(
+            "Backend 'jax-distphipsimarg-2dsky' is not available in this build"
+        ) from exc
+
+
+register_backend("fake", "RIFT.ledger.backends.fake:FakeBackend")
+register_backend("cupy-noloop-2dsky", _load_cupy_noloop)
+register_backend("jax-distmarg-2dsky", _load_jax_distmarg)
+register_backend("jax-distphipsimarg-2dsky", _load_jax_distphipsimarg)
+
+__all__ = [
+    "ResidentBackend",
+    "assert_single_gpu_stack",
+    "register_backend",
+    "get_backend",
+    "list_backends",
+]

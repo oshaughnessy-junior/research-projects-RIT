@@ -1,0 +1,427 @@
+"""Persistent and oneshot resident engine worker for RIFT ledger runs.
+
+Persistent IPC mode:
+    python -m RIFT.ledger.resident --run-dir DIR --backend NAME --ipc-r FD --ipc-w FD [--sky-proposal MODE] [--gpu GPU] [-- ILE_SCRIPT ILE_ARGS...]
+
+Oneshot replay mode:
+    python -m RIFT.ledger.resident --oneshot --run-dir DIR --backend NAME --lease LEASE.dat --keys LEASE.json --shard SHARD.jsonl --log LOG --n N [--sky-proposal MODE] [--gpu GPU] [-- ILE_SCRIPT ILE_ARGS...]
+"""
+from __future__ import annotations
+
+import argparse
+import json
+import os
+import queue
+import sys
+import threading
+import time
+
+import numpy as np
+
+from .backends import assert_single_gpu_stack, get_backend
+from .engine import check_ile_arguments, derive_key_seed
+
+
+def _allowed_gpu_stack(backend_name: str) -> str:
+    low = (backend_name or "").lower()
+    if low.startswith("cupy"):
+        return "cupy"
+    if low.startswith("jax"):
+        return "jax"
+    return "none"
+
+
+def _flush_stdio() -> None:
+    for stream in (sys.stdout, sys.stderr):
+        if stream is not None:
+            try:
+                stream.flush()
+            except Exception:
+                pass
+
+
+def _redirect_stdio(target_fd: int) -> None:
+    _flush_stdio()
+    os.dup2(target_fd, 1)
+    os.dup2(target_fd, 2)
+    for stream in (sys.stdout, sys.stderr):
+        if stream is not None and hasattr(stream, "reconfigure"):
+            try:
+                stream.reconfigure(line_buffering=True)
+            except Exception:
+                pass
+
+
+def _open_log_fd(path: str) -> int:
+    parent = os.path.dirname(os.path.abspath(path))
+    if parent:
+        os.makedirs(parent, exist_ok=True)
+    return os.open(path, os.O_WRONLY | os.O_CREAT | os.O_APPEND | os.O_CLOEXEC, 0o644)
+
+
+def _write_ndjson(fd: int, payload: dict) -> None:
+    data = (json.dumps(payload, separators=(",", ":")) + "\n").encode("utf-8")
+    view = memoryview(data)
+    written = 0
+    while written < len(data):
+        written += os.write(fd, view[written:])
+
+
+def _write_inflight(path: str, version: int, stream: int, index: int) -> None:
+    with open(path, "w", encoding="utf-8") as f:
+        json.dump({"key": [int(version), int(stream), int(index)], "phase": "running"}, f)
+        f.flush()
+        os.fsync(f.fileno())
+
+
+def _clear_inflight(path: str) -> None:
+    if os.path.exists(path):
+        try:
+            os.remove(path)
+        except OSError:
+            pass
+
+
+def _load_meta_and_args(run_dir: str, trailing: list[str], backend_name: str, sky_proposal: str):
+    """Resolve ILE arguments and metadata from trailing CLI args or run_dir/engine.json."""
+    eng_path = os.path.join(run_dir, "engine.json")
+    cfg_path = os.path.join(run_dir, "config.json")
+    eng_cfg = json.load(open(eng_path, encoding="utf-8")) if os.path.exists(eng_path) else {}
+    cfg = json.load(open(cfg_path, encoding="utf-8")) if os.path.exists(cfg_path) else {}
+
+    ile_script = None
+    if trailing:
+        if trailing[0].startswith("--"):
+            ile_args = list(trailing)
+        else:
+            ile_script = trailing[0]
+            ile_args = list(trailing[1:])
+    else:
+        ile_args = list(eng_cfg.get("ile_args", []))
+
+    if ile_args and backend_name != "fake" and ile_script is not None:
+        check_ile_arguments(ile_args, ile_script)
+
+    meta = dict(eng_cfg)
+    meta["run_dir"] = os.path.abspath(run_dir)
+    meta["sky_proposal"] = sky_proposal
+    if "box" in cfg and "box" not in meta:
+        meta["box"] = cfg["box"]
+    if cfg and "config" not in meta:
+        meta["config"] = cfg
+    if ile_script is not None:
+        meta["ile_script"] = ile_script
+    return ile_args, meta
+
+
+def execute_lease(
+    backend,
+    lease_path: str,
+    keys_path: str,
+    shard_path: str,
+    cancel_event: threading.Event | None = None,
+    base: str | None = None,
+) -> tuple[int, bool]:
+    """Execute every point in a lease with per-key .inflight and fsynced shard rows."""
+    meta = json.load(open(keys_path, encoding="utf-8"))
+    keys = meta["keys"]
+    versions = meta.get("versions") or [meta["version"]] * len(keys)
+    grid = np.loadtxt(lease_path, comments="#", ndmin=2)[:, 2:] if keys else np.zeros((0, 8))
+    if len(grid) != len(keys):
+        raise RuntimeError(f"lease row count mismatch: grid={len(grid)} keys={len(keys)}")
+
+    shard_dir = os.path.dirname(os.path.abspath(shard_path))
+    if shard_dir:
+        os.makedirs(shard_dir, exist_ok=True)
+    inflight_path = shard_path + ".inflight"
+    lease_base = base or os.path.basename(lease_path)[:-4]
+    backend.prepare_lease(dict(meta, base=lease_base, lease=lease_path, keys=keys_path, shard=shard_path, n=len(keys)))
+
+    rows_written = 0
+    preempted = False
+    t_last = time.monotonic()
+
+    with open(shard_path, "a", encoding="utf-8") as out:
+        for lease_row, ((s, i), ver, g) in enumerate(zip(keys, versions, grid)):
+            if cancel_event is not None and cancel_event.is_set():
+                preempted = True
+                break
+            v, s, i = int(ver), int(s), int(i)
+            _write_inflight(inflight_path, v, s, i)
+            t_pre = float(time.monotonic() - t_last)
+            key_seed = derive_key_seed(meta["seed"], v, s, i)
+            point_row = [float(x) for x in g]
+            res = backend.integrate_point(point_row, (v, s, i), key_seed, int(meta["n_max_samples"]))
+
+            status = str(res.get("status", "OK"))
+            lnl = res.get("lnL")
+            sigma = res.get("sigma")
+            effsamp = res.get("effsamp")
+            ntotal = int(res.get("ntotal", 0) or 0)
+            pt = [float(x) for x in res.get("point", point_row)]
+            row = dict(
+                v=v,
+                s=s,
+                i=i,
+                lease_row=int(lease_row),
+                status=status,
+                lnL=None,
+                sigma=None,
+                effsamp=None,
+                ntotal=ntotal,
+                key_seed=int(key_seed),
+                point=pt,
+                t_pre=float(res.get("t_pre", t_pre)),
+                t_int=float(res.get("t_int", 0.0)),
+                t_like=float(res.get("t_like", 0.0)),
+            )
+            try:
+                finite = lnl is not None and bool(np.isfinite(float(lnl)))
+            except (TypeError, ValueError):
+                finite = False
+            if status == "OK" and finite:
+                row["lnL"] = float(lnl)
+                row["sigma"] = None if sigma is None else float(sigma)
+                row["effsamp"] = None if effsamp is None else float(effsamp)
+                if res.get("collapsed"):
+                    row["collapsed"] = True
+                    row["collapse_reason"] = str(res.get("collapse_reason", ""))[:200]
+            else:
+                row["status"] = "FAILED" if status == "OK" else status
+                if res.get("reason"):
+                    row["reason"] = str(res["reason"])[:200]
+                elif status == "OK":
+                    row["reason"] = "backend returned non-finite lnL"
+
+            out.write(json.dumps(row) + "\n")
+            out.flush()
+            os.fsync(out.fileno())
+            rows_written += 1
+            t_last = time.monotonic()
+
+    _clear_inflight(inflight_path)
+    if cancel_event is not None and cancel_event.is_set():
+        preempted = True
+        backend.on_cancel()
+    return rows_written, preempted
+
+
+def _parse_args(argv: list[str]):
+    if "--" in argv:
+        idx = argv.index("--")
+        own, trailing = argv[:idx], argv[idx + 1:]
+    else:
+        own, trailing = argv, []
+    ap = argparse.ArgumentParser(prog="python -m RIFT.ledger.resident")
+    ap.add_argument("--run-dir", required=True)
+    ap.add_argument("--backend", required=True)
+    ap.add_argument("--sky-proposal", default="network-2d", choices=["network-2d", "none"])
+    ap.add_argument("--gpu", default=None)
+    ap.add_argument("--oneshot", action="store_true")
+    ap.add_argument("--ipc-r", type=int)
+    ap.add_argument("--ipc-w", type=int)
+    ap.add_argument("--lease")
+    ap.add_argument("--keys")
+    ap.add_argument("--shard")
+    ap.add_argument("--log")
+    ap.add_argument("--n", type=int)
+    opts = ap.parse_args(own)
+    if opts.oneshot:
+        if not (opts.lease and opts.keys and opts.shard):
+            ap.error("--oneshot requires --lease, --keys, and --shard")
+    else:
+        if opts.ipc_r is None or opts.ipc_w is None:
+            ap.error("persistent IPC mode requires --ipc-r and --ipc-w")
+    return opts, trailing
+
+
+def _ensure_high_fd(fd: int) -> int:
+    if fd >= 3:
+        return fd
+    new_fd = os.dup(fd)
+    while new_fd < 3:
+        tmp = os.dup(new_fd)
+        os.close(new_fd)
+        new_fd = tmp
+    os.close(fd)
+    return new_fd
+
+
+def _run_persistent(opts, trailing: list[str]) -> int:
+    ipc_r = _ensure_high_fd(int(opts.ipc_r))
+    ipc_w = _ensure_high_fd(int(opts.ipc_w))
+    os.set_inheritable(ipc_r, False)
+    os.set_inheritable(ipc_w, False)
+
+    run_dir = os.path.abspath(opts.run_dir)
+    idle_log = os.path.join(run_dir, "logs", f"worker-{os.getpid()}.log")
+    idle_fd = _open_log_fd(idle_log)
+    os.set_inheritable(idle_fd, False)
+    _redirect_stdio(idle_fd)
+
+    ile_args, meta = _load_meta_and_args(run_dir, trailing, opts.backend, opts.sky_proposal)
+    assert_single_gpu_stack(_allowed_gpu_stack(opts.backend))
+    backend = get_backend(opts.backend)
+    init_info = backend.initialize(ile_args, meta, gpu=opts.gpu)
+    _flush_stdio()
+
+    cmd_queue: queue.Queue[dict] = queue.Queue()
+    cancel_event = threading.Event()
+    shutdown_event = threading.Event()
+    state_lock = threading.Lock()
+    state = {"active_base": None, "cancelled_bases": set()}
+
+    def reader_loop() -> None:
+        buf = b""
+        while True:
+            try:
+                chunk = os.read(ipc_r, 65536)
+            except OSError:
+                chunk = b""
+            if not chunk:
+                with state_lock:
+                    shutdown_event.set()
+                    cancel_event.set()
+                backend.notify_cancel()
+                cmd_queue.put({"op": "shutdown"})
+                return
+            buf += chunk
+            while b"\n" in buf:
+                raw, buf = buf.split(b"\n", 1)
+                line = raw.decode("utf-8", errors="replace").strip()
+                if not line:
+                    continue
+                try:
+                    msg = json.loads(line)
+                except ValueError:
+                    continue
+                op = msg.get("op")
+                if op == "cancel":
+                    target_base = msg.get("base")
+                    trigger = False
+                    with state_lock:
+                        if target_base is None:
+                            if state["active_base"] is not None:
+                                cancel_event.set()
+                                trigger = True
+                        else:
+                            state["cancelled_bases"].add(target_base)
+                            if state["active_base"] == target_base:
+                                cancel_event.set()
+                                trigger = True
+                    if trigger:
+                        backend.notify_cancel()
+                elif op == "shutdown":
+                    with state_lock:
+                        shutdown_event.set()
+                        if state["active_base"] is not None:
+                            cancel_event.set()
+                            backend.notify_cancel()
+                    cmd_queue.put(msg)
+                else:
+                    cmd_queue.put(msg)
+
+    reader = threading.Thread(target=reader_loop, daemon=True)
+    reader.start()
+    _write_ndjson(ipc_w, {"op": "ready", "pid": os.getpid(), "backend": opts.backend, "info": init_info})
+
+    try:
+        while True:
+            msg = cmd_queue.get()
+            op = msg.get("op")
+            if op == "shutdown":
+                break
+            if op != "run_lease":
+                continue
+
+            base = msg["base"]
+            log_path = msg["log"]
+            with state_lock:
+                state["active_base"] = base
+                if base in state["cancelled_bases"] or shutdown_event.is_set():
+                    cancel_event.set()
+                    backend.notify_cancel()
+                else:
+                    cancel_event.clear()
+
+            lease_fd = _open_log_fd(log_path)
+            _redirect_stdio(lease_fd)
+            os.close(lease_fd)
+            try:
+                print(
+                    f"[ledger resident] pid={os.getpid()} backend={opts.backend} "
+                    f"lease={base} n={msg.get('n')}",
+                    flush=True,
+                )
+                rows_written, preempted = execute_lease(
+                    backend,
+                    msg["lease"],
+                    msg["keys"],
+                    msg["shard"],
+                    cancel_event=cancel_event,
+                    base=base,
+                )
+            finally:
+                _flush_stdio()
+                _redirect_stdio(idle_fd)
+                with state_lock:
+                    state["cancelled_bases"].discard(base)
+                    state["active_base"] = None
+                    cancel_event.clear()
+
+            _write_ndjson(
+                ipc_w,
+                {
+                    "op": "lease_done",
+                    "base": base,
+                    "status": 0,
+                    "rows": int(rows_written),
+                    "preempted": bool(preempted),
+                },
+            )
+    finally:
+        try:
+            backend.close()
+        finally:
+            _flush_stdio()
+            try:
+                _write_ndjson(ipc_w, {"op": "bye", "pid": os.getpid()})
+            except OSError:
+                pass
+            for fd in (ipc_r, ipc_w, idle_fd):
+                try:
+                    os.close(fd)
+                except OSError:
+                    pass
+    return 0
+
+
+def _run_oneshot(opts, trailing: list[str]) -> int:
+    run_dir = os.path.abspath(opts.run_dir)
+    if opts.log:
+        log_fd = _open_log_fd(opts.log)
+        _redirect_stdio(log_fd)
+        os.close(log_fd)
+    ile_args, meta = _load_meta_and_args(run_dir, trailing, opts.backend, opts.sky_proposal)
+    assert_single_gpu_stack(_allowed_gpu_stack(opts.backend))
+    backend = get_backend(opts.backend)
+    backend.initialize(ile_args, meta, gpu=opts.gpu)
+    try:
+        base = os.path.basename(opts.lease)[:-4] if opts.lease.endswith(".dat") else os.path.basename(opts.lease)
+        print(f"[ledger resident oneshot] pid={os.getpid()} backend={opts.backend} lease={base}", flush=True)
+        execute_lease(backend, opts.lease, opts.keys, opts.shard, cancel_event=None, base=base)
+    finally:
+        backend.close()
+        _flush_stdio()
+    return 0
+
+
+def main(argv: list[str] | None = None) -> int:
+    opts, trailing = _parse_args(list(sys.argv[1:] if argv is None else argv))
+    if opts.oneshot:
+        return _run_oneshot(opts, trailing)
+    return _run_persistent(opts, trailing)
+
+
+if __name__ == "__main__":
+    sys.exit(main())
