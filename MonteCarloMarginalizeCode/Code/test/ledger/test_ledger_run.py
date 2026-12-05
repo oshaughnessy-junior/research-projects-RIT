@@ -1,4 +1,7 @@
-"""Ledger runs (RIFT/ledger), driven through bin/rift-run with a known-answer engine.
+"""Ledger runs (RIFT/ledger) on one host, driven through bin/rift-run with a known-answer engine:
+the controller, the estimator and its stop rule, the proposals, the refusals, and the real
+engine with stub_ile.py in ILE's place.  The spool transport and `rift-run verify` are in
+test_ledger_spool.py; shared paths and commands are in ledger_common.py, fixtures in conftest.py.
 
 fake_engine.py evaluates ln L = ln N(A; MU, COV) - ln p(A): the posterior of block A is
 that Gaussian and the evidence is 1.  No real likelihood is involved.
@@ -15,53 +18,11 @@ import time
 import numpy as np
 import pytest
 
-HERE = os.path.dirname(os.path.abspath(__file__))
-CODE = os.path.dirname(os.path.dirname(HERE))
-RIFT_RUN = os.path.join(CODE, "bin", "rift-run")
-sys.path.insert(0, HERE)
-sys.path.insert(0, CODE)
-
-import fake_engine  # noqa: E402
-import stub_ile  # noqa: E402
-from RIFT.ledger import controller, engine, estimator, inproc, proposal, rundir  # noqa: E402
-from RIFT.ledger.space import Box, summaries, to_grid  # noqa: E402
-
-SIZES = ["--set", "seed=7", "--set", "learn_per_stream=250", "--set", "frozen_per_stream=250", "--set", "target_n_eff=500"]
-FINAL_CIP = ("1 --lnL-protect-overflow --no-plots --fit-method rf --parameter mc --parameter delta_mc "
-             "--mc-range [21.418182160215295,41.97447913941358] --eta-range [0.045351473922902494,0.25] --chi-max 0.99 "
-             "--chi-small-max 0.99 --parameter-implied xi --parameter-implied chiMinus --use-precessing "
-             "--parameter-nofit chi1 --parameter-nofit chi2 --parameter-nofit cos_theta1 --parameter-nofit cos_theta2 "
-             "--parameter-nofit phi1 --parameter-nofit phi2 --parameter-implied s1x --parameter-implied s1y "
-             "--parameter-implied s2x --parameter-implied s2y --n-output-samples 2500 --n-eff 2500 --n-max 100000000 "
-             "--fail-unless-n-eff 27 --downselect-parameter m2 --downselect-parameter-range [1,1000] "
-             "--sampler-method AV --eccentricity-prior uniform --posterior-unique-draw")
-ILE = ("--manual-logarithm-offset 224.5 --time-marginalization --vectorized --gpu --force-xpy --sampler-method AV "
-       "--n-chunk 10000 --distance-marginalization")
-ILE_EXE = os.path.join(CODE, "bin", "integrate_likelihood_extrinsic_batchmode")
-
-
-def run_bounded(*args, **kwargs):
-    """subprocess.run with a time limit, so a run that never ends fails its test."""
-    kwargs.setdefault("timeout", 300)
-    return subprocess.run(*args, **kwargs)
-
-
-def _command(run_dir, extra=()):
-    env = dict(os.environ, PYTHONPATH=os.pathsep.join([CODE, os.environ.get("PYTHONPATH", "")]))
-    engine = "%s -B %s {lease} {keys} {shard}" % (sys.executable, os.path.join(HERE, "fake_engine.py"))
-    box = fake_engine.BOX
-    cmd = [sys.executable, "-B", RIFT_RUN, "--run-dir", run_dir, "--engine-command", engine,
-           "--mc-range", json.dumps(box["mc_range"]), "--eta-range", json.dumps(box["eta_range"]),
-           "--chi-max", str(box["chi_max"])] + SIZES + list(extra)
-    return cmd, env
-
-
-@pytest.fixture(scope="module")
-def clean_run(tmp_path_factory):
-    run_dir = str(tmp_path_factory.mktemp("ledger") / "clean")
-    cmd, env = _command(run_dir)
-    assert run_bounded(cmd, env=env).returncode == 0
-    return run_dir
+from ledger_common import CODE, FINAL_CIP, HERE, ILE, ILE_EXE, RIFT_RUN, _command, _stub_command, run_bounded
+import fake_engine
+import stub_ile
+from RIFT.ledger import controller, engine, estimator, inproc, proposal, rundir
+from RIFT.ledger.space import Box, summaries, to_grid
 
 
 def test_certified_estimate_matches_the_known_posterior(clean_run):
@@ -712,14 +673,25 @@ def test_pseudo_pipe_builds_the_stage_and_refuses_what_it_cannot_run(tmp_path):
     out = build("ok", ["--pipeline-builder", "Hyperpipe", "--ile-sampler-method", "AV", "--ledger-run-args", "--budget 600"])
     assert out.returncode == 0, out.stdout[-3000:]
     run = tmp_path / "ok"
-    assert [x["name"] for x in json.load(open(run / "terminal_stage_specs.json"))["stages"]] == ["ledger_run"]
+    (stage,) = json.load(open(run / "terminal_stage_specs.json"))["stages"]
+    assert stage["name"] == "ledger_run" and "instances" not in stage      # one pilot: the stage as it was without pilots
     nodes = [x for x in open(run / "marginalize_hyperparameters_local.sh").read().split("\n")
              if x.startswith(("run_unit ", "run_node "))]
     assert len(nodes) == 1 and "TERMINAL_ledger_run" in nodes[0]
     assert "--budget" in open(run / "TERMINAL_ledger_run.sub").read()
+    assert "--transport inproc" in open(run / "TERMINAL_ledger_run.sub").read().replace('"', "")
     rundir.check_ile_tokens(rundir.read_args_line(str(run / "args_ile.txt")), ILE_EXE)
     rundir.box_from_cip_tokens(rundir.read_args_line(str(run / "args_cip_list.txt")))
     rundir.grid_header(str(run / "proposed-grid.dat"))
+    out = build("pilots", ["--pipeline-builder", "Hyperpipe", "--ile-sampler-method", "AV", "--ledger-run-pilots", "3"])
+    assert out.returncode == 0, out.stdout[-3000:]
+    run = tmp_path / "pilots"                      # three nodes of one command, each a pilot of the same run
+    nodes = [x for x in open(run / "marginalize_hyperparameters_local.sh").read().split("\n")
+             if x.startswith(("run_unit ", "run_node "))]
+    assert len(nodes) == 3 and all("TERMINAL_ledger_run" in x for x in nodes)
+    assert "--transport spool --fleet 3" in open(run / "TERMINAL_ledger_run.sub").read().replace('"', "")
+    shutil.rmtree(str(run))
+    run = tmp_path / "ok"
     for name, extra, named in (
             ("r1", ["--pipeline-builder", "Hyperpipe"], "--ledger-run without --ile-sampler-method AV"),
             ("r2", ["--pipeline-builder", "Hyperpipe", "--ile-sampler-method", "AV", "--add-extrinsic",
@@ -729,6 +701,9 @@ def test_pseudo_pipe_builds_the_stage_and_refuses_what_it_cannot_run(tmp_path):
              "--ledger-run requires --pipeline-builder Hyperpipe")):
         out = build(name, extra)
         assert out.returncode != 0 and named in out.stdout, (name, out.stdout[-1500:])
+    out = run_bounded([x for x in base if x != "--ledger-run"] + ["--use-rundir", str(tmp_path / "r5"), "--ledger-run-pilots", "3"],
+                      cwd=str(tmp_path), env=env, text=True, stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
+    assert out.returncode != 0 and "--ledger-run-pilots requires --ledger-run" in out.stdout, out.stdout[-1500:]
     shutil.rmtree(str(tmp_path / "ok"))
 
 
@@ -756,20 +731,6 @@ def test_how_ile_leaves_a_point_decides_its_line(stub_run, tmp_path, fault, row,
                   STUB_EXIT0="without a sampler result").get(fault)
     if reason:
         assert reason in lines[row]["reason"]
-
-
-def _stub_command(work, extra=()):
-    work.mkdir(exist_ok=True)
-    (work / "args_ile.txt").write_text("X --manual-logarithm-offset 0 --time-marginalization --vectorized --gpu "
-                                       "--force-xpy --sampler-method AV --n-chunk 2000\n")
-    (work / "args_cip_list.txt").write_text(FINAL_CIP + "\n")
-    (work / "grid.dat").write_text("\n".join(controller.GRID_HEADER) + "\n")
-    env = dict(os.environ, PYTHONPATH=os.pathsep.join([CODE, os.environ.get("PYTHONPATH", "")]))
-    cmd = [sys.executable, "-B", RIFT_RUN, "--run-dir", str(work / "ledger"), "--ile-args-file", str(work / "args_ile.txt"),
-           "--prior-args-file", str(work / "args_cip_list.txt"), "--grid-template", str(work / "grid.dat"),
-           "--ile-exe", os.path.join(HERE, "stub_ile.py"), "--set", "seed=9", "--set", "learn_per_stream=5",
-           "--set", "max_learn_versions=1", "--set", "n_max_samples=4000"] + list(extra)
-    return cmd, env
 
 
 @pytest.mark.parametrize("fault, row", [("STUB_ABORT_PRE", 7), ("STUB_ABORT_SAMPLER", 7), ("STUB_ABORT_PRE", 0),
@@ -906,56 +867,6 @@ def test_the_certificate_counts_collapsed_rows_of_the_frozen_round(changed_run):
     assert cert["collapsed"]["rows"] == marked.sum() > 5
     assert 0 < cert["collapsed"]["weight_share"] < 0.5
     assert abs(cert["collapsed"]["weight_share"] / (w[marked].sum() / w.sum()) - 1) < 1e-9
-
-
-def test_verify_reads_an_older_certificate_and_refuses_a_damaged_run(clean_run, tmp_path):
-    """Protects: `rift-run verify` passes a certificate written before fields were added, on
-    the fields it holds, and still fails it when one of those is wrong; it fails a certificate
-    of the current format with a field too many or too few, and a finished run with no
-    certificate; a plan with bytes missing from its last number, or with one row in place of
-    another, is refused by name.  Oracle: analytic."""
-    run_dir = str(tmp_path / "copy")
-    shutil.copytree(clean_run, run_dir)
-    env = dict(os.environ, PYTHONPATH=os.pathsep.join([CODE, os.environ.get("PYTHONPATH", "")]))
-    verify = [sys.executable, "-B", RIFT_RUN, "verify", "--run-dir", run_dir]
-    path = os.path.join(run_dir, "certificate.json")
-    cert = json.load(open(path))
-
-    def check(edited):
-        open(path, "w").write(json.dumps(edited))
-        out = run_bounded(verify, env=env, stdout=subprocess.PIPE, text=True)
-        open(path, "w").write(json.dumps(cert))
-        return out.returncode, json.loads(out.stdout)["certificate"]
-
-    assert check(cert)[0] == 0
-    old = {k: v for k, v in cert.items() if k not in ("format", "engine_history", "engine_sha256", "collapsed")}
-    old.update(reading="an earlier wording", products={k: v for k, v in cert["products"].items() if k != "sha256"})
-    status, said = check(old)
-    assert status == 0 and said["format"] == 1 and "engine_history" in said["not_compared"]
-    assert check(dict(old, draws=old["draws"] + 4))[0] == 1
-    assert check(dict(old, estimate=dict(old["estimate"], lnZ=old["estimate"]["lnZ"] + 0.01)))[0] == 1
-    assert check(dict(cert, extra=1))[0] == 1
-    assert check({k: v for k, v in cert.items() if k != "collapsed"})[0] == 1
-    os.rename(path, path + ".away")
-    assert run_bounded(verify, env=env, stdout=subprocess.DEVNULL).returncode == 1, "a finished run with no certificate"
-    os.rename(path + ".away", path)
-    plan = os.path.join(run_dir, "plans", sorted(cert["plans"])[-1])
-    text = open(plan).read()
-    for damaged, hashed in ((text[:-9] + "\n", True), (text[:-40], True), (text[:-40], False)):
-        open(plan, "w").write(damaged)
-        if not hashed:                                     # as in a run made before plan hashes were recorded
-            os.rename(plan + ".sha256", plan + ".away")
-        with pytest.raises(SystemExit) as err:
-            controller.Run(run_dir).plan(cert["version"])
-        assert "cut or edited" in str(err.value), (len(damaged), hashed)
-        if not hashed:
-            os.rename(plan + ".away", plan + ".sha256")
-    lines = text.split("\n")                 # one row in place of another, in a run made before plan hashes
-    open(plan, "w").write("\n".join(lines[:3] + [lines[2]] + lines[4:]))
-    os.rename(plan + ".sha256", plan + ".away")
-    with pytest.raises(SystemExit) as err:
-        controller.Run(run_dir).plan(cert["version"])
-    assert "cut or edited" in str(err.value)
 
 
 def test_reported_parameters_and_the_prior_density():

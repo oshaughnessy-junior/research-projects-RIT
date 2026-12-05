@@ -174,8 +174,11 @@ FILES=(
   "$C/test/hyperpipe/tests/test_waveform_transform_pseudo_build.py"
   "$C/test/test_hyperpipeline_io.py"
   # -- ledger runs (RIFT/ledger, bin/rift-run): the controller driven end to end with a
-  # known-answer engine and a stand-in ILE on the real AV sampler; no likelihood.  ~100 s.
+  # known-answer engine and a stand-in ILE on the real AV sampler; no likelihood.  Two files so
+  # that --dist loadfile puts them on two workers: as one file they took 486 s on a laptop and
+  # set this job's wall time.  They share test/ledger/conftest.py: keep them contiguous.
   "$C/test/ledger/test_ledger_run.py"
+  "$C/test/ledger/test_ledger_spool.py"
   # -- hyperpipe pseudo-pipe builder (PR 181).  Every file below was run individually under a
   # runner-like import environment on CIT (IGWN conda python with htcondor/asimov/pesummary
   # blocked via a sys.meta_path finder, glue present -- pip lalsuite's closure carries

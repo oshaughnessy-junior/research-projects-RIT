@@ -4,12 +4,14 @@ A run directory holds
 
     config.json, config.sha256               seed, sizes, stop rule, prior box, grid header; fixed at the first start
     engine.json, engine_history.jsonl        the engine command, and the hash of each version of it a start accepted
-    artifacts/proposal-vNN-<sha16>.json      one proposal per version, never rewritten
+    artifacts/proposal-vNN-<sha16>.json      one proposal per version, never rewritten; a fitted one names
+                                             the CPU model of the host that fitted it (`fitted_on`)
     plans/plan-vNN-iAAAAAA-iBBBBBB.dat       draws [A, B) of every stream of version NN, and its .sha256
     HEAD.json                                state, current version, draws planned per stream
     leases/lease-vNN-nKKKK.{dat,json}        points for one engine process, and their keys
     ledger/shard-vNN-nKKKK*.jsonl            rows, one line per finished key
-    certificate.json                         the reported estimate, written once at the stop
+    certificate.json                         the reported estimate, written once at the stop; it names the CPU
+                                             model of the host that wrote it (`certified_on`)
     posterior_weighted.dat, posterior_samples.dat
 
 A key is (version, stream, index).  Its point is draw `index` of stream `stream` from the
@@ -19,7 +21,7 @@ planned key again.  A tick reads the whole ledger and decides from the files alo
 
     learning version complete   fit the next proposal; it is frozen when the freeze rule holds
     frozen version complete     estimate over its rows; stop, or plan more draws
-    rows missing                write leases for them
+    rows missing                write leases for them, except for rows a running lease will write
 
 Version 1 is the prior on the box.  No earlier fit and no other run's product enters.
 """
@@ -27,6 +29,9 @@ import glob
 import hashlib
 import json
 import os
+import platform
+import socket
+import subprocess
 
 import numpy as np
 
@@ -43,12 +48,12 @@ PLAN_COLUMNS = ("stream", "index", "ok", "ln_pq", "mc", "delta", "s1z", "s2z") +
 STATES_OVER = ("DONE", "FAILED")
 # The certificate's format.  Raise it when a field is added or a fixed text changes: `verify`
 # compares a certificate of another format on the fields it holds, and not on its texts.
-CERT_FORMAT = 2
+CERT_FORMAT = 3
 CERT_TEXTS = ("reading", "note")
 
 
 def write_atomic(path, text):
-    tmp = "%s.tmp.%d" % (path, os.getpid())
+    tmp = "%s.tmp.%s.%d" % (path, socket.gethostname(), os.getpid())      # hosts that share the directory share pids
     with open(tmp, "w") as f:
         f.write(text)
         f.flush()
@@ -58,6 +63,28 @@ def write_atomic(path, text):
 
 def canonical(obj):
     return json.dumps(obj, sort_keys=True, separators=(",", ":"))
+
+
+def cpu_model():
+    """This host's architecture and CPU model, as a fit records it.  A fit is an iteration that
+    stops on a threshold, and two CPU models round its steps differently: at CIT on 2026-12-01
+    an AMD EPYC 9554 refitted to other bytes a fit that a Xeon E5-2670 had made."""
+    name = ""
+    try:
+        with open("/proc/cpuinfo") as f:
+            lines = [x.split(":", 1) for x in f.read().split("\n") if ":" in x]
+        seen = {}
+        for k, v in lines:
+            seen.setdefault(k.strip(), v.strip())
+        name = seen.get("model name") or " ".join(
+            "%s %s" % (k, seen[k]) for k in ("CPU implementer", "CPU part") if k in seen)
+    except OSError:
+        try:
+            name = subprocess.run(["sysctl", "-n", "machdep.cpu.brand_string"], capture_output=True, text=True,
+                                  timeout=10).stdout.strip()
+        except (OSError, subprocess.SubprocessError):
+            pass
+    return ("%s %s" % (platform.machine(), name or platform.processor())).strip()
 
 
 def sha256_file(path):
@@ -134,7 +161,12 @@ class Run:
         return sha
 
     def head(self):
-        return json.load(open(self.p("HEAD.json"))) if os.path.exists(self.p("HEAD.json")) else None
+        """HEAD.json, or None if the run directory does not list it.  Whether it exists is read
+        from a listing, never by asking for the name: on a shared filesystem a host that asked
+        before another host wrote the file can be told for most of a minute that it is absent
+        (RIFT/ledger/spool.py), and a tick that believed that would write HEAD again from the
+        last artifact, over a run that had been stopped."""
+        return json.load(open(self.p("HEAD.json"))) if "HEAD.json" in os.listdir(self.path) else None
 
     def set_head(self, **kw):
         write_atomic(self.p("HEAD.json"), canonical(kw))
@@ -250,12 +282,17 @@ class Run:
         return "\n".join(self.cfg["grid_header"]) + "\n" + "".join(
             " ".join("%.18e" % v for v in [0.0, 0.0] + list(g)) + "\n" for g in grid_rows)
 
-    def write_leases(self, version, pl, missing, parts=1, defer=(), known_good=None):
-        """One lease per engine: the missing rows, split into `parts` contiguous pieces.
+    def write_leases(self, version, pl, missing, parts=1, defer=(), known_good=None, min_rows=1):
+        """One lease per engine: the missing rows, split into `parts` contiguous pieces of at
+        least `min_rows` rows.
         Keys in `defer` (version, stream, index) go last.  A lease that holds only such keys
         starts with plan row `known_good`, a key that already has a row: an engine that
         writes it again and then dies has shown that it works, so the death counts against
-        the key it died on.  The repeated row is not used."""
+        the key it died on.  The repeated row is not used.
+
+        A lease name is never given two contents: its grid file is made with an exclusive
+        create, so two ticks at once, which a shared filesystem cannot rule out, take
+        different names."""
         out = []
         k = len(glob.glob(self.p("leases", "lease-*.json")))
         todo = np.flatnonzero(missing)
@@ -263,13 +300,22 @@ class Run:
         if late:
             is_late = np.array([(int(pl["stream"][i]), int(pl["index"][i])) in late for i in todo])
             todo = np.concatenate([todo[~is_late], todo[is_late]])
-        for j in np.array_split(todo, max(1, min(int(parts), int(missing.sum())))):
+        for j in np.array_split(todo, max(1, min(int(parts), int(missing.sum()) // max(1, int(min_rows))))):
             if known_good is not None and late and all((int(pl["stream"][i]), int(pl["index"][i])) in late for i in j):
                 j = np.concatenate([[int(known_good)], j])
-            stem = "v%02d-n%04d" % (version, k)
-            k += 1
             text = self.lease_text(pl["grid"][j])
-            write_atomic(self.p("leases", "lease-%s.dat" % stem), text)
+            while True:
+                stem = "v%02d-n%04d" % (version, k)
+                k += 1
+                try:
+                    fd = os.open(self.p("leases", "lease-%s.dat" % stem), os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o644)
+                    break
+                except FileExistsError:
+                    continue
+            with os.fdopen(fd, "w") as f:
+                f.write(text)
+                f.flush()
+                os.fsync(f.fileno())
             write_atomic(self.p("leases", "lease-%s.json" % stem), canonical(dict(
                 version=version, seed=self.cfg["seed"], n_max_samples=self.cfg["n_max_samples"],
                 keys=[[int(pl["stream"][i]), int(pl["index"][i])] for i in j],
@@ -302,9 +348,13 @@ def fit_next(run, hist):
     return adapt.next_version(np.vstack(a), np.concatenate(ln_pl), props, run.cfg["seed"] + 1000 * len(props))
 
 
-def tick(run, engines=1, defer=()):
-    """One tick.  Returns the next action: again, run (with leases), done or failed.
-    `defer` lists keys the transport wants at the end of their lease."""
+def tick(run, engines=1, defer=(), busy=(), min_lease_rows=1, hold=False):
+    """One tick.  Returns the next action: again, run (with leases), wait, done or failed.
+    `defer` lists keys the transport wants at the end of their lease.  `busy` lists keys
+    (version, stream, index) that a lease still open or running will write: they get no
+    second lease, and while only such rows are missing the action is wait.  With `hold`
+    a complete version is not closed either: the transport has a launch whose record,
+    and so whose log, it has not read yet."""
     cfg = run.cfg
     for d in ("artifacts", "plans", "leases", "ledger"):
         os.makedirs(run.p(d), exist_ok=True)
@@ -326,9 +376,16 @@ def tick(run, engines=1, defer=()):
     cur = hist[-1]
     missing = cur["plan"]["ok"] & np.isnan(cur["lnl"])
     if missing.any():
+        coming = set((int(s), int(i)) for ver, s, i in busy if ver == v)
+        todo = missing & np.array([(int(s), int(i)) not in coming
+                                   for s, i in zip(cur["plan"]["stream"], cur["plan"]["index"])])
+        if not todo.any():
+            return dict(action="wait", ledger=stat, missing=int(missing.sum()))
         good = np.flatnonzero(cur["plan"]["ok"] & np.isfinite(cur["lnl"]))
         return dict(action="run", ledger=stat, leases=run.write_leases(
-            v, cur["plan"], missing, engines, defer, known_good=good[0] if len(good) else None))
+            v, cur["plan"], todo, engines, defer, known_good=good[0] if len(good) else None, min_rows=min_lease_rows))
+    if hold:
+        return dict(action="wait", ledger=stat, missing=0)
     if cur["kind"] == "learn":
         good = int(np.isfinite(cur["lnl"]).sum())
         bad = int((cur["plan"]["ok"] & ~np.isfinite(cur["lnl"])).sum())
@@ -345,6 +402,7 @@ def tick(run, engines=1, defer=()):
         prop, info = fit_next(run, hist)
         is_frozen = adapt.frozen([h["fit"] for h in hist if h["fit"]] + [info])
         info["frozen"] = bool(is_frozen)
+        info["fitted_on"] = cpu_model()
         sha = run.publish(v + 1, "frozen" if is_frozen else "learn", prop, info)
         run.set_head(state="FROZEN" if is_frozen else "LEARN", version=v + 1, proposal_sha=sha,
                      per_stream=cfg["frozen_per_stream"] if is_frozen else cfg["learn_per_stream"])
@@ -377,7 +435,8 @@ def certificate(run, hist, rows, stat):
     per_stream = int(len(cur["plan"]["ok"]) // cfg["n_streams"])
     res = estimator.frozen_estimate(cfg, cur["plan"], cur["lnl"])
     engine_file = run.p("engine.json")
-    res.update(format=CERT_FORMAT, version=v, per_stream=per_stream, draws=int(len(cur["plan"]["ok"])), ledger=stat,
+    res.update(format=CERT_FORMAT, certified_on=cpu_model(), version=v, per_stream=per_stream,
+               draws=int(len(cur["plan"]["ok"])), ledger=stat,
                open_indices=int((cur["plan"]["ok"] & np.isnan(cur["lnl"])).sum()), certified=res["stop"],
                proposals=[os.path.basename(f) for f in sorted(glob.glob(run.p("artifacts", "proposal-v??-*.json")))],
                plans={os.path.basename(f): sha256_file(f) for f in run.plan_files(v)[0]},
@@ -453,43 +512,134 @@ def _held_in(old, new):
     return canonical(old) == canonical(new)
 
 
+def _apart_from_floats(a, b):
+    """(a and b agree in everything but the values of their floating-point numbers, the largest
+    relative difference between two such numbers).  A nan or an infinity against any other
+    value is a disagreement, with a difference of inf."""
+    if isinstance(a, dict) and isinstance(b, dict):
+        if set(a) != set(b):
+            return False, 0.0
+        parts = [_apart_from_floats(a[k], b[k]) for k in a]
+    elif isinstance(a, list) and isinstance(b, list):
+        if len(a) != len(b):
+            return False, 0.0
+        parts = [_apart_from_floats(x, y) for x, y in zip(a, b)]
+    elif isinstance(a, float) and isinstance(b, float):
+        if a == b or (a != a and b != b):
+            return True, 0.0
+        if not (np.isfinite(a) and np.isfinite(b)):
+            return False, float("inf")
+        return True, abs(a - b) / max(abs(a), abs(b))
+    else:
+        return canonical(a) == canonical(b), 0.0
+    return all(p[0] for p in parts), max([p[1] for p in parts] + [0.0])
+
+
+def _has_float(a):
+    return isinstance(a, float) or any(_has_float(v) for v in (a.values() if isinstance(a, dict) else a
+                                                                 if isinstance(a, list) else ()))
+
+
 def verify(run):
     """Refit each proposal from the ledger and the recorded plans; compare with the
-    published artifact.  Also build the certificate and its two tables again from the same
+    published artifact.  A fit that names another CPU model than this host's (`fitted_on`)
+    is not refitted and is listed as not compared; one that names none is compared.  Every
+    artifact must be the file its name says: the name holds the hash of its content.
+    Also build the certificate and its two tables again from the same
     files, and compare every field and both tables with what the directory holds.  A
     certificate of another format is compared on the fields it holds, texts apart, and the
-    fields it lacks are listed.  A finished run without a certificate does not verify."""
+    fields it lacks are listed.  A finished run without a certificate does not verify.
+
+    A certificate that names another CPU model than this host's (`certified_on`) is not
+    compared bit for bit (`exact` is False).  Counts, flags, names and hashes of plans are
+    compared as on any host.  So is the table of weighted rows, whose numbers are recorded
+    ones and their sums and differences.  The floating-point numbers of the certificate are
+    not compared: the fields that hold them are listed, with the largest relative difference
+    found.  The table of posterior samples is a draw made with such numbers; here the file
+    must be the one whose hash the certificate records.
+
+    `verify_fits` and `verify_certificate` are the two parts; `verify_status` is the exit
+    status of `rift-run verify`."""
+    inputs = _verify_inputs(run)
+    return dict(fits=verify_fits(run, inputs), certificate=verify_certificate(run, inputs), verified_on=inputs[4])
+
+
+def _verify_inputs(run):
     arts, (rows, stat) = run.artifacts(), run.ledger()
-    hist = load_history(run, arts, rows)
-    out = dict(fits=[], certificate=None)
+    return arts, rows, stat, load_history(run, arts, rows), cpu_model()
+
+
+def verify_fits(run, inputs=None):
+    """The fits part of `verify`: one entry per fitted proposal."""
+    arts, rows, stat, hist, here = inputs or _verify_inputs(run)
+    fits = []
+    files = sorted(glob.glob(run.p("artifacts", "proposal-v??-*.json")))
     for n in range(1, len(arts)):
+        made = arts[n]["fit"].get("fitted_on")
+        named = os.path.basename(files[n])[len("proposal-v00-"):-len(".json")] == sha256_file(files[n])[:16]
+        if made is not None and made != here:
+            fits.append(dict(version=n + 1, compared=False, same_bytes=None, fitted_on=made, name_is_hash=named))
+            continue
         prop, info = fit_next(run, hist[:n])
         info["frozen"] = bool(adapt.frozen([h["fit"] for h in hist[:n] if h["fit"]] + [info]))
+        if made is not None:
+            info["fitted_on"] = made
         text = canonical(dict(version=n + 1, kind=arts[n]["kind"], proposal=prop.to_json(), fit=info))
-        out["fits"].append(dict(version=n + 1, same_bytes=canonical(arts[n]) == text))
+        fits.append(dict(version=n + 1, compared=True, same_bytes=canonical(arts[n]) == text, fitted_on=made,
+                         name_is_hash=named))
+    return fits
+
+
+def verify_certificate(run, inputs=None):
+    """The certificate part of `verify`; None when there is no certificate and the run is not
+    finished.  It refits nothing."""
+    arts, rows, stat, hist, here = inputs or _verify_inputs(run)
+    out = dict(certificate=None)
     if os.path.exists(run.p("certificate.json")):
         cert = json.load(open(run.p("certificate.json")))
         res, tables = certificate(run, hist, rows, stat)
         res = json.loads(canonical(res))
-        if cert.get("format", 1) == CERT_FORMAT:
+        made, exact, apart, drawn = cert.get("certified_on"), True, 0.0, "posterior_samples.dat"
+        if cert.get("format", 1) == CERT_FORMAT and made is not None and made != here:
+            exact, mine, theirs = False, dict(res, certified_on=made), json.loads(canonical(cert))
+            for c in (mine, theirs):
+                (c.get("products") or {}).get("sha256", {}).pop(drawn, None)
+            parts = {k: _apart_from_floats(mine.get(k), theirs.get(k)) for k in set(mine) | set(theirs)}
+            differs = sorted(k for k, (same, _) in parts.items() if not same)
+            skipped = sorted(k for k in parts if _has_float(mine.get(k)) or _has_float(theirs.get(k))) + [drawn]
+            apart = max(d for _, d in parts.values())
+        elif cert.get("format", 1) == CERT_FORMAT:
             differs = sorted(k for k in set(res) | set(cert) if canonical(res.get(k)) != canonical(cert.get(k)))
             skipped = []
         else:
-            differs = sorted(k for k in cert if k not in CERT_TEXTS and not (k in res and _held_in(cert[k], res[k])))
+            differs = sorted(k for k in cert if k not in CERT_TEXTS + ("format",)
+                             and not (k in res and _held_in(cert[k], res[k])))
             skipped = sorted((set(res) - set(cert)) | (set(cert) & set(CERT_TEXTS)))
         out["certificate"] = dict(
             same_result=not differs, differs=differs, format=cert.get("format", 1), not_compared=skipped,
+            certified_on=made, exact=exact, largest_float_difference=apart,
             lnZ_difference=res["estimate"]["lnZ"] - cert["estimate"]["lnZ"],
             n_eff_difference=res["estimate"]["n_eff"] - cert["estimate"]["n_eff"],
             plans_match={os.path.basename(f): sha256_file(f) == cert["plans"].get(os.path.basename(f))
                          for f in run.plan_files(len(arts))[0]},
             tables_match={name: os.path.exists(run.p(name))
-                          and sha256_file(run.p(name)) == hashlib.sha256(text.encode()).hexdigest()
+                          and sha256_file(run.p(name)) == (
+                              hashlib.sha256(text.encode()).hexdigest() if exact or name != drawn
+                              else (cert.get("products") or {}).get("sha256", {}).get(name))
                           for name, text in tables.items()})
     elif (run.head() or {}).get("state") == "DONE":
         out["certificate"] = dict(same_result=False, differs=["certificate.json is missing"], plans_match={},
-                                  tables_match={})
-    return out
+                                  tables_match={}, exact=True)
+    return out["certificate"]
+
+
+def verify_status(out):
+    """Exit status of `rift-run verify` for the output of `verify`: 1 when anything differs,
+    2 when nothing differs and a fit or the certificate was not compared bit for bit, else 0."""
+    cert = out["certificate"] or dict(same_result=True, plans_match={}, tables_match={}, exact=True)
+    same = (all(f["name_is_hash"] and (f["same_bytes"] or not f["compared"]) for f in out["fits"])
+            and cert["same_result"] and all(cert["plans_match"].values()) and all(cert["tables_match"].values()))
+    return 1 if not same else 0 if cert["exact"] and all(f["compared"] for f in out["fits"]) else 2
 
 
 def replay_lease(run, n):
@@ -542,5 +692,5 @@ def replay_check(run):
     return out
 
 
-__all__ = ["DEFAULTS", "PARAMS", "Run", "init", "tick", "status", "verify", "replay_lease", "replay_check",
-           "from_grid"]
+__all__ = ["DEFAULTS", "PARAMS", "Run", "init", "tick", "status", "verify", "verify_fits", "verify_certificate",
+           "verify_status", "replay_lease", "replay_check", "from_grid"]
