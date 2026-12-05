@@ -41,10 +41,12 @@ import glob
 import gzip
 import json
 import os
+import select
 import shlex
 import signal
 import socket
 import subprocess
+import sys
 import time
 
 import numpy as np
@@ -214,7 +216,7 @@ def _chaos_kills(run_dir):
 
 def _reap_orphans(run_dir):
     """Kill engines a previous supervisor left running on this host, identified by the
-    lease path in the command line of their process-group leader."""
+    lease path (or run_dir for resident workers) in the command line of their process-group leader."""
     path = os.path.join(run_dir, "ctl", "engines.json")
     if not os.path.exists(path):
         return
@@ -225,7 +227,12 @@ def _reap_orphans(run_dir):
             args = subprocess.run(["ps", "-p", str(rec["pgid"]), "-o", "args="], capture_output=True, text=True).stdout
         except OSError:
             continue
-        if rec["lease"] in args:
+        if rec.get("resident"):
+            rd = rec.get("run_dir", "")
+            match = bool(rd) and "--run-dir" in args and (rd in args or shlex.quote(rd) in args)
+        else:
+            match = rec["lease"] in args
+        if match:
             try:
                 os.killpg(rec["pgid"], signal.SIGKILL)
             except OSError:
@@ -233,8 +240,504 @@ def _reap_orphans(run_dir):
     os.remove(path)
 
 
+class ResidentSlot:
+    """Supervisor-side handle for one persistent resident worker process."""
+
+    def __init__(self, slot, proc, to_w, from_r, boot_log):
+        self.slot = slot
+        self.proc = proc
+        self.to_w = to_w
+        self.from_r = from_r
+        self.boot_log = boot_log
+        self.worker_pid = proc.pid
+        self.buf = b""
+        self.msgs = []
+        self.eof = False
+        self.ready = False
+        self.state = "starting"
+
+    def idle_log(self, run_dir):
+        return os.path.join(run_dir, "logs", "worker-%d.log" % self.worker_pid)
+
+    def send(self, payload):
+        if self.to_w is None:
+            return False
+        data = (json.dumps(payload, separators=(",", ":")) + "\n").encode("utf-8")
+        try:
+            view = memoryview(data)
+            written = 0
+            while written < len(data):
+                written += os.write(self.to_w, view[written:])
+            return True
+        except OSError:
+            return False
+
+    def drain(self):
+        if self.from_r is None or self.eof:
+            return
+        while True:
+            try:
+                chunk = os.read(self.from_r, 65536)
+            except BlockingIOError:
+                break
+            except OSError:
+                self.eof = True
+                break
+            if not chunk:
+                self.eof = True
+                break
+            self.buf += chunk
+            while b"\n" in self.buf:
+                raw, self.buf = self.buf.split(b"\n", 1)
+                line = raw.decode("utf-8", errors="replace").strip()
+                if not line:
+                    continue
+                try:
+                    msg = json.loads(line)
+                except ValueError:
+                    self.eof = True
+                    return
+                if msg.get("op") == "ready":
+                    self.ready = True
+                    if msg.get("pid"):
+                        self.worker_pid = int(msg["pid"])
+                self.msgs.append(msg)
+
+    def pop_op(self, op, base=None):
+        for idx, msg in enumerate(self.msgs):
+            if msg.get("op") == op and (base is None or msg.get("base") == base):
+                return self.msgs.pop(idx)
+        return None
+
+    def close_fds(self):
+        for attr in ("to_w", "from_r"):
+            fd = getattr(self, attr)
+            if fd is not None:
+                try:
+                    os.close(fd)
+                except OSError:
+                    pass
+                setattr(self, attr, None)
+
+    def kill(self):
+        try:
+            os.killpg(self.proc.pid, signal.SIGKILL)
+        except OSError:
+            pass
+        try:
+            self.proc.wait(timeout=5.0)
+        except (OSError, subprocess.SubprocessError):
+            pass
+        self.close_fds()
+        self.state = "dead"
+        return self.proc.returncode
+
+
+def _spawn_resident(resident_command, slot, run_dir, cwd=None, gpus=None, leash_r=None, boot_tag="inproc"):
+    to_r, to_w = os.pipe()
+    from_r, from_w = os.pipe()
+    os.set_blocking(from_r, False)
+    cmd = resident_command.format(ipc_r=to_r, ipc_w=from_w, slot=slot)
+    env = dict(os.environ)
+    if gpus:
+        env["CUDA_VISIBLE_DEVICES"] = str(gpus[slot % len(gpus)])
+    boot_log = os.path.join(run_dir, "logs", "worker-boot-%s-%d.log" % (boot_tag, slot))
+    os.makedirs(os.path.dirname(boot_log), exist_ok=True)
+    boot_lf = open(boot_log, "ab")
+    try:
+        if leash_r is not None:
+            from .spool import LEASH
+            env["RIFT_LEASH_PASS_FDS"] = "%d,%d" % (to_r, from_w)
+            proc = subprocess.Popen(
+                [sys.executable, "-c", LEASH, str(leash_r), cmd],
+                stdout=boot_lf, stderr=subprocess.STDOUT, start_new_session=True,
+                cwd=cwd, env=env, pass_fds=(leash_r, to_r, from_w),
+            )
+        else:
+            proc = subprocess.Popen(
+                cmd, shell=True, stdout=boot_lf, stderr=subprocess.STDOUT,
+                start_new_session=True, cwd=cwd, env=env, pass_fds=(to_r, from_w),
+            )
+    except Exception:
+        for fd in (to_w, from_r):
+            try:
+                os.close(fd)
+            except OSError:
+                pass
+        raise
+    finally:
+        boot_lf.close()
+        for fd in (to_r, from_w):
+            try:
+                os.close(fd)
+            except OSError:
+                pass
+    return ResidentSlot(slot, proc, to_w, from_r, boot_log)
+
+
+def _dispatch_resident_lease(w, lease, base, logf):
+    ok = w.send(dict(
+        op="run_lease",
+        base=base,
+        lease=lease["lease"],
+        keys=lease["keys"],
+        shard=lease["shard"],
+        log=logf,
+        n=lease["n"],
+    ))
+    if ok:
+        w.state = "running"
+    return ok
+
+
+def _cancel_resident_jobs(items, grace, workers, ours=None):
+    """Gracefully cancel [(job, worker)] pairs and escalate stragglers to SIGKILL."""
+    pending = []
+    for job, w in items:
+        if job.get("done"):
+            continue
+        if w is None or w.state == "dead":
+            job["done"] = True
+            job["killed"] = True
+            continue
+        if w.state == "starting":
+            if ours is not None:
+                ours.add(w.proc.pid)
+            job["rc"] = w.kill()
+            workers.pop(w.slot, None)
+            job["done"] = True
+            job["killed"] = True
+            job["sigkilled"] = True
+            continue
+        w.send({"op": "cancel", "base": job["base"]})
+        pending.append((job, w))
+
+    deadline = time.monotonic() + max(0.0, float(grace))
+    while pending:
+        fds = [w.from_r for _, w in pending if w.from_r is not None]
+        left = max(0.0, deadline - time.monotonic())
+        if fds and left > 0.0:
+            try:
+                select.select(fds, [], [], min(0.05, left))
+            except InterruptedError:
+                pass
+        still_pending = []
+        for job, w in pending:
+            w.drain()
+            msg = w.pop_op("lease_done", job["base"])
+            if msg is not None:
+                job["done"] = True
+                job["rc"] = int(msg.get("status", 0))
+                job["preempted"] = bool(msg.get("preempted", True))
+                job["killed"] = True
+                job["wall"] = time.time() - job["t0"]
+                w.state = "idle"
+                continue
+            if w.eof or w.proc.poll() is not None:
+                w.proc.wait()
+                job["done"] = True
+                job["rc"] = w.proc.returncode
+                job["killed"] = True
+                job["wall"] = time.time() - job["t0"]
+                w.close_fds()
+                w.state = "dead"
+                workers.pop(w.slot, None)
+                continue
+            if time.monotonic() < deadline:
+                still_pending.append((job, w))
+            else:
+                if ours is not None:
+                    ours.add(w.proc.pid)
+                job["rc"] = w.kill()
+                workers.pop(w.slot, None)
+                job["done"] = True
+                job["killed"] = True
+                job["sigkilled"] = True
+                job["wall"] = time.time() - job["t0"]
+        pending = still_pending
+        if pending and time.monotonic() >= deadline:
+            for job, w in pending:
+                if ours is not None:
+                    ours.add(w.proc.pid)
+                job["rc"] = w.kill()
+                workers.pop(w.slot, None)
+                job["done"] = True
+                job["killed"] = True
+                job["sigkilled"] = True
+                job["wall"] = time.time() - job["t0"]
+            break
+
+
+def _shutdown_resident_workers(workers, grace=2.0):
+    """Shut down all live resident workers cleanly, escalating to SIGKILL if needed."""
+    live = [w for w in list(workers.values()) if w.state != "dead"]
+    for w in live:
+        w.send({"op": "shutdown"})
+    deadline = time.monotonic() + min(max(0.0, float(grace)), 2.0)
+    while live and time.monotonic() < deadline:
+        rem = []
+        for w in live:
+            if w.proc.poll() is not None:
+                w.proc.wait()
+                w.close_fds()
+                w.state = "dead"
+            else:
+                rem.append(w)
+        live = rem
+        if live:
+            time.sleep(0.02)
+    for w in live:
+        w.kill()
+    workers.clear()
+
+
+def _write_resident_engines_json(run_dir, workers, active_leases=()):
+    records = []
+    for w in workers.values():
+        if w.state != "dead" and w.proc.poll() is None:
+            records.append(dict(
+                host=socket.gethostname(),
+                pgid=w.proc.pid,
+                resident=True,
+                run_dir=run_dir,
+                lease=active_leases.get(w.slot),
+            ))
+    controller.write_atomic(os.path.join(run_dir, "ctl", "engines.json"), json.dumps(records))
+
+
+def _run_resident(run_dir, resident_command, cwd=None, engines=1, gpus=None, budget=float("inf"), chaos="",
+                  min_left=30.0, cleanup=None, engine_idle=3600.0, resident_cancel_grace=5.0):
+    t_end = time.time() + budget
+    spec = dict(engine=0, seed=0, lo=60.0, hi=400.0, rows=0)
+    spec.update({k: float(v) for k, v in (kv.split("=") for kv in chaos.split(",") if kv)})
+    state_file = os.path.join(run_dir, "ctl", "supervisor_state.json")
+    state = json.load(open(state_file)) if os.path.exists(state_file) else dict(launches=0, strikes={})
+    barren = 0
+    rng = np.random.default_rng([int(spec["seed"]), state["launches"]])
+    workers = {}
+    ours = set()
+    stopping = [False]
+    wake_r, wake_w = os.pipe()
+    os.set_blocking(wake_r, False)
+    os.set_blocking(wake_w, False)
+
+    def on_term(signum, frame):
+        stopping[0] = True
+        try:
+            os.write(wake_w, b"x")
+        except OSError:
+            pass
+
+    old = signal.signal(signal.SIGTERM, on_term)
+    try:
+        while True:
+            act = controller.tick(controller.Run(run_dir), engines, defer=state.get("defer", []))
+            _log(run_dir, "ticks.jsonl", {k: v for k, v in act.items() if k != "leases"})
+            if act["action"] in ("done", "failed"):
+                _shutdown_resident_workers(workers, resident_cancel_grace)
+                print("ledger run %s" % act["action"], flush=True)
+                return EXIT_DONE if act["action"] == "done" else EXIT_FAILED
+            if act["action"] == "again":
+                continue
+            left = t_end - time.time()
+            if stopping[0] or left < min_left:
+                _shutdown_resident_workers(workers, resident_cancel_grace)
+                print("ledger run: budget spent; the run resumes on the next start", flush=True)
+                return EXIT_BUDGET
+
+            state["launches"] += 1
+            kill_at, kill_rows = None, None
+            if _chaos_kills(run_dir) < spec["engine"] and state["launches"] % 2 == 1:
+                if spec["rows"]:
+                    kill_rows = int(spec["rows"])
+                else:
+                    kill_at = float(rng.uniform(spec["lo"], spec["hi"]))
+
+            t0 = time.time()
+            jobs = []
+            active_leases = {}
+            worker_logs = set()
+            for slot, lease in enumerate(act["leases"]):
+                base = os.path.basename(lease["lease"])[:-4]
+                logf = os.path.join(run_dir, "logs", base + ".log")
+                active_leases[slot] = lease["lease"]
+                w = workers.get(slot)
+                if w is None or w.state == "dead" or w.proc.poll() is not None:
+                    if w is not None:
+                        w.close_fds()
+                    w = _spawn_resident(resident_command, slot, run_dir, cwd=cwd, gpus=gpus, boot_tag="inproc")
+                    workers[slot] = w
+                worker_logs.add(w.boot_log)
+                job = dict(
+                    slot=slot, lease=lease, base=base, logf=logf, t0=t0,
+                    done=False, rc=None, killed=False, sigkilled=False, preempted=False, wall=0.0,
+                )
+                if w.state == "idle":
+                    if not _dispatch_resident_lease(w, lease, base, logf):
+                        w.proc.wait()
+                        job["done"] = True
+                        job["rc"] = w.proc.returncode
+                        job["wall"] = time.time() - t0
+                        w.close_fds()
+                        w.state = "dead"
+                        workers.pop(slot, None)
+                jobs.append(job)
+
+            _write_resident_engines_json(run_dir, workers, active_leases)
+            why = None
+            still, next_look, hung = Still(engine_idle / 2.0), 0.0, set()
+            deadline = t0 + (min(left, kill_at) if kill_at is not None else left)
+
+            while any(not j["done"] for j in jobs):
+                fds = [wake_r] + [
+                    workers[j["slot"]].from_r
+                    for j in jobs
+                    if not j["done"] and j["slot"] in workers and workers[j["slot"]].from_r is not None
+                ]
+                try:
+                    select.select(fds, [], [], 0.05)
+                except InterruptedError:
+                    pass
+                try:
+                    os.read(wake_r, 64)
+                except OSError:
+                    pass
+
+                for j in jobs:
+                    if j["done"]:
+                        continue
+                    w = workers.get(j["slot"])
+                    if w is None:
+                        j["done"] = True
+                        continue
+                    w.drain()
+                    if w.state == "starting":
+                        if w.pop_op("ready") is not None:
+                            worker_logs.add(w.idle_log(run_dir))
+                            w.state = "idle"
+                            if not _dispatch_resident_lease(w, j["lease"], j["base"], j["logf"]):
+                                w.proc.wait()
+                                j["done"] = True
+                                j["rc"] = w.proc.returncode
+                                j["wall"] = time.time() - t0
+                                w.close_fds()
+                                w.state = "dead"
+                                workers.pop(j["slot"], None)
+                                continue
+                    if w.state == "running":
+                        msg = w.pop_op("lease_done", j["base"])
+                        if msg is not None:
+                            j["done"] = True
+                            j["rc"] = int(msg.get("status", 0))
+                            j["preempted"] = bool(msg.get("preempted", False))
+                            j["wall"] = time.time() - j["t0"]
+                            w.state = "idle"
+                            continue
+                    if w.eof or w.proc.poll() is not None:
+                        w.proc.wait()
+                        j["done"] = True
+                        j["rc"] = w.proc.returncode
+                        j["wall"] = time.time() - j["t0"]
+                        w.close_fds()
+                        w.state = "dead"
+                        workers.pop(j["slot"], None)
+
+                if not any(not j["done"] for j in jobs):
+                    break
+
+                by_rows = (
+                    kill_rows is not None and not jobs[0]["done"]
+                    and len(_shard_keys(jobs[0]["lease"]["shard"])) >= kill_rows
+                )
+                if stopping[0] or by_rows or time.time() >= deadline:
+                    why = "chaos" if (not stopping[0] and (by_rows or (kill_at is not None and kill_at < left))) else "budget"
+                    if why == "chaos":
+                        j0 = jobs[0]
+                        w0 = workers.get(j0["slot"])
+                        if w0 is not None and not j0["done"]:
+                            ours.add(w0.proc.pid)
+                            j0["rc"] = w0.kill()
+                            workers.pop(j0["slot"], None)
+                            j0["done"] = True
+                            j0["killed"] = True
+                            j0["sigkilled"] = True
+                            j0["wall"] = time.time() - j0["t0"]
+                        kill_at, kill_rows, deadline = None, None, t0 + left
+                        have = _shard_keys(j0["lease"]["shard"])
+                        miss = [k for k in (tuple(k) for k in json.load(open(j0["lease"]["keys"]))["keys"]) if k not in have]
+                        _log(run_dir, "chaos.jsonl", dict(
+                            kill="engine", lease=j0["base"], rows_kept=len(have),
+                            in_flight=list(miss[0]) if miss else None,
+                        ))
+                        _write_resident_engines_json(run_dir, workers, active_leases)
+                        continue
+                    targets = [(j, workers.get(j["slot"])) for j in jobs if not j["done"]]
+                    _cancel_resident_jobs(targets, resident_cancel_grace, workers, ours=ours)
+                    break
+
+                if engine_idle and time.time() >= next_look:
+                    next_look = time.time() + min(2.0, engine_idle / 8.0)
+                    for j in jobs:
+                        if j["done"]:
+                            continue
+                        w = workers.get(j["slot"])
+                        if w is not None and w.proc.poll() is None and still.seconds(j["base"], engine_signs(j["lease"]["shard"], j["logf"])) > engine_idle:
+                            hung.add(j["base"])
+                            j["rc"] = w.kill()
+                            workers.pop(j["slot"], None)
+                            j["done"] = True
+                            j["wall"] = time.time() - j["t0"]
+
+            off, worked, idle = 0, False, False
+            for j in jobs:
+                killed = j["sigkilled"] or j["preempted"] or j["killed"]
+                rec = lease_record(j["lease"], j["base"], j["logf"], j["rc"], killed, j["wall"], cleanup)
+                if j["base"] in hung:
+                    rec["hung"] = True
+                off += rec["off_noloop"]
+                outcome = settle(state, rec)
+                worked, idle = worked or outcome == "worked", idle or outcome == "idle"
+                _log(run_dir, "leases.jsonl", rec)
+            for w in workers.values():
+                worker_logs.add(w.idle_log(run_dir))
+                worker_logs.add(w.boot_log)
+            off += sum(_off_noloop(p) for p in worker_logs)
+            barren = 0 if worked else barren + idle
+            controller.write_atomic(state_file, json.dumps(state))
+            _write_resident_engines_json(run_dir, workers, {})
+            if off:
+                _shutdown_resident_workers(workers, resident_cancel_grace)
+                return _stop_off_noloop(run_dir, off)
+            if barren >= BARREN_LIMIT:
+                _shutdown_resident_workers(workers, resident_cancel_grace)
+                print("ledger run: in %d launches in a row no engine finished its lease or gave evidence "
+                      "against one point; the engine is not working, see %s.  These launches marked no point "
+                      "failed." % (barren, os.path.join(run_dir, "logs")), flush=True)
+                return EXIT_ENGINE
+            if why == "budget":
+                _shutdown_resident_workers(workers, resident_cancel_grace)
+                print("ledger run: budget spent; the run resumes on the next start", flush=True)
+                return EXIT_BUDGET
+    finally:
+        for w in list(workers.values()):
+            if w.state != "dead":
+                w.kill()
+        workers.clear()
+        for fd in (wake_r, wake_w):
+            try:
+                os.close(fd)
+            except OSError:
+                pass
+        if os.path.exists(os.path.join(run_dir, "ctl", "engines.json")):
+            try:
+                os.remove(os.path.join(run_dir, "ctl", "engines.json"))
+            except OSError:
+                pass
+        signal.signal(signal.SIGTERM, old)
+
+
 def run(run_dir, engine_command, cwd=None, engines=1, gpus=None, budget=float("inf"), chaos="", min_left=30.0,
-        cleanup=None, engine_idle=3600.0):
+        cleanup=None, engine_idle=3600.0, resident_command=None, resident_cancel_grace=5.0):
     """Drive the run.  engine_command is a shell template with {lease} {keys} {shard} {n} {log} {base}.
     cleanup is a glob template in {base}: files an engine leaves that are removed after its lease.
     An engine that shows no sign of work for engine_idle seconds is killed, and its end is
@@ -250,6 +753,12 @@ def run(run_dir, engine_command, cwd=None, engines=1, gpus=None, budget=float("i
     off = sum(_off_noloop(f) for f in glob.glob(os.path.join(run_dir, "logs", "*.log*")))
     if off and os.path.exists(os.path.join(run_dir, "HEAD.json")):
         return _stop_off_noloop(run_dir, off)
+    if resident_command is not None:
+        return _run_resident(
+            run_dir, resident_command, cwd=cwd, engines=engines, gpus=gpus, budget=budget, chaos=chaos,
+            min_left=min_left, cleanup=cleanup, engine_idle=engine_idle,
+            resident_cancel_grace=resident_cancel_grace,
+        )
     t_end = time.time() + budget
     spec = dict(engine=0, seed=0, lo=60.0, hi=400.0, rows=0)
     spec.update({k: float(v) for k, v in (kv.split("=") for kv in chaos.split(",") if kv)})

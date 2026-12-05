@@ -66,6 +66,13 @@ def parse():
     ap.add_argument("--accept-engine-change", action="store_true",
                     help="engine.json was edited since the last start and gives the same likelihood (a moved run); "
                          "the certificate lists both versions")
+    ap.add_argument("--resident-backend", default="none",
+                    choices=["none", "fake", "cupy-noloop-2dsky", "jax-distmarg-2dsky", "jax-distphipsimarg-2dsky"],
+                    help="opt-in persistent resident engine backend (default: none)")
+    ap.add_argument("--resident-sky-proposal", default="network-2d", choices=["network-2d", "none"],
+                    help="sky proposal mode for resident backends (default: network-2d)")
+    ap.add_argument("--resident-cancel-grace", type=float, default=5.0,
+                    help="seconds to wait for a resident worker to yield cleanly on cancel before SIGKILL")
     ap.add_argument("--replay-keys", type=int, default=64)
     return ap.parse_args()
 
@@ -82,7 +89,41 @@ def first_start(opts):
         box = Box(rundir._pair(opts.mc_range), rundir._pair(opts.eta_range), opts.chi_max)
     else:
         raise SystemExit("rift-run: give --prior-args-file, or --mc-range --eta-range --chi-max")
-    if opts.engine_command:
+    if opts.resident_backend != "none":
+        if opts.engine_command:
+            raise SystemExit("rift-run: cannot combine --engine-command with --resident-backend")
+        if opts.resident_backend != "fake" and not (opts.ile_args_file and opts.grid_template):
+            raise SystemExit("rift-run: give --ile-args-file and --grid-template for --resident-backend %s" % opts.resident_backend)
+        tokens = []
+        if opts.ile_args_file:
+            tokens = rundir.read_args_line(opts.ile_args_file)
+            exe = shutil.which(opts.ile_exe) or opts.ile_exe
+            overrides.setdefault("lnl_offset", rundir.check_ile_tokens(tokens, exe))
+            if opts.ile_n_chunk:
+                tokens = rundir.replace_option(tokens, "--n-chunk", opts.ile_n_chunk)
+        run_abs = os.path.abspath(opts.run_dir)
+        engine["mode"] = "resident"
+        engine["backend"] = opts.resident_backend
+        engine["sky_proposal"] = opts.resident_sky_proposal
+        engine["protocol_version"] = 1
+        engine["ile_args"] = tokens
+        engine["resident_command"] = " ".join([
+            shlex.quote(sys.executable), "-u", "-m", "RIFT.ledger.resident",
+            "--run-dir", shlex.quote(run_abs),
+            "--backend", shlex.quote(opts.resident_backend),
+            "--sky-proposal", shlex.quote(opts.resident_sky_proposal),
+            "--ipc-r", "{ipc_r}", "--ipc-w", "{ipc_w}",
+        ])
+        engine["command"] = " ".join([
+            shlex.quote(sys.executable), "-u", "-m", "RIFT.ledger.resident",
+            "--oneshot",
+            "--run-dir", shlex.quote(run_abs),
+            "--backend", shlex.quote(opts.resident_backend),
+            "--sky-proposal", shlex.quote(opts.resident_sky_proposal),
+            "--lease", "{lease}", "--keys", "{keys}", "--shard", "{shard}",
+            "--log", "{log}", "--n", "{n}",
+        ])
+    elif opts.engine_command:
         engine["command"] = opts.engine_command
     else:
         if not (opts.ile_args_file and opts.grid_template):
@@ -118,6 +159,18 @@ def load_engine(run_dir):
     return engine
 
 
+def _resident_run_kwargs(opts, engine):
+    if opts.resident_backend != "none" and (
+        engine.get("mode") != "resident" or engine.get("backend") != opts.resident_backend
+    ):
+        raise SystemExit("rift-run: --resident-backend %s does not match %s" % (
+            opts.resident_backend, os.path.join(opts.run_dir, "engine.json")))
+    if engine.get("resident_command"):
+        return dict(resident_command=engine["resident_command"],
+                    resident_cancel_grace=opts.resident_cancel_grace)
+    return {}
+
+
 def main():
     opts = parse()
     from RIFT.ledger import controller, inproc
@@ -131,18 +184,20 @@ def main():
                 if not os.path.exists(os.path.join(opts.run_dir, "config.json")):
                     first_start(opts)
                 engine = load_engine(opts.run_dir)
+                extra = _resident_run_kwargs(opts, engine)
                 controller.engine_history(opts.run_dir, accept_change=opts.accept_engine_change, record=True)
             return spool.run(os.path.abspath(opts.run_dir), engine["command"], cwd=engine["cwd"], engines=opts.engines,
                              gpus=gpus, budget=opts.budget, fleet=opts.fleet, stale_after=opts.stale_after,
                              min_lease_rows=opts.min_lease_rows, poll=opts.poll, cleanup=engine.get("cleanup"),
-                             engine_idle=opts.engine_idle)
+                             engine_idle=opts.engine_idle, **extra)
         if not os.path.exists(os.path.join(opts.run_dir, "config.json")):
             first_start(opts)
         engine = load_engine(opts.run_dir)
+        extra = _resident_run_kwargs(opts, engine)
         controller.engine_history(opts.run_dir, accept_change=opts.accept_engine_change, record=True)
         return inproc.run(os.path.abspath(opts.run_dir), engine["command"], cwd=engine["cwd"], engines=opts.engines,
                           gpus=gpus, budget=opts.budget, chaos=opts.chaos, cleanup=engine.get("cleanup"),
-                          engine_idle=opts.engine_idle)
+                          engine_idle=opts.engine_idle, **extra)
     run = controller.Run(os.path.abspath(opts.run_dir))
     if opts.command == "status":
         print(json.dumps(controller.status(run), indent=1))
