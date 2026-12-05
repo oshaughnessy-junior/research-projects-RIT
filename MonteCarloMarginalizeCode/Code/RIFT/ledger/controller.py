@@ -556,25 +556,45 @@ def verify(run):
     ones and their sums and differences.  The floating-point numbers of the certificate are
     not compared: the fields that hold them are listed, with the largest relative difference
     found.  The table of posterior samples is a draw made with such numbers; here the file
-    must be the one whose hash the certificate records."""
+    must be the one whose hash the certificate records.
+
+    `verify_fits` and `verify_certificate` are the two parts; `verify_status` is the exit
+    status of `rift-run verify`."""
+    inputs = _verify_inputs(run)
+    return dict(fits=verify_fits(run, inputs), certificate=verify_certificate(run, inputs), verified_on=inputs[4])
+
+
+def _verify_inputs(run):
     arts, (rows, stat) = run.artifacts(), run.ledger()
-    hist = load_history(run, arts, rows)
-    here = cpu_model()
-    out = dict(fits=[], certificate=None, verified_on=here)
+    return arts, rows, stat, load_history(run, arts, rows), cpu_model()
+
+
+def verify_fits(run, inputs=None):
+    """The fits part of `verify`: one entry per fitted proposal."""
+    arts, rows, stat, hist, here = inputs or _verify_inputs(run)
+    fits = []
     files = sorted(glob.glob(run.p("artifacts", "proposal-v??-*.json")))
     for n in range(1, len(arts)):
         made = arts[n]["fit"].get("fitted_on")
         named = os.path.basename(files[n])[len("proposal-v00-"):-len(".json")] == sha256_file(files[n])[:16]
         if made is not None and made != here:
-            out["fits"].append(dict(version=n + 1, compared=False, same_bytes=None, fitted_on=made, name_is_hash=named))
+            fits.append(dict(version=n + 1, compared=False, same_bytes=None, fitted_on=made, name_is_hash=named))
             continue
         prop, info = fit_next(run, hist[:n])
         info["frozen"] = bool(adapt.frozen([h["fit"] for h in hist[:n] if h["fit"]] + [info]))
         if made is not None:
             info["fitted_on"] = made
         text = canonical(dict(version=n + 1, kind=arts[n]["kind"], proposal=prop.to_json(), fit=info))
-        out["fits"].append(dict(version=n + 1, compared=True, same_bytes=canonical(arts[n]) == text, fitted_on=made,
-                                name_is_hash=named))
+        fits.append(dict(version=n + 1, compared=True, same_bytes=canonical(arts[n]) == text, fitted_on=made,
+                         name_is_hash=named))
+    return fits
+
+
+def verify_certificate(run, inputs=None):
+    """The certificate part of `verify`; None when there is no certificate and the run is not
+    finished.  It refits nothing."""
+    arts, rows, stat, hist, here = inputs or _verify_inputs(run)
+    out = dict(certificate=None)
     if os.path.exists(run.p("certificate.json")):
         cert = json.load(open(run.p("certificate.json")))
         res, tables = certificate(run, hist, rows, stat)
@@ -610,7 +630,16 @@ def verify(run):
     elif (run.head() or {}).get("state") == "DONE":
         out["certificate"] = dict(same_result=False, differs=["certificate.json is missing"], plans_match={},
                                   tables_match={}, exact=True)
-    return out
+    return out["certificate"]
+
+
+def verify_status(out):
+    """Exit status of `rift-run verify` for the output of `verify`: 1 when anything differs,
+    2 when nothing differs and a fit or the certificate was not compared bit for bit, else 0."""
+    cert = out["certificate"] or dict(same_result=True, plans_match={}, tables_match={}, exact=True)
+    same = (all(f["name_is_hash"] and (f["same_bytes"] or not f["compared"]) for f in out["fits"])
+            and cert["same_result"] and all(cert["plans_match"].values()) and all(cert["tables_match"].values()))
+    return 1 if not same else 0 if cert["exact"] and all(f["compared"] for f in out["fits"]) else 2
 
 
 def replay_lease(run, n):
@@ -663,5 +692,5 @@ def replay_check(run):
     return out
 
 
-__all__ = ["DEFAULTS", "PARAMS", "Run", "init", "tick", "status", "verify", "replay_lease", "replay_check",
-           "from_grid"]
+__all__ = ["DEFAULTS", "PARAMS", "Run", "init", "tick", "status", "verify", "verify_fits", "verify_certificate",
+           "verify_status", "replay_lease", "replay_check", "from_grid"]

@@ -149,10 +149,7 @@ def main():
     elif opts.command == "verify":
         out = controller.verify(run)
         print(json.dumps(out, indent=1))
-        cert = out["certificate"] or dict(same_result=True, plans_match={}, tables_match={}, exact=True)
-        same = (all(f["name_is_hash"] and (f["same_bytes"] or not f["compared"]) for f in out["fits"])
-                and cert["same_result"] and all(cert["plans_match"].values()) and all(cert["tables_match"].values()))
-        return 1 if not same else 0 if cert["exact"] and all(f["compared"] for f in out["fits"]) else 2
+        return controller.verify_status(out)
     elif opts.command == "replay":
         import subprocess
         lease = controller.replay_lease(run, opts.replay_keys)
