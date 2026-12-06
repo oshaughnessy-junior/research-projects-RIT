@@ -6,8 +6,10 @@ GPU backends share one deterministic sky-proposal representation.
 """
 from __future__ import annotations
 
+import hashlib
 import math
-from typing import Any
+import time
+from typing import Any, Callable, Sequence
 
 import numpy as np
 from scipy.special import logsumexp
@@ -16,6 +18,86 @@ from sklearn.mixture import GaussianMixture
 _LOG_4PI = math.log(4.0 * math.pi)
 _LOG_2PI = math.log(2.0 * math.pi)
 _TAIL_SIGMA = 8.5  # Phi(-8.5) ~ 9.5e-18 << 1e-12
+
+# Pilot settings: engine.json keys, written by bin/rift-run at the first start (defaults
+# included) and read by the worker from that record, never from its environment.
+#   pilot_draws     sky draws per pilot point and stage.  262144: on GW150914 (one A100, 24
+#                   points, SNR ~22, diag2 2026-12-05) pilots of 16384 / 65536 / 262144 draws
+#                   gave rows at 65536 draws with empirical sigma 0.57-0.59 / 0.28-0.41 / 0.18.
+#   pilot_points    intrinsic points of the first lease used by the pilot.
+#   pilot_stages    1: fit to prior draws.  2: refit to draws from the stage-1 mixture,
+#                   weighted by likelihood times p/q (run_pilot).  2: on the same data (job
+#                   22210668, two seeds) the second stage raised the pilot's Kish n_eff per
+#                   point from 2-8 to 21-211 and the rows' median n_eff at 65536 draws from
+#                   24 to 39; it adds 12-17 s once per run.
+#   pilot_resample  size of the weighted resample the mixture is fitted to.
+#   sky_components  components of the 2D Gaussian mixture.
+PILOT_DEFAULTS = {"pilot_draws": 262144, "pilot_points": 8, "pilot_stages": 2,
+                  "pilot_resample": 25000, "sky_components": 8}
+PILOT_STAGES = (1, 2)
+_PILOT_MIN = {"pilot_draws": 1024, "pilot_points": 1, "pilot_resample": 1, "sky_components": 1}
+# Keys an earlier tree read (with an environment fallback); a record holding one fails closed
+# rather than being ignored.
+_LEGACY_PILOT_KEYS = {"pilot_samples": "pilot_draws", "pilot_count": "pilot_points"}
+
+
+def _as_int(name: str, val: Any) -> int:
+    if isinstance(val, bool):
+        raise ValueError(f"{name} must be an integer, got {val!r} (fail-closed)")
+    try:
+        f = float(val)
+    except (TypeError, ValueError):
+        raise ValueError(f"{name} must be an integer, got {val!r} (fail-closed)") from None
+    if not math.isfinite(f) or f != int(f):
+        raise ValueError(f"{name} must be an integer, got {val!r} (fail-closed)")
+    return int(f)
+
+
+def pilot_settings(meta: dict[str, Any] | None) -> dict[str, int]:
+    """The pilot settings from run metadata (engine.json), defaults filled in, validated."""
+    meta = meta or {}
+    for old, new in _LEGACY_PILOT_KEYS.items():
+        if meta.get(old) is not None:
+            raise ValueError(f"run setting {old!r} is no longer read; it is {new!r} now (fail-closed)")
+    out = {}
+    for key, default in PILOT_DEFAULTS.items():
+        out[key] = _as_int(key, meta.get(key) if meta.get(key) is not None else default)
+        if key in _PILOT_MIN and out[key] < _PILOT_MIN[key]:
+            raise ValueError(f"{key} must be at least {_PILOT_MIN[key]}, got {out[key]} (fail-closed)")
+    if out["pilot_stages"] not in PILOT_STAGES:
+        raise ValueError(f"pilot_stages must be one of {PILOT_STAGES}, got {out['pilot_stages']} (fail-closed)")
+    return out
+
+
+def run_seed_from_meta(meta: dict[str, Any] | None) -> int:
+    """The run seed: ``meta["seed"]`` when given (direct use), else the run's config.json seed,
+    which resident.py hands the worker under ``meta["config"]``."""
+    meta = meta or {}
+    for val in (meta.get("seed"), meta.get("run_seed"), (meta.get("config") or {}).get("seed")):
+        if val is not None:
+            return _as_int("seed", val)
+    return 0
+
+
+def deterministic_seed(*parts: Any) -> int:
+    h = hashlib.blake2b(digest_size=8)
+    for part in parts:
+        h.update(repr(part).encode("utf-8"))
+        h.update(b"\x00")
+    return int.from_bytes(h.digest(), "little")
+
+
+def pilot_draw_seed(run_seed: int, stage: int, idx: int, row) -> int:
+    """Seed of one pilot point's draws.  Stage 1 keeps the seed the single-stage pilot used."""
+    if int(stage) == 1:
+        return deterministic_seed("pilot", int(run_seed), idx, row)
+    return deterministic_seed("pilot", int(run_seed), "stage", int(stage), idx, row)
+
+
+def pilot_fit_seed(run_seed: int, stage: int, rows: list) -> int:
+    if int(stage) == 1:
+        return deterministic_seed("fit_sky", int(run_seed), rows) % (1 << 32)
+    return deterministic_seed("fit_sky", int(run_seed), "stage", int(stage), rows) % (1 << 32)
 
 
 def build_network_frame(loc1, loc2) -> np.ndarray:
@@ -151,14 +233,20 @@ class Defensive2DNetworkSkyProposal:
         self.gmm_chol: np.ndarray | None = None
         self.gmm_inv: np.ndarray | None = None
         self.gmm_lnorm: np.ndarray | None = None
+        self.fit_diagnostics: dict[str, Any] | None = None
 
     @property
     def adapt_incl(self) -> bool:
         """Always False: inclination is never adapted across intrinsic points."""
         return False
 
-    def fit(self, cos_theta, phi, log_weights, seed: int = 0) -> "Defensive2DNetworkSkyProposal":
-        """Fit ring (1D) and seam-rotated reflected (2D) GMMs from weighted pilot draws."""
+    def fit(self, cos_theta, phi, log_weights, seed: int = 0, resample: int = 25000) -> "Defensive2DNetworkSkyProposal":
+        """Fit ring (1D) and seam-rotated reflected (2D) GMMs from weighted pilot draws.
+
+        The mixtures are fitted to ``min(resample, max(4000, n_finite))`` draws resampled with
+        replacement in proportion to the weights.  ``fit_diagnostics`` records the resample
+        size, how many distinct draws it holds, and per 2D component the distinct draws
+        assigned to it (GMM ``predict``); a component with one is fitted to copies of one draw."""
         ct_all = np.asarray(cos_theta, dtype=np.float64).ravel()
         ph_all = np.mod(np.asarray(phi, dtype=np.float64).ravel(), 2.0 * np.pi)
         lw_all = np.asarray(log_weights, dtype=np.float64).ravel()
@@ -178,7 +266,7 @@ class Defensive2DNetworkSkyProposal:
         w /= w_sum
 
         rng = np.random.default_rng(int(seed))
-        n_res = min(25000, max(4000, len(w)))
+        n_res = min(int(resample), max(4000, len(w)))
         idx = rng.choice(len(w), size=n_res, replace=True, p=w)
         ct = ct_v[idx]
         ph = ph_v[idx]
@@ -218,6 +306,16 @@ class Defensive2DNetworkSkyProposal:
         covs[:, 0, 0] += 1e-4
         covs[:, 1, 1] += 1e-4
         self._set_gmm_covs(covs)
+        labels = g2.predict(X)
+        per_comp = [int(len(np.unique(idx[labels == k]))) for k in range(len(self.gmm_w))]
+        self.fit_diagnostics = {
+            "n_draws": int(len(ct_all)),
+            "n_finite": int(np.sum(valid)),
+            "resample_size": int(n_res),
+            "distinct_resampled_draws": int(len(np.unique(idx))),
+            "component_distinct_draws": per_comp,
+            "components_on_one_draw": int(sum(1 for c in per_comp if c <= 1)),
+        }
         self.is_fitted = True
         return self
 
@@ -450,3 +548,104 @@ class Defensive2DNetworkSkyProposal:
                 prop._set_gmm_covs(prop.gmm_covs)
             prop.is_fitted = True
         return prop
+
+
+# ---------------------------------------------------------------------------------------
+# The pilot, shared by both GPU backends: they supply only the likelihood of the draws.
+# ---------------------------------------------------------------------------------------
+def draw_pilot_point(prev: Defensive2DNetworkSkyProposal | None, n: int, seed: int) -> dict[str, np.ndarray]:
+    """``n`` pilot draws of one point: network sky from the prior (``prev`` None, stage 1) or
+    from the previous stage's mixture, then isotropic orientation.  ``log_pq`` is
+    log(p_sky / q_sky): 0 for prior draws, ``-log(4 pi) - log q`` for mixture draws."""
+    rng = np.random.default_rng(int(seed))
+    n = int(n)
+    if prev is None:
+        ct = rng.uniform(-1.0, 1.0, n)
+        ph = rng.uniform(0.0, 2.0 * np.pi, n)
+        log_pq = np.zeros(n, dtype=np.float64)
+    else:
+        ct, ph, log_pq = prev.sample_network(n, rng)
+    incl = np.arccos(rng.uniform(-1.0, 1.0, n))
+    phi_orb = rng.uniform(0.0, 2.0 * np.pi, n)
+    psi = rng.uniform(0.0, np.pi, n)
+    return {"ct": ct, "ph": ph, "incl": incl, "phi_orb": phi_orb, "psi": psi, "log_pq": log_pq}
+
+
+def pilot_log_weights(lnL: np.ndarray, log_pq: np.ndarray) -> np.ndarray:
+    """Importance weight of a pilot draw: integrand (likelihood) times p/q."""
+    return np.asarray(lnL, dtype=np.float64) + np.asarray(log_pq, dtype=np.float64)
+
+
+def run_pilot(
+    items: Sequence[tuple[Any, Any]],
+    eval_lnL: Callable[[Any, dict[str, np.ndarray]], np.ndarray],
+    settings: dict[str, int],
+    run_seed: int,
+    R,
+    gmst: float,
+    n_draws: int | None = None,
+    keep_draws: bool = False,
+):
+    """Fit the run's sky proposal from pilot points ``items = [(row, payload), ...]``.
+
+    Stage 1 draws the sky from the prior; each later stage draws it from the previous stage's
+    fit (whose prior component keeps p/q <= 1/w_prior) and refits.  Every draw is weighted by
+    ``pilot_log_weights(lnL, log_pq)``; each point's weights are normalized to sum 1, so every
+    point counts equally in the fit.  The number of stages is ``settings["pilot_stages"]``
+    alone.  ``eval_lnL(payload, draws)`` is the backend's likelihood of the draws.
+
+    Returns ``(proposal or None, diagnostics, kept)``; ``kept`` holds every stage's draws with
+    ``lnL`` and ``log_w`` when ``keep_draws``.  None when a stage has no finite weight."""
+    n = int(settings["pilot_draws"] if n_draws is None else n_draws)
+    rows = [row for row, _ in items]
+    diag: dict[str, Any] = {"draws_per_point": n, "points": len(items), "stages": []}
+    kept: list[list[dict[str, np.ndarray]]] = []
+    prop: Defensive2DNetworkSkyProposal | None = None
+    for stage in range(1, int(settings["pilot_stages"]) + 1):
+        t0 = time.monotonic()
+        cts, phs, lws, kish, kept_stage = [], [], [], [], []
+        for idx, (row, payload) in enumerate(items):
+            d = draw_pilot_point(prop, n, pilot_draw_seed(run_seed, stage, idx, row))
+            lnL = np.asarray(eval_lnL(payload, d), dtype=np.float64)
+            lw = pilot_log_weights(lnL, d["log_pq"])
+            if keep_draws:
+                kept_stage.append(dict(d, lnL=lnL, log_w=lw))
+            fin = np.isfinite(lw)
+            if not np.any(fin):
+                kish.append(0.0)
+                continue
+            rel = np.where(fin, lw - logsumexp(lw[fin]), -np.inf)
+            kish.append(float(1.0 / np.sum(np.exp(2.0 * rel[fin]))))
+            cts.append(d["ct"])
+            phs.append(d["ph"])
+            lws.append(rel)
+        kept.append(kept_stage)
+        rec: dict[str, Any] = {"stage": stage, "kish_neff_per_point": [round(k, 3) for k in kish]}
+        diag["stages"].append(rec)
+        if not cts:
+            rec["t_s"] = round(time.monotonic() - t0, 3)
+            return None, diag, kept
+        new = Defensive2DNetworkSkyProposal(R=R, gmst=gmst, n_components=int(settings["sky_components"]))
+        new.fit(np.concatenate(cts), np.concatenate(phs), np.concatenate(lws),
+                seed=pilot_fit_seed(run_seed, stage, rows), resample=int(settings["pilot_resample"]))
+        rec.update(new.fit_diagnostics or {})
+        rec["t_s"] = round(time.monotonic() - t0, 3)
+        prop = new
+    return prop, diag, kept
+
+
+def proposal_artifact(prop: Defensive2DNetworkSkyProposal, fit_settings: dict[str, Any],
+                      diagnostics: dict[str, Any] | None) -> dict[str, Any]:
+    """The content of artifacts/sky_proposal.json: the proposal, the settings it was fitted
+    with, and the pilot's diagnostics."""
+    return dict(prop.to_dict(), fit_settings=dict(fit_settings), pilot=diagnostics)
+
+
+def proposal_from_artifact(d: dict[str, Any], fit_settings: dict[str, Any], source: str) -> Defensive2DNetworkSkyProposal:
+    """Load a frozen proposal; fail closed unless it was fitted with ``fit_settings``."""
+    got = d.get("fit_settings")
+    if got != dict(fit_settings):
+        raise RuntimeError(
+            f"sky proposal {source} was fitted with settings {got!r}, but this run's are {dict(fit_settings)!r}; "
+            f"a run's rows must all use one proposal (fail-closed)")
+    return Defensive2DNetworkSkyProposal.from_dict(d)

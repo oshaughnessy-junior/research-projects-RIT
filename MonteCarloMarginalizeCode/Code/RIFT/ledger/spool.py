@@ -558,7 +558,7 @@ def _run_resident(run_dir, resident_command, cwd=None, engines=1, gpus=None, bud
                             if _dispatch_resident_lease(w, job["ticket"], job["base"], job["logf"]):
                                 job["state"] = "running"
                             else:
-                                w.proc.wait()
+                                w.reap()
                                 job["done"] = True
                                 job["rc"] = w.proc.returncode
                                 job["wall"] = time.time() - job["t0"]
@@ -577,7 +577,7 @@ def _run_resident(run_dir, resident_command, cwd=None, engines=1, gpus=None, bud
                             w.state = "idle"
                             continue
                     if w.eof or w.proc.poll() is not None:
-                        w.proc.wait()
+                        w.reap()
                         rc = w.proc.returncode
                         w.close_fds()
                         w.state = "dead"
@@ -670,7 +670,7 @@ def _run_resident(run_dir, resident_command, cwd=None, engines=1, gpus=None, bud
                         if _dispatch_resident_lease(w, ticket, base, logf):
                             job["state"] = "running"
                         else:
-                            w.proc.wait()
+                            w.reap()
                             job["done"] = True
                             job["rc"] = w.proc.returncode
                             job["wall"] = time.time() - job["t0"]

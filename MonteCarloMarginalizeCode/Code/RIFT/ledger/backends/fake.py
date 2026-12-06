@@ -9,7 +9,7 @@ import numpy as np
 
 from ..proposal import ln_normal
 from ..space import Box, from_grid
-from .base import ResidentBackend
+from .base import ResidentBackend, lease_rows_from_meta
 
 MU = np.array([30.0, 0.25, 0.30, -0.30])
 SD = np.array([1.0, 0.05, 0.06, 0.06])
@@ -82,6 +82,8 @@ class FakeBackend(ResidentBackend):
 
     def prepare_lease(self, lease_meta: dict) -> None:
         self._lease_meta = dict(lease_meta or {})
+        # Read the lease as the real backends do, so a lease-key or format drift fails here too.
+        self._lease_rows, _ = lease_rows_from_meta(self._lease_meta)
         self._cancelled.clear()
         self._off_noloop_emitted = False
         if _truthy(self._flag("off_noloop", "LEDGER_FAKE_OFF_NOLOOP")):

@@ -319,6 +319,22 @@ class ResidentSlot:
                     pass
                 setattr(self, attr, None)
 
+    def reap(self, grace=2.0):
+        """Wait for a worker whose IPC ended.  One that is still running after `grace` seconds
+        (a corrupt IPC line sets eof on a live worker) is killed, so the wait cannot hang."""
+        try:
+            self.proc.wait(timeout=grace)
+        except subprocess.TimeoutExpired:
+            try:
+                os.killpg(self.proc.pid, signal.SIGKILL)
+            except OSError:
+                pass
+            try:
+                self.proc.wait(timeout=5.0)
+            except subprocess.TimeoutExpired:
+                pass
+        return self.proc.returncode
+
     def kill(self):
         try:
             os.killpg(self.proc.pid, signal.SIGKILL)
@@ -434,7 +450,7 @@ def _cancel_resident_jobs(items, grace, workers, ours=None):
                 w.state = "idle"
                 continue
             if w.eof or w.proc.poll() is not None:
-                w.proc.wait()
+                w.reap()
                 job["done"] = True
                 job["rc"] = w.proc.returncode
                 job["killed"] = True
@@ -574,7 +590,7 @@ def _run_resident(run_dir, resident_command, cwd=None, engines=1, gpus=None, bud
                 )
                 if w.state == "idle":
                     if not _dispatch_resident_lease(w, lease, base, logf):
-                        w.proc.wait()
+                        w.reap()
                         job["done"] = True
                         job["rc"] = w.proc.returncode
                         job["wall"] = time.time() - t0
@@ -616,7 +632,7 @@ def _run_resident(run_dir, resident_command, cwd=None, engines=1, gpus=None, bud
                             worker_logs.add(w.idle_log(run_dir))
                             w.state = "idle"
                             if not _dispatch_resident_lease(w, j["lease"], j["base"], j["logf"]):
-                                w.proc.wait()
+                                w.reap()
                                 j["done"] = True
                                 j["rc"] = w.proc.returncode
                                 j["wall"] = time.time() - t0
@@ -634,7 +650,7 @@ def _run_resident(run_dir, resident_command, cwd=None, engines=1, gpus=None, bud
                             w.state = "idle"
                             continue
                     if w.eof or w.proc.poll() is not None:
-                        w.proc.wait()
+                        w.reap()
                         j["done"] = True
                         j["rc"] = w.proc.returncode
                         j["wall"] = time.time() - j["t0"]

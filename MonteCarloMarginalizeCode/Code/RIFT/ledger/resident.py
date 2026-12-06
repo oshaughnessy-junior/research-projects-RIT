@@ -18,7 +18,8 @@ import time
 
 import numpy as np
 
-from .backends import assert_single_gpu_stack, get_backend
+from .backends import assert_single_gpu_stack, engine_setting_keys, get_backend
+from .backends.base import LEASE_PATH_KEY, read_lease
 from .engine import check_ile_arguments, derive_key_seed
 
 
@@ -102,6 +103,13 @@ def _load_meta_and_args(run_dir: str, trailing: list[str], backend_name: str, sk
     if ile_args and backend_name != "fake" and ile_script is not None:
         check_ile_arguments(ile_args, ile_script)
 
+    if backend_name.startswith(("cupy", "jax")):
+        # The worker takes every setting that changes the proposal or a row from the run's
+        # engine record, never from code defaults or its environment.
+        missing = [k for k in engine_setting_keys(backend_name) if eng_cfg.get(k) is None]
+        if missing:
+            raise RuntimeError(f"{eng_path} lacks the engine settings {missing} of backend {backend_name!r}; "
+                               f"bin/rift-run writes them at a run's first start (fail-closed)")
     meta = dict(eng_cfg)
     meta["run_dir"] = os.path.abspath(run_dir)
     meta["sky_proposal"] = sky_proposal
@@ -126,7 +134,7 @@ def execute_lease(
     meta = json.load(open(keys_path, encoding="utf-8"))
     keys = meta["keys"]
     versions = meta.get("versions") or [meta["version"]] * len(keys)
-    grid = np.loadtxt(lease_path, comments="#", ndmin=2)[:, 2:] if keys else np.zeros((0, 8))
+    grid = read_lease(lease_path)[1] if keys else np.zeros((0, 8))
     if len(grid) != len(keys):
         raise RuntimeError(f"lease row count mismatch: grid={len(grid)} keys={len(keys)}")
 
@@ -135,7 +143,8 @@ def execute_lease(
         os.makedirs(shard_dir, exist_ok=True)
     inflight_path = shard_path + ".inflight"
     lease_base = base or os.path.basename(lease_path)[:-4]
-    backend.prepare_lease(dict(meta, base=lease_base, lease=lease_path, keys=keys_path, shard=shard_path, n=len(keys)))
+    backend.prepare_lease(dict(meta, base=lease_base, keys=keys_path, shard=shard_path, n=len(keys),
+                               **{LEASE_PATH_KEY: lease_path}))
 
     rows_written = 0
     preempted = False
@@ -188,8 +197,8 @@ def execute_lease(
                     row["collapse_reason"] = str(res.get("collapse_reason", ""))[:200]
             else:
                 row["status"] = "FAILED" if status == "OK" else status
-                if res.get("reason"):
-                    row["reason"] = str(res["reason"])[:200]
+                if res.get("reason") or res.get("error"):     # backends put their failure text under "error"
+                    row["reason"] = str(res.get("reason") or res.get("error"))[:200]
                 elif status == "OK":
                     row["reason"] = "backend returned non-finite lnL"
 

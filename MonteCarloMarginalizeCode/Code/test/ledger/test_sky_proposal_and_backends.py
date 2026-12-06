@@ -9,6 +9,7 @@ import copy
 import json
 import math
 import os
+import re
 import subprocess
 import sys
 import tempfile
@@ -55,13 +56,18 @@ from RIFT.ledger.backends._cpu_precompute import (
     parse_ile_event_config,
     parse_lease_header,
 )
+import RIFT.ledger.backends._sky_proposal as _sky_proposal_mod
 from RIFT.ledger.backends._sky_proposal import (
+    PILOT_DEFAULTS,
     Defensive2DNetworkSkyProposal,
     build_network_frame,
     equatorial_to_network,
     network_to_equatorial,
+    pilot_settings,
+    proposal_artifact,
     radec_to_ehat,
     reflect_cos,
+    run_pilot,
 )
 from RIFT.ledger.backends.base import assert_single_gpu_stack
 from RIFT.ledger.backends.cupy_noloop import (
@@ -72,6 +78,9 @@ from RIFT.ledger.backends.cupy_noloop import (
 )
 from RIFT.ledger.backends.jax_distmarg import (
     JaxDistMarg2DSkyBackend,
+    apply_xla_autotune,
+    canonical_jax_distance_prior,
+    distance_grid_settings,
     validate_jax_event_config,
 )
 
@@ -246,9 +255,11 @@ def _build_synthetic_distmarg_lut(
 # Test 1: Network frame math & errors
 # ---------------------------------------------------------------------------
 def test_network_frame_orthogonality_roundtrip_and_collocated_error():
-    assert "jax" not in sys.modules
-    assert "cupy" not in sys.modules
-
+    """Protects: the network frame is a proper rotation with the H1->L1 baseline as z, the
+    equatorial<->network maps invert each other, the CuPy helper matches them, and collocated
+    detectors fail closed.  Oracle: R R^T = I, det R = 1, round trip below 1e-13 rad, CuPy
+    helper (run on NumPy) within 1e-14 rad, ValueError under a 1 m baseline.  Which GPU stacks
+    the test process holds is not this test's claim (test 6 owns import hygiene)."""
     R = build_network_frame(_LOC_H1, _LOC_L1)
     assert R.shape == (3, 3)
     assert np.allclose(R @ R.T, np.eye(3), atol=1e-13)
@@ -525,39 +536,187 @@ def test_parse_ile_event_config_gw150914_and_hyperpipeline_meta():
 # ---------------------------------------------------------------------------
 # Test 6: Single-GPU-stack exclusion, lazy imports, and fail-closed validation
 # ---------------------------------------------------------------------------
+_GPU_ROOTS = {"cupy": ("cupy", "cupyx", "cupy_backends"), "jax": ("jax", "jaxlib")}
+
+
+class _GpuModulesSetAside:
+    """Remove every cupy/jax module from sys.modules for the block and restore them after, so
+    a host where something (zarr's pytest plugin, for one) already imported cupy behaves like
+    one where nothing did."""
+
+    def __enter__(self):
+        roots = _GPU_ROOTS["cupy"] + _GPU_ROOTS["jax"]
+        self.saved = {k: m for k, m in list(sys.modules.items()) if k.partition(".")[0] in roots}
+        for k in self.saved:
+            sys.modules.pop(k, None)
+        return self
+
+    def __exit__(self, *exc):
+        roots = _GPU_ROOTS["cupy"] + _GPU_ROOTS["jax"]
+        for k in [k for k in sys.modules if k.partition(".")[0] in roots]:
+            sys.modules.pop(k, None)
+        sys.modules.update(self.saved)
+        return False
+
+
+def _run_fresh(code: str) -> subprocess.CompletedProcess:
+    """Run `code` in a fresh interpreter that can import RIFT.ledger.backends (stubbing RIFT if lal is absent)."""
+    import inspect
+
+    code_root = str(Path(__file__).resolve().parents[2])
+    env_sub = dict(os.environ)
+    env_sub["PYTHONPATH"] = os.pathsep.join([code_root] + ([env_sub["PYTHONPATH"]] if env_sub.get("PYTHONPATH") else []))
+    prelude = (
+        "import os, sys, types\n"
+        "from pathlib import Path\n"
+        "__file__ = %r\n" % str(Path(__file__).resolve())
+        + inspect.getsource(_ensure_rift_backends_importable)
+        + "_ensure_rift_backends_importable()\n"
+    )
+    return subprocess.run([sys.executable, "-B", "-c", prelude + code], env=env_sub,
+                          capture_output=True, text=True, check=False, timeout=120)
+
+
 def test_single_gpu_stack_guards_and_fail_closed_validation():
-    assert "jax" not in sys.modules
-    assert "cupy" not in sys.modules
+    """Protects: (a) importing a backend module never imports the other GPU stack, and the
+    registry imports neither; (b) the stack guard makes the other stack unimportable without
+    leaving a None entry in sys.modules, fails closed when that stack is already loaded, and
+    keeps one stack per process; (c) no backend module writes None into sys.modules; (d) the
+    JAX backend accepts ILE's default --d-prior 'Euclidean' and fails closed at initialize,
+    before any CPU pool or lease, on a prior it cannot reproduce; (e) calibration and
+    phase-marginalization options fail closed in both backends; (f) the CuPy distance LUT
+    matches 1-D quadrature.
+    Oracle: (a) a fresh interpreter's sys.modules before and after each import, measured
+    against what `import RIFT` loads on that host; (b) `import jax` raises ImportError, no
+    jax/jaxlib key remains, and scipy's array-API probe (getattr(sys.modules["jax"], "Array")
+    when the key exists) does not raise; (c) the backend sources; (d) the canonical names lie in
+    jax_ile.distance_prior's accepted set, read from that NumPy-only file; (f) scipy quad."""
     assert "jax-distmarg-2dsky" in list_backends()
     assert "cupy-noloop-2dsky" in list_backends()
-    assert isinstance(get_backend("jax-distmarg-2dsky"), JaxDistMarg2DSkyBackend)
-    assert isinstance(get_backend("cupy-noloop-2dsky"), CupyNoLoop2DSkyBackend)
-    assert "jax" not in sys.modules
-    assert "cupy" not in sys.modules
+    with _GpuModulesSetAside():          # get_backend fails closed if the other stack is loaded
+        assert isinstance(get_backend("jax-distmarg-2dsky"), JaxDistMarg2DSkyBackend)
+        assert isinstance(get_backend("cupy-noloop-2dsky"), CupyNoLoop2DSkyBackend)
 
-    # Subprocess clean-import verification (does not pollute parent process or import GPU libs).
-    code_root = str(Path(__file__).resolve().parents[2])
-    test_dir = str(Path(__file__).resolve().parent)
-    env_sub = dict(os.environ)
-    env_sub["PYTHONPATH"] = f"{code_root}:{test_dir}"
-    sub_code = (
-        "import sys; "
-        "from test_sky_proposal_and_backends import _ensure_rift_backends_importable; "
-        "_ensure_rift_backends_importable(); "
-        "import RIFT.ledger.backends._sky_proposal; "
-        "import RIFT.ledger.backends._cpu_precompute; "
-        "import RIFT.ledger.backends.jax_distmarg; "
-        "import RIFT.ledger.backends.cupy_noloop; "
-        "assert 'jax' not in sys.modules and 'cupy' not in sys.modules"
+    # (a) Import hygiene, in a fresh interpreter, relative to what `import RIFT` loads here.
+    proc = _run_fresh(
+        "import json, importlib\n"
+        "roots = %r\n"
+        "def gpu(stack):\n"
+        "    return sorted(n for n, m in sys.modules.items() if m is not None and n.partition('.')[0] in roots[stack])\n"
+        "import RIFT\n"
+        "out = {}\n"
+        "for mod, other in (('RIFT.ledger.backends', ('cupy', 'jax')),\n"
+        "                   ('RIFT.ledger.backends._sky_proposal', ('cupy', 'jax')),\n"
+        "                   ('RIFT.ledger.backends._cpu_precompute', ('cupy', 'jax')),\n"
+        "                   ('RIFT.ledger.backends.jax_distmarg', ('cupy',)),\n"
+        "                   ('RIFT.ledger.backends.cupy_noloop', ('jax',))):\n"
+        "    before = {s: gpu(s) for s in other}\n"
+        "    importlib.import_module(mod)\n"
+        "    out[mod] = {s: sorted(set(gpu(s)) - set(before[s])) for s in other}\n"
+        "print(json.dumps(out))\n" % (_GPU_ROOTS,)
     )
-    proc = subprocess.run([sys.executable, "-c", sub_code], env=env_sub, capture_output=True, text=True, check=False)
     assert proc.returncode == 0, f"Clean lazy import failed:\n{proc.stderr}"
+    added = json.loads(proc.stdout.strip().splitlines()[-1])
+    for mod, per_stack in added.items():
+        for stack, names in per_stack.items():
+            assert names == [], f"importing {mod} imported {stack}: {names}"
 
-    # Verify assert_single_gpu_stack mutual exclusion cleanly using restored sys.modules.
-    saved = {k: sys.modules.get(k) for k in ("jax", "cupy")}
+    # (b) The guard blocks by import hook, not by a None placeholder.
+    proc = _run_fresh(
+        "from RIFT.ledger.backends.base import assert_single_gpu_stack, block_gpu_stacks\n"
+        "sys.modules['jax'] = None                     # a legacy placeholder is cleared\n"
+        "block_gpu_stacks('cupy')\n"
+        "block_gpu_stacks('cupy')                      # idempotent\n"
+        "for name in ('jax', 'jax.numpy', 'jaxlib'):\n"
+        "    try:\n"
+        "        __import__(name)\n"
+        "    except ImportError:\n"
+        "        pass\n"
+        "    else:\n"
+        "        raise AssertionError('import %s should fail under the cupy stack' % name)\n"
+        "bad = sorted(k for k in sys.modules if k.partition('.')[0] in ('jax', 'jaxlib'))\n"
+        "assert bad == [], bad\n"
+        "for root in ('jax', 'jaxlib'):               # scipy array_api_compat._issubclass_fast\n"
+        "    if root in sys.modules:\n"
+        "        getattr(sys.modules[root], 'Array')\n"
+        "import numpy as np\n"
+        "from scipy.special import logsumexp\n"
+        "assert abs(logsumexp(np.array([0.0, -np.inf])) - 0.0) < 1e-15\n"
+        "for call in (lambda: block_gpu_stacks('jax'), lambda: assert_single_gpu_stack('jax')):\n"
+        "    try:\n"
+        "        call()\n"
+        "    except RuntimeError:\n"
+        "        pass\n"
+        "    else:\n"
+        "        raise AssertionError('switching to the jax stack after blocking it must fail')\n"
+        "print('BLOCK_OK')\n"
+    )
+    assert proc.returncode == 0 and "BLOCK_OK" in proc.stdout, proc.stdout + proc.stderr
+    proc = _run_fresh(
+        "from RIFT.ledger.backends.base import block_gpu_stacks\n"
+        "n_finders = len(sys.meta_path)\n"
+        "sys.modules['cupy'] = types.ModuleType('cupy')    # cupy already loaded\n"
+        "try:\n"
+        "    block_gpu_stacks('jax')\n"
+        "except RuntimeError:\n"
+        "    pass\n"
+        "else:\n"
+        "    raise AssertionError('block_gpu_stacks(jax) must fail closed when cupy is loaded')\n"
+        "assert len(sys.meta_path) == n_finders\n"
+        "block_gpu_stacks('none', fail_if_loaded=False)     # CPU workers: block, do not check\n"
+        "try:\n"
+        "    import jax\n"
+        "except ImportError:\n"
+        "    print('FAILCLOSED_OK')\n"
+    )
+    assert proc.returncode == 0 and "FAILCLOSED_OK" in proc.stdout, proc.stdout + proc.stderr
+
+    # (c) No backend module poisons sys.modules with a None placeholder.
+    import re
+
+    backends_dir = Path(__file__).resolve().parents[2] / "RIFT" / "ledger" / "backends"
+    poison = re.compile(r"sys\.modules\[[^\]]+\]\s*=\s*None")
+    for src in sorted(backends_dir.glob("*.py")):
+        hits = [ln for ln in src.read_text(encoding="utf-8").splitlines()
+                if poison.search(ln) and not ln.lstrip().startswith("#")]
+        assert hits == [], f"{src.name} writes None into sys.modules: {hits}"
+
+    # (d) Distance prior: ILE spellings map onto names jax_ile.core accepts.
+    import importlib.util
+
+    dp_path = Path(__file__).resolve().parents[2] / "RIFT" / "likelihood" / "jax_ile" / "distance_prior.py"
+    spec = importlib.util.spec_from_file_location("_jax_ile_distance_prior_probe", str(dp_path))
+    dp = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(dp)
+    core_accepts = ("euclidean", "volumetric", "uniform") + tuple(dp.GRID_DISTANCE_PRIORS)
+    for ile_name in ("Euclidean", "euclidean", "volumetric", "cosmo", "cosmo_sourceframe", "pseudo_cosmo"):
+        canon = canonical_jax_distance_prior(ile_name)
+        assert canon == dp.canonical_distance_prior(ile_name), ile_name
+        assert canon in core_accepts, (ile_name, canon)
+    assert canonical_jax_distance_prior(parse_ile_event_config(["--event-time", "1.0"])["d_prior"]) == "euclidean"
+    for bad_prior in ("uniform", "bogus"):
+        bad_args = ["--event-time", "1126259462.4", "--d-prior", bad_prior]
+        try:
+            validate_jax_event_config(parse_ile_event_config(bad_args))
+        except ValueError as exc:
+            assert "--d-prior" in str(exc)
+        else:
+            raise AssertionError(f"Expected fail-closed ValueError for --d-prior {bad_prior}")
+        be = JaxDistMarg2DSkyBackend()
+        try:
+            be.initialize(bad_args, {})
+        except ValueError:
+            pass
+        else:
+            raise AssertionError(f"initialize should fail closed on --d-prior {bad_prior}")
+        assert be._pool is None, "the CPU pool must not start before the prior is validated"
+
+    # Verify assert_single_gpu_stack mutual exclusion with every real GPU module set aside.
+    saved = {k: m for k, m in list(sys.modules.items())
+             if k.partition(".")[0] in _GPU_ROOTS["cupy"] + _GPU_ROOTS["jax"]}
     try:
-        sys.modules.pop("jax", None)
-        sys.modules.pop("cupy", None)
+        for k in saved:
+            sys.modules.pop(k, None)
         sys.modules["jax"] = types.ModuleType("jax")
         assert_single_gpu_stack("jax")
         sys.modules["cupy"] = types.ModuleType("cupy")
@@ -569,11 +728,9 @@ def test_single_gpu_stack_guards_and_fail_closed_validation():
             else:
                 raise AssertionError(f"assert_single_gpu_stack({target!r}) did not fail on mixed modules")
     finally:
-        for k, v in saved.items():
-            if v is None:
-                sys.modules.pop(k, None)
-            else:
-                sys.modules[k] = v
+        for k in [k for k in sys.modules if k.partition(".")[0] in _GPU_ROOTS["cupy"] + _GPU_ROOTS["jax"]]:
+            sys.modules.pop(k, None)
+        sys.modules.update(saved)
 
     # Fail-closed validation + synthetic LUT accuracy test
     with tempfile.TemporaryDirectory() as tmpdir:
@@ -724,7 +881,35 @@ def test_spawn_precompute_pool_bounded_prefetch_and_clean_close():
 # ---------------------------------------------------------------------------
 # Test 8: Lease parsing & sky_proposal.json atomic artifact replay
 # ---------------------------------------------------------------------------
+_LEASE_HEADER = [
+    "# RIFT_HYPERPIPELINE_META approx=NRSur7dq4 ampO=-1 phaseO=7 taper=0",
+    "# extra comment",
+]
+
+
+def _controller_lease_file(path: str, grid: np.ndarray, header=_LEASE_HEADER) -> None:
+    """Write `grid` exactly as the ledger controller writes a lease (controller.Run.lease_text)."""
+    from RIFT.ledger import controller
+
+    with open(path, "w", encoding="utf-8") as fh:
+        fh.write(controller.Run.lease_text(types.SimpleNamespace(cfg={"grid_header": list(header)}), grid))
+
+
+def _lease_grid(n: int = 3, seed: int = 11) -> np.ndarray:
+    rng = np.random.default_rng(seed)
+    m1 = rng.uniform(30.0, 40.0, n)
+    return np.column_stack([m1, m1 - rng.uniform(1.0, 5.0, n), rng.uniform(-0.5, 0.5, (n, 6))])
+
+
 def test_lease_parsing_and_sky_proposal_artifact_persistence():
+    """Protects: both GPU backends read a lease in the format the controller writes (two
+    leading placeholder columns, then the 8 grid coordinates) under the one key "lease",
+    with its header metadata; a frozen sky_proposal.json is written once and reloaded, and a
+    worker whose run settings differ from the ones the artifact records (or that finds no
+    record) fails closed instead of using it.
+    Oracle: rows equal the grid handed to controller.Run.lease_text, bit for bit (it prints
+    %.18e); header fields as written; the second artifact write does not overwrite the first;
+    RuntimeError for another pilot_draws, another seed, and an artifact without settings."""
     R = build_network_frame(_LOC_H1, _LOC_L1)
     rng = np.random.default_rng(77)
     ct = rng.uniform(-1.0, 1.0, 6000)
@@ -733,16 +918,12 @@ def test_lease_parsing_and_sky_proposal_artifact_persistence():
 
     with tempfile.TemporaryDirectory() as tmpdir:
         lease_file = os.path.join(tmpdir, "lease.dat")
-        with open(lease_file, "w", encoding="utf-8") as fh:
-            fh.write("# RIFT_HYPERPIPELINE_META approx=NRSur7dq4 ampO=-1 phaseO=7 taper=0\n")
-            fh.write("# extra comment\n")
-            fh.write("35.0 30.0 0.1 0.2 -0.1 0.0 0.1 0.2\n")
-            fh.write("36.0 29.0 -0.1 0.0 0.3 0.1 -0.2 0.0\n")
+        grid = _lease_grid(2)
+        _controller_lease_file(lease_file, grid)
 
         for cls in (JaxDistMarg2DSkyBackend, CupyNoLoop2DSkyBackend):
-            rows, hdr = cls._parse_lease_rows_and_header({"lease_path": lease_file})
-            assert len(rows) == 2
-            assert rows[0][0] == 35.0 and rows[1][1] == 29.0
+            rows, hdr = cls._parse_lease_rows_and_header({"lease": lease_file})
+            assert np.array_equal(np.array(rows), grid), (rows, grid)
             meta_h = parse_lease_header(hdr)
             assert meta_h["approx"] == "NRSur7dq4"
             assert meta_h["ampO"] == -1
@@ -755,14 +936,448 @@ def test_lease_parsing_and_sky_proposal_artifact_persistence():
             be._sky_proposal_mode = "network-2d"
             art_path = be._artifact_proposal_path()
             assert art_path is not None and art_path.endswith(os.path.join("artifacts", "sky_proposal.json"))
+            if os.path.exists(art_path):
+                os.remove(art_path)
             from RIFT.ledger.backends.jax_distmarg import _atomic_write_json_if_absent
-            _atomic_write_json_if_absent(art_path, prop.to_dict())
+            _atomic_write_json_if_absent(art_path, proposal_artifact(prop, be.fit_settings(), {"stages": []}))
             # A second call with altered data must NOT overwrite existing frozen proposal.
             bad_dict = dict(prop.to_dict(), phi_shift=999.0)
             _atomic_write_json_if_absent(art_path, bad_dict)
             be._load_frozen_sky_proposal_if_present()
             assert be._sky_prop is not None and be._sky_prop.is_fitted
             assert abs(be._sky_prop.phi_shift - prop.phi_shift) < 1e-15
+            assert json.load(open(art_path))["fit_settings"] == json.loads(json.dumps(be.fit_settings()))
+
+            # A worker of a run with other settings, or an artifact without them: fail closed.
+            for change in ({"_pilot": dict(be._pilot, pilot_draws=65536)}, {"_run_seed": 5}, None):
+                be2 = cls()
+                be2._run_dir, be2._sky_proposal_mode = tmpdir, "network-2d"
+                if change is None:
+                    with open(art_path, "w", encoding="utf-8") as fh:
+                        json.dump(prop.to_dict(), fh)
+                else:
+                    for k, v in change.items():
+                        setattr(be2, k, v)
+                try:
+                    be2._load_frozen_sky_proposal_if_present()
+                except RuntimeError as exc:
+                    assert "fail-closed" in str(exc)
+                else:
+                    raise AssertionError(f"{cls.__name__} used an artifact fitted with other settings ({change})")
+                assert be2._sky_prop is None
+
+
+def _core_distance_builders():
+    """jax_ile.core's distance-grid builders, executed from core.py's own source with NumPy in
+    place of jax.numpy (they compute in NumPy and only wrap the result), so no jax is needed."""
+    import ast
+    import importlib.util
+
+    jax_ile = Path(__file__).resolve().parents[2] / "RIFT" / "likelihood" / "jax_ile"
+    spec = importlib.util.spec_from_file_location("_dp_probe", str(jax_ile / "distance_prior.py"))
+    dp = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(dp)
+    want_f = {"_distance_prior_density", "make_distance_grid", "loguniform_spacing_for_tolerance",
+              "loguniform_grid_size", "make_distance_grid_loguniform"}
+    want_c = {"DIST_MPC_REF", "DIST_GRID_TOL_DEFAULT"}
+    tree = ast.parse((jax_ile / "core.py").read_text(encoding="utf-8"))
+    body = [n for n in tree.body if (isinstance(n, ast.FunctionDef) and n.name in want_f)
+            or (isinstance(n, ast.Assign) and any(getattr(t, "id", None) in want_c for t in n.targets))]
+    ns = {"np": np, "jnp": np, "_distance_prior": dp}
+    exec(compile(ast.Module(body=body, type_ignores=[]), str(jax_ile / "core.py"), "exec"), ns)
+    assert want_f | want_c <= set(ns), sorted(want_f | want_c - set(ns))
+    return ns
+
+
+def _distance_sum_errors(x_grid, log_w, rho, d_peaks, d_min, d_max, dref):
+    """Per-peak error, in nats, of the grid's distance sum against the integral.  The integrand
+    of one sample is exp(rho^2 (x/x* - x^2/(2 x*^2))), x = dref/d, under p(d) ~ d^2 on [d_min, d_max]."""
+    from scipy.special import logsumexp as _lse
+
+    errs = []
+    for d_pk in d_peaks:
+        xs = dref / d_pk
+        e_grid = rho ** 2 * (x_grid / xs - 0.5 * (x_grid / xs) ** 2)
+        ln_sum = float(_lse(e_grid + log_w))
+        sd = d_pk / rho
+        d = np.unique(np.concatenate([np.geomspace(d_min, d_max, 200001),
+                                      np.linspace(max(d_min, d_pk - 14 * sd), min(d_max, d_pk + 14 * sd), 200001)]))
+        x = dref / d
+        e = rho ** 2 * (x / xs - 0.5 * (x / xs) ** 2)
+        ln_int = float(np.log(np.trapezoid(np.exp(e - e.max()) * d ** 2, d)) + e.max()
+                       - np.log((d_max ** 3 - d_min ** 3) / 3.0))
+        errs.append(ln_sum - ln_int)
+    return np.array(errs)
+
+
+def test_jax_distance_grid_meets_requested_tolerance_up_to_requested_snr():
+    """Protects: the JAX backend's distance sum meets the tolerance that was asked for
+    (dist_grid_tol, default the core's DIST_GRID_TOL_DEFAULT; a fractional error on the distance
+    integral, as the core defines it, so |exp(err) - 1| <= tol), up to the matched SNR that was
+    asked for (dist_rho_max), for interior peaks over this event's range [10, 10000] Mpc; and
+    the oracle can fail: the 256-node uniform grid misses a 0.1 nat tolerance at SNR 80.
+    Oracle: analytic integrand (a Gaussian in x = dref/d), integrated by a dense trapezoid;
+    grids from jax_ile.core's own builders, selected by the backend's distance_grid_settings."""
+    core = _core_distance_builders()
+    d_min, d_max, dref = 10.0, 10000.0, float(core["DIST_MPC_REF"])
+    d_peaks = np.geomspace(150.0, 3000.0, 9)
+    default = distance_grid_settings({})
+    assert default["dist_grid_tol"] == core["DIST_GRID_TOL_DEFAULT"]
+    for tol, rho_max in ((None, None), (0.1, None), (1e-3, None), (None, 160.0)):
+        s = distance_grid_settings({"dist_grid_tol": tol, "dist_rho_max": rho_max})
+        x, lw = core["make_distance_grid_loguniform"](d_min, d_max, s["dist_rho_max"], d_prior="euclidean",
+                                                      distMpcRef=dref, tol=s["dist_grid_tol"])
+        for rho in (12.0, 40.0, s["dist_rho_max"]):
+            err = _distance_sum_errors(np.asarray(x), np.asarray(lw), rho, d_peaks, d_min, d_max, dref)
+            # tol is the core's FRACTIONAL error on the distance integral (core.loguniform_spacing_for_tolerance)
+            assert np.max(np.abs(np.expm1(err))) <= s["dist_grid_tol"], (s, rho, err)
+    s_uni = distance_grid_settings({"dist_grid": "uniform"})
+    x_u, lw_u = core["make_distance_grid"](d_min, d_max, s_uni["dist_n_grid"], "euclidean", distMpcRef=dref)
+    err_u = _distance_sum_errors(np.asarray(x_u), np.asarray(lw_u), 80.0, np.linspace(380.0, 500.0, 9), d_min, d_max, dref)
+    assert np.max(np.abs(err_u)) > 0.1, err_u
+
+
+class _RecordingBackend:
+    """Stub resident backend: records what execute_lease hands it."""
+
+    def __init__(self):
+        self.lease_meta = None
+        self.points = []
+
+    def prepare_lease(self, lease_meta):
+        self.lease_meta = dict(lease_meta)
+
+    def integrate_point(self, point_row, key, key_seed, n_max_samples):
+        self.points.append(list(point_row))
+        return {"status": "OK", "lnL": 0.0, "sigma": 0.1, "effsamp": 10.0, "ntotal": int(n_max_samples)}
+
+    def on_cancel(self):
+        pass
+
+
+class _StubPool:
+    def start_lease(self, rows, lease_overrides=None):
+        self.rows = list(rows)
+
+    def cancel_lease(self):
+        pass
+
+
+def test_execute_lease_gives_backends_the_controllers_rows_and_2d_sky_fails_closed():
+    """Protects: (9) through the real resident.execute_lease path, each GPU backend's lease
+    reader recovers the rows the controller wrote, and every point integrate_point receives
+    is one of those row keys (so pilot and prefetch lookups hit); (8) under sky_proposal
+    network-2d, a lease with no fitted or loaded 2D proposal fails closed in prepare_lease and
+    in integrate_point instead of drawing an isotropic sky.
+    Oracle: (9) the grid handed to controller.Run.lease_text; (8) RuntimeError, and no row."""
+    from RIFT.ledger import resident
+
+    with tempfile.TemporaryDirectory() as tmpdir:
+        grid = _lease_grid(5, seed=3)
+        lease_file = os.path.join(tmpdir, "lease-v01-n0000.dat")
+        _controller_lease_file(lease_file, grid)
+        keys_file = os.path.join(tmpdir, "lease-v01-n0000.json")
+        with open(keys_file, "w", encoding="utf-8") as fh:
+            json.dump({"version": 1, "seed": 7, "n_max_samples": 64, "keys": [[0, i] for i in range(len(grid))]}, fh)
+        shard = os.path.join(tmpdir, "shard.jsonl")
+
+        stub = _RecordingBackend()
+        rows_written, preempted = resident.execute_lease(stub, lease_file, keys_file, shard)
+        assert rows_written == len(grid) and not preempted
+        assert np.array_equal(np.array(stub.points), grid)
+        for cls in (JaxDistMarg2DSkyBackend, CupyNoLoop2DSkyBackend):
+            rows, _hdr = cls._parse_lease_rows_and_header(stub.lease_meta)
+            assert np.array_equal(np.array(rows), grid), f"{cls.__name__} read {rows}"
+            assert {tuple(p[:8]) for p in stub.points} <= set(rows)
+
+        # (8) network-2d requested, no proposal fittable (no network frame) or on disk.
+        for cls in (JaxDistMarg2DSkyBackend, CupyNoLoop2DSkyBackend):
+            be = cls()
+            be._event_cfg = {"manual_logarithm_offset": 0.0}
+            be._pool = _StubPool()
+            be._cp = object()                      # CuPy backend checks it is initialized
+            be._sky_proposal_mode = "network-2d"
+            be._run_dir = tmpdir
+            try:
+                be.prepare_lease(dict(stub.lease_meta))
+            except RuntimeError as exc:
+                assert "fail-closed" in str(exc)
+            else:
+                raise AssertionError(f"{cls.__name__}.prepare_lease must fail closed without a 2D proposal")
+            try:
+                be.integrate_point(list(grid[0]), (1, 0, 0), 1, 64)
+            except RuntimeError as exc:
+                assert "fail-closed" in str(exc)
+            else:
+                raise AssertionError(f"{cls.__name__}.integrate_point must not integrate with an isotropic sky")
+
+
+_JAX_DRAW_PROBE = r"""
+import json, math, sys
+import numpy as np
+try:
+    import jax
+except ImportError:
+    print(json.dumps({"skip": "jax is not installed"}))
+    sys.exit(0)
+jax.config.update("jax_enable_x64", True)
+import jax.numpy as jnp
+import RIFT.likelihood.jax_ile.coordinates as jcoords
+from RIFT.ledger.backends._sky_proposal import Defensive2DNetworkSkyProposal, equatorial_to_network
+from RIFT.ledger.backends.jax_distmarg import JaxDistMarg2DSkyBackend, draw_2d_sky_chunk
+d = json.loads(sys.argv[1])
+prop = Defensive2DNetworkSkyProposal.from_dict(d["prop"])
+be = JaxDistMarg2DSkyBackend()
+be._jnp, be._sky_prop = jnp, prop
+be._R_net_jnp = jnp.asarray(prop.R, dtype=jnp.float64)
+params = be._sky_gpu_tuple()
+fn = jax.jit(lambda k, p: draw_2d_sky_chunk(jax, jnp, jcoords, k, d["n"], p, be._R_net_jnp, prop.gmst))
+ra, dec, psi, incl, phi, lw = [np.asarray(x) for x in fn(jax.random.PRNGKey(d["seed"]), params)]
+theta_n, phi_n = equatorial_to_network(ra, dec, prop.R, prop.gmst)
+lw_np = -math.log(4.0 * math.pi) - prop.log_q(np.cos(theta_n), phi_n)
+w = np.exp(lw)
+print(json.dumps({"mean_pq": float(np.mean(w)), "se_pq": float(np.std(w) / math.sqrt(len(w))),
+                  "max_abs_dlw": float(np.max(np.abs(lw - lw_np))), "finite": bool(np.all(np.isfinite(lw)))}))
+"""
+
+
+def test_jax_sky_draw_is_traceable_and_matches_numpy_density():
+    """Protects: the JAX backend's 2D-sky integrator can be traced.  Its sky parameters are a
+    jax.jit argument, so a Python float among them becomes a tracer, and the former in-kernel
+    `math.log(max(w, 1e-300)) if w > 0.0` raised TracerBoolConversionError on the first
+    integrated row.  Oracle: (a) every leaf of _sky_gpu_tuple is an array, and its log mixture
+    weights equal math.log of the weights; (b) where jax is installed, a fresh interpreter
+    (JAX_PLATFORMS=cpu) jit-compiles draw_2d_sky_chunk, E_q[p/q] = 1 within 4 standard errors
+    over 100000 draws, and every log weight equals the NumPy proposal's
+    -log(4 pi) - log_q at the same sky point (via equatorial_to_network) to 1e-7."""
+    R = build_network_frame(_LOC_H1, _LOC_L1)
+    rng = np.random.default_rng(2026)
+    ct = rng.uniform(-1.0, 1.0, 20000)
+    ph = rng.uniform(0.0, 2.0 * np.pi, 20000)
+    prop = Defensive2DNetworkSkyProposal(R=R, gmst=_TEST_GMST).fit(ct, ph, _hl_ring_target_logL(ct, ph), seed=17)
+
+    # (a) No jax needed: NumPy stands in for jax.numpy.
+    be = JaxDistMarg2DSkyBackend()
+    be._jnp, be._sky_prop, be._R_net_jnp = np, prop, np.asarray(R)
+    params = be._sky_gpu_tuple()
+    bad = [i for i, leaf in enumerate(params) if not isinstance(leaf, np.ndarray)]
+    assert not bad, f"_sky_gpu_tuple leaves {bad} are not arrays: {[type(params[i]).__name__ for i in bad]}"
+    assert [float(x) for x in params[3:6]] == [math.log(prop.w_prior), math.log(prop.w_ring), math.log(prop.w_gmm)]
+
+    # (b) The traced draw, where jax exists (the probe reports a skip otherwise).
+    code_root = str(Path(__file__).resolve().parents[2])
+    env = dict(os.environ, JAX_PLATFORMS="cpu", JAX_ENABLE_X64="1",
+               PYTHONPATH=os.pathsep.join([code_root] + ([os.environ["PYTHONPATH"]] if os.environ.get("PYTHONPATH") else [])))
+    arg = json.dumps({"prop": prop.to_dict(), "n": 100000, "seed": 5})
+    out = subprocess.run([sys.executable, "-c", _JAX_DRAW_PROBE, arg], env=env, capture_output=True, text=True, timeout=300)
+    assert out.returncode == 0, out.stdout[-2000:] + out.stderr[-4000:]
+    res = json.loads(out.stdout.strip().splitlines()[-1])
+    if "skip" in res:
+        print("SKIP part (b): " + res["skip"])
+        return
+    assert res["finite"]
+    assert abs(res["mean_pq"] - 1.0) <= 4.0 * res["se_pq"], res
+    assert res["max_abs_dlw"] <= 1e-7, res
+
+
+# ---------------------------------------------------------------------------
+# Pilot stages, run settings, and the experimental JAX backend
+# ---------------------------------------------------------------------------
+# Toy integrand on the sphere: L = 4 pi (A vMF(mu, kappa) + B ring(cos_theta)), both densities
+# normalized on the sphere, so the evidence over the isotropic prior is A + B = 1 exactly.
+_TOY_KAPPA, _TOY_MU, _TOY_C0, _TOY_SC, _TOY_A, _TOY_B = 5000.0, np.array([0.6, 0.0, -0.8]), 0.45, 0.005, 0.6, 0.4
+
+
+def _toy_sphere_logL(ct, ph):
+    st = np.sqrt(np.clip(1.0 - ct * ct, 0.0, None))
+    dot = _TOY_MU[0] * st * np.cos(ph) + _TOY_MU[1] * st * np.sin(ph) + _TOY_MU[2] * ct
+    l_vmf = (math.log(_TOY_KAPPA / (2.0 * math.pi)) - math.log1p(-math.exp(-2.0 * _TOY_KAPPA))
+             + _TOY_KAPPA * (dot - 1.0))
+    l_ring = (-0.5 * ((ct - _TOY_C0) / _TOY_SC) ** 2 - math.log(_TOY_SC * math.sqrt(2.0 * math.pi))
+              - math.log(2.0 * math.pi))
+    return np.logaddexp(math.log(_TOY_A) + l_vmf, math.log(_TOY_B) + l_ring) + math.log(4.0 * math.pi)
+
+
+def _toy_pilot(stages, seed, draws=4096):
+    """run_pilot on two identical toy points, the toy likelihood standing in for the GPU."""
+    items = [((0.0,), None), ((1.0,), None)]
+    st = dict(PILOT_DEFAULTS, pilot_draws=draws, pilot_stages=stages)
+    return run_pilot(items, lambda _pk, d: _toy_sphere_logL(d["ct"], d["ph"]), st, seed, np.eye(3), 0.0,
+                     keep_draws=True)
+
+
+def _z_of_mean(x, target):
+    return (float(np.mean(x)) - target) / (float(np.std(x)) / math.sqrt(len(x)))
+
+
+def test_stage2_pilot_weights_target_the_prior_times_likelihood():
+    """Protects: the stage-2 weights are p/q times the integrand, so a stage-2 fit targets the
+    same density as a stage-1 fit; the stage-2 proposal is a normalized density; and on a
+    starved pilot (the GW150914 case: per-point pilot Kish n_eff of a few) stage 2 gives rows a
+    higher Kish efficiency than stage 1.
+    Oracle: analytic.  The toy integrand's evidence under the isotropic prior is exactly 1, so
+    the mean stage-2 weight exp(log_w) (draws from q1) is 1 within 4 standard errors at every
+    seed; E_q2[p/q] = 1 within 4 standard errors; over 24 seeds the paired gain in Kish
+    efficiency of 20000-draw rows, eff(q2) - eff(q1), exceeds 4 standard errors of its mean
+    (measured on this toy: mean 0.127, sd 0.091 over 24 seeds, so z ~ 6.9; per seed eff(q2) is
+    0.31-0.35 and eff(q1) 0.01-0.34).  A mutant whose pilot_log_weights drops log(p/q) must
+    fail the weight check (it gives mean weight ~4e2).  The pilot's stage 1 equals a 1-stage
+    pilot with the same seed."""
+    effs = []
+    for seed in range(24):
+        q2, diag2, kept = _toy_pilot(2, seed)
+        q1, diag1, _ = _toy_pilot(1, seed)
+        assert ({k: v for k, v in diag2["stages"][0].items() if k != "t_s"}
+                == {k: v for k, v in diag1["stages"][0].items() if k != "t_s"})
+        w2 = np.exp(np.concatenate([k["log_w"] for k in kept[1]]))
+        z_w = _z_of_mean(w2, 1.0)
+        assert abs(z_w) < 4.0, f"seed {seed}: stage-2 weights mean {np.mean(w2):.4f}, z {z_w:+.2f}"
+        row_eff = []
+        for q in (q1, q2):
+            ct, ph, lpq = q.sample_network(20000, np.random.default_rng(1000 + seed))
+            lw = _toy_sphere_logL(ct, ph) + lpq
+            w = np.exp(lw - lw.max())
+            row_eff.append(float(w.sum() ** 2 / (len(w) * np.sum(w * w))))
+            if q is q2:
+                z_pq = _z_of_mean(np.exp(lpq), 1.0)
+                assert abs(z_pq) < 4.0, f"seed {seed}: E_q2[p/q] z {z_pq:+.2f}"
+        effs.append(row_eff)
+    d = np.array([e2 - e1 for e1, e2 in effs])
+    z_gain = float(np.mean(d) / (np.std(d, ddof=1) / math.sqrt(len(d))))
+    assert z_gain > 4.0, f"stage-2 Kish gain {np.mean(d):.3f} +- {np.std(d, ddof=1) / math.sqrt(len(d)):.3f} (z {z_gain:.2f})"
+
+    # Mutant: the stage-2 weight without p/q (the integrand alone) must fail the same check.
+    orig = _sky_proposal_mod.pilot_log_weights
+    try:
+        _sky_proposal_mod.pilot_log_weights = lambda lnL, log_pq: np.asarray(lnL, dtype=np.float64)
+        _q, _d, kept_mut = _toy_pilot(2, 0)
+    finally:
+        _sky_proposal_mod.pilot_log_weights = orig
+    w_mut = np.exp(np.concatenate([k["log_w"] for k in kept_mut[1]]))
+    assert abs(_z_of_mean(w_mut, 1.0)) > 4.0, "the weight check cannot see a missing p/q factor"
+
+
+def test_pilot_settings_defaults_validation_and_recorded_diagnostics():
+    """Protects: the pilot settings a run records are validated and their defaults are the
+    measured ones; a record holding a setting name the earlier tree read fails closed instead of
+    being ignored; the artifact records the pilot diagnostics per stage.
+    Oracle: the GW150914 measurements (262144 draws per point, two stages); ValueError on bad
+    values; the diagnostics' fields against the toy pilot's draws (resample size min(25000,
+    finite draws))."""
+    assert pilot_settings({}) == {"pilot_draws": 262144, "pilot_points": 8, "pilot_stages": 2,
+                                  "pilot_resample": 25000, "sky_components": 8}
+    for bad in ({"pilot_stages": 3}, {"pilot_draws": 512}, {"pilot_draws": 1.5e4 + 0.5}, {"sky_components": 0},
+                {"pilot_samples": 65536}, {"pilot_count": 4}, {"pilot_points": True}):
+        try:
+            pilot_settings(bad)
+        except ValueError as exc:
+            assert "fail-closed" in str(exc)
+        else:
+            raise AssertionError(f"pilot_settings accepted {bad}")
+    prop, diag, _ = _toy_pilot(2, 3)
+    assert diag["draws_per_point"] == 4096 and diag["points"] == 2 and [s["stage"] for s in diag["stages"]] == [1, 2]
+    for s in diag["stages"]:
+        assert len(s["kish_neff_per_point"]) == 2 and s["resample_size"] == min(25000, s["n_finite"])
+        assert 1 <= s["distinct_resampled_draws"] <= s["resample_size"]
+        assert len(s["component_distinct_draws"]) == PILOT_DEFAULTS["sky_components"]
+        assert s["components_on_one_draw"] == sum(c <= 1 for c in s["component_distinct_draws"])
+    art = json.loads(json.dumps(proposal_artifact(prop, {"pilot_stages": 2}, diag)))
+    assert art["pilot"]["stages"][1]["kish_neff_per_point"] == diag["stages"][1]["kish_neff_per_point"]
+
+
+_ENV_READ = re.compile(r"(?:os\.environ(?:\.get)?|os\.getenv)\s*[\(\[]\s*([^\s,\)\]]+)")
+# Environment reads the resident backends may make, and why none changes a row or the proposal.
+_ALLOWED_ENV_READS = {
+    "JAX_PLATFORMS": "device selection (cpu for tests), like the GPU itself; recorded as init_info jax_backend",
+    "RIFT_JAX_CACHE_DIR": "where compiled kernels are cached",
+    "JAX_COMPILATION_CACHE_DIR": "where compiled kernels are cached",
+    "RIFT_RESIDENT_PRECOMPUTE_WORKERS": "how many CPU processes precompute rows; each row is a pure function of its inputs",
+}
+_FAKE_ENV_PREFIX = "LEDGER_FAKE_"      # fault injection of the test backend, which has no likelihood
+
+
+def _backend_env_reads(backends_dir):
+    """{variable: {file}} of every os.environ / os.getenv read in the backend sources; a read
+    whose name is not a string literal is listed as "<dynamic>"."""
+    out = {}
+    for src in sorted(Path(backends_dir).glob("*.py")):
+        for ln in src.read_text(encoding="utf-8").splitlines():
+            if ln.lstrip().startswith("#"):
+                continue
+            if re.match(r"\s*os\.environ\[[^\]]+\]\s*=(?!=)", ln):        # a write, not a read
+                continue
+            for m in _ENV_READ.finditer(ln):
+                lit = re.fullmatch(r"[\"']([A-Za-z0-9_]+)[\"']", m.group(1))
+                out.setdefault(lit.group(1) if lit else "<dynamic>", set()).add(src.name)
+    return out
+
+
+def _stray_env_reads(reads):
+    # fake.py reads LEDGER_FAKE_<name> through one helper (FakeBackend._flag), hence "<dynamic>".
+    return {k: sorted(v) for k, v in reads.items()
+            if k not in _ALLOWED_ENV_READS
+            and not ((k.startswith(_FAKE_ENV_PREFIX) or k == "<dynamic>") and v == {"fake.py"})}
+
+
+def test_no_environment_variable_sets_a_row_or_the_proposal():
+    """Protects: no environment variable changes a resident GPU backend's rows or sky proposal:
+    the pilot size, stages, resample size, mixture size, tile size and sky-proposal mode come
+    only from the run record.  Oracle: the backend sources, every os.environ read in them
+    against an allowlist whose entries each say why the variable cannot change a row (the fake
+    backend's LEDGER_FAKE_* hooks are fault injection in the test backend; XLA_FLAGS is read
+    through apply_xla_autotune, which fails closed on a level other than the recorded one)."""
+    backends_dir = Path(__file__).resolve().parents[2] / "RIFT" / "ledger" / "backends"
+    reads = _backend_env_reads(backends_dir)
+    stray = _stray_env_reads(reads)
+    assert not stray, f"environment reads outside the allowlist: {stray}"
+    assert "<dynamic>" in reads and "RIFT_RESIDENT_PRECOMPUTE_WORKERS" in reads, "the scan finds nothing"
+    assert "XLA_FLAGS" not in reads, "XLA_FLAGS must be read only through apply_xla_autotune(environ)"
+
+
+def test_jax_backend_refuses_biased_cubic_and_records_xla_autotune():
+    """Protects: the biased cubic setting cannot start: --interpolate-time cubic at pregrid
+    factor 1 (0.35 nat low in this backend) is refused before any CPU pool or GPU work, naming
+    the alternatives; cubic at pregrid factor 4 and sinc still start.  The XLA autotune level is
+    the run's: added to XLA_FLAGS when absent, kept when it matches, fail closed when the
+    environment sets another level than the run records.
+    Oracle: the refusal (ValueError naming sinc and --q-time-pregrid-factor 4, no pool); the
+    XLA_FLAGS strings."""
+    for args in (["--event-time", "1126259462.4", "--interpolate-time", "cubic"],
+                 ["--event-time", "1126259462.4", "--interpolate-time", "cubic", "--q-time-pregrid-factor", "1"]):
+        try:
+            validate_jax_event_config(parse_ile_event_config(args))
+        except ValueError as exc:
+            assert "sinc" in str(exc) and "--q-time-pregrid-factor 4" in str(exc), str(exc)
+        else:
+            raise AssertionError(f"cubic at pregrid factor 1 was accepted: {args}")
+        be = JaxDistMarg2DSkyBackend()
+        try:
+            be.initialize(args, {})
+        except ValueError:
+            pass
+        else:
+            raise AssertionError("initialize must refuse cubic at pregrid factor 1")
+        assert be._pool is None, "refused before the CPU pool starts"
+    for ok in (["--event-time", "1.0", "--interpolate-time", "cubic", "--q-time-pregrid-factor", "4"],
+               ["--event-time", "1.0", "--interpolate-time", "sinc"], ["--event-time", "1.0"]):
+        validate_jax_event_config(parse_ile_event_config(ok))
+
+    env = {}
+    rec = apply_xla_autotune({}, environ=env)
+    assert env["XLA_FLAGS"] == "--xla_gpu_autotune_level=0" and rec["xla_gpu_autotune_level"] == 0
+    env = {"XLA_FLAGS": "--xla_dump_to=/tmp/x"}
+    assert apply_xla_autotune({"xla_gpu_autotune_level": 2}, environ=env)["xla_gpu_autotune_level"] == 2
+    assert env["XLA_FLAGS"] == "--xla_dump_to=/tmp/x --xla_gpu_autotune_level=2"
+    env = {"XLA_FLAGS": "--xla_gpu_autotune_level=4"}
+    assert apply_xla_autotune({}, environ=env) == {"xla_gpu_autotune_level": 4, "source": "XLA_FLAGS",
+                                                   "XLA_FLAGS": "--xla_gpu_autotune_level=4"}
+    try:
+        apply_xla_autotune({"xla_gpu_autotune_level": 0}, environ=env)
+    except RuntimeError as exc:
+        assert "fail-closed" in str(exc)
+    else:
+        raise AssertionError("an XLA_FLAGS level other than the run's must fail closed")
+    assert JaxDistMarg2DSkyBackend.experimental is True
 
 
 # ---------------------------------------------------------------------------

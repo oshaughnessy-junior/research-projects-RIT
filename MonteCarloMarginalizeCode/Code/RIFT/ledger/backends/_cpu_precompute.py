@@ -349,9 +349,12 @@ def _set_cpu_worker_env() -> None:
     os.environ["NUMEXPR_NUM_THREADS"] = "1"
     os.environ["RIFT_PRECOMPUTE_BATCHED_CROSSTERMS"] = "1"
     os.environ["RIFT_NO_GWSIGNAL"] = "True"
-    # Guarantee CPU workers never load GPU runtimes.
-    sys.modules["cupy"] = None  # type: ignore[assignment]
-    sys.modules["jax"] = None  # type: ignore[assignment]
+    # Guarantee CPU workers never load GPU runtimes: `import cupy` / `import jax` raise
+    # ImportError.  A None placeholder in sys.modules would crash scipy's array-API
+    # probes.  No fail-closed check here: the old placeholders did not check either.
+    from RIFT.ledger.backends.base import block_gpu_stacks
+
+    block_gpu_stacks("none", fail_if_loaded=False)
 
 
 def _worker_init(event_cfg: dict[str, Any]) -> None:

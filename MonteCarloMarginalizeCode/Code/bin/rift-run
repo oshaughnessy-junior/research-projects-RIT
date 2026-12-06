@@ -67,19 +67,87 @@ def parse():
                     help="engine.json was edited since the last start and gives the same likelihood (a moved run); "
                          "the certificate lists both versions")
     ap.add_argument("--resident-backend", default="none",
-                    choices=["none", "fake", "cupy-noloop-2dsky", "jax-distmarg-2dsky", "jax-distphipsimarg-2dsky"],
-                    help="opt-in persistent resident engine backend (default: none)")
+                    choices=["none", "fake", "cupy-noloop-2dsky", "jax-distmarg-2dsky"],
+                    help="opt-in persistent resident engine backend (default: none).  jax-distmarg-2dsky is "
+                         "EXPERIMENTAL: its sinc kernel is slower than cupy-noloop-2dsky (0.45 s against 0.19 s "
+                         "per row at 65536 draws, GW150914, one A100) and it refuses cubic time interpolation "
+                         "at pregrid factor 1 (reads low by 0.35 nat)")
     ap.add_argument("--resident-sky-proposal", default="network-2d", choices=["network-2d", "none"],
                     help="sky proposal mode for resident backends (default: network-2d)")
     ap.add_argument("--resident-cancel-grace", type=float, default=5.0,
                     help="seconds to wait for a resident worker to yield cleanly on cancel before SIGKILL")
+    ap.add_argument("--resident-dist-grid", choices=["loguniform", "uniform"],
+                    help="JAX backends, first start: distance quadrature (default loguniform; uniform is the "
+                         "prototype's grid).  Recorded in engine.json, so part of the engine identity")
+    ap.add_argument("--resident-dist-rho-max", type=float,
+                    help="JAX backends, first start: largest matched SNR the loguniform distance grid resolves "
+                         "(default 100); a louder event fails closed until this is raised")
+    ap.add_argument("--resident-dist-grid-tol", type=float,
+                    help="JAX backends, first start: loguniform grid tolerance, ~nats per sample (default 0.01)")
+    ap.add_argument("--resident-dist-n-grid", type=int,
+                    help="JAX backends, first start: node count of the uniform distance grid (default 256)")
+    # Pilot of the 2D sky proposal (GPU backends).  Recorded in engine.json at the first start,
+    # defaults included; a later start that asks for other values fails.
+    ap.add_argument("--resident-pilot-draws", type=int,
+                    help="GPU backends, first start: sky draws per pilot point and stage (default 262144: on "
+                         "GW150914 pilots of 16384 / 65536 / 262144 draws gave rows at 65536 draws with "
+                         "empirical sigma 0.57-0.59 / 0.28-0.41 / 0.18)")
+    ap.add_argument("--resident-pilot-points", type=int,
+                    help="GPU backends, first start: intrinsic points of the first lease the pilot uses (default 8)")
+    ap.add_argument("--resident-pilot-stages", type=int, choices=[1, 2],
+                    help="GPU backends, first start: 1 fits the sky proposal to prior draws; 2 refits it to "
+                         "draws from the stage-1 fit weighted by likelihood times p/q (default 2)")
+    ap.add_argument("--resident-pilot-resample", type=int,
+                    help="GPU backends, first start: weighted resample size the mixture is fitted to (default 25000)")
+    ap.add_argument("--resident-sky-components", type=int,
+                    help="GPU backends, first start: components of the 2D sky mixture (default 8)")
+    ap.add_argument("--resident-cupy-tile", type=int,
+                    help="CuPy backend, first start: draws per GPU tile; the draws are made tile by tile, so it "
+                         "changes the rows (default 4096)")
     ap.add_argument("--replay-keys", type=int, default=64)
     return ap.parse_args()
+
+
+# engine.json key -> option of each resident engine setting given on the command line.
+_SETTING_OPTION = {
+    "dist_grid": "--resident-dist-grid", "dist_rho_max": "--resident-dist-rho-max",
+    "dist_grid_tol": "--resident-dist-grid-tol", "dist_n_grid": "--resident-dist-n-grid",
+    "pilot_draws": "--resident-pilot-draws", "pilot_points": "--resident-pilot-points",
+    "pilot_stages": "--resident-pilot-stages", "pilot_resample": "--resident-pilot-resample",
+    "sky_components": "--resident-sky-components", "cupy_tile": "--resident-cupy-tile",
+}
+
+
+def resident_setting_opts(opts):
+    """The resident engine settings given on the command line, by engine.json key."""
+    out = {}
+    for key, flag in _SETTING_OPTION.items():
+        val = getattr(opts, flag[2:].replace("-", "_"))
+        if val is not None:
+            out[key] = val
+    return out
+
+
+def check_resident_settings(opts, engine):
+    """Settings given again at a later start must equal the run's; the new options are refused
+    without a resident backend (the --resident-dist-* ones keep their old meaning there: none)."""
+    given = resident_setting_opts(opts)
+    if engine.get("mode") != "resident":
+        new = sorted(_SETTING_OPTION[k] for k in given if not k.startswith("dist_"))
+        if new:
+            raise SystemExit("rift-run: %s need --resident-backend cupy-noloop-2dsky or jax-distmarg-2dsky" % new)
+        return
+    differ = sorted(_SETTING_OPTION[k] for k, v in given.items() if engine.get(k) != v)
+    if differ:
+        raise SystemExit("rift-run: %s differ from %s; a run's engine settings are fixed at its first start"
+                         % (differ, os.path.join(opts.run_dir, "engine.json")))
 
 
 def first_start(opts):
     from RIFT.ledger import controller, rundir
     from RIFT.ledger.space import Box
+    if opts.resident_backend == "none":
+        check_resident_settings(opts, {})               # before the run directory is made
     engine = dict(cwd=os.getcwd())
     overrides = dict(kv.split("=", 1) for kv in opts.set)
     header = rundir.grid_header(opts.grid_template) if opts.grid_template else None
@@ -107,6 +175,19 @@ def first_start(opts):
         engine["sky_proposal"] = opts.resident_sky_proposal
         engine["protocol_version"] = 1
         engine["ile_args"] = tokens
+        given = resident_setting_opts(opts)
+        if opts.resident_backend == "fake":
+            if given:
+                raise SystemExit("rift-run: %s apply to the GPU backends only" % sorted(_SETTING_OPTION[k] for k in given))
+        else:
+            # Every setting that changes the sky proposal or a row goes into engine.json,
+            # defaults included, so a change of them (or of the code's defaults) changes the
+            # engine identity; the worker reads them from there, not from its environment.
+            from RIFT.ledger.backends import engine_settings
+            try:
+                engine.update(engine_settings(opts.resident_backend, given))
+            except ValueError as exc:
+                raise SystemExit("rift-run: %s" % exc)
         engine["resident_command"] = " ".join([
             shlex.quote(sys.executable), "-u", "-m", "RIFT.ledger.resident",
             "--run-dir", shlex.quote(run_abs),
@@ -184,6 +265,7 @@ def main():
                 if not os.path.exists(os.path.join(opts.run_dir, "config.json")):
                     first_start(opts)
                 engine = load_engine(opts.run_dir)
+                check_resident_settings(opts, engine)
                 extra = _resident_run_kwargs(opts, engine)
                 controller.engine_history(opts.run_dir, accept_change=opts.accept_engine_change, record=True)
             return spool.run(os.path.abspath(opts.run_dir), engine["command"], cwd=engine["cwd"], engines=opts.engines,
@@ -193,6 +275,7 @@ def main():
         if not os.path.exists(os.path.join(opts.run_dir, "config.json")):
             first_start(opts)
         engine = load_engine(opts.run_dir)
+        check_resident_settings(opts, engine)
         extra = _resident_run_kwargs(opts, engine)
         controller.engine_history(opts.run_dir, accept_change=opts.accept_engine_change, record=True)
         return inproc.run(os.path.abspath(opts.run_dir), engine["command"], cwd=engine["cwd"], engines=opts.engines,

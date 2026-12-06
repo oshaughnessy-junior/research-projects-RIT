@@ -7,7 +7,7 @@ from __future__ import annotations
 import importlib
 from typing import Callable, Union
 
-from .base import ResidentBackend, assert_single_gpu_stack
+from .base import ResidentBackend, assert_single_gpu_stack, block_gpu_stacks
 
 Loader = Union[type[ResidentBackend], Callable[[], object], str]
 
@@ -80,6 +80,38 @@ def _load_jax_distphipsimarg():
         ) from exc
 
 
+def engine_settings(backend: str, given: dict | None = None, environ=None) -> dict:
+    """Every engine setting of a GPU backend that can change its sky proposal or its rows, with
+    defaults filled in: what bin/rift-run writes into engine.json at a run's first start and
+    what the worker reads back.  ``given`` holds the values asked for (None: default).  Raises
+    ValueError for a value that does not apply to ``backend``.  Imports no GPU stack."""
+    from ._sky_proposal import PILOT_DEFAULTS, pilot_settings
+
+    given = {k: v for k, v in (given or {}).items() if v is not None}
+    out: dict = {}
+    if backend.startswith("cupy") or backend.startswith("jax"):
+        out.update(pilot_settings({k: given.get(k) for k in PILOT_DEFAULTS}))
+    if backend.startswith("cupy"):
+        from .cupy_noloop import CUPY_DEFAULTS, cupy_settings
+
+        out.update(cupy_settings({k: given.get(k) for k in CUPY_DEFAULTS}))
+    if backend.startswith("jax"):
+        from .jax_distmarg import DIST_GRID_DEFAULTS, distance_grid_settings, xla_autotune_setting
+
+        out.update(distance_grid_settings({k: given.get(k) for k in DIST_GRID_DEFAULTS}))
+        out["xla_gpu_autotune_level"] = (int(given["xla_gpu_autotune_level"]) if "xla_gpu_autotune_level" in given
+                                         else xla_autotune_setting(environ))
+    stray = sorted(set(given) - set(out))
+    if stray:
+        raise ValueError(f"settings {stray} do not apply to resident backend {backend!r}")
+    return out
+
+
+def engine_setting_keys(backend: str) -> list:
+    """The engine.json keys :func:`engine_settings` writes for ``backend``."""
+    return sorted(engine_settings(backend, environ={}))
+
+
 register_backend("fake", "RIFT.ledger.backends.fake:FakeBackend")
 register_backend("cupy-noloop-2dsky", _load_cupy_noloop)
 register_backend("jax-distmarg-2dsky", _load_jax_distmarg)
@@ -88,6 +120,9 @@ register_backend("jax-distphipsimarg-2dsky", _load_jax_distphipsimarg)
 __all__ = [
     "ResidentBackend",
     "assert_single_gpu_stack",
+    "block_gpu_stacks",
+    "engine_setting_keys",
+    "engine_settings",
     "register_backend",
     "get_backend",
     "list_backends",

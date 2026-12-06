@@ -95,12 +95,80 @@ def _assert_certified_known_answer(run_dir):
     assert v.returncode == 0, v.stdout + v.stderr
 
 
+def _pid_state(pid):
+    """One-letter process state ('R', 'S', 'Z', ...), or None if there is no such process."""
+    try:
+        with open("/proc/%d/stat" % pid, encoding="utf-8", errors="replace") as fh:
+            text = fh.read()
+        return text[text.rindex(")") + 2:].split()[0]      # comm may hold spaces or ')'
+    except (OSError, ValueError, IndexError):
+        pass
+    if os.path.isdir("/proc/self"):                          # Linux, and the pid is gone
+        return None
+    out = subprocess.run(["ps", "-o", "stat=", "-p", str(pid)], capture_output=True, text=True).stdout.strip()
+    return out[:1] or None
+
+
 def _pid_alive(pid):
+    """True if `pid` runs.  A zombie counts as dead: the signal-0 probe succeeds for one, and
+    in a container without an init process a killed grandchild stays a zombie for good."""
     try:
         os.kill(pid, 0)
-        return True
-    except OSError:
+    except ProcessLookupError:
         return False
+    except PermissionError:
+        pass
+    return _pid_state(pid) not in (None, "Z")
+
+
+def _pid_forensics(pid):
+    """What is known about `pid`: its /proc stat fields (state, ppid, pgrp, session) and
+    command line on Linux, else the ps line."""
+    try:
+        with open("/proc/%d/stat" % pid, encoding="utf-8", errors="replace") as fh:
+            text = fh.read()
+        f = text[text.rindex(")") + 2:].split()
+        with open("/proc/%d/cmdline" % pid, "rb") as fh:
+            args = fh.read().replace(b"\0", b" ").decode("utf-8", "replace").strip()
+        return "pid %d state=%s ppid=%s pgrp=%s session=%s args=%r" % (pid, f[0], f[1], f[2], f[3], args[:300])
+    except (OSError, ValueError, IndexError):
+        out = subprocess.run(["ps", "-o", "pid=,ppid=,pgid=,stat=,args=", "-p", str(pid)],
+                             capture_output=True, text=True).stdout.strip()
+        return out or "pid %d: no such process" % pid
+
+
+def _survivors(pids, timeout=5.0):
+    """PIDs still running (by _pid_alive) after polling up to `timeout` seconds.  A killed
+    process the caller did not wait for (a grandchild: the worker under a /bin/sh that does
+    not exec its command) is still exiting when the supervisor returns; a survivor of
+    SIGKILL is not dead after seconds."""
+    deadline = time.monotonic() + timeout
+    live = [p for p in pids if _pid_alive(p)]
+    while live and time.monotonic() < deadline:
+        time.sleep(0.02)
+        live = [p for p in live if _pid_alive(p)]
+    return live
+
+
+def test_pid_alive_treats_zombie_as_dead():
+    """Protects: the liveness oracle of the escalation and orphan-reaping tests calls a killed
+    process dead even while it is an unreaped zombie (a container with no init reaps none).
+    Oracle: a child killed by SIGKILL and not yet waited on is a zombie, which the signal-0
+    probe alone reports alive; after wait() it is gone."""
+    child = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(60)"])
+    try:
+        assert _pid_alive(child.pid)
+        os.kill(child.pid, signal.SIGKILL)
+        deadline = time.monotonic() + 10.0
+        while _pid_state(child.pid) != "Z" and time.monotonic() < deadline:
+            time.sleep(0.02)
+        assert _pid_state(child.pid) == "Z", "killed, unwaited child should be a zombie"
+        os.kill(child.pid, 0)                     # the signal-0 probe still succeeds
+        assert not _pid_alive(child.pid)
+    finally:
+        child.kill()
+        child.wait()
+    assert not _pid_alive(child.pid)
 
 
 def test_multi_lease_pid_reuse_inproc(tmp_path):
@@ -316,7 +384,15 @@ def test_budget_expiry_and_clean_resume_zero_duplicates(tmp_path):
 
 
 def test_hung_worker_on_cancel_escalates_to_sigkill(tmp_path):
-    """(5) Hung worker ignoring cancel escalates to SIGKILL after resident_cancel_grace."""
+    """(5) Protects: a resident worker that ignores cancel is SIGKILLed after
+    resident_cancel_grace, in inproc and in spool.  Oracle: rc EXIT_BUDGET within 7 s, the
+    lease record says killed with -SIGKILL, and every worker PID named in a lease log is dead
+    by _pid_alive within 5 s of the supervisor's return.  _pid_alive counts an unreaped
+    zombie as dead (spool workers are grandchildren of the pilot; with no init process
+    nothing reaps them).  The 5 s poll is needed because the supervisor waits on the
+    process it spawned, the /bin/sh of the command; where sh forks the worker instead of
+    exec'ing it, the worker is a grandchild still exiting when the supervisor returns.  A
+    worker that survives SIGKILL is still alive after 5 s and fails with its /proc record."""
     run_dir = tmp_path / "cancel_kill"
     assert _run_bounded(_base_cmd(run_dir, ["--budget", "1"]), env=_env()).returncode == 3
     eng = json.load(open(run_dir / "engine.json", encoding="utf-8"))
@@ -347,8 +423,8 @@ def test_hung_worker_on_cancel_escalates_to_sigkill(tmp_path):
 
     pids = _lease_worker_pids(run_dir)
     assert pids
-    for pid in pids.values():
-        assert not _pid_alive(pid)
+    live = _survivors(sorted(set(pids.values())))
+    assert not live, "lease worker(s) alive 5 s after SIGKILL: %s" % "; ".join(_pid_forensics(p) for p in live)
 
     # Also verify spool SIGTERM escalation
     spool_dir = tmp_path / "spool_cancel_kill"
@@ -368,8 +444,8 @@ def test_hung_worker_on_cancel_escalates_to_sigkill(tmp_path):
     time.sleep(0.15)
     pilot.send_signal(signal.SIGTERM)
     assert pilot.wait(timeout=15) == 3
-    for pid in _lease_worker_pids(spool_dir).values():
-        assert not _pid_alive(pid)
+    live = _survivors(sorted(set(_lease_worker_pids(spool_dir).values())))
+    assert not live, "spool lease worker(s) alive 5 s after SIGKILL: %s" % "; ".join(_pid_forensics(p) for p in live)
     s_recs = [json.load(open(f, encoding="utf-8")) for f in sorted(glob.glob(str(spool_dir / "spool" / "done" / "*.json")))]
     assert s_recs and s_recs[-1]["killed"] is True
     assert s_recs[-1]["status"] in (-signal.SIGKILL, 128 + signal.SIGKILL)
@@ -475,7 +551,10 @@ def test_redline_off_noloop_returns_exit_5(tmp_path):
 
 
 def test_spool_peer_revocation_cancels_and_escalates(tmp_path):
-    """(9) spool peer revocation (done/<base>) cancels resident lease and escalates to SIGKILL if hung."""
+    """(9) Protects: a spool peer's done/<base> record cancels the resident lease, and a worker
+    that ignores the cancel is SIGKILLed.  Oracle: the peer's record survives, the pilot exits
+    3 on SIGTERM, and the hung worker's PID is dead by _pid_alive within 5 s (a zombie counts
+    as dead: the worker is the leash's child and is reaped only by an init process)."""
     # Part A: graceful peer revocation
     run_a = tmp_path / "revoke_graceful"
     assert _run_bounded(_base_cmd(run_a, ["--budget", "1"]), env=_env()).returncode == 3
@@ -571,16 +650,43 @@ def test_verify_rejects_silent_engine_backend_swap(tmp_path):
     assert v.returncode == 1
 
 
-def test_assert_single_gpu_stack_and_lazy_import_guard(tmp_path):
-    """(11) assert_single_gpu_stack enforces cupy vs jax exclusion; importing backends does not import GPU libs."""
-    assert "cupy" not in sys.modules
-    assert "jax" not in sys.modules
-    assert "fake" in backends.list_backends()
-    assert "cupy" not in sys.modules and "jax" not in sys.modules
+_GPU_ROOTS = ("cupy", "cupyx", "cupy_backends", "jax", "jaxlib")
 
-    saved = {k: sys.modules.get(k) for k in ("cupy", "jax", "jax.numpy") if k in sys.modules}
+
+def _gpu_modules_after(code):
+    """GPU-stack modules a fresh interpreter adds to sys.modules while running `code`,
+    measured against what `import RIFT` alone loads (on a host with cupy installed, RIFT
+    itself may import it; that is not the registry's doing)."""
+    probe = (
+        "import json, sys\n"
+        "roots = %r\n"
+        "def gpu():\n"
+        "    return sorted(n for n, m in sys.modules.items() if m is not None and n.partition('.')[0] in roots)\n"
+        "import RIFT\n"
+        "before = gpu()\n"
+        "%s\n"
+        "print(json.dumps(sorted(set(gpu()) - set(before))))\n"
+    ) % (_GPU_ROOTS, code)
+    out = subprocess.run([sys.executable, "-B", "-c", probe], env=_env(), capture_output=True, text=True, timeout=120)
+    assert out.returncode == 0, out.stdout + out.stderr
+    return json.loads(out.stdout.strip().splitlines()[-1])
+
+
+def test_assert_single_gpu_stack_and_lazy_import_guard(tmp_path):
+    """(11) Protects: assert_single_gpu_stack rejects a disallowed stack that is loaded, and
+    importing or listing the backend registry imports no GPU stack.  Oracle: stub modules
+    placed in sys.modules (with every real GPU module set aside, so a host with cupy installed
+    gives the same answer) must raise RuntimeError exactly when a forbidden stack is present;
+    a fresh interpreter importing RIFT.ledger.backends adds no cupy/jax module beyond what
+    `import RIFT` loaded."""
+    assert _gpu_modules_after(
+        "import RIFT.ledger.backends as b\nassert 'fake' in b.list_backends()"
+    ) == []
+    assert "fake" in backends.list_backends()
+
+    saved = {k: m for k, m in list(sys.modules.items()) if k.partition(".")[0] in _GPU_ROOTS}
     try:
-        for k in ("cupy", "jax", "jax.numpy"):
+        for k in saved:
             sys.modules.pop(k, None)
 
         # Only cupy present
@@ -619,7 +725,7 @@ def test_assert_single_gpu_stack_and_lazy_import_guard(tmp_path):
         except ValueError:
             pass
     finally:
-        for k in ("cupy", "jax", "jax.numpy"):
+        for k in [k for k in sys.modules if k.partition(".")[0] in _GPU_ROOTS]:
             sys.modules.pop(k, None)
         sys.modules.update(saved)
 
@@ -648,8 +754,118 @@ def test_default_rift_run_unchanged(tmp_path):
     assert set(a) == {"command", "cwd"}
 
 
+def _rift_run_module():
+    """bin/rift-run imported as a module, so its first start runs without starting engines."""
+    import importlib.machinery
+    import importlib.util
+
+    loader = importlib.machinery.SourceFileLoader("rift_run_cli", RIFT_RUN)
+    spec = importlib.util.spec_from_loader("rift_run_cli", loader)
+    mod = importlib.util.module_from_spec(spec)
+    loader.exec_module(mod)
+    return mod
+
+
+def _parse_rift_run(cli, argv):
+    old = sys.argv
+    sys.argv = ["rift-run"] + [str(a) for a in argv]
+    try:
+        return cli.parse()
+    finally:
+        sys.argv = old
+
+
+def test_resident_settings_recorded_at_first_start_and_read_from_the_record(tmp_path):
+    """Protects: every setting that changes a GPU backend's sky proposal or rows is written to
+    engine.json at the first start, defaults included, and the worker takes it from that record
+    and not from its environment; a record without them, a later start asking for other values,
+    and options that do not apply to the backend all fail closed.
+    Oracle: the option values given (65536 draws, 2 stages) and the documented defaults
+    (_sky_proposal.PILOT_DEFAULTS, cupy_tile 4096, xla_gpu_autotune_level 0 or the level
+    XLA_FLAGS sets); the run's config.json seed; SystemExit / RuntimeError."""
+    from RIFT.ledger import resident
+    from RIFT.ledger.backends import engine_setting_keys, engine_settings
+    from RIFT.ledger.backends._sky_proposal import pilot_settings, run_seed_from_meta
+    from RIFT.ledger.backends.cupy_noloop import cupy_settings
+
+    cli = _rift_run_module()
+    ile = tmp_path / "args_ile.txt"
+    ile.write_text("X --time-marginalization --vectorized --gpu --force-xpy --sampler-method AV "
+                   "--event-time 1126259462.4 --interpolate-time sinc\n")
+    grid = tmp_path / "grid.dat"
+    grid.write_text("# RIFT_HYPERPIPELINE_V1\n# lnL sigma_lnL m1 m2 a1x a1y a1z a2x a2y a2z\n")
+    box = fake_engine.BOX
+    common = ["--ile-args-file", ile, "--grid-template", grid, "--mc-range", json.dumps(box["mc_range"]),
+              "--eta-range", json.dumps(box["eta_range"]), "--chi-max", box["chi_max"], "--set", "seed=31"]
+
+    run_dir = tmp_path / "cupy"
+    opts = _parse_rift_run(cli, ["--run-dir", run_dir, "--resident-backend", "cupy-noloop-2dsky",
+                                 "--resident-pilot-draws", "65536", "--resident-pilot-stages", "2"] + common)
+    cli.first_start(opts)
+    eng = json.loads((run_dir / "engine.json").read_text(encoding="utf-8"))
+    want = {"pilot_draws": 65536, "pilot_points": 8, "pilot_stages": 2, "pilot_resample": 25000,
+            "sky_components": 8, "cupy_tile": 4096}
+    assert {k: eng.get(k) for k in want} == want
+    assert sorted(want) == engine_setting_keys("cupy-noloop-2dsky")
+    assert not any(k.startswith("dist_") or k.startswith("xla") for k in eng)
+
+    # The worker reads the record; the variables an earlier tree read change nothing.
+    old_env = {k: os.environ.get(k) for k in ("RIFT_RESIDENT_PILOT_SAMPLES", "RIFT_RESIDENT_CUPY_TILE")}
+    os.environ.update(RIFT_RESIDENT_PILOT_SAMPLES="999424", RIFT_RESIDENT_CUPY_TILE="17")
+    try:
+        _args, meta = resident._load_meta_and_args(str(run_dir), [], "cupy-noloop-2dsky", "network-2d")
+    finally:
+        for k, v in old_env.items():
+            os.environ.pop(k, None)
+            if v is not None:
+                os.environ[k] = v
+    assert dict(pilot_settings(meta), **cupy_settings(meta)) == want
+    assert run_seed_from_meta(meta) == 31
+
+    # A later start asking for another value, and a record lacking a setting, fail closed.
+    cli.check_resident_settings(_parse_rift_run(cli, ["--run-dir", run_dir, "--resident-pilot-draws", "65536"]), eng)
+    try:
+        cli.check_resident_settings(_parse_rift_run(cli, ["--run-dir", run_dir, "--resident-pilot-draws", "262144"]), eng)
+    except SystemExit as exc:
+        assert "--resident-pilot-draws" in str(exc)
+    else:
+        raise AssertionError("a later start changed pilot_draws")
+    (run_dir / "engine.json").write_text(json.dumps({k: v for k, v in eng.items() if k != "pilot_stages"}))
+    try:
+        resident._load_meta_and_args(str(run_dir), [], "cupy-noloop-2dsky", "network-2d")
+    except RuntimeError as exc:
+        assert "pilot_stages" in str(exc) and "fail-closed" in str(exc)
+    else:
+        raise AssertionError("a worker started on a record without its settings")
+
+    # JAX: the distance grid and the XLA autotune level are recorded too.
+    jax_dir = tmp_path / "jax"
+    cli.first_start(_parse_rift_run(cli, ["--run-dir", jax_dir, "--resident-backend", "jax-distmarg-2dsky"] + common))
+    eng_j = json.loads((jax_dir / "engine.json").read_text(encoding="utf-8"))
+    assert set(engine_setting_keys("jax-distmarg-2dsky")) <= set(eng_j)
+    assert eng_j["pilot_draws"] == 262144 and "cupy_tile" not in eng_j
+    assert engine_settings("jax-distmarg-2dsky", environ={})["xla_gpu_autotune_level"] == 0
+    assert engine_settings("jax-distmarg-2dsky", environ={"XLA_FLAGS": "--xla_gpu_autotune_level=2"})[
+        "xla_gpu_autotune_level"] == 2
+
+    # Options that do not apply to the backend.
+    for sub, extra in (("a", ["--resident-backend", "cupy-noloop-2dsky", "--resident-dist-grid", "uniform"]),
+                       ("b", ["--resident-backend", "fake", "--resident-pilot-draws", "65536"]),
+                       ("c", ["--resident-backend", "none", "--resident-pilot-stages", "2"])):
+        try:
+            cli.first_start(_parse_rift_run(cli, ["--run-dir", tmp_path / sub] + extra + common))
+        except SystemExit:
+            pass
+        else:
+            raise AssertionError(f"first start accepted {extra}")
+        assert not (tmp_path / sub / "config.json").exists()
+
+
 def test_orphan_resident_worker_reaped_on_restart(tmp_path):
-    """Orphaned persistent worker left by SIGKILLed supervisor is reaped via ctl/engines.json on restart."""
+    """Protects: a resident worker orphaned by a SIGKILLed supervisor is killed through
+    ctl/engines.json on restart.  Oracle: the worker group leader is alive after the supervisor
+    dies and dead by _pid_alive after the restart (it was reparented, so the restarted
+    supervisor cannot reap it; without an init process it stays a zombie)."""
     run_dir = tmp_path / "orphan"
     cmd = _base_cmd(run_dir, ["--set", "learn_per_stream=40", "--set", "max_learn_versions=1"])
     proc = subprocess.Popen(

@@ -3,35 +3,45 @@
 from __future__ import annotations
 
 from collections import deque
-import hashlib
 import json
 import math
 import os
-import sys
 import time
 from typing import Any, Sequence
 
 import numpy as np
-from scipy.special import logsumexp
 
 from RIFT.ledger.backends._cpu_precompute import SpawnPrecomputePool, parse_ile_event_config, parse_lease_header
-from RIFT.ledger.backends._sky_proposal import Defensive2DNetworkSkyProposal, build_network_frame
-from RIFT.ledger.backends.base import ResidentBackend, assert_single_gpu_stack
+from RIFT.ledger.backends._sky_proposal import (
+    Defensive2DNetworkSkyProposal,
+    build_network_frame,
+    pilot_settings,
+    proposal_artifact,
+    proposal_from_artifact,
+    run_pilot,
+    run_seed_from_meta,
+)
+from RIFT.ledger.backends.base import ResidentBackend, block_gpu_stacks, lease_rows_from_meta
 
 _LOG_2PI = float(math.log(2.0 * math.pi))
 _LOG_4PI = float(math.log(4.0 * math.pi))
 
+# Tile size of the CuPy integrator: the draws of a row are made tile by tile from one stream,
+# so the tile size changes the rows.  An engine.json key (bin/rift-run --resident-cupy-tile).
+CUPY_DEFAULTS = {"cupy_tile": 4096}
+
+
+def cupy_settings(meta: dict[str, Any] | None) -> dict[str, int]:
+    """The CuPy backend's engine settings from run metadata, defaults filled in, validated."""
+    meta = meta or {}
+    val = meta.get("cupy_tile") if meta.get("cupy_tile") is not None else CUPY_DEFAULTS["cupy_tile"]
+    if isinstance(val, bool) or float(val) != int(float(val)) or int(float(val)) <= 0:
+        raise ValueError(f"cupy_tile must be a positive integer, got {val!r} (fail-closed)")
+    return {"cupy_tile": int(float(val))}
+
 
 class _PVec:
     """Lightweight extrinsic sample container expected by factored_likelihood."""
-
-
-def _deterministic_seed(*parts: Any) -> int:
-    h = hashlib.blake2b(digest_size=8)
-    for part in parts:
-        h.update(repr(part).encode("utf-8"))
-        h.update(b"\x00")
-    return int.from_bytes(h.digest(), "little")
 
 
 def _atomic_write_json_if_absent(path: str, payload: dict[str, Any]) -> None:
@@ -236,8 +246,8 @@ class CupyNoLoop2DSkyBackend(ResidentBackend):
         self._R_net_cp = None
         self._b_tile: int = 4096
         self._sky_proposal_mode: str = "network-2d"
-        self._pilot_count: int = 8
-        self._pilot_samples: int = 16384
+        self._pilot: dict[str, int] = pilot_settings({})
+        self._pilot_diagnostics: dict[str, Any] | None = None
         self._run_seed: int = 0
         self._run_dir: str | None = None
         self._sky_prop: Defensive2DNetworkSkyProposal | None = None
@@ -256,30 +266,14 @@ class CupyNoLoop2DSkyBackend(ResidentBackend):
         )
         lut = validate_cupy_event_config(self._event_cfg)
 
-        self._sky_proposal_mode = str(
-            self._meta.get(
-                "sky_proposal",
-                os.environ.get("RIFT_RESIDENT_SKY_PROPOSAL", "network-2d"),
-            )
-        ).strip().lower()
+        # Every setting that changes the proposal or a row comes from the run record (meta is
+        # engine.json as resident.py loads it), never from the environment.
+        self._sky_proposal_mode = str(self._meta.get("sky_proposal") or "network-2d").strip().lower()
         if self._sky_proposal_mode not in ("network-2d", "none"):
             raise ValueError(f"Unsupported sky_proposal mode {self._sky_proposal_mode!r}")
-
-        self._b_tile = int(
-            self._meta.get("cupy_tile", os.environ.get("RIFT_RESIDENT_CUPY_TILE", 4096))
-        )
-        if self._b_tile <= 0:
-            raise ValueError(f"RIFT_RESIDENT_CUPY_TILE must be positive, got {self._b_tile}")
-
-        self._pilot_count = max(
-            1,
-            int(self._meta.get("pilot_count", os.environ.get("RIFT_RESIDENT_PILOT_COUNT", 8))),
-        )
-        self._pilot_samples = max(
-            1024,
-            int(self._meta.get("pilot_samples", os.environ.get("RIFT_RESIDENT_PILOT_SAMPLES", 16384))),
-        )
-        self._run_seed = int(self._meta.get("seed", self._meta.get("run_seed", 0)))
+        self._b_tile = cupy_settings(self._meta)["cupy_tile"]
+        self._pilot = pilot_settings(self._meta)
+        self._run_seed = run_seed_from_meta(self._meta)
         self._run_dir = self._meta.get("run_dir")
         self._phase_marginalization = bool(lut["phase_marginalization"])
 
@@ -315,9 +309,10 @@ class CupyNoLoop2DSkyBackend(ResidentBackend):
         if gpu is not None:
             os.environ["CUDA_VISIBLE_DEVICES"] = str(gpu)
 
-        sys.modules["jax"] = None
-        sys.modules["jaxlib"] = None
-        assert_single_gpu_stack("cupy")
+        # Fail closed if jax is already loaded, then make `import jax` raise ImportError.
+        # No None placeholder in sys.modules: scipy's array-API helpers read
+        # sys.modules["jax"].Array and crash on None (Gate 1, 2026-12-05).
+        block_gpu_stacks("cupy")
 
         import cupy as cp
 
@@ -358,6 +353,8 @@ class CupyNoLoop2DSkyBackend(ResidentBackend):
             "sky_proposal": self._sky_proposal_mode,
             "network_frame": self._R_net is not None,
             "b_tile": int(self._b_tile),
+            "pilot": dict(self._pilot),
+            "run_seed": int(self._run_seed),
             "phase_marginalization": bool(self._phase_marginalization),
             "time_interp": str(self._event_cfg["time_interp"]),
             "q_time_pregrid_factor": int(q_factor),
@@ -369,13 +366,17 @@ class CupyNoLoop2DSkyBackend(ResidentBackend):
             return None
         return os.path.join(str(self._run_dir), "artifacts", "sky_proposal.json")
 
+    def fit_settings(self) -> dict[str, Any]:
+        """Settings a frozen sky proposal of this run must have been fitted with."""
+        return dict(self._pilot, seed=int(self._run_seed), backend=self.name, cupy_tile=int(self._b_tile))
+
     def _load_frozen_sky_proposal_if_present(self) -> None:
         if self._sky_proposal_mode != "network-2d":
             return
         self._sky_cp_cache = None
         d_override = self._meta.get("sky_proposal_dict")
         if d_override is not None:
-            self._sky_prop = Defensive2DNetworkSkyProposal.from_dict(dict(d_override))
+            self._sky_prop = proposal_from_artifact(dict(d_override), self.fit_settings(), "sky_proposal_dict")
             if self._sky_prop.R is not None:
                 self._R_net = np.asarray(self._sky_prop.R, dtype=np.float64)
                 self._gmst = float(self._sky_prop.gmst)
@@ -386,7 +387,7 @@ class CupyNoLoop2DSkyBackend(ResidentBackend):
         file_path = self._meta.get("sky_proposal_file") or self._artifact_proposal_path()
         if file_path and os.path.exists(file_path):
             with open(file_path, "r", encoding="utf-8") as fh:
-                self._sky_prop = Defensive2DNetworkSkyProposal.from_dict(json.load(fh))
+                self._sky_prop = proposal_from_artifact(json.load(fh), self.fit_settings(), file_path)
             if self._sky_prop.R is not None:
                 self._R_net = np.asarray(self._sky_prop.R, dtype=np.float64)
                 self._gmst = float(self._sky_prop.gmst)
@@ -470,57 +471,41 @@ class CupyNoLoop2DSkyBackend(ResidentBackend):
         if not valid_items:
             return
 
-        n_pil = int(self._pilot_samples)
-        pil_ct, pil_ph, pil_lw = [], [], []
-        for idx, (row, pk) in enumerate(valid_items):
-            p_seed = _deterministic_seed("pilot", self._run_seed, idx, row)
-            rng = np.random.default_rng(p_seed)
-            ct = rng.uniform(-1.0, 1.0, n_pil)
-            ph = rng.uniform(0.0, 2.0 * np.pi, n_pil)
-            inc = np.arccos(rng.uniform(-1.0, 1.0, n_pil))
-            phi_o = rng.uniform(0.0, 2.0 * np.pi, n_pil)
-            psi_o = rng.uniform(0.0, np.pi, n_pil)
-
+        def eval_lnL(pk, d):
+            """The GPU part of the pilot: the likelihood of one point's draws (shared NumPy
+            code in _sky_proposal.run_pilot draws them and fits)."""
             ra_c, dec_c = _network_to_equatorial_cp(
-                cp.arccos(cp.clip(cp.asarray(ct, dtype=cp.float64), -1.0, 1.0)),
-                cp.asarray(ph, dtype=cp.float64),
+                cp.arccos(cp.clip(cp.asarray(d["ct"], dtype=cp.float64), -1.0, 1.0)),
+                cp.asarray(d["ph"], dtype=cp.float64),
                 self._R_net_cp,
                 self._gmst,
                 cp,
             )
-            lnL_p = cp.asnumpy(
+            return cp.asnumpy(
                 self.eval_noloop_tiled(
                     pk,
                     ra_c,
                     dec_c,
-                    cp.asarray(phi_o, dtype=cp.float64),
-                    cp.asarray(inc, dtype=cp.float64),
-                    cp.asarray(psi_o, dtype=cp.float64),
+                    cp.asarray(d["phi_orb"], dtype=cp.float64),
+                    cp.asarray(d["incl"], dtype=cp.float64),
+                    cp.asarray(d["psi"], dtype=cp.float64),
                 )
             )
-            fin = np.isfinite(lnL_p)
-            if not np.any(fin):
-                continue
-            lse = float(logsumexp(lnL_p[fin]))
-            pil_ct.append(ct)
-            pil_ph.append(ph)
-            pil_lw.append(np.where(fin, lnL_p - lse, -np.inf))
 
-        if not pil_ct:
+        prop, diag, _ = run_pilot(valid_items, eval_lnL, self._pilot, self._run_seed, self._R_net, self._gmst)
+        self._pilot_diagnostics = diag
+        print("[cupy-noloop] pilot %s" % json.dumps(diag, sort_keys=True), flush=True)
+        if prop is None:
             return
-
-        fit_seed = _deterministic_seed("fit_sky", self._run_seed, [r for r, _ in valid_items]) % (1 << 32)
-        prop = Defensive2DNetworkSkyProposal(R=self._R_net, gmst=self._gmst)
-        prop.fit(np.concatenate(pil_ct), np.concatenate(pil_ph), np.concatenate(pil_lw), seed=fit_seed)
         self._sky_prop = prop
         self._sky_cp_cache = None
 
         art_path = self._artifact_proposal_path()
         if art_path:
-            _atomic_write_json_if_absent(art_path, prop.to_dict())
+            _atomic_write_json_if_absent(art_path, proposal_artifact(prop, self.fit_settings(), diag))
             if os.path.exists(art_path):
                 with open(art_path, "r", encoding="utf-8") as fh:
-                    self._sky_prop = Defensive2DNetworkSkyProposal.from_dict(json.load(fh))
+                    self._sky_prop = proposal_from_artifact(json.load(fh), self.fit_settings(), art_path)
 
     def _get_sky_gpu_cache(self) -> dict[str, Any]:
         if self._sky_cp_cache is not None:
@@ -627,7 +612,8 @@ class CupyNoLoop2DSkyBackend(ResidentBackend):
         sw_fin = 0.0
         sw2_fin = 0.0
         t_like = 0.0
-        use_2d = self._sky_prop is not None and self._sky_prop.is_fitted and self._R_net_cp is not None
+        self._require_2d_sky("_integrate_2d_sky_tiled")
+        use_2d = True
 
         for s0 in range(0, n_tot, self._b_tile):
             n_cur = min(self._b_tile, n_tot - s0)
@@ -769,39 +755,9 @@ class CupyNoLoop2DSkyBackend(ResidentBackend):
 
     @staticmethod
     def _parse_lease_rows_and_header(lease_meta: dict[str, Any]) -> tuple[list[tuple[float, ...]], str | None]:
-        lease_path = lease_meta.get("lease_path")
-        header_lines: list[str] = []
-        raw_header = lease_meta.get("lease_header") or lease_meta.get("header")
-        if raw_header:
-            header_lines.append(str(raw_header))
-
-        raw_rows = lease_meta.get("rows")
-        if raw_rows is None:
-            raw_rows = lease_meta.get("points")
-
-        rows: list[tuple[float, ...]] = []
-        if raw_rows is not None:
-            for item in raw_rows:
-                vals = item["point"] if isinstance(item, dict) and "point" in item else item
-                rows.append(tuple(float(x) for x in vals[:8]))
-
-        if lease_path and os.path.exists(str(lease_path)):
-            with open(str(lease_path), "r", encoding="utf-8") as fh:
-                for line in fh:
-                    s = line.strip()
-                    if not s:
-                        continue
-                    if s.startswith("#"):
-                        if raw_header is None:
-                            header_lines.append(s)
-                        continue
-                    if raw_rows is None:
-                        parts = s.split()
-                        if len(parts) >= 8:
-                            rows.append(tuple(float(x) for x in parts[:8]))
-
-        header_str = "\n".join(header_lines) if header_lines else None
-        return rows, header_str
+        """Rows and header of the lease file ``lease_meta["lease"]`` (shared reader in base.py)."""
+        rows, header_lines = lease_rows_from_meta(lease_meta)
+        return rows, ("\n".join(header_lines) if header_lines else None)
 
     def prepare_lease(self, lease_meta: dict) -> None:
         if self._pool is None or self._event_cfg is None:
@@ -832,7 +788,7 @@ class CupyNoLoop2DSkyBackend(ResidentBackend):
             and self._R_net_cp is not None
             and (self._sky_prop is None or not self._sky_prop.is_fitted)
         ):
-            n_pil = min(self._pilot_count, len(rows))
+            n_pil = min(self._pilot["pilot_points"], len(rows))
             pilot_items: list[tuple[tuple[float, ...], dict[str, Any]]] = []
             for idx in range(n_pil):
                 if self._cancel_requested:
@@ -844,6 +800,21 @@ class CupyNoLoop2DSkyBackend(ResidentBackend):
                 pilot_items.append((row, packed_i))
             if not self._cancel_requested:
                 self._fit_sky_proposal_from_pilot(pilot_items)
+        if self._sky_proposal_mode == "network-2d" and not self._cancel_requested:
+            self._require_2d_sky("prepare_lease")
+
+    def _sky_2d_ready(self) -> bool:
+        return self._sky_prop is not None and self._sky_prop.is_fitted and self._R_net_cp is not None
+
+    def _require_2d_sky(self, where: str) -> None:
+        """Fail closed: under sky_proposal network-2d no row may be integrated with an isotropic sky."""
+        if not self._sky_2d_ready():
+            raise RuntimeError(
+                f"CupyNoLoop2DSkyBackend.{where}: sky_proposal network-2d was requested but no 2D sky "
+                f"proposal was fitted or loaded (network frame "
+                f"{'present' if self._R_net_cp is not None else 'absent'}, artifact "
+                f"{self._artifact_proposal_path()!r}) (fail-closed)"
+            )
 
     def _fetch_packed(self, point_row: Sequence[float]) -> tuple[dict[str, Any], float]:
         row_key = tuple(float(x) for x in point_row[:8])
@@ -871,6 +842,8 @@ class CupyNoLoop2DSkyBackend(ResidentBackend):
         if self._cancel_requested:
             return _failed_row(point_row, n_tot, err="cancelled")
 
+        if self._sky_proposal_mode == "network-2d":
+            self._require_2d_sky("integrate_point")
         packed, t_pre = self._fetch_packed(point_row)
         if "_error" in packed:
             return _failed_row(point_row, n_tot, t_pre=t_pre, err=str(packed["_error"]))
