@@ -223,7 +223,8 @@ since the last one, because rows do not name the command that made them.
 
 ## Tests
 
-`test/ledger/test_ledger_run.py` has three kinds of test, none with a real likelihood.
+`test/ledger/test_ledger_run.py` and `test_ledger_spool.py` (pilots, `verify`) have three
+kinds of test, none with a real likelihood.
 
 | Kind | Covers |
 |---|---|
