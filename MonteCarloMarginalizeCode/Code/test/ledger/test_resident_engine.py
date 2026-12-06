@@ -513,6 +513,18 @@ def test_crash_on_key_strikes_and_barren_limit(tmp_path):
     )
     assert res_a.returncode == 4, res_a.stdout + res_a.stderr
 
+    # Protects: a worker that dies in mid-lease loses none of the rows it finished, though its
+    # shard is synced only every SYNC_ROWS rows (resident.py).  Oracle: the lease's key order.
+    # The first launch died on the crash key, so its shard holds exactly the keys before it.
+    recs_a = [json.loads(x) for x in open(run_a / "ctl" / "leases.jsonl", encoding="utf-8")]
+    first = next(r for r in recs_a if r.get("in_flight") == [1, bad_s, bad_i])
+    lease_keys = [tuple(k) for k in json.load(open(run_a / "leases" / (first["lease"] + ".json"), encoding="utf-8"))["keys"]]
+    before = lease_keys[:lease_keys.index((bad_s, bad_i))]
+    assert before, "the crash key must not be the lease's first"
+    shard_keys = [(json.loads(x)["s"], json.loads(x)["i"]) for x in open(first["shard"], encoding="utf-8") if x.strip()]
+    assert shard_keys[:len(before)] == before
+    assert first["rows"] == len(before)
+
     rows_a, _ = run.ledger()
     assert len(rows_a) == 20
     assert rows_a[(1, bad_s, bad_i)]["status"] == "FAILED"

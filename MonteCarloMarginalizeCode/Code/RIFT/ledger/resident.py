@@ -68,11 +68,43 @@ def _write_ndjson(fd: int, payload: dict) -> None:
         written += os.write(fd, view[written:])
 
 
-def _write_inflight(path: str, version: int, stream: int, index: int) -> None:
-    with open(path, "w", encoding="utf-8") as f:
-        json.dump({"key": [int(version), int(stream), int(index)], "phase": "running"}, f)
-        f.flush()
-        os.fsync(f.fileno())
+# Durability of a lease's files (RO, 2026-12-06).  Each shard line is written and flushed to
+# the kernel when its row ends, so a reader on this node sees it at once and a killed worker
+# loses no finished row.  fsync, which makes the lines survive the loss of the node, runs
+# every SYNC_ROWS rows or SYNC_SECONDS seconds, and when the lease ends.  On CephFS at SPORC an
+# fsync of the shard and of the in-flight file at each row cost 0.11 s of a 0.41 s row (job
+# 22212520).  A node lost in mid-lease loses at most the rows since the last fsync: they are
+# missing from the shard, and a later lease runs them again.
+#
+# The in-flight file is rewritten in place and never synced.  Its readers are on this node
+# (the pilot's record of the lease, the idle watch), except a pilot that closes the lease of
+# a lost pilot.  That close charges no strike; it only moves the key last (spool rule 14).
+SYNC_ROWS = 32
+SYNC_SECONDS = 10.0
+_INFLIGHT_WIDTH = 80   # each record is padded to this width, so a rewrite never shortens the file
+
+
+class _Inflight:
+    """The key a worker is on, in SHARD.inflight, rewritten in place with one pwrite.  A reader
+    never sees an empty file, and no fsync is made (see SYNC_ROWS)."""
+
+    def __init__(self, path: str):
+        self.path, self.fd = path, None
+
+    def set(self, version: int, stream: int, index: int) -> None:
+        text = json.dumps({"key": [int(version), int(stream), int(index)], "phase": "running"})
+        data = text.ljust(_INFLIGHT_WIDTH).encode("utf-8")
+        if self.fd is None:
+            self.fd = os.open(self.path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC | os.O_CLOEXEC, 0o644)
+        os.pwrite(self.fd, data, 0)
+        if len(data) > _INFLIGHT_WIDTH:          # a key wider than the pad: drop any old tail
+            os.ftruncate(self.fd, len(data))
+
+    def clear(self) -> None:
+        if self.fd is not None:
+            os.close(self.fd)
+            self.fd = None
+        _clear_inflight(self.path)
 
 
 def _clear_inflight(path: str) -> None:
@@ -130,7 +162,9 @@ def execute_lease(
     cancel_event: threading.Event | None = None,
     base: str | None = None,
 ) -> tuple[int, bool]:
-    """Execute every point in a lease with per-key .inflight and fsynced shard rows."""
+    """Execute every point in a lease.  Each row's line is flushed when the row ends and
+    synced every SYNC_ROWS rows or SYNC_SECONDS seconds and at the end; the in-flight file
+    names the key being worked on."""
     meta = json.load(open(keys_path, encoding="utf-8"))
     keys = meta["keys"]
     versions = meta.get("versions") or [meta["version"]] * len(keys)
@@ -149,14 +183,17 @@ def execute_lease(
     rows_written = 0
     preempted = False
     t_last = time.monotonic()
+    flight = _Inflight(inflight_path)
+    synced_rows, t_sync = 0, t_last
 
-    with open(shard_path, "a", encoding="utf-8") as out:
+    out = open(shard_path, "a", encoding="utf-8")
+    try:
         for lease_row, ((s, i), ver, g) in enumerate(zip(keys, versions, grid)):
             if cancel_event is not None and cancel_event.is_set():
                 preempted = True
                 break
             v, s, i = int(ver), int(s), int(i)
-            _write_inflight(inflight_path, v, s, i)
+            flight.set(v, s, i)
             t_pre = float(time.monotonic() - t_last)
             key_seed = derive_key_seed(meta["seed"], v, s, i)
             point_row = [float(x) for x in g]
@@ -203,12 +240,27 @@ def execute_lease(
                     row["reason"] = "backend returned non-finite lnL"
 
             out.write(json.dumps(row) + "\n")
+            out.flush()                    # in the kernel now: a killed worker keeps this row
+            rows_written += 1
+            now = time.monotonic()
+            if rows_written - synced_rows >= SYNC_ROWS or now - t_sync >= SYNC_SECONDS:
+                os.fsync(out.fileno())
+                synced_rows, now = rows_written, time.monotonic()
+                t_sync = now
+            t_last = now
+    finally:
+        # The lease's lines are synced however it ends.  After an exception the in-flight
+        # file stays, as before, for the pilot's record of the lease.
+        try:
             out.flush()
             os.fsync(out.fileno())
-            rows_written += 1
-            t_last = time.monotonic()
+        finally:
+            out.close()
+            if flight.fd is not None:
+                os.close(flight.fd)
+                flight.fd = None
 
-    _clear_inflight(inflight_path)
+    flight.clear()
     if cancel_event is not None and cancel_event.is_set():
         preempted = True
         backend.on_cancel()
