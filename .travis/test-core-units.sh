@@ -179,6 +179,10 @@ FILES=(
   # set this job's wall time.  They share test/ledger/conftest.py: keep them contiguous.
   "$C/test/ledger/test_ledger_run.py"
   "$C/test/ledger/test_ledger_spool.py"
+  # -- resident engine (RIFT/ledger/resident.py, RIFT/ledger/backends): the persistent worker with the
+  # stand-in backend, and the sky proposal in NumPy.  No GPU, no jax, no cupy.
+  "$C/test/ledger/test_resident_engine.py"
+  "$C/test/ledger/test_sky_proposal_and_backends.py"
   # -- hyperpipe pseudo-pipe builder (PR 181).  Every file below was run individually under a
   # runner-like import environment on CIT (IGWN conda python with htcondor/asimov/pesummary
   # blocked via a sys.meta_path finder, glue present -- pip lalsuite's closure carries
