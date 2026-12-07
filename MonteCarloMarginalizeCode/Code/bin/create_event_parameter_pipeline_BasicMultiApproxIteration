@@ -184,6 +184,8 @@ parser.add_argument("--input-grid",default="overlap-grid.xml.gz")
 parser.add_argument("--cip-args",default=None,help="filename of args_cip.txt file  which holds CIP arguments.  Should NOT conflict with arguments auto-set by this DAG ... in particular, i/o arguments will be modified. ")
 parser.add_argument("--cip-args-list",default=None,help="filename of args_cip_list.file, which holds CIP arguments.  Overrides cip-args if present. One CIP_n.sub file is created for each line in the file, which is used for an integer m iterations, where m is the first item of each line (normally 'X' in CIP)")
 parser.add_argument("--cip-explode-jobs",default=None,type=int,help="Number of CIP jobs to use to use in parallel to produce posterior samples for each iteration. Code will generate a fit first, save it, use this number of workers in parallel to generate samples, and then consolidates the samples together. Note that --n-output-samples and --n-eff are NOT adjusted ... if the user wants to adaptively fix the resolution, that needs to be controlled at a higher level")
+parser.add_argument("--cip-n-eff-last",default=None,type=int,help="If set, the --n-eff of the terminal CIP job when --last-iteration-extrinsic is set; replaces the --n-eff in the final CIP line. Default unset (no change).")
+parser.add_argument("--cip-n-eff-last-lower-bound",default=None,type=int,help="If set, a floor on the --n-eff of the terminal CIP job when --last-iteration-extrinsic is set (CIP's default 3000 if the final line sets none). Default unset (no change).")
 parser.add_argument("--cip-explode-jobs-flat",action='store_true',help="Pass to use the same arguments for all worker jobs. The main job will be /bin/true.")
 parser.add_argument("--puff-exe",default=None,help="util_ParameterPuffball.py")
 parser.add_argument("--puff-args",default=None,help="util_ParameterPuffball arguments.  If not specified, puffball will not be performed  ")
@@ -977,6 +979,14 @@ if opts.last_iteration_extrinsic:
         cip_args_terminal)
     cip_args_terminal += " --n-output-samples {} ".format(
         terminal_intrinsic_count)
+    if (opts.cip_n_eff_last is not None) or (opts.cip_n_eff_last_lower_bound is not None):
+        _line_neff = re.findall(r'(?<!\S)--n-eff(?:=|\s+)(\S+)', cip_args_terminal)
+        _terminal_neff = float(_line_neff[-1]) if _line_neff else 3e3   # CIP's default
+        if opts.cip_n_eff_last is not None:
+            _terminal_neff = opts.cip_n_eff_last
+        if (opts.cip_n_eff_last_lower_bound is not None) and (_terminal_neff < opts.cip_n_eff_last_lower_bound):
+            _terminal_neff = opts.cip_n_eff_last_lower_bound
+        cip_args_terminal += " --n-eff {} ".format(_terminal_neff)
     cip_terminal_job, cip_terminal_job_name = dag_utils.write_CIP_sub(tag='CIP_terminal',log_dir=None,arg_str=cip_args_terminal,request_memory=opts.request_memory_CIP,input_net=opts.working_directory+'/approx_$(macroapprox)_all.net',output='approx_$(macroapprox)_overlap-grid-$(macroiterationnext)',out_dir=opts.working_directory,exe=opts.cip_exe,universe=local_worker_universe)
     cip_terminal_job.add_condor_cmd("initialdir",opts.working_directory+"/approx_$(macroapprox)_iteration_$(macroiteration)_cip")
     cip_terminal_job.set_log_file(opts.working_directory+"/approx_$(macroapprox)_iteration_$(macroiteration)_cip/logs/cipterm-$(cluster)-$(process).log")

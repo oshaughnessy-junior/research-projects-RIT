@@ -743,8 +743,8 @@ parser.add_argument("--internal-last-iteration-extrinsic-samples-per-ile",defaul
 parser.add_argument("--internal-last-iteration-extrinsic-samples-per-ile-internal",default=10,type=int,help="Draw this many samples from each ILE job")
 parser.add_argument("--internal-cip-cap-neff",type=int,default=500,help="Largest value for CIP n_eff to use for *non-final* iterations. ALWAYS APPLIED. ")
 parser.add_argument("--internal-cip-neff-internal",type=int,default=None,help="If set, the per-worker CIP --n-eff for every iteration group except the last. Replaces the default, which is min(n_output_samples/cip_explode_jobs, internal_cip_cap_neff/cip_explode_jobs + 1). Default unset (no change).")
-parser.add_argument("--internal-cip-neff-internal-last",type=int,default=None,help="If set, the per-worker CIP --n-eff for the last iteration group. Replaces the default n_output_samples/cip_explode_jobs_last. Default unset (no change).")
-parser.add_argument("--internal-cip-neff-lower-bound",type=int,default=None,help="If set, a floor on the per-worker CIP --n-eff for every iteration group, applied after the defaults and --internal-cip-neff-internal[-last]. Use when many CIP workers drive internal_cip_cap_neff/cip_explode_jobs too low. Default unset (no change).")
+parser.add_argument("--internal-cip-neff-internal-last",type=int,default=None,help="If set, the per-worker CIP --n-eff for the last iteration group. Without --add-extrinsic it replaces n_output_samples/cip_explode_jobs_last in the CIP line. With --add-extrinsic the builder sets the final workers' --n-eff to n_output_samples_last/cip_explode_jobs_last, so this is also passed to the builder as --cip-n-eff-last and replaces that. Default unset (no change).")
+parser.add_argument("--internal-cip-neff-lower-bound",type=int,default=None,help="If set, a floor on the per-worker CIP --n-eff for every iteration group, applied after the defaults and --internal-cip-neff-internal[-last]. Use when many CIP workers drive internal_cip_cap_neff/cip_explode_jobs too low. Also passed to the builder as --cip-n-eff-last-lower-bound, so it reaches the final workers with --add-extrinsic. Default unset (no change).")
 # --- Alt config: resolve transverse-spin (chi1_perp) tails, esp. low mass (transverse-spin study) ---
 # The interim CIP posterior is the COMBINATION of the cip-explode-jobs worker cohort; its NET
 # effective-sample count (not any single worker's n_eff) is what resolves the transverse tails.
@@ -3307,6 +3307,12 @@ if opts.cip_explode_jobs:
        cmd += " --cip-explode-jobs-flat "
    if opts.cip_explode_jobs_last:
        cmd += " --cip-explode-jobs-last {} ".format(opts.cip_explode_jobs_last)
+# With --last-iteration-extrinsic the builder sets the final CIP workers' --n-eff itself,
+# after the CIP line, so the final-group overrides must reach it too.
+if opts.internal_cip_neff_internal_last is not None:
+    cmd += " --cip-n-eff-last {} ".format(opts.internal_cip_neff_internal_last)
+if opts.internal_cip_neff_lower_bound is not None:
+    cmd += " --cip-n-eff-last-lower-bound {} ".format(opts.internal_cip_neff_lower_bound)
 # Effective phase coordinates need flat workers for EVERY fit method, including the default gp:
 # CIP refuses stored fits (--fit-load-gp) with these coordinates, so each exploded worker must
 # compute its own fresh fit.  Either explode route above creates workers.
