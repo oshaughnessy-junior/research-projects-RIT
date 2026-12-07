@@ -105,7 +105,8 @@ def test_cpu_q_product_peak_memory_is_one_tile(monkeypatch):
     finally:
         tracemalloc.stop()
     out_bytes = 16 * n_ext * npts
-    assert peak < out_bytes + 4 * cap, peak
+    # one live tile (each is freed before the next is built), plus small per-row temporaries
+    assert peak < out_bytes + 1.6 * cap, peak
 
 
 def _brute_cubic(series, pos):
@@ -250,3 +251,42 @@ def test_noloop_with_one_row_tiles_matches_the_untiled_contraction(monkeypatch):
                     tvals, p, lookup, block, ct, ct, epoch, **kw))
             assert np.any(ref != 0)
             assert got.tobytes() == ref.tobytes(), (stencil, pm)
+
+
+def test_cpu_q_product_rejects_mismatched_rows():
+    import pytest
+    import RIFT.likelihood.factored_likelihood as FL
+    q = np.ones((50, 2), complex)
+    start = np.zeros(4, dtype=np.int32)
+    with pytest.raises(ValueError, match="rows"):
+        FL._q_inner_product_numpy(q, np.ones((5, 2), complex), start, None, 8, "nearest")
+
+
+def test_fused_calmarg_numpy_matches_brute_force_at_block_edges(monkeypatch):
+    """Windows that start before a realization block or run past its end read zeros,
+    never the neighbouring block.  One-row tiles; brute-force sum written out."""
+    import RIFT.likelihood.Q_fused_calmarg as QF
+    rng = np.random.default_rng(12)
+    n_det, n_cal, N, n_lms, n_ext, npts = 2, 3, 30, 3, 9, 12
+    Q = rng.normal(size=(n_det, n_cal * N, n_lms)) + 1j * rng.normal(size=(n_det, n_cal * N, n_lms))
+    A = rng.normal(size=(n_det, n_ext, n_lms)) + 1j * rng.normal(size=(n_det, n_ext, n_lms))
+    ifirst = rng.integers(-npts - 2, N + 2, size=(n_det, n_ext))
+    ifirst[0, 0], ifirst[1, 1] = -5, N - 4          # partial overlap at both ends
+    invDist = rng.uniform(0.5, 2.0, n_ext)
+    rho_sq = np.broadcast_to(rng.uniform(0.0, 3.0, n_ext)[:, None], (n_ext, npts)).copy()
+    w_t = rng.uniform(0.5, 1.0, npts)
+    monkeypatch.setattr(QF, "_GATHER_MAX_BYTES", 1)
+    got = QF.Q_fused_calmarg_numpy(Q, A, ifirst, invDist, rho_sq, w_t, n_cal, N)
+    ref = np.empty(n_ext)
+    for e in range(n_ext):
+        total = 0.0
+        for c in range(n_cal):
+            for t in range(npts):
+                kappa = 0j
+                for d in range(n_det):
+                    i = ifirst[d, e] + t
+                    if 0 <= i < N:
+                        kappa += A[d, e] @ Q[d, c * N + i]
+                total += w_t[t] * np.exp((kappa * invDist[e]).real - 0.5 * rho_sq[e, t])
+        ref[e] = np.log(total) - np.log(n_cal)
+    assert np.allclose(got, ref, rtol=0, atol=1e-12)

@@ -34,7 +34,8 @@ development tree is rift_O4d; PRs refer to oshaughn/research-projects-RIT.
      the time-indexed self terms, slow rotation and finite-size response.  The full
      (n_extrinsic, npts, n_lm) window and a same-sized temporary are no longer built.  With 21
      modes and 800 time bins, peak memory falls from 4.4 to 0.64 GiB at 8000 samples; at 40000
-     samples it is 1.6 GiB, against about 20 GiB before.  Results are bit-identical, except that
+     samples it is 1.6 GiB, against about 20 GiB before.  The fused CPU reduction still holds an
+     (n_cal, n_extrinsic, npts) real lnL(t) array.  Results are bit-identical, except that
      CPU 'nearest' slow rotation and finite-size response now zero-extend a window past the
      buffer edge, as their GPU paths do.  They used to raise or, for a window wholly before
      the buffer start, return values from the buffer tail (fork PR #563).
