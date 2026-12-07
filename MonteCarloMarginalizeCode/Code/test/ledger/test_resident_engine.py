@@ -32,6 +32,7 @@ if CODE not in sys.path:
 
 import fake_engine  # noqa: E402
 from RIFT.ledger import backends, controller, inproc, spool  # noqa: E402
+from RIFT.ledger import resident as resident_mod  # noqa: E402
 
 SCHEMA_KEYS = {
     "v", "s", "i", "lease_row", "status", "lnL", "sigma", "effsamp",
@@ -962,6 +963,116 @@ def test_orphan_resident_worker_reaped_on_restart(tmp_path):
     assert res.returncode == 4, res.stdout + res.stderr  # max_learn_versions=1
     assert not _pid_alive(pgid), "orphaned resident worker should have been reaped by _reap_orphans"
     assert controller.Run(str(run_dir)).ledger()[1]["repeats"] == 0
+
+
+ROW_FIELDS = ("status", "lnL", "sigma", "effsamp", "ntotal", "key_seed", "point")
+
+
+def _wait_for_rows(run_dir, procs, min_rows, mine=lambda shard: True):
+    """The shard of a lease in flight that holds `min_rows` rows, as a node is lost in
+    mid-lease.  Fails if a process in `procs` ends first."""
+    deadline = time.monotonic() + 120.0
+    while time.monotonic() < deadline:
+        for p in procs:
+            assert p.poll() is None, "rc %s before the node was lost:\n%s" % (p.returncode, open(p.args_log).read()[-2000:])
+        for flight in glob.glob(os.path.join(str(run_dir), "ledger", "*.inflight")):
+            shard = flight[:-len(".inflight")]
+            if os.path.exists(shard) and mine(shard) and open(shard).read().count("\n") >= min_rows:
+                return shard
+        time.sleep(0.02)
+    raise AssertionError("no lease reached %d rows" % min_rows)
+
+
+def _lose_the_node(pgids, shard):
+    """Kill the process groups of one node at once, then leave its shard as a lost node does:
+    the rows up to a sync point, a torn half of the next row, and 512 NUL bytes (a size the
+    filesystem kept without the data).  The in-flight file stays."""
+    for pgid in pgids:
+        try:
+            os.killpg(pgid, signal.SIGKILL)
+        except OSError:
+            pass
+    assert not _survivors(pgids)
+    lines = open(shard).read().split("\n")
+    keep = resident_mod.SYNC_ROWS
+    with open(shard, "w") as f:
+        f.write("\n".join(lines[:keep]) + "\n" + lines[keep][: len(lines[keep]) // 2] + "\0" * 512)
+    assert os.path.exists(shard + ".inflight")
+
+
+def _start(cmd, log, sleep):
+    with open(log, "w") as out:
+        p = subprocess.Popen(cmd, env=_env({"LEDGER_FAKE_SLEEP": sleep}), stdout=out, stderr=subprocess.STDOUT,
+                             start_new_session=True)
+    p.args_log = log
+    return p
+
+
+def _assert_same_rows_and_estimate(clean, lost, partial_lines):
+    rows_a, _ = controller.Run(str(clean)).ledger()
+    rows_b, stat = controller.Run(str(lost)).ledger()
+    assert stat["partial_lines"] == partial_lines and stat["repeats"] == 0
+    assert set(rows_a) == set(rows_b)
+    for k in rows_a:
+        for f in ROW_FIELDS:
+            assert rows_a[k][f] == rows_b[k][f], "row %s differs in %s" % (k, f)
+    a, b = (json.load(open(os.path.join(str(d), "certificate.json"))) for d in (clean, lost))
+    assert a["proposals"] == b["proposals"] and a["estimate"] == b["estimate"]
+
+
+def test_a_node_lost_twice_in_mid_lease_changes_no_row_and_no_estimate(tmp_path):
+    """Protects: a node lost in mid-lease (supervisor and resident worker killed at once,
+    rows after the last sync gone, a torn row and NUL bytes at the end of the shard) changes
+    no row, no proposal and no estimate once the run is restarted on another node.  Oracle:
+    metamorphic, against the uninterrupted run with the same seed."""
+    clean = tmp_path / "clean"
+    assert _run_bounded(_base_cmd(clean), env=_env()).returncode == 0
+    lost = tmp_path / "lost"
+    torn = []
+    for n in range(2):
+        sup = _start(_base_cmd(lost), str(tmp_path / ("supervisor-%d.log" % n)), "0.01")
+        shard = _wait_for_rows(lost, [sup], resident_mod.SYNC_ROWS + 8)
+        recs = json.load(open(lost / "ctl" / "engines.json"))
+        _lose_the_node([sup.pid] + [r["pgid"] for r in recs], shard)
+        sup.wait(timeout=10)
+        controller.write_atomic(str(lost / "ctl" / "engines.json"),           # the restart is on another node
+                                json.dumps([dict(r, host="lost-node") for r in recs]))
+        torn.append(shard)
+    assert torn[0] != torn[1]
+    res = _run_bounded(_base_cmd(lost), env=_env(), stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+    assert res.returncode == 0, res.stdout + res.stderr
+    _assert_certified_known_answer(lost)
+    _assert_same_rows_and_estimate(clean, lost, partial_lines=2)
+
+
+def test_a_spool_node_lost_in_mid_lease_costs_no_point(tmp_path):
+    """Protects: under the spool transport, a node lost in mid-lease (its pilot and resident
+    worker killed at once, its shard torn) is found by its stale card; the other pilot closes
+    its lease with no strike, runs the missing keys, and gives the rows, proposals and estimate
+    of the uninterrupted run.  Oracle: metamorphic, against the one-process run with the same seed."""
+    clean = tmp_path / "clean"
+    assert _run_bounded(_base_cmd(clean), env=_env()).returncode == 0
+    run = tmp_path / "spool"
+    cmd = _base_cmd(run, ["--transport", "spool", "--fleet", "2", "--poll", "0.1", "--stale-after", "2"])
+    victim = _start(cmd, str(tmp_path / "victim.log"), "0.02")
+    other = _start(cmd, str(tmp_path / "other.log"), "0")
+
+    def victims(shard):
+        base = "lease-" + os.path.basename(shard)[len("shard-"):-len(".jsonl")]
+        return bool(glob.glob(str(run / "spool" / "claimed" / ("%s.*-%d-*.json" % (base, victim.pid)))))
+
+    shard = _wait_for_rows(run, [victim, other], resident_mod.SYNC_ROWS + 8, victims)
+    base = "lease-" + os.path.basename(shard)[len("shard-"):-len(".jsonl")]
+    worker = _lease_worker_pids(run)[base + ".log"]
+    _lose_the_node([victim.pid, os.getpgid(worker)], shard)
+    assert not _survivors([worker])
+    victim.wait(timeout=10)
+    assert other.wait(timeout=240) == 0, open(other.args_log).read()[-2000:]
+    _assert_certified_known_answer(run)
+    _assert_same_rows_and_estimate(clean, run, partial_lines=1)
+    rec = json.load(open(run / "spool" / "done" / (base + ".json")))
+    assert rec["stale"] and rec["killed"] and rec["in_flight"] is not None
+    assert json.load(open(run / "ctl" / "supervisor_state.json"))["strikes"] == {}
 
 
 def main():
