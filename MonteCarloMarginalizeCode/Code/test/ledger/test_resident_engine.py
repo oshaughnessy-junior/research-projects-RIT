@@ -493,6 +493,47 @@ def test_engine_idle_kills_hung_worker_defers_inflight_zero_strike_respawns(tmp_
     assert len(rows) == 20 and all(r["status"] == "OK" for r in rows.values())
 
 
+def test_cancel_during_a_row_leaves_its_key_without_a_row(tmp_path):
+    """Protects: a cancel that arrives while a row runs leaves that key with no row, whether the
+    backend gives up on the row or finishes it, so a later lease runs it.  A FAILED row would be
+    final for the key; a row after a peer closed the lease would repeat one.  Oracle: the
+    lease's key order."""
+    for answer in ("FAILED", "OK"):
+        _cancel_during_a_row(tmp_path / answer, answer)
+
+
+def _cancel_during_a_row(tmp_path, answer):
+    import threading
+    from RIFT.ledger import resident
+
+    tmp_path.mkdir()
+    lease, keys = tmp_path / "lease-x.dat", tmp_path / "lease-x.json"
+    lease.write_text("# header\n" + "".join("0 0 %d 30 0 0 0 0 0 0\n" % (30 + k) for k in range(3)))
+    keys.write_text(json.dumps({"keys": [[0, 0], [0, 1], [0, 2]], "version": 1, "seed": 7, "n_max_samples": 16}))
+    cancel = threading.Event()
+
+    class Backend:
+        def prepare_lease(self, meta):
+            pass
+
+        def integrate_point(self, point_row, key, key_seed, n_max_samples):
+            if key[2] == 1:                       # the cancel lands while this row starts
+                cancel.set()
+                if answer == "FAILED":
+                    return {"status": "FAILED", "error": "cancelled", "point": point_row}
+            return {"status": "OK", "lnL": 1.0, "sigma": 0.1, "effsamp": 10.0, "ntotal": 16, "point": point_row}
+
+        def on_cancel(self):
+            pass
+
+    shard = tmp_path / "shard-x.jsonl"
+    n, preempted = resident.execute_lease(Backend(), str(lease), str(keys), str(shard), cancel_event=cancel)
+    rows = [json.loads(x) for x in open(shard, encoding="utf-8") if x.strip()]
+    assert (n, preempted) == (1, True)
+    assert [(r["s"], r["i"], r["status"]) for r in rows] == [(0, 0, "OK")]
+    assert not os.path.exists(str(shard) + ".inflight")
+
+
 def test_crash_on_key_strikes_and_barren_limit(tmp_path):
     """(7) Crash on one key charges _strike (>=2 -> FAILED); persistent 0-row crash hits BARREN_LIMIT -> 6."""
     # Part A: single key crash after writing >= 1 row

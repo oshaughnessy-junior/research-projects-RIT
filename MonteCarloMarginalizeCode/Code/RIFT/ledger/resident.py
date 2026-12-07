@@ -199,6 +199,12 @@ def execute_lease(
             point_row = [float(x) for x in g]
             res = backend.integrate_point(point_row, (v, s, i), key_seed, int(meta["n_max_samples"]))
 
+            if cancel_event is not None and cancel_event.is_set():
+                # A cancel that came during the row leaves its key with no row, as when M1 kills
+                # the engine of a closed lease, and a later lease runs it.  A backend that saw the
+                # cancel returns a failed row, which would be final for the key.
+                preempted = True
+                break
             status = str(res.get("status", "OK"))
             lnl = res.get("lnL")
             sigma = res.get("sigma")
