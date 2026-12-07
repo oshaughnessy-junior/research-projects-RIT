@@ -1196,6 +1196,99 @@ def test_jax_sky_draw_is_traceable_and_matches_numpy_density():
     assert res["max_abs_dlw"] <= 1e-7, res
 
 
+class _NumpyAsCupyRng:
+    """numpy.random.Generator with the dtype argument cupy's Generator takes."""
+
+    def __init__(self, seed):
+        self._g = np.random.default_rng(seed)
+
+    def random(self, n, dtype=np.float64):
+        return self._g.random(n, dtype=dtype)
+
+    def uniform(self, lo, hi, n, dtype=np.float64):
+        return self._g.uniform(lo, hi, n)
+
+    def standard_normal(self, n, dtype=np.float64):
+        return self._g.standard_normal(n, dtype=dtype)
+
+
+def _cupy_sky_draw_stats(xp, rng, prop, n):
+    """For draws of the CuPy backend's sky sampler run with array module xp: E_q[p/q], the
+    largest z-score of E_q[f p/q] against E_p[f] over f = 1, sin phi_n, cos phi_n, cos theta_n,
+    [phi_n < pi] (isotropic p: 1, 0, 0, 0, 1/2), and the largest difference from the NumPy
+    density."""
+    be = CupyNoLoop2DSkyBackend()
+    be._cp, be._sky_prop, be._sky_cp_cache = xp, prop, None
+    be._R_net_cp, be._gmst = xp.asarray(prop.R, dtype=xp.float64), prop.gmst
+    ra, dec, _phi, _incl, _psi, lw = be._draw_2d_sky_tile_cp(n, rng)
+    ra, dec, lw = (np.asarray(x.get() if hasattr(x, "get") else x) for x in (ra, dec, lw))
+    theta_n, phi_n = equatorial_to_network(ra, dec, prop.R, prop.gmst)
+    lw_np = -math.log(4.0 * math.pi) - prop.log_q(np.cos(theta_n), phi_n)
+    w = np.exp(lw)
+    z = []
+    for f, target in ((1.0, 1.0), (np.sin(phi_n), 0.0), (np.cos(phi_n), 0.0), (np.cos(theta_n), 0.0),
+                      ((phi_n < np.pi).astype(float), 0.5)):
+        x = w * f
+        z.append((float(np.mean(x)) - target) / (float(np.std(x)) / math.sqrt(len(x))))
+    return {"mean_pq": float(np.mean(w)), "max_abs_z": float(np.max(np.abs(z))), "z": z,
+            "max_abs_dlw": float(np.max(np.abs(lw - lw_np))), "finite": bool(np.all(np.isfinite(lw)))}
+
+
+_CUPY_DRAW_PROBE = r"""
+import json, sys
+sys.path.insert(0, sys.argv[2])
+import test_sky_proposal_and_backends as T          # imports no GPU stack
+from RIFT.ledger.backends._sky_proposal import Defensive2DNetworkSkyProposal
+try:
+    import cupy as cp
+    cp.cuda.runtime.getDeviceCount()
+except Exception as exc:
+    print(json.dumps({"skip": "no cupy GPU: %s" % type(exc).__name__}))
+    sys.exit(0)
+d = json.loads(sys.argv[1])
+prop = Defensive2DNetworkSkyProposal.from_dict(d["prop"])
+print(json.dumps(T._cupy_sky_draw_stats(cp, cp.random.default_rng(d["seed"]), prop, d["n"])))
+"""
+
+
+def test_cupy_sky_draw_matches_numpy_density():
+    """Protects: the CuPy backend's 2D-sky sampler draws from the density whose log it returns,
+    which every importance-sampled row divides by.  Oracle: for the isotropic prior p,
+    E_q[f p/q] = E_p[f] within 4 standard errors over 200000 draws, for five functions f of the
+    network-frame sky point; and every log weight equals the NumPy proposal's
+    -log(4 pi) - log_q at the same sky point (via equatorial_to_network) to 1e-9.
+    (a) NumPy stands in for CuPy, so no GPU is needed; (b) where cupy and a GPU exist, a fresh
+    interpreter runs the same check on the GPU."""
+    R = build_network_frame(_LOC_H1, _LOC_L1)
+    rng = np.random.default_rng(2027)
+    ct = rng.uniform(-1.0, 1.0, 50000)
+    ph = rng.uniform(0.0, 2.0 * np.pi, 50000)
+    # The toy blob and ring, turned so the blob is at phi = pi/2: a proposal with no symmetry in
+    # phi, so a sampler that draws phi wrong for one component moves E_q[p/q].
+    prop = Defensive2DNetworkSkyProposal(R=R, gmst=_TEST_GMST).fit(ct, ph, _toy_sphere_logL(ct, ph - 0.5 * np.pi), seed=19)
+    assert prop.w_gmm > 0.0 and prop.w_ring > 0.0
+
+    res = _cupy_sky_draw_stats(np, _NumpyAsCupyRng(7), prop, 200000)
+    assert res["finite"]
+    assert res["max_abs_z"] <= 4.0, res
+    assert res["max_abs_dlw"] <= 1e-9, res
+
+    code_root = str(Path(__file__).resolve().parents[2])
+    env = dict(os.environ, PYTHONPATH=os.pathsep.join(
+        [code_root] + ([os.environ["PYTHONPATH"]] if os.environ.get("PYTHONPATH") else [])))
+    arg = json.dumps({"prop": prop.to_dict(), "n": 200000, "seed": 7})
+    out = subprocess.run([sys.executable, "-c", _CUPY_DRAW_PROBE, arg, str(Path(__file__).resolve().parent)],
+                         env=env, capture_output=True, text=True, timeout=300)
+    assert out.returncode == 0, out.stdout[-2000:] + out.stderr[-4000:]
+    res = json.loads(out.stdout.strip().splitlines()[-1])
+    if "skip" in res:
+        print("SKIP part (b): " + res["skip"])
+        return
+    assert res["finite"]
+    assert res["max_abs_z"] <= 4.0, res
+    assert res["max_abs_dlw"] <= 1e-9, res
+
+
 # ---------------------------------------------------------------------------
 # Pilot stages, run settings, and the experimental JAX backend
 # ---------------------------------------------------------------------------
