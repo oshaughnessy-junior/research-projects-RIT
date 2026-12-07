@@ -197,9 +197,11 @@ two primitives.
 `FL._q_window_numpy_interp` / `FL._q_inner_product_gpu`, so they inherit whatever the two
 primitives do. Three variants, three implementations of the weights, not nine.
 
-On numpy every call site contracts through `FL._q_inner_product_numpy`, which builds the
-`(n_extrinsic, npts, n_lm)` window in tiles of extrinsic rows of at most
-`_Q_CPU_WINDOW_MAX_BYTES` (64 MiB) and contracts each tile. The untiled window was
+On numpy every windowed call site contracts through `FL._q_inner_product_numpy`, which builds
+the `(n_extrinsic, npts, n_lm)` window in tiles of extrinsic rows of at most
+`_Q_CPU_WINDOW_MAX_BYTES` (64 MiB) and contracts each tile. `Q_fused_calmarg_numpy` tiles its
+own nearest gather the same way (`_GATHER_MAX_BYTES`); `_q_inner_product_explicit_times`
+was already chunked. The untiled window was
 `16*n_extrinsic*npts*n_lm` bytes, about 10 GiB at 40000 samples, 800 bins and 21 modes. The
 result is bit-identical to the untiled contraction (`test/test_noloop_time_interp.py`).
 

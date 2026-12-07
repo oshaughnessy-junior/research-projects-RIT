@@ -864,7 +864,6 @@ def DiscreteFactoredLogLikelihoodViaArrayVectorNoLoopWithRotation(
         else:
             ifirst = np.floor(sample_first).astype(int)
             frac_first = (sample_first - np.floor(sample_first)).astype(np.float64)
-        ilast = ifirst + npts
 
         # ---- arrival-time post-phase (see rotation_post_phase) ----
         # Output sample j of extrinsic sample i is the template placed at arrival time

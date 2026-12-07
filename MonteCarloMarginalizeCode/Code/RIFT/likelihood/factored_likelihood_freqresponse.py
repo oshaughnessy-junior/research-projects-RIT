@@ -438,7 +438,6 @@ def DiscreteFactoredLogLikelihoodFreqResponseNoLoop(
         else:
             ifirst = np.floor(sample_first).astype(int)
             frac_first = (sample_first - np.floor(sample_first)).astype(np.float64)
-        ilast = ifirst + npts
 
         # Device-side arrays for the heavy contraction (identity on CPU; host->device on GPU).
         Ylms_d = xpy.asarray(Ylms); conjY_d = xpy.conj(Ylms_d)

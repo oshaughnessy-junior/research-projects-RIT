@@ -3052,14 +3052,19 @@ def _q_inner_product_numpy(Q_block, A, start_indices, fractional_offsets, npts, 
     """
     n_ext = len(start_indices)
     n_lm = Q_block.shape[1]
+    if A.shape[0] != n_ext:
+        raise ValueError("A has %d rows, start_indices %d" % (A.shape[0], n_ext))
     out = np.empty((n_ext, npts), dtype=np.complex128)
     rows = max(1, int(_Q_CPU_WINDOW_MAX_BYTES) // max(1, 16 * int(npts) * int(n_lm)))
     for e0 in range(0, n_ext, rows):
         e1 = min(n_ext, e0 + rows)
-        frac = None if fractional_offsets is None else fractional_offsets[e0:e1]
+        # 'nearest' never reads the offsets, so do not slice them (a caller may pass a scalar)
+        frac = (None if (fractional_offsets is None or time_interp == 'nearest')
+                else fractional_offsets[e0:e1])
         W = _q_window_numpy_interp(Q_block, start_indices[e0:e1], frac, npts, time_interp,
                                    time_stride=time_stride)
         np.einsum("ej,etj->et", A[e0:e1], W, out=out[e0:e1])
+        del W     # free this tile before the next is built
     return out
 
 

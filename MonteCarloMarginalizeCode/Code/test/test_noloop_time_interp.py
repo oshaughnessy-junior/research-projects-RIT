@@ -106,3 +106,147 @@ def test_cpu_q_product_peak_memory_is_one_tile(monkeypatch):
         tracemalloc.stop()
     out_bytes = 16 * n_ext * npts
     assert peak < out_bytes + 4 * cap, peak
+
+
+def _brute_cubic(series, pos):
+    """Four-point Lagrange value of series (n_time, ...) at real position pos, zero extended.
+    Written out independently of the window builders."""
+    i0 = int(np.floor(pos))
+    u = pos - i0
+    taps = {-1: -u * (u - 1) * (u - 2) / 6, 0: (u + 1) * (u - 1) * (u - 2) / 2,
+            1: -(u + 1) * u * (u - 2) / 2, 2: (u + 1) * u * (u - 1) / 6}
+    val = np.zeros(series.shape[1:], dtype=complex)
+    for off, w in taps.items():
+        if 0 <= i0 + off < series.shape[0]:
+            val = val + w * series[i0 + off]
+    return val
+
+
+def test_time_indexed_self_terms_follow_the_stride(monkeypatch):
+    """_time_indexed_self_term and its SVD-compressed form gather U(t), V(t) at
+    ifirst + stride*j + frac.  Checked against a brute-force sum, with one-row tiles."""
+    import RIFT.likelihood.factored_likelihood as FL
+    rng = np.random.default_rng(5)
+    n_full, n_lm, n_ext, npts, stride = 90, 3, 6, 9, 2
+    U = rng.normal(size=(n_full, n_lm, n_lm)) + 1j * rng.normal(size=(n_full, n_lm, n_lm))
+    V = rng.normal(size=(n_full, n_lm, n_lm)) + 1j * rng.normal(size=(n_full, n_lm, n_lm))
+    F = rng.normal(size=n_ext) + 1j * rng.normal(size=n_ext)
+    Y = rng.normal(size=(n_ext, n_lm)) + 1j * rng.normal(size=(n_ext, n_lm))
+    ifirst = rng.integers(-2, n_full - stride * npts + 2, size=n_ext).astype(np.int32)
+    frac = rng.uniform(0.0, 1.0, size=n_ext)
+    monkeypatch.setattr(FL, "_Q_CPU_WINDOW_MAX_BYTES", 1)
+    comp = FL.compress_time_indexed_cross_terms(U, V, 1e-14)   # keeps every component of a random U
+    for stencil in ("nearest", "cubic"):
+        ref = np.zeros((n_ext, npts))
+        for e in range(n_ext):
+            for t in range(npts):
+                if stencil == "nearest":
+                    i = ifirst[e] + stride * t
+                    Ut, Vt = (U[i], V[i]) if 0 <= i < n_full else (0 * U[0], 0 * V[0])
+                else:
+                    pos = ifirst[e] + stride * t + frac[e]
+                    Ut, Vt = _brute_cubic(U, pos), _brute_cubic(V, pos)
+                ref[e, t] = np.real(abs(F[e]) ** 2 * (np.conj(Y[e]) @ Ut @ Y[e])
+                                    + F[e] ** 2 * (Y[e] @ Vt @ Y[e]))
+        f = None if stencil == "nearest" else frac
+        got = FL._time_indexed_self_term(U, V, F, Y, ifirst, f, npts, stencil, stride=stride)
+        got_c = FL._time_indexed_self_term_compressed(comp, F, Y, ifirst, f, npts, stencil,
+                                                      stride=stride)
+        scale = np.max(np.abs(ref))
+        assert np.max(np.abs(got - ref)) < 1e-12 * scale, stencil
+        assert np.max(np.abs(got_c - ref)) < 1e-10 * scale, stencil
+
+
+def _calmarg_inputs(n_ex=7, npts=20, n_block=600, seed=8):
+    rng = np.random.RandomState(seed)
+
+    class P(object):
+        pass
+    p = P()
+    p.phi = rng.uniform(0, 2 * np.pi, n_ex)
+    p.theta = np.arcsin(rng.uniform(-1, 1, n_ex))
+    p.phiref = rng.uniform(0, 2 * np.pi, n_ex)
+    p.incl = np.arccos(rng.uniform(-1, 1, n_ex))
+    p.psi = rng.uniform(0, np.pi, n_ex)
+    p.dist = rng.uniform(200, 900, n_ex) * 1e6 * 3.0856775814913673e16
+    p.tref = 1000000014.0
+    p.deltaT = 1.0 / 4096.0
+    lms = np.array([[2, 2], [2, -2]])
+    dets = ("H1", "L1")
+    block = {d: rng.normal(size=(2, n_block)) + 1j * rng.normal(size=(2, n_block)) for d in dets}
+    ct = {d: np.zeros((2, 2), complex) for d in dets}
+    lookup = {d: lms for d in dets}
+    epoch = {d: p.tref - 0.02 for d in dets}
+    tvals = (np.arange(npts) - npts // 2) * p.deltaT
+    return tvals, p, lookup, block, ct, epoch
+
+
+def test_calmarg_loop_follows_td_stride():
+    """With n_cal identical realizations, the calmarg loop reduction equals the n_cal=1
+    likelihood, on the td sub-sample grid too (both gather every td_subsample-th entry)."""
+    import RIFT.likelihood.factored_likelihood as FL
+    tvals, p, lookup, block, ct, epoch = _calmarg_inputs()
+    K, n_cal = 2, 3
+    kw = dict(Lmax=2, xpy=np, td_subsample=K, time_interp="cubic")
+    one = np.asarray(FL.DiscreteFactoredLogLikelihoodViaArrayVectorNoLoop(
+        tvals, p, lookup, block, ct, ct, epoch, **kw))
+    stacked = {d: np.concatenate([block[d]] * n_cal, axis=1) for d in block}
+    many = np.asarray(FL.DiscreteFactoredLogLikelihoodViaArrayVectorNoLoop(
+        tvals, p, lookup, stacked, ct, ct, epoch, n_cal=n_cal, cal_method="loop", **kw))
+    unstrided = np.asarray(FL.DiscreteFactoredLogLikelihoodViaArrayVectorNoLoop(
+        tvals, p, lookup, block, ct, ct, epoch, **dict(kw, td_subsample=1)))
+    assert np.all(np.isfinite(one))
+    assert np.max(np.abs(one - unstrided)) > 1e-3     # the stride matters for these inputs
+    assert np.allclose(many, one, rtol=0, atol=1e-10)
+
+
+def test_fused_calmarg_numpy_gather_tiling_is_exact(monkeypatch):
+    """Q_fused_calmarg_numpy gathers Q in tiles of extrinsic rows: one-row tiles give the
+    same bits as the default, and the fused and loop reductions agree."""
+    import RIFT.likelihood.factored_likelihood as FL
+    import RIFT.likelihood.Q_fused_calmarg as QF
+    tvals, p, lookup, block, ct, epoch = _calmarg_inputs(n_block=400)
+    rng = np.random.RandomState(9)
+    n_cal = 3
+    stacked = {d: np.concatenate([block[d] * (1 + 0.3 * rng.normal()) for _ in range(n_cal)], axis=1)
+               for d in block}
+    kw = dict(Lmax=2, xpy=np, n_cal=n_cal)
+    fused = np.asarray(FL.DiscreteFactoredLogLikelihoodViaArrayVectorNoLoop(
+        tvals, p, lookup, stacked, ct, ct, epoch, cal_method="fused", **kw))
+    monkeypatch.setattr(QF, "_GATHER_MAX_BYTES", 1)
+    fused_tiled = np.asarray(FL.DiscreteFactoredLogLikelihoodViaArrayVectorNoLoop(
+        tvals, p, lookup, stacked, ct, ct, epoch, cal_method="fused", **kw))
+    loop = np.asarray(FL.DiscreteFactoredLogLikelihoodViaArrayVectorNoLoop(
+        tvals, p, lookup, stacked, ct, ct, epoch, cal_method="loop", **kw))
+    assert np.all(np.isfinite(fused))
+    assert fused_tiled.tobytes() == fused.tobytes()
+    assert np.allclose(fused, loop, rtol=0, atol=1e-9)
+
+
+def _legacy_untiled_q_product(Q_block, A, start, frac, npts, stencil, time_stride=1):
+    """The contraction NoLoop did before tiling: the whole window, then a conj(broadcast)."""
+    from RIFT.likelihood.factored_likelihood import _q_window_numpy_interp
+    W = _q_window_numpy_interp(Q_block, start, frac, npts, stencil, time_stride=time_stride)
+    FY = np.broadcast_to(np.conj(A)[:, np.newaxis], W.shape)
+    return np.einsum("...i,...i", np.conj(FY), W)
+
+
+def test_noloop_with_one_row_tiles_matches_the_untiled_contraction(monkeypatch):
+    """Whole NoLoop lnL(t), every stencil, with and without phase marginalization:
+    one-row tiles give the same bits as the untiled legacy contraction."""
+    import RIFT.likelihood.factored_likelihood as FL
+    tvals, p, lookup, block, ct, epoch = _calmarg_inputs(n_ex=11, npts=24)
+    for stencil in ("nearest", "cubic", "sinc"):
+        for pm in (False, True):
+            kw = dict(Lmax=2, xpy=np, return_lnLt=True, time_interp=stencil,
+                      phase_marginalization=pm)
+            with monkeypatch.context() as m:
+                m.setattr(FL, "_q_inner_product_numpy", _legacy_untiled_q_product)
+                ref = np.asarray(FL.DiscreteFactoredLogLikelihoodViaArrayVectorNoLoop(
+                    tvals, p, lookup, block, ct, ct, epoch, **kw))
+            with monkeypatch.context() as m:
+                m.setattr(FL, "_Q_CPU_WINDOW_MAX_BYTES", 1)
+                got = np.asarray(FL.DiscreteFactoredLogLikelihoodViaArrayVectorNoLoop(
+                    tvals, p, lookup, block, ct, ct, epoch, **kw))
+            assert np.any(ref != 0)
+            assert got.tobytes() == ref.tobytes(), (stencil, pm)
