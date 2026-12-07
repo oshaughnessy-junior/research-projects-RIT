@@ -901,6 +901,10 @@ def test_resident_settings_recorded_at_first_start_and_read_from_the_record(tmp_
     assert engine_settings("jax-distmarg-2dsky", environ={"XLA_FLAGS": "--xla_gpu_autotune_level=2"})[
         "xla_gpu_autotune_level"] == 2
 
+    # Every registered backend is one that rift-run can start (oracle: its --resident-backend choices).
+    for name in backends.list_backends():
+        assert _parse_rift_run(cli, ["--run-dir", tmp_path / "x", "--resident-backend", name]).resident_backend == name
+
     # An ILE option that no backend applies is refused before the run directory is made.
     bad_ile = tmp_path / "args_ile_freqresponse.txt"
     bad_ile.write_text(ile.read_text().strip() + " --freqresponse\n")

@@ -70,16 +70,6 @@ def _load_jax_distmarg():
         ) from exc
 
 
-def _load_jax_distphipsimarg():
-    assert_single_gpu_stack("jax")
-    try:
-        return _resolve_spec("RIFT.ledger.backends.jax_distphipsimarg:JaxDistPhiPsiMarg2DSkyBackend")
-    except ModuleNotFoundError as exc:
-        raise NotImplementedError(
-            "Backend 'jax-distphipsimarg-2dsky' is not available in this build"
-        ) from exc
-
-
 def engine_settings(backend: str, given: dict | None = None, environ=None) -> dict:
     """Every engine setting of a GPU backend that can change its sky proposal or its rows, with
     defaults filled in: what bin/rift-run writes into engine.json at a run's first start and
@@ -115,7 +105,6 @@ def engine_setting_keys(backend: str) -> list:
 register_backend("fake", "RIFT.ledger.backends.fake:FakeBackend")
 register_backend("cupy-noloop-2dsky", _load_cupy_noloop)
 register_backend("jax-distmarg-2dsky", _load_jax_distmarg)
-register_backend("jax-distphipsimarg-2dsky", _load_jax_distphipsimarg)
 
 __all__ = [
     "ResidentBackend",
