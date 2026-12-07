@@ -857,7 +857,7 @@ def test_resident_settings_recorded_at_first_start_and_read_from_the_record(tmp_
     cli.first_start(opts)
     eng = json.loads((run_dir / "engine.json").read_text(encoding="utf-8"))
     want = {"pilot_draws": 65536, "pilot_points": 8, "pilot_stages": 2, "pilot_resample": 25000,
-            "sky_components": 8, "cupy_tile": 4096}
+            "sky_components": 8, "cupy_tile": 4096, "sky_refit": "once"}
     assert {k: eng.get(k) for k in want} == want
     assert sorted(want) == engine_setting_keys("cupy-noloop-2dsky")
     assert not any(k.startswith("dist_") or k.startswith("xla") for k in eng)

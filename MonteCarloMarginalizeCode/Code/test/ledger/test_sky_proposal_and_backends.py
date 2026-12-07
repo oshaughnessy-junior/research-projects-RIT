@@ -10,6 +10,7 @@ import json
 import math
 import os
 import re
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -981,6 +982,35 @@ def test_lease_parsing_and_sky_proposal_artifact_persistence():
                 else:
                     raise AssertionError(f"{cls.__name__} used an artifact fitted with other settings ({change})")
                 assert be2._sky_prop is None
+
+        # sky_refit "version" (CuPy): each version has its own artifact, the key's version picks
+        # the proposal, and an artifact fitted for another version fails closed.  Oracle: the
+        # proposal written for each version.
+        from RIFT.ledger.backends.cupy_noloop import _atomic_write_json_if_absent as _write_once
+        be = CupyNoLoop2DSkyBackend()
+        be._run_dir, be._sky_proposal_mode, be._sky_refit = tmpdir, "network-2d", "version"
+        written = {}
+        for v in (1, 2):
+            p_v = Defensive2DNetworkSkyProposal(R=R, gmst=_TEST_GMST).fit(
+                ct, ph, _hl_ring_target_logL(ct, ph + 0.7 * v), seed=5 + v)
+            be._sky_version = v
+            path = be._artifact_proposal_path()
+            assert path.endswith(os.path.join("artifacts", "sky_proposal.v%02d.json" % v))
+            _write_once(path, proposal_artifact(p_v, be.fit_settings(), {"stages": []}))
+            written[v] = json.dumps(p_v.to_dict(), sort_keys=True)
+        assert written[1] != written[2]
+        be._sky_version = None
+        for v in (1, 2, 1):
+            be._select_sky_version(v)
+            assert json.dumps(be._sky_prop.to_dict(), sort_keys=True) == written[v], v
+        shutil.copy(os.path.join(tmpdir, "artifacts", "sky_proposal.v01.json"),
+                    os.path.join(tmpdir, "artifacts", "sky_proposal.v03.json"))
+        try:
+            be._select_sky_version(3)
+        except RuntimeError as exc:
+            assert "fail-closed" in str(exc)
+        else:
+            raise AssertionError("version 3 used the proposal fitted for version 1")
 
 
 def _core_distance_builders():

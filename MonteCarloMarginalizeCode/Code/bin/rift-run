@@ -104,6 +104,9 @@ def parse():
     ap.add_argument("--resident-cupy-tile", type=int,
                     help="CuPy backend, first start: draws per GPU tile; the draws are made tile by tile, so it "
                          "changes the rows (default 4096)")
+    ap.add_argument("--resident-sky-refit", choices=["once", "version"],
+                    help="CuPy backend, first start: fit the sky proposal once, on the first lease's pilot, or once "
+                         "per version, on the pilot of that version's first lease (default once)")
     ap.add_argument("--replay-keys", type=int, default=64)
     return ap.parse_args()
 
@@ -115,6 +118,7 @@ _SETTING_OPTION = {
     "pilot_draws": "--resident-pilot-draws", "pilot_points": "--resident-pilot-points",
     "pilot_stages": "--resident-pilot-stages", "pilot_resample": "--resident-pilot-resample",
     "sky_components": "--resident-sky-components", "cupy_tile": "--resident-cupy-tile",
+    "sky_refit": "--resident-sky-refit",
 }
 
 

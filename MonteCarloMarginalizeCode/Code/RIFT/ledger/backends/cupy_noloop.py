@@ -28,16 +28,24 @@ _LOG_4PI = float(math.log(4.0 * math.pi))
 
 # Tile size of the CuPy integrator: the draws of a row are made tile by tile from one stream,
 # so the tile size changes the rows.  An engine.json key (bin/rift-run --resident-cupy-tile).
-CUPY_DEFAULTS = {"cupy_tile": 4096}
+CUPY_DEFAULTS = {"cupy_tile": 4096, "sky_refit": "once"}
+SKY_REFIT_CHOICES = ("once", "version")
 
 
-def cupy_settings(meta: dict[str, Any] | None) -> dict[str, int]:
-    """The CuPy backend's engine settings from run metadata, defaults filled in, validated."""
+def cupy_settings(meta: dict[str, Any] | None) -> dict[str, Any]:
+    """The CuPy backend's engine settings from run metadata, defaults filled in, validated.
+
+    sky_refit: "once" fits one sky proposal, on the pilot of the run's first lease.  "version"
+    fits one for each version, on the pilot of that version's first lease, and a row uses the
+    proposal of its key's version.  A record without the setting predates it and means "once"."""
     meta = meta or {}
     val = meta.get("cupy_tile") if meta.get("cupy_tile") is not None else CUPY_DEFAULTS["cupy_tile"]
     if isinstance(val, bool) or float(val) != int(float(val)) or int(float(val)) <= 0:
         raise ValueError(f"cupy_tile must be a positive integer, got {val!r} (fail-closed)")
-    return {"cupy_tile": int(float(val))}
+    refit = meta.get("sky_refit") if meta.get("sky_refit") is not None else CUPY_DEFAULTS["sky_refit"]
+    if refit not in SKY_REFIT_CHOICES:
+        raise ValueError(f"sky_refit must be one of {SKY_REFIT_CHOICES}, got {refit!r} (fail-closed)")
+    return {"cupy_tile": int(float(val)), "sky_refit": str(refit)}
 
 
 class _PVec:
@@ -252,6 +260,9 @@ class CupyNoLoop2DSkyBackend(ResidentBackend):
         self._run_dir: str | None = None
         self._sky_prop: Defensive2DNetworkSkyProposal | None = None
         self._sky_cp_cache: dict[str, Any] | None = None
+        self._sky_refit: str = "once"
+        self._sky_version: int | None = None                  # sky_refit "version": whose proposal is in use
+        self._sky_by_version: dict[int, Defensive2DNetworkSkyProposal] = {}
         self._lease_overrides: dict[str, Any] = {}
         self._row_idx_queue: dict[tuple[float, ...], deque[int]] = {}
         self._pilot_cache: dict[tuple[float, ...], deque[tuple[dict[str, Any], float]]] = {}
@@ -272,6 +283,7 @@ class CupyNoLoop2DSkyBackend(ResidentBackend):
         if self._sky_proposal_mode not in ("network-2d", "none"):
             raise ValueError(f"Unsupported sky_proposal mode {self._sky_proposal_mode!r}")
         self._b_tile = cupy_settings(self._meta)["cupy_tile"]
+        self._sky_refit = cupy_settings(self._meta)["sky_refit"]
         self._pilot = pilot_settings(self._meta)
         self._run_seed = run_seed_from_meta(self._meta)
         self._run_dir = self._meta.get("run_dir")
@@ -364,17 +376,40 @@ class CupyNoLoop2DSkyBackend(ResidentBackend):
     def _artifact_proposal_path(self) -> str | None:
         if not self._run_dir:
             return None
+        if self._sky_refit == "version":
+            if self._sky_version is None:
+                return None
+            return os.path.join(str(self._run_dir), "artifacts", "sky_proposal.v%02d.json" % self._sky_version)
         return os.path.join(str(self._run_dir), "artifacts", "sky_proposal.json")
 
     def fit_settings(self) -> dict[str, Any]:
-        """Settings a frozen sky proposal of this run must have been fitted with."""
-        return dict(self._pilot, seed=int(self._run_seed), backend=self.name, cupy_tile=int(self._b_tile))
+        """Settings a frozen sky proposal of this run must have been fitted with.  sky_refit is
+        named only when it is not "once", so a proposal fitted before the setting existed loads."""
+        out = dict(self._pilot, seed=int(self._run_seed), backend=self.name, cupy_tile=int(self._b_tile))
+        if self._sky_refit != "once":
+            out.update(sky_refit=self._sky_refit, version=self._sky_version)
+        return out
+
+    def _select_sky_version(self, version: int) -> None:
+        """sky_refit "version": make the proposal of ``version`` the one in use, loading its
+        artifact if this process has not seen it.  No-op under "once"."""
+        if self._sky_refit != "version" or version == self._sky_version:
+            return
+        if self._sky_version is not None and self._sky_prop is not None and self._sky_prop.is_fitted:
+            self._sky_by_version[self._sky_version] = self._sky_prop
+        self._sky_version = int(version)
+        self._sky_prop = self._sky_by_version.get(self._sky_version)
+        self._sky_cp_cache = None
+        if self._sky_prop is None:
+            self._load_frozen_sky_proposal_if_present()
 
     def _load_frozen_sky_proposal_if_present(self) -> None:
         if self._sky_proposal_mode != "network-2d":
             return
         self._sky_cp_cache = None
         d_override = self._meta.get("sky_proposal_dict")
+        if d_override is not None and self._sky_refit == "version":
+            raise RuntimeError("sky_proposal_dict gives one proposal; sky_refit 'version' needs one per version (fail-closed)")
         if d_override is not None:
             self._sky_prop = proposal_from_artifact(dict(d_override), self.fit_settings(), "sky_proposal_dict")
             if self._sky_prop.R is not None:
@@ -499,6 +534,8 @@ class CupyNoLoop2DSkyBackend(ResidentBackend):
             return
         self._sky_prop = prop
         self._sky_cp_cache = None
+        if self._sky_version is not None:
+            self._sky_by_version[self._sky_version] = prop
 
         art_path = self._artifact_proposal_path()
         if art_path:
@@ -506,6 +543,8 @@ class CupyNoLoop2DSkyBackend(ResidentBackend):
             if os.path.exists(art_path):
                 with open(art_path, "r", encoding="utf-8") as fh:
                     self._sky_prop = proposal_from_artifact(json.load(fh), self.fit_settings(), art_path)
+                if self._sky_version is not None:
+                    self._sky_by_version[self._sky_version] = self._sky_prop
 
     def _get_sky_gpu_cache(self) -> dict[str, Any]:
         if self._sky_cp_cache is not None:
@@ -782,13 +821,24 @@ class CupyNoLoop2DSkyBackend(ResidentBackend):
         for idx, row in enumerate(rows):
             self._row_idx_queue.setdefault(row, deque()).append(idx)
 
+        n_lead = len(rows)
+        if self._sky_refit == "version":
+            # The pilot runs on the lease's leading rows of its first key's version; a key of an
+            # older version (a deferred one goes last) uses that version's proposal.
+            vers = list(lease_meta.get("versions") or [lease_meta.get("version")] * len(rows))
+            v0 = int(vers[0])
+            n_lead = next((j for j, v in enumerate(vers) if int(v) != v0), len(vers))
+            self._sky_version = None
+            self._select_sky_version(v0)
         self._load_frozen_sky_proposal_if_present()
+        if self._sky_version is not None and self._sky_prop is not None:
+            self._sky_by_version[self._sky_version] = self._sky_prop
         if (
             self._sky_proposal_mode == "network-2d"
             and self._R_net_cp is not None
             and (self._sky_prop is None or not self._sky_prop.is_fitted)
         ):
-            n_pil = min(self._pilot["pilot_points"], len(rows))
+            n_pil = min(self._pilot["pilot_points"], n_lead)
             pilot_items: list[tuple[tuple[float, ...], dict[str, Any]]] = []
             for idx in range(n_pil):
                 if self._cancel_requested:
@@ -843,6 +893,7 @@ class CupyNoLoop2DSkyBackend(ResidentBackend):
             return _failed_row(point_row, n_tot, err="cancelled")
 
         if self._sky_proposal_mode == "network-2d":
+            self._select_sky_version(int(key[0]))
             self._require_2d_sky("integrate_point")
         packed, t_pre = self._fetch_packed(point_row)
         if "_error" in packed:
