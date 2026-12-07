@@ -222,8 +222,8 @@ fi
 #   EXPECTED_TESTS   `pytest --collect-only -q` over the registered files.
 #   EXPECTED_PASSED  the "N passed" from a full run (tests minus skips).
 # Never lower either without saying why in the commit message.
-EXPECTED_TESTS=78
-EXPECTED_PASSED=75
+EXPECTED_TESTS=86
+EXPECTED_PASSED=83
 
 # MAX_SKIPS has NO headroom: a GPU-less runner already skips exactly 3, so a FOURTH skip
 # means a gate was disabled, which is the exact shape this script exists to prevent.  Do not
