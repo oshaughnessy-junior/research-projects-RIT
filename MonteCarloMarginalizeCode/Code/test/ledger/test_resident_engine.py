@@ -901,6 +901,18 @@ def test_resident_settings_recorded_at_first_start_and_read_from_the_record(tmp_
     assert engine_settings("jax-distmarg-2dsky", environ={"XLA_FLAGS": "--xla_gpu_autotune_level=2"})[
         "xla_gpu_autotune_level"] == 2
 
+    # An ILE option that no backend applies is refused before the run directory is made.
+    bad_ile = tmp_path / "args_ile_freqresponse.txt"
+    bad_ile.write_text(ile.read_text().strip() + " --freqresponse\n")
+    try:
+        cli.first_start(_parse_rift_run(cli, ["--run-dir", tmp_path / "bad", "--resident-backend", "cupy-noloop-2dsky",
+                                              "--ile-args-file", bad_ile] + common[2:]))
+    except SystemExit as exc:
+        assert "--freqresponse" in str(exc)
+    else:
+        raise AssertionError("a resident run started with an ILE option no backend applies")
+    assert not (tmp_path / "bad").exists()
+
     # Options that do not apply to the backend.
     for sub, extra in (("a", ["--resident-backend", "cupy-noloop-2dsky", "--resident-dist-grid", "uniform"]),
                        ("b", ["--resident-backend", "fake", "--resident-pilot-draws", "65536"]),

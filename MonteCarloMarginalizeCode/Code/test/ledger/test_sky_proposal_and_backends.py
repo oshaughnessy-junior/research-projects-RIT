@@ -532,6 +532,22 @@ def test_parse_ile_event_config_gw150914_and_hyperpipeline_meta():
 
     assert parse_lease_header([header])["ampO"] == -1
 
+    # Protects: an ILE option that changes ln L in ILE and that the backends do not apply is
+    # refused, not dropped; options for ILE's sampler, output and GPU path pass.  Oracle: ILE's
+    # own meaning of each option (integrate_likelihood_extrinsic_batchmode).
+    replaced = ["--time-marginalization", "--vectorized", "--gpu", "--force-xpy", "--n-max", "64000000",
+                "--n-eff", "400", "--sampler-method", "AV", "--save-P", "0.1", "--srate-resample-time-marginalization",
+                "16384", "--no-adapt-after-first"]
+    assert parse_ile_event_config(cli + replaced, lease_header=header)["n_chunk"] == 20000
+    for extra in (["--freqresponse"], ["--use-gwsignal"], ["--rotation-slow"], ["--fmin-template-correct-for-lmax"],
+                  ["--internal-ile-inner-product", "td"], ["--zero-noise"]):
+        try:
+            parse_ile_event_config(cli + replaced + extra, lease_header=header)
+        except ValueError as exc:
+            assert extra[0] in str(exc), exc
+        else:
+            raise AssertionError("expected ValueError for %s" % extra)
+
 
 # ---------------------------------------------------------------------------
 # Test 6: Single-GPU-stack exclusion, lazy imports, and fail-closed validation

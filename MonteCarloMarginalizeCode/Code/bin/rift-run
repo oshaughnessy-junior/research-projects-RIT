@@ -184,10 +184,16 @@ def first_start(opts):
             # defaults included, so a change of them (or of the code's defaults) changes the
             # engine identity; the worker reads them from there, not from its environment.
             from RIFT.ledger.backends import engine_settings
+            from RIFT.ledger.backends._cpu_precompute import unapplied_ile_options
             try:
                 engine.update(engine_settings(opts.resident_backend, given))
             except ValueError as exc:
                 raise SystemExit("rift-run: %s" % exc)
+            unapplied = unapplied_ile_options(tokens)
+            if unapplied:                               # before the run directory is made
+                raise SystemExit("rift-run: --resident-backend %s does not apply the ILE options %s; remove "
+                                 "them from the ILE line, or run without --resident-backend" % (
+                                     opts.resident_backend, ", ".join(unapplied)))
         engine["resident_command"] = " ".join([
             shlex.quote(sys.executable), "-u", "-m", "RIFT.ledger.resident",
             "--run-dir", shlex.quote(run_abs),

@@ -144,12 +144,8 @@ def _normalize_tokens(ile_args: Sequence[str] | str) -> list[str]:
     return tokens
 
 
-def parse_ile_event_config(
-    ile_args: Sequence[str] | str,
-    lease_header: Any = None,
-) -> dict[str, Any]:
-    """Parse ILE CLI flags and optional ``RIFT_HYPERPIPELINE_META`` lease header."""
-    tokens = _normalize_tokens(ile_args)
+def _ile_parser() -> argparse.ArgumentParser:
+    """The ILE options the resident backends read."""
     ap = argparse.ArgumentParser(add_help=False, allow_abbrev=True)
     ap.add_argument("-c", "--cache-file", "--cache", dest="cache_file", default=None)
     ap.add_argument("-C", "--channel-name", dest="channel_names", action="append", default=[])
@@ -205,6 +201,55 @@ def parse_ile_event_config(
     ap.add_argument("--use-gwsignal", dest="use_gwsignal", action="store_true", default=False)
     ap.add_argument("--internal-ile-inner-product", dest="inner_product", default="fd-diagonal")
 
+    return ap
+
+
+# ILE options a resident backend takes and does not use, because it replaces what they set:
+# ILE's sampler and its stopping rule, its output, and the choice of GPU code path.  The
+# resample rate shapes only the exported time samples.  Any other option the parser does not
+# know is refused, and so is any it reads but no backend applies (_PARSED_NOT_APPLIED).
+ILE_OPTIONS_REPLACED = frozenset({
+    "--time-marginalization", "--vectorized", "--gpu", "--force-xpy", "--force-gpu-only",
+    "--n-max", "--n-eff", "--n-events-to-analyze", "--seed", "--output-file", "--sim-xml",
+    "--event", "--verbose", "--srate-resample-time-marginalization", "--time-posterior-export",
+    "--internal-make-empty-file",
+})
+ILE_OPTION_PREFIXES_REPLACED = ("--save-", "--sampler-", "--internal-sampler-", "--no-adapt", "--adapt-",
+                                "--internal-ile-freezeADAPT", "--internal-ile-reset-adapt")
+
+# Options the parser reads that change ln L in ILE but that the backends do not apply.
+_PARSED_NOT_APPLIED = (
+    ("freqresponse", "--freqresponse", lambda v: not v),
+    ("use_gwsignal", "--use-gwsignal", lambda v: not v),
+    ("rotation_slow", "--rotation-slow", lambda v: not v),
+    ("fmin_template_correct_for_lmax", "--fmin-template-correct-for-lmax", lambda v: not v),
+    ("inner_product", "--internal-ile-inner-product", lambda v: v == "fd-diagonal"),
+)
+
+
+def unapplied_ile_options(ile_args: Sequence[str] | str) -> list[str]:
+    """Options in an ILE line that change ln L in ILE and that no resident backend applies.
+    A backend run with them would differ from ILE and say nothing."""
+    opts, unknown = _ile_parser().parse_known_args(_normalize_tokens(ile_args))
+    out = {t.split("=", 1)[0] for t in unknown if t.startswith("--") and len(t) > 2}
+    out = {n for n in out if n not in ILE_OPTIONS_REPLACED and not n.startswith(ILE_OPTION_PREFIXES_REPLACED)}
+    cfg = vars(opts)
+    out.update(flag for dest, flag, ok in _PARSED_NOT_APPLIED if not ok(cfg[dest]))
+    return sorted(out)
+
+
+def parse_ile_event_config(
+    ile_args: Sequence[str] | str,
+    lease_header: Any = None,
+) -> dict[str, Any]:
+    """Parse ILE CLI flags and optional ``RIFT_HYPERPIPELINE_META`` lease header.  Refuses
+    the options of `unapplied_ile_options`."""
+    tokens = _normalize_tokens(ile_args)
+    unapplied = unapplied_ile_options(tokens)
+    if unapplied:
+        raise ValueError("the resident backends do not apply the ILE options %s; remove them from the "
+                         "ILE line, or run without --resident-backend" % ", ".join(unapplied))
+    ap = _ile_parser()
     opts, _unknown = ap.parse_known_args(tokens)
     if (opts.data_start_time is None) != (opts.data_end_time is None):
         raise ValueError("Both or neither of --data-start-time and --data-end-time must be given")
