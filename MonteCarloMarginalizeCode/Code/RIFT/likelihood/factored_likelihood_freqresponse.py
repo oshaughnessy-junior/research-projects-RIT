@@ -455,16 +455,15 @@ def DiscreteFactoredLogLikelihoodFreqResponseNoLoop(
                 res = FL._q_inner_product_gpu(Q, conjY_d, ifirst_i32, frac_d, npts, time_interp)
                 term1 += xpy.conj(b_d[p])[:, None] * res
         else:
+            # Tiled over extrinsic rows (FL._q_inner_product_numpy), so no (n_ex,npts,n_lms)
+            # window either.  Zero extension at the edges, as on the GPU branch above.
+            conjY = np.conj(Ylms)
+            frac_cpu = None if time_interp == 'nearest' else frac_first
             for p in p_list:
                 det_rho = rho_by_p[det][p]
-                if time_interp == 'nearest':
-                    Qa = np.empty((npts_ex, npts, n_lms), dtype=np.complex128)
-                    for i in range(npts_ex):
-                        Qa[i] = det_rho[..., ifirst[i]:ilast[i]].T
-                else:
-                    Qa = FL._q_window_numpy_interp(det_rho.T, ifirst, frac_first, npts,
-                                                  time_interp)
-                term1 += np.conj(bvec[p])[:, None] * np.einsum('xi,xti->xt', np.conj(Ylms), Qa)
+                res = FL._q_inner_product_numpy(det_rho.T, conjY, ifirst, frac_cpu, npts,
+                                                time_interp)
+                term1 += np.conj(bvec[p])[:, None] * res
         term1 = term1.real * inv_dist[:, None]
 
         term2 = xpy.zeros(npts_ex, dtype=np.complex128)

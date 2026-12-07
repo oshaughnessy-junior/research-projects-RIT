@@ -197,6 +197,12 @@ two primitives.
 `FL._q_window_numpy_interp` / `FL._q_inner_product_gpu`, so they inherit whatever the two
 primitives do. Three variants, three implementations of the weights, not nine.
 
+On numpy every call site contracts through `FL._q_inner_product_numpy`, which builds the
+`(n_extrinsic, npts, n_lm)` window in tiles of extrinsic rows of at most
+`_Q_CPU_WINDOW_MAX_BYTES` (64 MiB) and contracts each tile. The untiled window was
+`16*n_extrinsic*npts*n_lm` bytes, about 10 GiB at 40000 samples, 800 bins and 21 modes. The
+result is bit-identical to the untiled contraction (`test/test_noloop_time_interp.py`).
+
 **The fused calibration-marginalization kernels (`cuda_Q_fused_calmarg.cu`,
 `cuda_Q_fused_calmarg_distmarg.cu`) implement `nearest` only, and that is deliberate.** They do
 an integer gather at `ifirst + c*N_window + i_time` inside an already register-heavy fused

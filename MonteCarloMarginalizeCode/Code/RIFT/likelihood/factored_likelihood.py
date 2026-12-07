@@ -3035,6 +3035,34 @@ def _q_inner_product_gpu(Q, A, start_indices, fractional_offsets, npts, time_int
                      % (time_interp, TIME_INTERP_CHOICES))
 
 
+# Byte cap on one (rows, npts, n_lm) complex128 Q-window tile in _q_inner_product_numpy.
+_Q_CPU_WINDOW_MAX_BYTES = 64 * 1024 * 1024
+
+
+def _q_inner_product_numpy(Q_block, A, start_indices, fractional_offsets, npts, time_interp,
+                           time_stride=1):
+    """CPU counterpart of _q_inner_product_gpu.
+
+    Returns out[e, t] = sum_j A[e, j] W[e, t, j], shape (n_extrinsic, npts), where W is the
+    _q_window_numpy_interp window.  The window is built and contracted in tiles of extrinsic
+    rows, each at most _Q_CPU_WINDOW_MAX_BYTES, so peak memory is the output plus one tile.
+    Building W whole costs 16*n_extrinsic*npts*n_lm bytes: about 10 GiB at n_extrinsic=40000,
+    npts=800, n_lm=21, and the old call sites added a same-sized conj(broadcast(A)) temporary.
+    Row e of the output reads only row e of W and A, so the result does not depend on the tile.
+    """
+    n_ext = len(start_indices)
+    n_lm = Q_block.shape[1]
+    out = np.empty((n_ext, npts), dtype=np.complex128)
+    rows = max(1, int(_Q_CPU_WINDOW_MAX_BYTES) // max(1, 16 * int(npts) * int(n_lm)))
+    for e0 in range(0, n_ext, rows):
+        e1 = min(n_ext, e0 + rows)
+        frac = None if fractional_offsets is None else fractional_offsets[e0:e1]
+        W = _q_window_numpy_interp(Q_block, start_indices[e0:e1], frac, npts, time_interp,
+                                   time_stride=time_stride)
+        np.einsum("ej,etj->et", A[e0:e1], W, out=out[e0:e1])
+    return out
+
+
 _Q_EXPLICIT_TEMP_MAX_BYTES = 64 * 1024 * 1024
 
 
@@ -3174,11 +3202,10 @@ def _time_indexed_self_term(U, V, F_vec, Ylms_vec, ifirst, frac_first, npts, tim
             else:
                 out += Q_inner_product.Q_inner_product_cubic_cupy(block_k, W_k, ifirst, frac_first, npts, time_stride=stride)
     else:
-        if time_interp == 'nearest':
-            windows = _nearest_Q_window_numpy(block, ifirst, npts, xpy=xpy, time_stride=stride)
-        else:
-            windows = _cubic_Q_window_numpy(block, ifirst, frac_first, npts, time_stride=stride)
-        out += np.einsum("ek,etk->et", W, windows)
+        # block has n_lm*(n_lm+1) pseudo-modes, so an untiled window is ~22x the Q window.
+        stencil = 'nearest' if time_interp == 'nearest' else 'cubic'
+        out += _q_inner_product_numpy(block, W, ifirst, frac_first, npts, stencil,
+                                      time_stride=stride)
     return out.real
 
 
@@ -3335,11 +3362,9 @@ def _time_indexed_self_term_compressed(comp, F_vec, Ylms_vec, ifirst, frac_first
             else:
                 out += Q_inner_product.Q_inner_product_cubic_cupy(c_k, g_k, ifirst, frac_first, npts, time_stride=stride)
     else:
-        if time_interp == 'nearest':
-            windows = _nearest_Q_window_numpy(c, ifirst, npts, xpy=xpy, time_stride=stride)
-        else:
-            windows = _cubic_Q_window_numpy(c, ifirst, frac_first, npts, time_stride=stride)
-        out += np.einsum("ek,etk->et", g, windows)
+        stencil = 'nearest' if time_interp == 'nearest' else 'cubic'
+        out += _q_inner_product_numpy(c, g, ifirst, frac_first, npts, stencil,
+                                      time_stride=stride)
     return out.real
 
 
@@ -4017,31 +4042,19 @@ def  DiscreteFactoredLogLikelihoodViaArrayVectorNoLoop(tvals, P_vec, lookupNKDic
                     Q, FY_conj, ifirst, frac_first, npts, time_interp,
                     time_stride=_q_time_stride)
           else:
-            # Use old code completely unchanged ... very wasteful on memory management!
-            Q_block = (Q if phase_marginalization and _q_per_time
-                       else rholmsArrayDict[det].T)
+            # Q already carries the phase-marginalization conjugation of mode 1.  The
+            # stencil weights are real, so gathering conj(Q) equals conjugating the
+            # gathered window, which is what this branch used to do.
+            Q_block = Q if phase_marginalization else rholmsArrayDict[det].T
             Q_block = Q_block[:q_block_lengths[det]]
+            FY_conj = np.conj(F_vec_dummy_lm * Ylms_vec)
             if _q_per_time:
                 Q_prod_result = _q_inner_product_explicit_times(
-                    Q_block, np.conj(F_vec_dummy_lm * Ylms_vec), ifirst,
-                    frac_first, time_interp, xpy=xpy)
-                Qlms = None
+                    Q_block, FY_conj, ifirst, frac_first, time_interp, xpy=xpy)
             else:
-                Qlms = _q_window_numpy_interp(Q_block, ifirst, frac_first, npts, time_interp,
-                                              xpy=xpy, time_stride=_q_time_stride)
-            if phase_marginalization and not _q_per_time:
-                Qlms[:, :, 1] = xpy.conj(Qlms[:, :, 1])
-
-            if not _q_per_time:
-                FY_dummy_t = np.broadcast_to(
-                  (F_vec_dummy_lm * Ylms_vec)[:, np.newaxis],
-                  Qlms.shape,
-                  )
-
-                Q_prod_result =  np.einsum(
-                  "...i,...i",
-                  np.conj(FY_dummy_t), Qlms,
-                  )
+                Q_prod_result = _q_inner_product_numpy(
+                    Q_block, FY_conj, ifirst, frac_first, npts, time_interp,
+                    time_stride=_q_time_stride)
 
           # Scale in place into the buffer the Q kernel just handed us -- it is freshly
           # allocated per detector and not aliased anywhere -- rather than allocating a
@@ -4276,10 +4289,10 @@ def  DiscreteFactoredLogLikelihoodViaArrayVectorNoLoop(tvals, P_vec, lookupNKDic
                         Q_block, FY_conj_det, ifirst_within, frac_first_det,
                         time_interp, xpy=xpy)
                 else:
-                    Qlms = _q_window_numpy_interp(Q_block, ifirst_within, frac_first_det, npts,
-                                                  time_interp, xpy=xpy, time_stride=td_subsample)
                     # Q_det and FY_conj_det already encode any phase-marg conjugation
-                    Q_prod_result = np.einsum("ej,etj->et", FY_conj_det, Qlms)
+                    Q_prod_result = _q_inner_product_numpy(
+                        Q_block, FY_conj_det, ifirst_within, frac_first_det, npts,
+                        time_interp, time_stride=td_subsample)
             kappa_sq_c += Q_prod_result * invDistMpc[..., np.newaxis]
 
         # Fused-calmarg self-term fix: use this realization's rho_sq_c = <C_c h|C_c h>
