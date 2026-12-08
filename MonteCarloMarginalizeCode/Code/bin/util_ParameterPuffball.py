@@ -126,7 +126,8 @@ if opts.puff_coordinate_system:
     incompatible = [name for name in (
         'parameter', 'no_correlation', 'random_parameter',
         'append_with_random_parameter', 'eccentric_phase_coordinates', 'unwrap_parameter',
-        'regularize', 'force_away', 'force_scatter', 'force_plunge', 'force_zoomwhirl')
+        'regularize', 'force_away', 'force_scatter', 'force_plunge', 'force_zoomwhirl',
+        'puff_factor_parameter', 'force_away_quantile', 'force_away_unpuffed')
         if getattr(opts, name)]
     if incompatible:
         parser.error('mu-random-transverse does not support ' + ', '.join(
@@ -272,6 +273,24 @@ for name in (opts.unwrap_parameter or []):
         parser.error('--unwrap-parameter cannot reflect the same angular coordinate: ' + name)
     unwrap_dict[name] = lalsimutils.periodic_params[name]
 
+# --puff-factor-parameter: one scale per coordinate, applied in both the multi- and one-coordinate branches
+puff_scale = np.ones(len(coord_names))
+for spec in (opts.puff_factor_parameter or []):
+    nm, _, val = spec.partition(":")
+    if nm not in coord_names:
+        parser.error("--puff-factor-parameter names a coordinate that is not a --parameter: " + nm)
+    try:
+        puff_scale[coord_names.index(nm)] = float(val)
+    except ValueError:
+        parser.error("--puff-factor-parameter needs NAME:VALUE with a numeric VALUE: " + spec)
+if opts.force_away_quantile is not None:
+    if not (0.0 < opts.force_away_quantile < 1.0):
+        parser.error("--force-away-quantile must be in (0,1)")
+    if len(unwrap_dict) + bool(opts.eccentric_phase_coordinates) > 1:
+        # The exact periodic-lattice test with two or more periodic coordinates returns only
+        # inside/outside a fixed radius, not the distances a quantile needs.
+        parser.error("--force-away-quantile cannot be combined with two or more periodic (unwrapped or eccentric-phase) coordinates")
+
 
 
 # ----------------------------------------------------------------------
@@ -402,15 +421,9 @@ if len(coord_names) >1:
     # CORRELATION structure and stays positive semi-definite by construction, which the downstream
     # icov/force-away logic relies on.
     if opts.puff_factor_parameter:
-        s = np.ones(len(coord_names))
-        for spec in opts.puff_factor_parameter:
-            nm, _, val = spec.partition(":")
-            if nm not in coord_names:
-                raise Exception(" --puff-factor-parameter names a coordinate that is not a --parameter: "+nm)
-            s[coord_names.index(nm)] = float(val)
-        D = np.diag(s)
+        D = np.diag(puff_scale)
         cov = D @ cov @ D
-        print(" ANISOTROPIC puff: per-parameter scales ", dict(zip(coord_names, s)))
+        print(" ANISOTROPIC puff: per-parameter scales ", dict(zip(coord_names, puff_scale)))
 
     # Check for singularities
     if np.min(np.linalg.eig(cov)[0])<1e-10 and not ((opts.eccentric_phase_coordinates or unwrap_dict) and opts.puff_factor==0):
@@ -467,8 +480,12 @@ if len(coord_names) >1:
         X_out[:,indx_eta] = np.where(X_out[:,indx_eta] < 0, -X_out[:,indx_eta], X_out[:,indx_eta]) # reflection on other side
 else:
     sigma = np.std(X) * (opts.puff_factor if unwrap_dict else 1.)
+    if opts.puff_factor_parameter:
+        sigma *= puff_scale[0]
+        print(" ANISOTROPIC puff: per-parameter scales ", dict(zip(coord_names, puff_scale)))
     cov = sigma*sigma
     cov_orig = np.atleast_2d(cov)
+    cov_unpuffed = np.atleast_2d(np.var(X))
     delta_X = np.random.normal(size=len(X) if unwrap_dict else len(coord_names), scale=sigma)
     if unwrap_dict:
         delta_X = delta_X[:, None]
@@ -625,12 +642,18 @@ if opts.force_away > 0 or opts.force_away_quantile is not None:
         periodic_periods += [2*np.pi]
     # Covariance was measured before exponentiating tidal coordinates.
     # Exclusion must use that same chart, not physical lambda values.
+    # The legacy --force-away path keeps its historical chart, so its output is unchanged; the
+    # quantile and unpuffed modes always measure in the covariance chart.
     X_metric = X_out.copy()
-    if periodic_columns:
+    if periodic_columns or opts.force_away_quantile is not None or opts.force_away_unpuffed:
         for column, name in enumerate(coord_names):
             if name in log_coord_names:
                 X_metric[:, column] = np.log(X_metric[:, column])
-    if not np.any(icov):
+    if len(X_out) == 0:
+        # Nothing survived the range downselect: no distances to rank.  Fall through to the
+        # normal empty-output handling, so --fail-if-empty decides the outcome.
+        Y = np.zeros(0)
+    elif not np.any(icov):
         # A zero-factor puff has zero distance to its parents. No angular
         # inverse exists, but every proposal belongs to the exclusion set.
         Y = np.zeros(len(X_out))
@@ -651,11 +674,11 @@ if opts.force_away > 0 or opts.force_away_quantile is not None:
         Y = eccentric_phase_puff.minimum_periodic_distances(
             X*factors, X_metric*factors, icov/np.outer(factors, factors), column)
     else:
-        Y = np.min(scipy.spatial.distance.cdist(X,X_out, metric='mahalanobis',VI=icov),axis=0)
+        Y = np.min(scipy.spatial.distance.cdist(X,X_metric, metric='mahalanobis',VI=icov),axis=0)
     _fa_thresh = opts.force_away
-    if opts.force_away_quantile is not None:
-        if not (0.0 < opts.force_away_quantile < 1.0):
-            raise Exception(" --force-away-quantile must be in (0,1)")
+    if opts.force_away_quantile is not None and len(Y) == 0:
+        print(" force-away QUANTILE mode: no proposals survive the range downselect")
+    elif opts.force_away_quantile is not None:
         _fa_thresh = float(np.quantile(Y, opts.force_away_quantile))
         print(" force-away QUANTILE mode: target rejection {:.0%} -> threshold {:.4f} grid-sigma"
               " (d={}, N_grid={}, puffed-to-grid NN median {:.3f})".format(
@@ -671,8 +694,9 @@ if opts.force_away > 0 or opts.force_away_quantile is not None:
         except ValueError:
             pass
         print(" force-away metric: UNPUFFED grid covariance; threshold {} grid-sigma".format(_fa_thresh))
-        print(" force-away distance percentiles (5/25/50/75/95): {}".format(
-            np.round(np.percentile(Y, [5, 25, 50, 75, 95]), 3)))
+        if len(Y):
+            print(" force-away distance percentiles (5/25/50/75/95): {}".format(
+                np.round(np.percentile(Y, [5, 25, 50, 75, 95]), 3)))
         if _cp is not None and np.sum(~Y_id) > 0:
             print(" force-away rejected: n={} median chi1_perp_u {:.3f} vs kept median {:.3f}".format(
                 int(np.sum(~Y_id)), float(np.median(_cp[~Y_id])), float(np.median(_cp[Y_id])) if np.sum(Y_id) else float('nan')))

@@ -2802,9 +2802,10 @@ if opts.internal_puff_anisotropic:
     # configuration measured against 3000 true ILE likelihoods per arm: 14x the top-decile-likelihood
     # fraction, median lnL 66.3 vs 37.3, at 2.5x lower cost per point, with transverse reach
     # UNCHANGED (0.215 vs 0.194 -- equal by construction, since the transverse scale is untouched).
+    # The scales are generated from the final puff line below: the helper chooses the mass pair
+    # (mc,delta_mc above chirp mass 25; mtot variants), and the high-q branch swaps delta_mc for eta.
     if not opts.internal_puff_transverse:
         raise Exception(" --internal-puff-anisotropic requires --internal-puff-transverse (it scales s1z_bar/s2z_bar/chi1_perp_u/chi2_perp_u, which only exist in that mode) ")
-    puff_args_late += ' --puff-factor-parameter mc:0.03125 --puff-factor-parameter eta:0.03125 --puff-factor-parameter s1z_bar:0.0625 --puff-factor-parameter s2z_bar:0.0625 '
 if opts.internal_puff_force_away_quantile is not None:
     # Target rejection FRACTION against the unpuffed grid covariance.  See the option help: a fixed
     # distance cannot transfer across dimensionality, grid size or puff shape, and the default 0.05
@@ -2897,6 +2898,9 @@ with open("args_puff.txt",'w') as f:
         # internal_use_force_away branch whenever the helper did not already emit a plain
         # --force-away.  Adding them after that surgery makes them immune, the same way
         # --manual-extra-puff-args is.
+        if opts.internal_puff_anisotropic:
+            from RIFT.misc import anisotropic_puff_pipeline
+            puff_args_late += anisotropic_puff_pipeline.arguments(puff_args)
         if puff_args_late:
             puff_args += " {} ".format(puff_args_late)
         if _wt_requested:
