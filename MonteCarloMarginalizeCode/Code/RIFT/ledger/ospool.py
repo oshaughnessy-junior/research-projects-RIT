@@ -350,7 +350,11 @@ class Station:
         refused = []
         for rel, b64 in sorted(pkt.get("files", {}).items()):
             if self._own(pilot, rel):
-                write_bytes_atomic(os.path.join(self.run_dir, rel), base64.b64decode(b64))
+                data = base64.b64decode(b64)
+                first = not os.path.exists(os.path.join(self.run_dir, rel))
+                write_bytes_atomic(os.path.join(self.run_dir, rel), data)
+                if first and rel.endswith(".jsonl"):
+                    self.log("first rows", pilot=pilot, path=rel, rows=data.count(b"\n"), sent=pkt.get("t"))
             else:
                 refused.append(rel)
         want = needs_sky_fit(self.engine, controller.Run(self.run_dir).head())
@@ -648,7 +652,8 @@ class Relay:
             if data is not None and self.fetched.get(rel) != sha256_bytes(data):
                 urgent |= self._item(out, "artifacts", rel, data)
         if final:
-            for path in sorted(glob.glob(self.r("logs", "worker-*.log"))):
+            for path in sorted(glob.glob(self.r("logs", "worker-*.log")) + glob.glob(self.r("ctl", "pilots", "*.jsonl"))
+                               + [self.r("ctl", "relay.jsonl")]):
                 data = _read(path)
                 if data is not None:
                     self._item(out, "logs", os.path.basename(path), data[-LOG_CAP:])
@@ -985,9 +990,13 @@ if [ "$2" != "-" ]; then
   export PYTHONPATH="$work/code${PYTHONPATH:+:$PYTHONPATH}"
 fi
 export OMP_NUM_THREADS=${OMP_NUM_THREADS:-1}
+export CUPY_CACHE_DIR="$work/cupy_cache"       # the sandbox: a pilot compiles its kernels once
+mkdir -p "$CUPY_CACHE_DIR"
+echo "pilot start $(date +%s) host $(hostname) gpu ${CUDA_VISIBLE_DEVICES:-none}"
 "$py" -u -m RIFT.ledger.ospool pilot --work "$work" --event-bundle "$(basename "$1")" \\
     --budget "$3" --engines "$4" --poll "$5"
 rc=$?
+echo "pilot end $(date +%s) rc $rc cupy_cache_files $(ls "$CUPY_CACHE_DIR" | wc -l)"
 echo "{\\"exit\\": $rc, \\"host\\": \\"$(hostname)\\"}" > pilot_exit.json
 exit $rc
 """
@@ -1042,7 +1051,7 @@ def write_submit(run_dir, fleet, image, event_bundle=None, ship_code=False, budg
         "when_to_transfer_output = ON_EXIT",
         "want_io_proxy           = true",
     ] + ([
-        "request_gpus            = %d" % int(engines),
+        "request_gpus            = 1",
         "require_gpus            = %s" % os.environ.get("RIFT_REQUIRE_GPUS", require_gpus),
     ] if gpus else []) + [
         "environment             = \"OMP_NUM_THREADS=1\"",
@@ -1077,7 +1086,23 @@ def write_submit(run_dir, fleet, image, event_bundle=None, ship_code=False, budg
                 "--fleet %d --station-for %d --stale-after %d >> ctl/station.log 2>&1\n" % (
                     shlex.quote(run_dir), int(station_for) + 300, shlex.quote(sys.executable), shlex.quote(rift_run),
                     shlex.quote(run_dir), int(fleet) * int(engines), int(station_for), int(stale_after)))
-    return dict(submit=sub, wrapper=sh, cron=cron, event_bundle=bundle, code=code)
+    import RIFT
+    station_sub = os.path.join(d, "station.sub")
+    with open(station_sub, "w") as f:
+        f.write("\n".join([
+            "# Station of the ledger run %s (RIFT/ledger/ospool.py): a local-universe job on the access" % run_dir,
+            "# point, beside the run directory.  It ends with the run, or after --station-for seconds (status 3).",
+            "universe    = local",
+            "executable  = %s" % sys.executable,
+            "arguments   = -u %s --transport ospool --run-dir %s --fleet %d --station-for %d --stale-after %d --poll %g" % (
+                rift_run, run_dir, int(fleet) * int(engines), int(station_for), int(stale_after), poll),
+            "initialdir  = %s" % run_dir,
+            "environment = \"PYTHONPATH=%s OMP_NUM_THREADS=1\"" % os.path.dirname(os.path.dirname(os.path.abspath(RIFT.__file__))),
+            "output      = %s/station.$(Cluster).out" % log_dir,
+            "error       = %s/station.$(Cluster).err" % log_dir,
+            "log         = %s/station.log" % log_dir,
+            "queue", ""]))
+    return dict(submit=sub, wrapper=sh, cron=cron, station=station_sub, event_bundle=bundle, code=code)
 
 
 def main(argv=None):
