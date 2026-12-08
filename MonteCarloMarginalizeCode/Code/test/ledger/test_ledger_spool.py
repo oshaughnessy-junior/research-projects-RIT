@@ -230,17 +230,28 @@ def test_a_pilot_told_to_stop_says_so_and_any_pilot_resumes(clean_run, tmp_path)
 
 
 def test_a_pilot_whose_engine_cannot_start_leaves_and_the_other_finishes(clean_run, tmp_path):
-    """Protects: a pilot on a node where the engine cannot start takes three leases at most and
-    leaves with status 6; it marks no point failed, its leases are given out again, and the
-    other pilot finishes the run.  A stale tick lock and a stale start lock left by dead
-    pilots do not stop a run.  Oracle: metamorphic, and analytic for the lease count."""
+    """Protects: a pilot on a node where the engine cannot start takes three leases at most; it
+    marks no point failed, its leases are given out again, and the other pilot finishes the
+    run.  While another pilot is live it waits and leaves with the run's status, so that its
+    scheduler node does not fail a run that certifies; alone it leaves at once with status 6.
+    A stale tick lock and a stale start lock left by dead pilots do not stop a run.
+    Oracle: metamorphic, and analytic for the lease count."""
     run_dir = str(tmp_path / "bad")
     os.makedirs(os.path.join(run_dir, "ctl"))
     for lock in (os.path.join(run_dir, "ctl", "tick.lock"), os.path.join(run_dir, "start.lock")):
         open(lock, "w").write("a-dead-pilot")
         os.utime(lock, (time.time() - 3600, time.time() - 3600))
-    bad, good = _pilots(run_dir, 2, env_each=[dict(LEDGER_FAKE_BROKEN="1"), dict(LEDGER_FAKE_SLEEP="0.003")])
-    assert bad.wait(timeout=400) == 6 and good.wait(timeout=400) == 0
+    cmd, env = _command(run_dir, ["--transport", "spool", "--fleet", "2", "--poll", "0.2"])
+    good = subprocess.Popen(cmd, env=dict(env, LEDGER_FAKE_SLEEP="0.003"), stdout=subprocess.DEVNULL,
+                            stderr=subprocess.DEVNULL)
+    t_end = time.time() + 120
+    while not glob.glob(os.path.join(run_dir, "spool", "pilots", "*.json")) and time.time() < t_end:
+        time.sleep(0.1)                                     # the bad pilot starts beside a live one
+    bad = subprocess.Popen(cmd, env=dict(env, LEDGER_FAKE_BROKEN="1"), stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    assert bad.wait(timeout=400) == 0 and good.wait(timeout=400) == 0
+    alone_dir = str(tmp_path / "alone")
+    (alone,) = _pilots(alone_dir, 1, env_each=[dict(LEDGER_FAKE_BROKEN="1")])
+    assert alone.wait(timeout=120) == 6 and len(_records(alone_dir)) == inproc.BARREN_LIMIT
     a, b = (json.load(open(os.path.join(d, "certificate.json"))) for d in (clean_run, run_dir))
     assert a["estimate"] == b["estimate"] and b["failed_rows"] == 0
     recs = _records(run_dir)
