@@ -130,7 +130,7 @@ include that term.
 
 ## Transport
 
-`inproc.py` is the only transport: a supervisor on one host that alternates a tick
+`inproc.py` is the one-host transport: a supervisor on one host that alternates a tick
 with engine processes, one per lease, side by side when `--engines` exceeds 1. It
 stops engines when its time budget ends and exits 3; the next start resumes. It holds a
 lock on the run directory, and on start it kills engines that an earlier supervisor
@@ -173,6 +173,10 @@ standard deviations of a count at the limit. A learning version with more than `
 | 5 | an engine left the NoLoop path |
 | 6 | the engine is not working: in three launches in a row no engine finished its lease or gave evidence against a point |
 
+## Spool transport
+
+See `DESIGN_spool_transport.md`.
+
 ## Hyperpipe stage
 
 `util_RIFT_pseudo_pipe.py --pipeline-builder Hyperpipe --ledger-run` builds a workflow
@@ -213,8 +217,7 @@ since the last one, because rows do not name the command that made them.
 
 ## Not implemented
 
-- Transports across hosts (shared filesystem, OSPool pilots). The lease and shard
-  files are the interface they will use.
+- Transports for hosts with no shared filesystem (OSPool).
 - Extrinsic samples. The frozen round uses distance marginalization, so its rows do
   not carry distance draws; `--add-extrinsic` is refused.
 - Priors other than the one in `space.py`: aligned spin, tides, eccentricity,
