@@ -965,18 +965,27 @@ def unpack_event_bundle(tarball, event_dir):
         controller.write_atomic(path, text)
 
 
-def build_code_tarball(dest_dir):
-    """This host's RIFT package, without byte code, for PYTHONPATH in the pilot."""
+def build_code_tarball(dest_dir, extra=("htchirp",)):
+    """This host's RIFT package, without byte code, for PYTHONPATH in the pilot; with the pure-Python
+    packages in `extra` that import here (htchirp: an image may lack the chirp client)."""
+    import importlib
     import RIFT
-    root = os.path.dirname(os.path.abspath(RIFT.__file__))
     members = {}
-    for d, dirs, files in os.walk(root):
-        dirs[:] = sorted(x for x in dirs if x != "__pycache__")
-        for f in sorted(files):
-            if f.endswith((".pyc", ".pyo")):
-                continue
-            full = os.path.join(d, f)
-            members[os.path.join("RIFT", os.path.relpath(full, root))] = _read(full)
+    roots = [("RIFT", os.path.dirname(os.path.abspath(RIFT.__file__)))]
+    for name in extra:
+        try:
+            mod = importlib.import_module(name)
+        except ImportError:
+            continue
+        roots.append((name, os.path.dirname(os.path.abspath(mod.__file__))))
+    for top, root in roots:
+        for d, dirs, files in os.walk(root):
+            dirs[:] = sorted(x for x in dirs if x != "__pycache__")
+            for f in sorted(files):
+                if f.endswith((".pyc", ".pyo")):
+                    continue
+                full = os.path.join(d, f)
+                members[os.path.join(top, os.path.relpath(full, root))] = _read(full)
     return _deterministic_targz(members, dest_dir, "rift-code")
 
 
