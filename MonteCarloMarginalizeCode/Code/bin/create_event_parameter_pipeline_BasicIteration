@@ -1566,8 +1566,6 @@ else:
                # Keep a declared Kish worker integration target independent of
                # the final extrinsic export quota (resampling can repeat rows).
                final_target = n_samples_per_job
-               if opts.cip_n_eff_last is not None:
-                   final_target = opts.cip_n_eff_last
                final_line = cip_args_lines[indx]+cip_args_extra
                if '--av-stop-metric' in final_line:  # opt-in only; default lines are never tokenized
                    try:
@@ -1582,6 +1580,9 @@ else:
                        # CIP permits a Kish stage with no explicit --n-eff; fall back to the
                        # CIP default (3e3) so the declared target is still the worker's target
                        final_target = float(final_values.get('--n-eff', 3e3))
+               # An explicit final-group value replaces the default and the Kish target; the floor applies last.
+               if opts.cip_n_eff_last is not None:
+                   final_target = opts.cip_n_eff_last
                if (opts.cip_n_eff_last_lower_bound is not None) and (final_target < opts.cip_n_eff_last_lower_bound):
                    final_target = opts.cip_n_eff_last_lower_bound
                cip_args_extra +=" --n-eff {} --n-output-samples {} ".format(final_target,n_samples_per_job)
