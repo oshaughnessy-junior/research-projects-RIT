@@ -955,11 +955,11 @@ def test_lease_parsing_and_sky_proposal_artifact_persistence():
             assert art_path is not None and art_path.endswith(os.path.join("artifacts", "sky_proposal.json"))
             if os.path.exists(art_path):
                 os.remove(art_path)
-            from RIFT.ledger.backends.jax_distmarg import _atomic_write_json_if_absent
-            _atomic_write_json_if_absent(art_path, proposal_artifact(prop, be.fit_settings(), {"stages": []}))
+            from RIFT.ledger.backends._sky_proposal import write_json_if_absent
+            write_json_if_absent(art_path, proposal_artifact(prop, be.fit_settings(), {"stages": []}))
             # A second call with altered data must NOT overwrite existing frozen proposal.
             bad_dict = dict(prop.to_dict(), phi_shift=999.0)
-            _atomic_write_json_if_absent(art_path, bad_dict)
+            write_json_if_absent(art_path, bad_dict)
             be._load_frozen_sky_proposal_if_present()
             assert be._sky_prop is not None and be._sky_prop.is_fitted
             assert abs(be._sky_prop.phi_shift - prop.phi_shift) < 1e-15
@@ -986,7 +986,7 @@ def test_lease_parsing_and_sky_proposal_artifact_persistence():
         # sky_refit "version" (CuPy): each version has its own artifact, the key's version picks
         # the proposal, and an artifact fitted for another version fails closed.  Oracle: the
         # proposal written for each version.
-        from RIFT.ledger.backends.cupy_noloop import _atomic_write_json_if_absent as _write_once
+        from RIFT.ledger.backends._sky_proposal import write_json_if_absent as _write_once
         be = CupyNoLoop2DSkyBackend()
         be._run_dir, be._sky_proposal_mode, be._sky_refit = tmpdir, "network-2d", "version"
         written = {}

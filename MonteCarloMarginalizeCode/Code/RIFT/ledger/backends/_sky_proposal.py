@@ -7,7 +7,10 @@ GPU backends share one deterministic sky-proposal representation.
 from __future__ import annotations
 
 import hashlib
+import json
 import math
+import os
+import socket
 import time
 from typing import Any, Callable, Sequence
 
@@ -632,6 +635,28 @@ def run_pilot(
         rec["t_s"] = round(time.monotonic() - t0, 3)
         prop = new
     return prop, diag, kept
+
+
+def write_json_if_absent(path: str, payload: dict[str, Any]) -> None:
+    """Create ``path`` holding ``payload`` unless it exists.  The text is written and synced
+    under a name of this host and process, then linked, as spool.create_exclusive does: the
+    file is never seen without its content, and a node lost after the link leaves the file
+    whole.  Workers on hosts that share the directory may share a pid, so the host is in
+    the name."""
+    parent = os.path.dirname(path)
+    os.makedirs(parent, exist_ok=True)
+    tmp = os.path.join(parent, ".%s.%s.%d.tmp" % (os.path.basename(path), socket.gethostname(), os.getpid()))
+    with open(tmp, "w", encoding="utf-8") as fh:
+        json.dump(payload, fh, sort_keys=True, indent=2)
+        fh.write("\n")
+        fh.flush()
+        os.fsync(fh.fileno())
+    try:
+        os.link(tmp, path)
+    except FileExistsError:
+        pass
+    finally:
+        os.remove(tmp)
 
 
 def proposal_artifact(prop: Defensive2DNetworkSkyProposal, fit_settings: dict[str, Any],

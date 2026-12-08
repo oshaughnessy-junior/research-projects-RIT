@@ -29,6 +29,7 @@ from RIFT.ledger.backends._sky_proposal import (
     proposal_from_artifact,
     run_pilot,
     run_seed_from_meta,
+    write_json_if_absent,
 )
 from RIFT.ledger.backends.base import ResidentBackend, block_gpu_stacks, lease_rows_from_meta
 
@@ -244,22 +245,6 @@ def validate_jax_event_config(event_cfg: dict[str, Any]) -> None:
         raise ValueError(
             "JaxDistMarg2DSkyBackend does not support phase_marginalization=True in distance lookup table (fail-closed)"
         )
-
-
-def _atomic_write_json_if_absent(path: str, payload: dict[str, Any]) -> None:
-    parent = os.path.dirname(path)
-    os.makedirs(parent, exist_ok=True)
-    tmp_path = os.path.join(parent, f".{os.path.basename(path)}.{os.getpid()}.tmp")
-    with open(tmp_path, "w", encoding="utf-8") as fh:
-        json.dump(payload, fh, sort_keys=True, indent=2)
-        fh.write("\n")
-    try:
-        os.link(tmp_path, path)
-    except FileExistsError:
-        pass
-    finally:
-        if os.path.exists(tmp_path):
-            os.unlink(tmp_path)
 
 
 def sky_mixture_log_weights(w_prior: float, w_ring: float, w_gmm: float) -> tuple[float, float, float]:
@@ -742,7 +727,7 @@ class JaxDistMarg2DSkyBackend(ResidentBackend):
 
         art_path = self._artifact_proposal_path()
         if art_path:
-            _atomic_write_json_if_absent(art_path, proposal_artifact(prop, self.fit_settings(), diag))
+            write_json_if_absent(art_path, proposal_artifact(prop, self.fit_settings(), diag))
             if os.path.exists(art_path):
                 with open(art_path, "r", encoding="utf-8") as fh:
                     self._sky_prop = proposal_from_artifact(json.load(fh), self.fit_settings(), art_path)
