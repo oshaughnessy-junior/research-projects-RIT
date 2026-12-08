@@ -27,6 +27,11 @@ An engine that cannot start, has lost its GPU, or ends before its last point the
 never turns points into zeros: a lost device earns the key in flight one strike at most.
 An engine that writes no in-flight file gets no strikes.
 
+A supervisor that was itself lost, with its node, left its leases in flight with no
+record.  At the next start each shard that still has an in-flight file and no record is
+recorded as lost and settled as the spool transport settles a lost pilot's lease: no
+strike, and the key in flight goes last in its next lease.
+
 Engine logs are read for lines off the NoLoop path after each lease, and all of them
 again at every start, compressed ones included: a supervisor ended in mid-lease never
 read its last logs.
@@ -238,6 +243,43 @@ def _reap_orphans(run_dir):
             except OSError:
                 pass
     os.remove(path)
+
+
+def _record_lost_leases(run_dir):
+    """Record each lease a lost supervisor left in flight: its shard still has an in-flight
+    file and ctl/leases.jsonl has no record of it, as after a node was lost.  The record is
+    marked `stale` and `lost` and is settled as the spool transport settles a lost pilot's
+    lease (rule 14): no strike, and the key in flight goes last in its next lease.
+    lease_record removes the in-flight file.  Call before _reap_orphans, which reads the
+    host of each lease from ctl/engines.json and then removes it."""
+    flights = sorted(glob.glob(os.path.join(run_dir, "ledger", "shard-*.jsonl.inflight")))
+    if not flights:
+        return
+    log = os.path.join(run_dir, "ctl", "leases.jsonl")
+    done = set(json.loads(x)["lease"] for x in open(log) if x.strip()) if os.path.exists(log) else set()
+    hosts = {}
+    try:
+        for r in json.load(open(os.path.join(run_dir, "ctl", "engines.json"))):
+            if r.get("lease"):
+                hosts[os.path.basename(r["lease"])[:-4]] = r.get("host")
+    except (OSError, ValueError, TypeError, AttributeError):
+        pass
+    state_file = os.path.join(run_dir, "ctl", "supervisor_state.json")
+    state = json.load(open(state_file)) if os.path.exists(state_file) else dict(launches=0, strikes={})
+    for flight in flights:
+        shard = flight[:-len(".inflight")]
+        stem = os.path.basename(shard)[len("shard-"):-len(".jsonl")]
+        base = "lease-" + stem
+        lease = dict(lease=os.path.join(run_dir, "leases", base + ".dat"),
+                     keys=os.path.join(run_dir, "leases", base + ".json"), shard=shard)
+        if base in done or not os.path.exists(lease["keys"]):
+            os.remove(flight)
+            continue
+        rec = lease_record(lease, base, os.path.join(run_dir, "logs", base + ".log"), None, True, 0.0)
+        rec.update(stale=True, lost=True, host=hosts.get(base))
+        settle(state, rec)
+        _log(run_dir, "leases.jsonl", rec)
+    controller.write_atomic(state_file, json.dumps(state))
 
 
 class ResidentSlot:
@@ -765,6 +807,7 @@ def run(run_dir, engine_command, cwd=None, engines=1, gpus=None, budget=float("i
         fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
     except OSError:
         raise SystemExit("ledger run: another supervisor holds %s" % lock.name)
+    _record_lost_leases(run_dir)
     _reap_orphans(run_dir)
     off = sum(_off_noloop(f) for f in glob.glob(os.path.join(run_dir, "logs", "*.log*")))
     if off and os.path.exists(os.path.join(run_dir, "HEAD.json")):

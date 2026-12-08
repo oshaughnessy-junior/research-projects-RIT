@@ -1023,7 +1023,8 @@ def _assert_same_rows_and_estimate(clean, lost, partial_lines):
 def test_a_node_lost_twice_in_mid_lease_changes_no_row_and_no_estimate(tmp_path):
     """Protects: a node lost in mid-lease (supervisor and resident worker killed at once,
     rows after the last sync gone, a torn row and NUL bytes at the end of the shard) changes
-    no row, no proposal and no estimate once the run is restarted on another node.  Oracle:
+    no row, no proposal and no estimate once the run is restarted on another node, and the
+    restart records each lost lease with its key in flight, its host and no strike.  Oracle:
     metamorphic, against the uninterrupted run with the same seed."""
     clean = tmp_path / "clean"
     assert _run_bounded(_base_cmd(clean), env=_env()).returncode == 0
@@ -1043,6 +1044,15 @@ def test_a_node_lost_twice_in_mid_lease_changes_no_row_and_no_estimate(tmp_path)
     assert res.returncode == 0, res.stdout + res.stderr
     _assert_certified_known_answer(lost)
     _assert_same_rows_and_estimate(clean, lost, partial_lines=2)
+    assert not glob.glob(str(lost / "ledger" / "*.inflight"))
+    recs = [json.loads(x) for x in open(lost / "ctl" / "leases.jsonl")]
+    gone = [r for r in recs if r.get("lost")]
+    assert sorted(r["shard"] for r in gone) == sorted(torn)
+    assert all(r.get("stale") and r["killed"] and r["in_flight"] is not None for r in gone)
+    state = json.load(open(lost / "ctl" / "supervisor_state.json"))
+    assert state["strikes"] == {}
+    assert sorted(state["lost_on"]) == sorted("%d/%d/%d" % tuple(r["in_flight"]) for r in gone)
+    assert all(h == ["lost-node"] for h in state["lost_on"].values())
 
 
 def test_a_spool_node_lost_in_mid_lease_costs_no_point(tmp_path):
