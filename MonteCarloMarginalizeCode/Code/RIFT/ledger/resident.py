@@ -21,6 +21,7 @@ import numpy as np
 from .backends import OPTIONAL_ENGINE_SETTINGS, assert_single_gpu_stack, engine_setting_keys, get_backend
 from .backends.base import LEASE_PATH_KEY, read_lease
 from .engine import check_ile_arguments, derive_key_seed
+from .extrinsic import sidecar_path
 
 
 def _allowed_gpu_stack(backend_name: str) -> str:
@@ -188,6 +189,7 @@ def execute_lease(
     synced_rows, t_sync = 0, t_last
 
     out = open(shard_path, "a", encoding="utf-8")
+    extr_out = None        # the extrinsic sidecar, opened at the first row that has draws
     try:
         for lease_row, ((s, i), ver, g) in enumerate(zip(keys, versions, grid)):
             if cancel_event is not None and cancel_event.is_set():
@@ -250,11 +252,19 @@ def execute_lease(
                 elif status == "OK":
                     row["reason"] = "backend returned non-finite lnL"
 
+            if res.get("extrinsic") is not None and row["status"] == "OK":
+                # The row's extrinsic draws go first, so a row in the shard has its line here.
+                if extr_out is None:
+                    extr_out = open(sidecar_path(shard_path), "a", encoding="utf-8")
+                extr_out.write(json.dumps(dict(v=v, s=s, i=i, lnL=row["lnL"], **res["extrinsic"])) + "\n")
+                extr_out.flush()
             out.write(json.dumps(row) + "\n")
             out.flush()                    # in the kernel now: a killed worker keeps this row
             rows_written += 1
             now = time.monotonic()
             if rows_written - synced_rows >= SYNC_ROWS or now - t_sync >= SYNC_SECONDS:
+                if extr_out is not None:
+                    os.fsync(extr_out.fileno())
                 os.fsync(out.fileno())
                 synced_rows, now = rows_written, time.monotonic()
                 t_sync = now
@@ -263,6 +273,10 @@ def execute_lease(
         # The lease's lines are synced however it ends.  After an exception the in-flight
         # file stays, as before, for the pilot's record of the lease.
         try:
+            if extr_out is not None:
+                extr_out.flush()
+                os.fsync(extr_out.fileno())
+                extr_out.close()
             out.flush()
             os.fsync(out.fileno())
         finally:

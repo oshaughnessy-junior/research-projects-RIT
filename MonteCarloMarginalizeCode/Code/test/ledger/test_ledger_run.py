@@ -18,7 +18,7 @@ import time
 import numpy as np
 import pytest
 
-from ledger_common import CODE, FINAL_CIP, HERE, ILE, ILE_EXE, RIFT_RUN, _command, _stub_command, run_bounded
+from ledger_common import CODE, FINAL_CIP, HERE, ILE, ILE_EXE, RIFT_RUN, _command, _stub_command, run_bounded, verify_as
 import fake_engine
 import stub_ile
 from RIFT.ledger import controller, engine, estimator, inproc, proposal, rundir
@@ -867,6 +867,49 @@ def test_the_certificate_counts_collapsed_rows_of_the_frozen_round(changed_run):
     assert cert["collapsed"]["rows"] == marked.sum() > 5
     assert 0 < cert["collapsed"]["weight_share"] < 0.5
     assert abs(cert["collapsed"]["weight_share"] / (w[marked].sum() / w.sum()) - 1) < 1e-9
+
+
+def test_extrinsic_samples_are_the_frozen_rows_joined_with_their_own_draws(tmp_path):
+    """Protects: with extrinsic sidecars in the ledger, the certificate writes
+    extrinsic_posterior_samples.dat in the production extrinsic file's columns, drawn from the
+    frozen round's rows by weight, each sample carrying a draw of its own row; `verify` rebuilds it;
+    and a sidecar whose ln L is not its row's withholds the table.
+    Oracle: analytic.  The fake engine's posterior of mc is N(MU, COV) and its draws give distance
+    N(100 mc, 30) given the row, so E[mc] = MU_mc and distance - 100 mc has mean 0 and sd 30, while a
+    draw joined to another row has sd near 145."""
+    run_dir = str(tmp_path / "extr")
+    cmd, env = _command(run_dir)
+    env["LEDGER_FAKE_EXTRINSIC"] = "3"
+    assert run_bounded(cmd, env=env).returncode == 0
+    cert = json.load(open(os.path.join(run_dir, "certificate.json")))
+    info = cert["products"]["extrinsic"]
+    assert info["draws_per_row"] == 3 and not (info["missing"] or info["lnL_mismatch"] or info["failed"]), info
+    path = os.path.join(run_dir, "extrinsic_posterior_samples.dat")
+    assert controller.sha256_file(path) == cert["products"]["sha256"]["extrinsic_posterior_samples.dat"]
+    header = open(path).readline().split()[1:]
+    from RIFT.ledger.extrinsic import POSTERIOR_HEADER
+    assert header == POSTERIOR_HEADER.split()
+    dat = np.genfromtxt(path, names=True)
+    assert len(dat) == info["samples"] == 3 * cert["products"]["posterior_samples"]
+    n_eff = cert["estimate"]["n_eff"]
+    resid = dat["distance"] - fake_engine.EXTR_SLOPE * dat["mc"]
+    assert abs(dat["mc"].mean() - fake_engine.MU[0]) < 4 * fake_engine.SD[0] / np.sqrt(n_eff)
+    assert abs(resid.mean()) < 4 * fake_engine.EXTR_SD / np.sqrt(n_eff)
+    assert abs(resid.std() / fake_engine.EXTR_SD - 1) < 0.1, resid.std()
+    assert np.allclose(dat["time"], fake_engine.EXTR_TREF, atol=0.01)
+    status, out = verify_as(run_dir, "cli")
+    assert status == 0 and out["certificate"]["tables_match"]["extrinsic_posterior_samples.dat"], out["certificate"]
+
+    side = sorted(f for f in os.listdir(os.path.join(run_dir, "ledger")) if f.startswith("extr-v%02d" % cert["version"]))[0]
+    lines = open(os.path.join(run_dir, "ledger", side)).read().splitlines()
+    first = json.loads(lines[0])
+    lines[0] = json.dumps(dict(first, lnL=first["lnL"] + 1.0))
+    open(os.path.join(run_dir, "ledger", side), "w").write("\n".join(lines) + "\n")
+    run = controller.Run(run_dir)
+    arts, (rows, stat) = run.artifacts(), run.ledger()
+    res, tables = controller.certificate(run, controller.load_history(run, arts, rows), rows, stat)
+    assert res["products"]["extrinsic"]["lnL_mismatch"] == 1 and "error" in res["products"]["extrinsic"]
+    assert "extrinsic_posterior_samples.dat" not in tables
 
 
 def test_reported_parameters_and_the_prior_density():

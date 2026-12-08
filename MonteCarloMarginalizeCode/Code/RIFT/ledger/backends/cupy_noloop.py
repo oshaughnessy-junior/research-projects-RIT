@@ -30,6 +30,10 @@ from RIFT.ledger.backends._sky_proposal import (
     write_json_if_absent,
 )
 from RIFT.ledger.backends.base import ResidentBackend, block_gpu_stacks, lease_rows_from_meta
+from RIFT.ledger.extrinsic import distance_log_density, draw_distance, reservoir_step, validate_draws
+
+# Stream of the extrinsic draws' own uniforms, apart from the row's (extrinsic.reservoir_step).
+_EXTR_STREAM = 0x45585452
 
 _LOG_2PI = float(math.log(2.0 * math.pi))
 _LOG_4PI = float(math.log(4.0 * math.pi))
@@ -37,7 +41,7 @@ _LOG_4PI = float(math.log(4.0 * math.pi))
 # Tile size of the CuPy integrator: the draws of a row are made tile by tile from one stream,
 # so the tile size changes the rows.  An engine.json key (bin/rift-run --resident-cupy-tile).
 CUPY_DEFAULTS = {"cupy_tile": 4096, "sky_refit": "once", "target_sigma": None, "target_min_draws": None,
-                 "target_depth": None, "target_unreferenced": None}
+                 "target_depth": None, "target_unreferenced": None, "extrinsic_draws": None}
 SKY_REFIT_CHOICES = ("once", "version")
 # A row stopped at a target sigma also needs this Kish n_eff: below it the delta-method sigma
 # under-reports the error several times (RIFT_roboto_paper RESULTS_resident_ref1_20261206.md).
@@ -88,7 +92,11 @@ def cupy_settings(meta: dict[str, Any] | None, first_start: bool = False) -> dic
     version, or a version with no OK rows before it).  "floor" makes the draws of the first tile
     end at or past target_min_draws and stops; "target" keeps the plain target.  A first start
     with a depth rule fills "floor" (RO, 2026-12-08, provisional); a record without it predates
-    the setting and means "target"."""
+    the setting and means "target".
+
+    extrinsic_draws: None keeps no extrinsic draws.  K keeps K draws from each frozen-version
+    row's importance weights, with time and distance drawn from their conditional posterior, in
+    the sidecar beside the row's shard (RIFT/ledger/extrinsic.py).  It changes no row."""
     meta = meta or {}
     val = meta.get("cupy_tile") if meta.get("cupy_tile") is not None else CUPY_DEFAULTS["cupy_tile"]
     if isinstance(val, bool) or float(val) != int(float(val)) or int(float(val)) <= 0:
@@ -123,7 +131,8 @@ def cupy_settings(meta: dict[str, Any] | None, first_start: bool = False) -> dic
         raise ValueError(f"target_unreferenced must be one of {TARGET_UNREFERENCED_CHOICES}, got {unref!r} (fail-closed)")
     return {"cupy_tile": int(float(val)), "sky_refit": str(refit),
             "target_sigma": None if tgt is None else float(tgt), "target_min_draws": mind,
-            "target_depth": None if depth is None else float(depth), "target_unreferenced": unref}
+            "target_depth": None if depth is None else float(depth), "target_unreferenced": unref,
+            "extrinsic_draws": validate_draws(meta.get("extrinsic_draws"))}
 
 
 class _PVec:
@@ -329,6 +338,12 @@ class CupyNoLoop2DSkyBackend(ResidentBackend):
         self._target_unref_floor: bool = False
         self._target_refs: dict[int, float | None] = {}     # version -> reference ln L (target_reference)
         self._row_ref_raw: float | None = None               # the row's reference, before the ln L offset
+        self._extr_k: int | None = None                       # extrinsic_draws: draws kept per frozen row
+        self._extr_kinds: dict[int, bool] = {}                # version -> frozen (draws kept for its rows)
+        self._extr_rng: np.random.Generator | None = None     # set per row while draws are kept
+        self._extr_slots: dict[str, np.ndarray] | None = None # the reservoir of the row being integrated
+        self._ln_dprior = None
+        self._row_uploaded = None
         self._sky_version: int | None = None                  # sky_refit "version": whose proposal is in use
         self._sky_by_version: dict[int, Defensive2DNetworkSkyProposal] = {}
         self._lease_overrides: dict[str, Any] = {}
@@ -363,10 +378,19 @@ class CupyNoLoop2DSkyBackend(ResidentBackend):
             if n_max is not None and int(n_max) <= self._target_min_draws:
                 raise ValueError(f"target_sigma: n_max_samples {n_max} leaves no draws above target_min_draws "
                                  f"{self._target_min_draws}, so no row could stop early (fail-closed)")
+        self._extr_k = cupy_settings(self._meta)["extrinsic_draws"]
+        if self._extr_k is not None:
+            if self._sky_proposal_mode != "network-2d":
+                raise ValueError("extrinsic_draws needs the 2D sky proposal (fail-closed)")
         self._pilot = pilot_settings(self._meta)
         self._run_seed = run_seed_from_meta(self._meta)
         self._run_dir = self._meta.get("run_dir")
         self._phase_marginalization = bool(lut["phase_marginalization"])
+        if self._extr_k is not None:
+            if self._phase_marginalization:
+                raise ValueError("extrinsic_draws: the lookup table marginalizes phase, so no row samples it (fail-closed)")
+            self._ln_dprior = distance_log_density(self._event_cfg.get("d_prior", "Euclidean"),
+                                                   float(self._event_cfg["d_min"]), float(self._event_cfg["d_max"]))
 
         if self._event_cfg.get("event_time") is None:
             raise ValueError("CupyNoLoop2DSkyBackend requires --event-time")
@@ -448,6 +472,7 @@ class CupyNoLoop2DSkyBackend(ResidentBackend):
             "target_min_draws": self._target_min_draws if self._target_sigma is not None else None,
             "target_depth": self._target_depth,
             "target_unreferenced": cupy_settings(self._meta)["target_unreferenced"],
+            "extrinsic_draws": self._extr_k,
             "pilot": dict(self._pilot),
             "run_seed": int(self._run_seed),
             "phase_marginalization": bool(self._phase_marginalization),
@@ -531,7 +556,7 @@ class CupyNoLoop2DSkyBackend(ResidentBackend):
         ep_dict = {det: float(pk[det][3]) for det in self._detectors}
         return lookup_nk, rholms_arr, ct_u_arr, ct_v_arr, ep_dict
 
-    def _eval_uploaded_tile(self, uploaded, ra_cp, dec_cp, phi_cp, incl_cp, psi_cp):
+    def _eval_uploaded_tile(self, uploaded, ra_cp, dec_cp, phi_cp, incl_cp, psi_cp, **extra):
         lookup_nk, rholms_arr, ct_u_arr, ct_v_arr, ep_dict = uploaded
         pv = _PVec()
         pv.phi = ra_cp
@@ -553,6 +578,7 @@ class CupyNoLoop2DSkyBackend(ResidentBackend):
         }
         if self._q_delta_t is not None:
             kwargs["q_delta_t"] = float(self._q_delta_t)
+        kwargs.update(extra)
         return self._fl.DiscreteFactoredLogLikelihoodViaArrayVectorNoLoop(
             self._tvals_cp,
             pv,
@@ -730,6 +756,7 @@ class CupyNoLoop2DSkyBackend(ResidentBackend):
         cp = self._cp
         rng = cp.random.default_rng(int(key_seed))
         uploaded = self._upload_packed_once(pk)
+        self._row_uploaded = uploaded if self._extr_rng is not None else None
 
         m_fin = -np.inf
         sw_fin = 0.0
@@ -764,6 +791,8 @@ class CupyNoLoop2DSkyBackend(ResidentBackend):
             m_new = m_c if sw_fin == 0.0 else max(m_fin, m_c)
             sp = math.exp(m_fin - m_new) if sw_fin > 0.0 else 0.0
             wc = cp.where(fin, cp.exp(cp.where(fin, lw - m_new, -1000.0)), 0.0)
+            if self._extr_rng is not None:
+                self._extr_keep(sw_fin * sp, wc, (ra_c, dec_c, phi_c, incl_c, psi_c, lnL_c))
             sw_fin = sw_fin * sp + float(cp.sum(wc))
             sw2_fin = sw2_fin * (sp * sp) + float(cp.sum(wc * wc))
             m_fin = m_new
@@ -777,11 +806,87 @@ class CupyNoLoop2DSkyBackend(ResidentBackend):
                     break
 
         if sw_fin <= 0.0:
+            self._extr_slots = None
             return -float("inf"), float("inf"), 0.0, t_like, n_tot
 
         lnZ = m_fin + float(math.log(sw_fin / float(n_tot)))
         _, sigma, neff = target_sigma_met(sw_fin, sw2_fin, n_tot, None)
         return lnZ, sigma, neff, t_like, n_tot
+
+    _EXTR_NAMES = ("ra", "dec", "phiorb", "incl", "psi", "lnL_marg")
+
+    def _extr_keep(self, s_old: float, wc, arrays) -> None:
+        """One tile of the reservoir of the row's draws (extrinsic.reservoir_step)."""
+        take, idx = reservoir_step(self._extr_rng, int(self._extr_k), s_old, wc, self._cp)
+        if idx is None:
+            return
+        if self._extr_slots is None:
+            self._extr_slots = {k: np.full(int(self._extr_k), np.nan) for k in self._EXTR_NAMES}
+        for name, arr in zip(self._EXTR_NAMES, arrays):
+            got = arr[idx]
+            self._extr_slots[name][take] = np.asarray(got.get() if hasattr(got, "get") else got, dtype=float)
+
+    def _lnLt_terms(self, uploaded, slots: dict[str, np.ndarray]):
+        """kappa(t) (shape (k, n_time)) and rho (shape (k,)) of the kept draws at the reference
+        distance, on the row integral's time grid: the two terms of ln L(t, D) =
+        kappa(t) x - rho x^2 / 2, x = d_ref / D.  Returned as NumPy arrays."""
+        cp = self._cp
+        got: dict[str, Any] = {}
+
+        def capture(kappa_sq, rho_sq):
+            got["kappa"], got["rho"] = cp.array(kappa_sq), cp.array(rho_sq[:, 0])
+            return kappa_sq
+
+        self._eval_uploaded_tile(
+            uploaded, *(cp.asarray(slots[n], dtype=cp.float64) for n in ("ra", "dec", "phiorb", "incl", "psi")),
+            loglikelihood=capture, return_lnLt=True)
+        as_np = (lambda a: a.get()) if hasattr(got["kappa"], "get") else np.asarray
+        tv = self._tvals_cp
+        return as_np(tv) if hasattr(tv, "get") else np.asarray(tv), as_np(got["kappa"]), as_np(got["rho"])
+
+    def _extrinsic_draws(self, uploaded) -> dict[str, list] | None:
+        """Time and distance of each kept draw from their conditional posterior: t from the
+        distance-marginalized ln L(t) on the row's time grid (interpolated as the production
+        export does, RIFT.likelihood.time_posterior), then D given kappa(t), rho."""
+        from scipy.interpolate import CubicSpline
+        from RIFT.likelihood.time_posterior import draw_continuous_time_posterior
+
+        t0 = time.monotonic()
+        slots, rng = self._extr_slots, self._extr_rng
+        if slots is None or not np.all(np.isfinite(slots["ra"])):
+            return None
+        tvals, kappa, rho = self._lnLt_terms(uploaded, slots)
+        lnlt = np.asarray(self._distmarg_np(kappa, np.broadcast_to(rho[:, None], kappa.shape)), dtype=float)
+        t_draw, _ = draw_continuous_time_posterior(tvals, lnlt, rng=rng)
+        t_draw = np.atleast_1d(t_draw)
+        k_at = np.array([float(CubicSpline(tvals, kappa[j])(t_draw[j])) for j in range(len(t_draw))])
+        d_ref = float(self._fl.distMpcRef)
+        dist, lni = draw_distance(k_at, rho, float(self._event_cfg["d_min"]), float(self._event_cfg["d_max"]),
+                                  d_ref, self._ln_dprior, rng)
+        lut = np.asarray(self._distmarg_np(k_at, rho), dtype=float)
+        x = d_ref / dist
+        out = {k: [float(v) for v in slots[k]] for k in ("ra", "dec", "phiorb", "incl", "psi")}
+        out.update(tgeo=[float(v) for v in t_draw], dist=[float(v) for v in dist],
+                   lnL_draw=[float(v) for v in k_at * x - 0.5 * rho * x * x],
+                   dist_check=float(np.max(np.abs(lni - lut))), t_s=float(time.monotonic() - t0))
+        return out
+
+    def _distmarg_np(self, kappa, rho):
+        """The backend's distance-marginalized ln L at NumPy arrays (on the GPU and back)."""
+        cp = self._cp
+        val = self._distmarg_fn(cp.asarray(kappa, dtype=cp.float64), cp.asarray(np.ascontiguousarray(rho), dtype=cp.float64))
+        return val.get() if hasattr(val, "get") else np.asarray(val)
+
+    def _keeps_extrinsic(self, version: int) -> bool:
+        """Draws are kept for rows of frozen versions: the proposal artifact of ``version`` says
+        kind "frozen".  Read once per version."""
+        if self._extr_k is None or not self._run_dir:
+            return False
+        if version not in self._extr_kinds:
+            import glob as _glob
+            arts = sorted(_glob.glob(os.path.join(str(self._run_dir), "artifacts", "proposal-v%02d-*.json" % int(version))))
+            self._extr_kinds[version] = bool(arts) and json.load(open(arts[0])).get("kind") == "frozen"
+        return self._extr_kinds[version]
 
     def _integrate_av_tiled(self, pk: dict[str, Any], key_seed: int, n_tot: int) -> tuple[float, float, float, float]:
         cp = self._cp
@@ -1002,6 +1107,7 @@ class CupyNoLoop2DSkyBackend(ResidentBackend):
             return _failed_row(point_row, n_tot, t_pre=t_pre, err=str(packed["_error"]))
 
         t0 = time.monotonic()
+        extr = None
         if self._sky_proposal_mode == "none":
             lnZ_raw, sigma_val, neff_val, t_like = self._integrate_av_tiled(packed, key_seed, n_tot)
         else:
@@ -1010,7 +1116,18 @@ class CupyNoLoop2DSkyBackend(ResidentBackend):
             if ref is None and self._target_unref_floor and self._depth_rule_on():
                 # No reference: the row is the fixed row cut at the first tile end past the floor.
                 n_tot = min(n_tot, floor_ntotal(self._target_min_draws, self._b_tile))
-            lnZ_raw, sigma_val, neff_val, t_like, n_tot = self._integrate_2d_sky_tiled(packed, key_seed, n_tot)
+            keep = self._keeps_extrinsic(int(key[0]))
+            self._extr_slots = None
+            self._extr_rng = np.random.default_rng([int(key_seed), _EXTR_STREAM]) if keep else None
+            try:
+                lnZ_raw, sigma_val, neff_val, t_like, n_tot = self._integrate_2d_sky_tiled(packed, key_seed, n_tot)
+                if keep:
+                    try:
+                        extr = self._extrinsic_draws(self._row_uploaded)
+                    except Exception as exc:        # the row stands; its draws are recorded as failed
+                        extr = {"error": "%s: %s" % (type(exc).__name__, exc)}
+            finally:
+                self._extr_rng, self._row_uploaded = None, None
         self._cp.cuda.Stream.null.synchronize()
         t_int = float(time.monotonic() - t0)
 
@@ -1018,7 +1135,7 @@ class CupyNoLoop2DSkyBackend(ResidentBackend):
         if not (np.isfinite(lnZ_val) and np.isfinite(sigma_val) and np.isfinite(neff_val)):
             return _failed_row(point_row, n_tot, t_pre=t_pre, t_int=t_int, t_like=t_like, err="non-finite integral result")
 
-        return {
+        out = {
             "status": "OK",
             "lnL": lnZ_val,
             "sigma": float(sigma_val),
@@ -1031,6 +1148,9 @@ class CupyNoLoop2DSkyBackend(ResidentBackend):
             "t_int": t_int,
             "t_like": float(t_like),
         }
+        if extr is not None:
+            out["extrinsic"] = dict(extr, tref=float(self._tref))
+        return out
 
     def _depth_rule_on(self) -> bool:
         return self._target_sigma is not None and self._target_depth is not None and bool(self._run_dir)

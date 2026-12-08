@@ -13,6 +13,8 @@ A run directory holds
     certificate.json                         the reported estimate, written once at the stop; it names the CPU
                                              model of the host that wrote it (`certified_on`)
     posterior_weighted.dat, posterior_samples.dat
+    ledger/extr-vNN-nKKKK*.jsonl             extrinsic draws of a shard's rows (engine setting extrinsic_draws)
+    extrinsic_posterior_samples.dat          joint samples with extrinsic parameters, when the frozen round has them
 
 A key is (version, stream, index).  Its point is draw `index` of stream `stream` from the
 version's proposal.  The plan file written when the draws are first made is the record
@@ -35,7 +37,7 @@ import subprocess
 
 import numpy as np
 
-from . import adapt, estimator
+from . import adapt, estimator, extrinsic
 from .proposal import PriorProposal, draw_plan, proposal_from_json
 from .space import GRID_COLUMNS, PARAMS, Box, from_grid
 
@@ -46,6 +48,9 @@ DEFAULTS = dict(seed=20261119, n_streams=4, learn_per_stream=375, frozen_per_str
 GRID_HEADER = ["# RIFT_HYPERPIPELINE_V1", "# lnL sigma_lnL " + " ".join(GRID_COLUMNS)]
 PLAN_COLUMNS = ("stream", "index", "ok", "ln_pq", "mc", "delta", "s1z", "s2z") + GRID_COLUMNS
 STATES_OVER = ("DONE", "FAILED")
+# Tables that are draws made with floating-point weights: `verify` on another CPU model compares
+# them by the hash the certificate records, not by drawing them again.
+DRAWN_TABLES = ("posterior_samples.dat", extrinsic.EXTRINSIC_TABLE)
 # The certificate's format.  Raise it when a field is added or a fixed text changes: `verify`
 # compares a certificate of another format on the fields it holds, and not on its texts.
 CERT_FORMAT = 3
@@ -485,9 +490,44 @@ def product_tables(run, cur, rows, version, res):
            "posterior_samples.dat": text(table[rng.choice(len(sel), size=n_out, p=w / w.sum())])}
     collapsed = np.array([bool(r.get("collapsed")) for r in mine])
     res["collapsed"] = dict(rows=int(collapsed.sum()), weight_share=float(w[collapsed].sum() / w.sum()))
+    extr = extrinsic_table(run, version, pl, sel, ln_w, mine, n_out)
+    if extr is not None:
+        info, text = extr
+        if text is not None:
+            out[extrinsic.EXTRINSIC_TABLE] = text
     res["products"] = dict(posterior_weighted=int(len(sel)), posterior_samples=n_out,
                            sha256={k: hashlib.sha256(v.encode()).hexdigest() for k, v in out.items()})
+    if extr is not None:
+        res["products"]["extrinsic"] = info
     return out
+
+
+def extrinsic_table(run, version, pl, sel, ln_w, mine, n_out):
+    """The frozen round's joint samples with extrinsic parameters (RIFT/ledger/extrinsic.py), or
+    None when no shard of the version has a sidecar.  Returns (info, text): text is None, and info
+    says why, when an OK row of the round has no sidecar line, a line whose ln L is not its row's,
+    a line whose draws failed, or a distance draw off the lookup table.  The certificate does not
+    depend on it."""
+    recs_by_key = extrinsic.read_sidecars(run.p("ledger"), version)
+    if not recs_by_key:
+        return None
+    keys = [(version, int(pl["stream"][j]), int(pl["index"][j])) for j in sel]
+    recs = [recs_by_key.get(k) for k in keys]
+    bad = dict(missing=sum(r is None for r in recs),
+               lnL_mismatch=sum(r is not None and r.get("lnL") != m.get("lnL") for r, m in zip(recs, mine)),
+               failed=sum(r is not None and "error" in r for r in recs))
+    checks = [float(r["dist_check"]) for r in recs if r is not None and "dist_check" in r]
+    info = dict(rows=len(recs), dist_check_max=max(checks) if checks else None, **bad)
+    if any(bad.values()) or (checks and max(checks) > extrinsic.DIST_CHECK_MAX):
+        info["error"] = ("extrinsic draws incomplete or inconsistent with the rows; %s not written"
+                         % extrinsic.EXTRINSIC_TABLE)
+        return info, None
+    k = min(len(r["ra"]) for r in recs)
+    n = int(k * n_out)
+    rng = np.random.default_rng([run.cfg["seed"], 910])
+    text, pick, _ = extrinsic.posterior_table(pl["grid"][sel], recs, ln_w, n, rng, float(recs[0]["tref"]), float(n_out))
+    info.update(draws_per_row=k, samples=n, distinct_rows=int(len(set(pick.tolist()))))
+    return info, text
 
 
 def status(run):
@@ -599,14 +639,17 @@ def verify_certificate(run, inputs=None):
         cert = json.load(open(run.p("certificate.json")))
         res, tables = certificate(run, hist, rows, stat)
         res = json.loads(canonical(res))
-        made, exact, apart, drawn = cert.get("certified_on"), True, 0.0, "posterior_samples.dat"
+        made, exact, apart, drawn = cert.get("certified_on"), True, 0.0, DRAWN_TABLES
         if cert.get("format", 1) == CERT_FORMAT and made is not None and made != here:
             exact, mine, theirs = False, dict(res, certified_on=made), json.loads(canonical(cert))
             for c in (mine, theirs):
-                (c.get("products") or {}).get("sha256", {}).pop(drawn, None)
+                for name in drawn:
+                    (c.get("products") or {}).get("sha256", {}).pop(name, None)
+                (c.get("products") or {}).pop("extrinsic", None)
             parts = {k: _apart_from_floats(mine.get(k), theirs.get(k)) for k in set(mine) | set(theirs)}
             differs = sorted(k for k, (same, _) in parts.items() if not same)
-            skipped = sorted(k for k in parts if _has_float(mine.get(k)) or _has_float(theirs.get(k))) + [drawn]
+            skipped = sorted(k for k in parts if _has_float(mine.get(k)) or _has_float(theirs.get(k))) + [
+                name for name in drawn if name in tables]
             apart = max(d for _, d in parts.values())
         elif cert.get("format", 1) == CERT_FORMAT:
             differs = sorted(k for k in set(res) | set(cert) if canonical(res.get(k)) != canonical(cert.get(k)))
@@ -624,7 +667,7 @@ def verify_certificate(run, inputs=None):
                          for f in run.plan_files(len(arts))[0]},
             tables_match={name: os.path.exists(run.p(name))
                           and sha256_file(run.p(name)) == (
-                              hashlib.sha256(text.encode()).hexdigest() if exact or name != drawn
+                              hashlib.sha256(text.encode()).hexdigest() if exact or name not in drawn
                               else (cert.get("products") or {}).get("sha256", {}).get(name))
                           for name, text in tables.items()})
     elif (run.head() or {}).get("state") == "DONE":

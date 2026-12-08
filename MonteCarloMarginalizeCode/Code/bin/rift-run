@@ -10,7 +10,8 @@
 The first form creates DIR on first use and resumes it afterwards.  It reads the prior
 box from the last line of the posterior arguments, runs learning versions from the prior
 until the proposal freezes, then one frozen round until the stop rule holds, and writes
-DIR/certificate.json and DIR/posterior_samples.dat.
+DIR/certificate.json and DIR/posterior_samples.dat (and, with --resident-extrinsic-draws,
+DIR/extrinsic_posterior_samples.dat).
 
 With `--transport spool` the same command is a pilot: start one per scheduler job, all on
 one DIR that the jobs' hosts share, and they divide the run among themselves
@@ -121,6 +122,11 @@ def parse():
     ap.add_argument("--resident-target-unreferenced", choices=["floor", "target"],
                     help="CuPy backend, first start, with the depth rule: rows with no earlier version to compare "
                          "with (the first version) stop at the draw floor, or keep the plain target (default floor)")
+    ap.add_argument("--resident-extrinsic-draws", type=int,
+                    help="CuPy backend, first start: keep this many extrinsic draws (sky, orientation, time, "
+                         "distance) from each frozen-round row's own importance weights, in ledger/extr-*.jsonl "
+                         "beside the shards, and write DIR/extrinsic_posterior_samples.dat with the certificate. "
+                         "It changes no row (default: none)")
     ap.add_argument("--replay-keys", type=int, default=64)
     return ap.parse_args()
 
@@ -134,7 +140,7 @@ _SETTING_OPTION = {
     "sky_components": "--resident-sky-components", "cupy_tile": "--resident-cupy-tile",
     "sky_refit": "--resident-sky-refit", "target_sigma": "--resident-target-sigma",
     "target_min_draws": "--resident-target-min-draws", "target_depth": "--resident-target-depth",
-    "target_unreferenced": "--resident-target-unreferenced",
+    "target_unreferenced": "--resident-target-unreferenced", "extrinsic_draws": "--resident-extrinsic-draws",
 }
 
 

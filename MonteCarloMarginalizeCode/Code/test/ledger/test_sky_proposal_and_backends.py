@@ -1806,6 +1806,169 @@ def test_jax_backend_refuses_biased_cubic_and_records_xla_autotune():
 
 
 # ---------------------------------------------------------------------------
+# Extrinsic draws of frozen-round rows (RIFT/ledger/extrinsic.py)
+# ---------------------------------------------------------------------------
+def _weighted_mean_and_se(w, g):
+    """Self-normalized mean of per-row values g under row weights w, and its delta-method SE."""
+    est = float(np.sum(w * g) / np.sum(w))
+    return est, float(math.sqrt(np.sum(w * w * (g - est) ** 2)) / np.sum(w))
+
+
+def test_extrinsic_draws_weighted_by_their_rows_are_the_posterior_and_change_no_row():
+    """Protects: the K sky and orientation draws a CuPy row keeps (a weighted reservoir over its
+    tiles, extrinsic.reservoir_step) are draws from that row's own importance weights, so that the
+    pairs (row, draw), each row weighted by its estimate Lhat, are the extrinsic posterior; the
+    draws come from a stream of their own and leave the row bit for bit as it is without them; and
+    each kept draw's columns belong to one draw.
+    Oracle: analytic.  The toy sphere likelihood (evidence 1) is 0.6 of a von Mises-Fisher peak of
+    concentration 5000 at cos theta_n = -0.8, phi_n = shift and 0.4 of a ring at cos theta_n = 0.45,
+    so E[1(cos theta_n > -0.2)] = 0.4, E[cos theta_n] = 0.6 (-0.8)(1 - 1/5000) + 0.4 (0.45),
+    E[cos(phi_n - shift) 1(cos theta_n < -0.2)] = 0.6 (1 - O(1e-4)), E[sin phi_n 1(ring)] = 0, and
+    the orientation posterior is the prior.  Each within 4 standard errors of the Lhat-weighted
+    mean over 1200 rows.  The shift puts the peak off the fitted proposal, where an unweighted
+    reservoir reads 0.46 for the first and a draw taken from the proposal reads 0.35.
+    Also, exactly: over 20000 reservoirs of 3 slots on 4 tiles of 8 fixed weights spanning 1e-3
+    to 50, each slot's draw frequency matches w_i / sum w (chi-squared, p > 1e-4)."""
+    from scipy.stats import chisquare
+    from RIFT.ledger.backends import cupy_noloop as cn
+    from RIFT.ledger.extrinsic import reservoir_step
+
+    wts = np.random.default_rng(3).uniform(0.0, 1.0, (4, 8)) * np.array([[50.0], [1.0], [1e-3], [5.0]])
+    counts = np.zeros(32)
+    rr = np.random.default_rng(11)
+    for _ in range(20000):
+        slot, s_old = np.full(3, -1), 0.0
+        for t in range(4):
+            take, idx = reservoir_step(rr, 3, s_old, wts[t])
+            if idx is not None:
+                slot[take] = 8 * t + idx
+            s_old += float(np.sum(wts[t]))
+        np.add.at(counts, slot, 1.0)
+    expect = wts.ravel() / wts.sum() * counts.sum()
+    big = expect > 5.0
+    assert chisquare(np.append(counts[big], counts[~big].sum()),
+                     np.append(expect[big], expect[~big].sum())).pvalue > 1e-4
+
+    R = build_network_frame(_LOC_H1, _LOC_L1)
+    rng = np.random.default_rng(2027)
+    ct = rng.uniform(-1.0, 1.0, 50000)
+    ph = rng.uniform(0.0, 2.0 * np.pi, 50000)
+    prop = Defensive2DNetworkSkyProposal(R=R, gmst=_TEST_GMST).fit(ct, ph, _toy_sphere_logL(ct, ph - 0.5 * np.pi), seed=19)
+    shift, k, n_rows, n_max = 2.0, 2, 1200, 4096
+    plain = _toy_row_backend(prop, shift, 512)
+    be = _toy_row_backend(prop, shift, 512)
+    be._extr_k = k
+    lnz, g = [], {n: [] for n in ("ring", "ct", "peak", "sin_ring", "cos_incl", "psi", "phi")}
+    for seed in range(n_rows):
+        be._extr_slots = None
+        be._extr_rng = np.random.default_rng([seed, cn._EXTR_STREAM])
+        row = be._integrate_2d_sky_tiled(None, seed, n_max)
+        if seed < 40:
+            ref = plain._integrate_2d_sky_tiled(None, seed, n_max)        # [3] is wall time
+            assert row[:3] + row[4:] == ref[:3] + ref[4:], (seed, row, ref)
+        sl = be._extr_slots
+        th, pn = equatorial_to_network(sl["ra"], sl["dec"], prop.R, prop.gmst)
+        c = np.cos(th)
+        assert np.allclose(sl["lnL_marg"], _toy_sphere_logL(c, pn - shift), rtol=0, atol=1e-9)
+        lnz.append(row[0])
+        ring = c > -0.2
+        for name, val in (("ring", ring), ("ct", c), ("peak", np.cos(pn - shift) * ~ring), ("sin_ring", np.sin(pn) * ring),
+                          ("cos_incl", np.cos(sl["incl"])), ("psi", sl["psi"]), ("phi", sl["phiorb"])):
+            g[name].append(float(np.mean(val)))
+    lnz = np.asarray(lnz)
+    w = np.exp(lnz - lnz.max())
+    truth = dict(ring=0.4, ct=0.6 * -0.8 * (1.0 - 1.0 / _TOY_KAPPA) + 0.4 * _TOY_C0, peak=0.6, sin_ring=0.0,
+                 cos_incl=0.0, psi=0.5 * np.pi, phi=np.pi)
+    for name, want in truth.items():
+        est, se = _weighted_mean_and_se(w, np.asarray(g[name]))
+        assert abs(est - want) <= 4.0 * se + (2e-4 if name == "peak" else 0.0), (name, est, want, se)
+
+
+def _extr_backend(lut_path, d_min, d_max, k, seed):
+    """A CuPy backend on NumPy for _extrinsic_draws: distance table, prior and k kept sky draws."""
+    from RIFT.ledger.backends import cupy_noloop as cn
+    from RIFT.ledger.extrinsic import distance_log_density
+
+    cfg = {"distance_marginalization": True, "distance_marginalization_lookup_table": lut_path,
+           "d_min": d_min, "d_max": d_max}
+    be = CupyNoLoop2DSkyBackend()
+    be._cp, be._event_cfg = _NumpyAsCupy(), cfg
+    be._fl = types.SimpleNamespace(distMpcRef=1000.0)
+    be._distmarg_fn = _build_distmarg_cupy(validate_cupy_event_config(cfg), cfg, 1000.0, np)
+    be._ln_dprior = distance_log_density("Euclidean", d_min, d_max)
+    be._extr_k = k
+    be._extr_rng = np.random.default_rng([seed, cn._EXTR_STREAM])
+    be._extr_slots = {n: np.full(k, 0.5) for n in be._EXTR_NAMES}
+    return be
+
+
+def test_extrinsic_time_and_distance_draws_follow_their_conditional_posterior():
+    """Protects: the time and distance of a kept draw, which the row integrates out, are drawn from
+    their conditional posterior: t from the distance-marginalized ln L(t) on the row's time grid,
+    and D from prior(D) exp(kappa(t) x - rho x^2 / 2), x = d_ref / D, at that t; and the distance
+    density integrates to the lookup table's value (the guard against a table of another prior).
+    Oracle: quadrature.  (a) draw_distance against the CDF of the same density on a linear grid of
+    2e6 cells, Kolmogorov-Smirnov p > 1e-3 for 3000 draws at five (kappa, rho), and its ln integral
+    within 1e-4 nat of the grid's; within 0.012 nat of the synthetic lookup table where the table
+    resolves the peak.  (b) _extrinsic_draws with kappa(t) a 4 ms Gaussian bump: KS p > 1e-3 for
+    2000 draws of t against p(t) ∝ exp(lnI(kappa(t), rho)) and of D against the mixture over t of
+    p(D | t), both on fine grids, with lnL_draw = kappa(t) x - rho x^2 / 2 at the drawn (t, D)."""
+    from scipy.stats import kstest
+    from RIFT.ledger.extrinsic import distance_log_density, draw_distance
+
+    d_min, d_max, dref = 10.0, 1500.0, 1000.0
+    lnp = distance_log_density("Euclidean", d_min, d_max)
+    dg = np.linspace(d_min, d_max, 2_000_001)
+    xg = dref / dg
+
+    def grid_cdf(kap, rho):
+        lp = lnp(dg) + kap * xg - 0.5 * rho * xg * xg
+        f = np.exp(lp - lp.max())
+        c = np.concatenate([[0.0], np.cumsum(0.5 * (f[1:] + f[:-1]) * np.diff(dg))])
+        return c / c[-1], lp.max() + math.log(c[-1])
+
+    tmpdir = tempfile.mkdtemp(prefix="extr_")
+    try:
+        lut_path = os.path.join(tmpdir, "lut.npz")
+        _build_synthetic_distmarg_lut(lut_path, dmin=d_min, dmax=d_max)
+        be = _extr_backend(lut_path, d_min, d_max, 1, 0)
+        for x0, snr, table_ok in ((2.0, 20.0, True), (5.0, 40.0, False), (1.0, 3.0, True), (-1.0, 5.0, True),
+                                  (30.0, 60.0, False)):
+            rho = snr * snr / max(x0 * x0, 1.0)
+            kap = rho * x0
+            d, lni = draw_distance(np.full(3000, kap), np.full(3000, rho), d_min, d_max, dref, lnp,
+                                   np.random.default_rng(int(snr)))
+            cdf, lni_ref = grid_cdf(kap, rho)
+            assert kstest(d, lambda v: np.interp(v, dg, cdf)).pvalue > 1e-3, (x0, snr)
+            assert abs(lni[0] - lni_ref) < 1e-4, (x0, snr, lni[0], lni_ref)
+            if table_ok:      # the synthetic table's quadrature misses peaks far inside x = 3
+                assert abs(lni[0] - float(be._distmarg_np(np.array([kap]), np.array([rho]))[0])) < 0.012, (x0, snr)
+
+        n, t0, s_t, kap0, rho = 2000, 0.0123, 4.0e-3, 2.0 * 16.0, 16.0
+        tv = np.arange(-0.1, 0.1 + 0.5 / 2048, 1.0 / 2048)
+        kappa_t = kap0 * np.exp(-0.5 * ((tv - t0) / s_t) ** 2)
+        be = _extr_backend(lut_path, d_min, d_max, n, 7)
+        be._lnLt_terms = lambda _up, sl: (tv, np.tile(kappa_t, (len(sl["ra"]), 1)), np.full(len(sl["ra"]), rho))
+        out = be._extrinsic_draws(None)
+        t_d, d_d = np.asarray(out["tgeo"]), np.asarray(out["dist"])
+        tf = np.linspace(tv[0], tv[-1], 200001)
+        kf = kap0 * np.exp(-0.5 * ((tf - t0) / s_t) ** 2)
+        lt = np.asarray(be._distmarg_np(kf, np.full(len(tf), rho)))
+        pt = np.exp(lt - lt.max())
+        ct = np.concatenate([[0.0], np.cumsum(0.5 * (pt[1:] + pt[:-1]) * np.diff(tf))])
+        assert kstest(t_d, lambda v: np.interp(v, tf, ct / ct[-1])).pvalue > 1e-3
+        tc = np.linspace(t0 - 8 * s_t, t0 + 8 * s_t, 401)          # D marginal: mixture over t
+        wt = np.interp(tc, tf, pt)
+        mix = sum(wj * grid_cdf(kap0 * math.exp(-0.5 * ((tj - t0) / s_t) ** 2), rho)[0] for tj, wj in zip(tc, wt))
+        assert kstest(d_d, lambda v: np.interp(v, dg, mix / mix[-1])).pvalue > 1e-3
+        kd = kap0 * np.exp(-0.5 * ((t_d - t0) / s_t) ** 2)
+        assert np.allclose(out["lnL_draw"], kd * dref / d_d - 0.5 * rho * (dref / d_d) ** 2, atol=1e-6)
+        assert out["dist_check"] < 0.012, out["dist_check"]
+    finally:
+        shutil.rmtree(tmpdir, ignore_errors=True)
+
+
+# ---------------------------------------------------------------------------
 # Direct runner (for environments like RIFT_devel_v2 without pytest)
 # ---------------------------------------------------------------------------
 def _run_all() -> int:
