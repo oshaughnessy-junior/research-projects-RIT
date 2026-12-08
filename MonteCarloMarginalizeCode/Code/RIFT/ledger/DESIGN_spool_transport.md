@@ -1,6 +1,6 @@
 # Design: the spool transport (`RIFT/ledger/spool.py`)
 
-Scope: how pilots on a shared filesystem divide one ledger run, as implemented at RIFT `bacbf4ad`. The run itself is in `DESIGN_ledger_run.md`.
+Scope: how pilots on a shared filesystem divide one ledger run, as implemented at RIFT `bacbf4ad` with the review fixes of `ee9fc011` and `4003a243`. The run itself is in `DESIGN_ledger_run.md`.
 
 `rift-run --transport spool` makes the process one pilot. A run is N such commands, one
 per scheduler job, on one run directory that all their hosts share. There is no
@@ -41,6 +41,14 @@ rename) or `spool.create_exclusive` (temporary name, `fsync`, hard link, remove 
 temporary), so a name never shows without its content. A directory is never synced.
 The tick creates a lease file with `O_EXCL`.
 
+A ticket can be claimed between the tick's listing and its read. The read of the old name
+then fails, and the tick looks for the ticket under `claimed/`. Found there, its rows count
+as busy and its lease as running, so they get no second lease and the version stays open
+until the lease's record is read. Not readable there either, the tick ends; the next tick
+reads it. An open ticket of a version that has just closed can still be claimed before the
+tick removes it. That lease repeats rows, which the ledger counts as `repeats` and does
+not use.
+
 ## Lost pilots
 
 A pilot writes its card again every `stale_after`/6 seconds (`Spool.beat`) with a
@@ -58,7 +66,16 @@ host. A pilot whose lease another pilot closed sees the record and kills its own
 pilot, or to its engine, is recorded as stopped. Engines run under `LEASH`, which kills
 the engine's process group when the pilot's end of a pipe closes. `--engine-idle` kills an
 engine whose shard, in-flight file and log stand still, and judges it as an engine death.
-A pilot with `BARREN_LIMIT` (3) barren leases in a row exits 6.
+
+## A pilot whose engine does not work
+
+A pilot with `BARREN_LIMIT` (3) barren leases in a row takes no more leases and writes
+`slots: 0` on its card, so the others cut no lease for it. A barren lease ends with rows
+missing and no evidence against one point. While `Spool.live_slots` shows another pilot,
+it waits and exits with the run's status. Alone it exits 6. Under
+`--ledger-run-pilots N` each pilot is one DAG node, so a run that certifies does not fail
+the node of a pilot on a bad device, and that pilot holds its slot until the run ends
+rather than leaving it to a retry of the same node.
 
 ## The lock
 
@@ -93,7 +110,8 @@ name need not be.
 | `--engine-idle S` | 3600 | hung-engine limit, 0 for none |
 | `--chaos` | | refused with spool |
 
-Exit statuses are those of the one-host transport. Every pilot exits with the run's status.
+Exit statuses are those of the one-host transport. Every pilot exits with the run's status,
+except a barren pilot alone (6) and a pilot whose budget ended or that was stopped (3).
 
 ## Known limits
 
@@ -105,5 +123,6 @@ Exit statuses are those of the one-host transport. Every pilot exits with the ru
 - Directories are not synced, so a host crash can lose a rename or a link. The tick finds
   the loss as a lease with no record.
 - Each lease starts one ILE process, about 18 s on a quiet node.
+- A barren pilot holds its scheduler slot idle until the run ends.
 - A pilot that cannot read its run directory for 10 passes in a row exits with the error.
 - No site that lacks a shared filesystem.
