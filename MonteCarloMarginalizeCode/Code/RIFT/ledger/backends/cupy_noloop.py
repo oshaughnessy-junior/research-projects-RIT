@@ -20,6 +20,11 @@ from RIFT.ledger.backends._sky_proposal import (
     proposal_from_artifact,
     run_pilot,
     run_seed_from_meta,
+    load_proposal_file,
+    pilot_items_for_lease,
+    pilot_version,
+    plan_pilot_rows,
+    sky_dict_sha16,
     write_json_if_absent,
 )
 from RIFT.ledger.backends.base import ResidentBackend, block_gpu_stacks, lease_rows_from_meta
@@ -29,8 +34,28 @@ _LOG_4PI = float(math.log(4.0 * math.pi))
 
 # Tile size of the CuPy integrator: the draws of a row are made tile by tile from one stream,
 # so the tile size changes the rows.  An engine.json key (bin/rift-run --resident-cupy-tile).
-CUPY_DEFAULTS = {"cupy_tile": 4096, "sky_refit": "once"}
+CUPY_DEFAULTS = {"cupy_tile": 4096, "sky_refit": "once", "target_sigma": None, "target_min_draws": None}
 SKY_REFIT_CHOICES = ("once", "version")
+# A row stopped at a target sigma also needs this Kish n_eff: below it the delta-method sigma
+# under-reports the error several times (RIFT_roboto_paper RESULTS_resident_ref1_20261206.md).
+TARGET_MIN_NEFF = 10.0
+# Draws a row makes before it may stop at a target sigma, unless the run sets another number.
+# A row that has not yet drawn near a narrow peak reports a small sigma and reads low, so a stop
+# picks out such rows.  On a toy whose proposal missed the peak, rows stopped at target 0.1 with
+# no floor read 0.26 nat low against 0.03 for fixed draws.  With a floor a stopped row reads no
+# lower than a fixed row of the floor's draws (RIFT_roboto_paper DESIGN_resident_target_sigma_20261208.md).
+# 65536 is the fixed draw count of certified runs cert1-cert7, so the default never does worse.
+TARGET_MIN_DRAWS_DEFAULT = 65536
+
+
+def target_sigma_met(sw: float, sw2: float, n: int, target: float | None) -> tuple[bool, float, float]:
+    """(met, sigma, n_eff) of an importance-sampling row after ``n`` draws whose weights sum to
+    ``sw`` and whose squared weights sum to ``sw2`` (both in one common scale).  ``met`` is True
+    when ``target`` is set, sigma <= target and n_eff >= TARGET_MIN_NEFF."""
+    neff = (sw * sw) / max(sw2, 1e-300) if sw > 0.0 else 0.0
+    sigma = float(math.sqrt(max(1.0 / max(neff, 1e-12) - 1.0 / float(n), 0.0)))
+    met = target is not None and sw > 0.0 and sigma <= target and neff >= TARGET_MIN_NEFF
+    return bool(met), sigma, neff
 
 
 def cupy_settings(meta: dict[str, Any] | None) -> dict[str, Any]:
@@ -38,7 +63,13 @@ def cupy_settings(meta: dict[str, Any] | None) -> dict[str, Any]:
 
     sky_refit: "once" fits one sky proposal, on the pilot of the run's first lease.  "version"
     fits one for each version, on the pilot of that version's first lease, and a row uses the
-    proposal of its key's version.  A record without the setting predates it and means "once"."""
+    proposal of its key's version.  A record without the setting predates it and means "once".
+
+    target_sigma: None draws n_max_samples for every row.  A number stops a row at the end of
+    the first tile, after at least target_min_draws draws, where its sigma is at or below the
+    target and its n_eff at least TARGET_MIN_NEFF; n_max_samples stays the cap, and the row's
+    ntotal is the draws made.  target_min_draws defaults to TARGET_MIN_DRAWS_DEFAULT and is
+    None without a target."""
     meta = meta or {}
     val = meta.get("cupy_tile") if meta.get("cupy_tile") is not None else CUPY_DEFAULTS["cupy_tile"]
     if isinstance(val, bool) or float(val) != int(float(val)) or int(float(val)) <= 0:
@@ -46,7 +77,19 @@ def cupy_settings(meta: dict[str, Any] | None) -> dict[str, Any]:
     refit = meta.get("sky_refit") if meta.get("sky_refit") is not None else CUPY_DEFAULTS["sky_refit"]
     if refit not in SKY_REFIT_CHOICES:
         raise ValueError(f"sky_refit must be one of {SKY_REFIT_CHOICES}, got {refit!r} (fail-closed)")
-    return {"cupy_tile": int(float(val)), "sky_refit": str(refit)}
+    tgt = meta.get("target_sigma")
+    if tgt is not None and (isinstance(tgt, bool) or not math.isfinite(float(tgt)) or float(tgt) <= 0.0):
+        raise ValueError(f"target_sigma must be a positive number or None, got {tgt!r} (fail-closed)")
+    mind = meta.get("target_min_draws")
+    if tgt is None and mind is not None:
+        raise ValueError("target_min_draws needs target_sigma (fail-closed)")
+    if tgt is not None:
+        mind = TARGET_MIN_DRAWS_DEFAULT if mind is None else mind
+        if isinstance(mind, bool) or float(mind) != int(float(mind)) or int(float(mind)) <= 0:
+            raise ValueError(f"target_min_draws must be a positive integer, got {mind!r} (fail-closed)")
+        mind = int(float(mind))
+    return {"cupy_tile": int(float(val)), "sky_refit": str(refit),
+            "target_sigma": None if tgt is None else float(tgt), "target_min_draws": mind}
 
 
 class _PVec:
@@ -246,6 +289,8 @@ class CupyNoLoop2DSkyBackend(ResidentBackend):
         self._sky_prop: Defensive2DNetworkSkyProposal | None = None
         self._sky_cp_cache: dict[str, Any] | None = None
         self._sky_refit: str = "once"
+        self._target_sigma: float | None = None
+        self._target_min_draws: int = 0
         self._sky_version: int | None = None                  # sky_refit "version": whose proposal is in use
         self._sky_by_version: dict[int, Defensive2DNetworkSkyProposal] = {}
         self._lease_overrides: dict[str, Any] = {}
@@ -269,6 +314,15 @@ class CupyNoLoop2DSkyBackend(ResidentBackend):
             raise ValueError(f"Unsupported sky_proposal mode {self._sky_proposal_mode!r}")
         self._b_tile = cupy_settings(self._meta)["cupy_tile"]
         self._sky_refit = cupy_settings(self._meta)["sky_refit"]
+        self._target_sigma = cupy_settings(self._meta)["target_sigma"]
+        if self._target_sigma is not None:
+            self._target_min_draws = cupy_settings(self._meta)["target_min_draws"]
+            if self._sky_proposal_mode != "network-2d":
+                raise ValueError("target_sigma needs the 2D sky proposal; the AV path stops on its own n_eff (fail-closed)")
+            n_max = self._meta.get("n_max_samples", (self._meta.get("config") or {}).get("n_max_samples"))
+            if n_max is not None and int(n_max) <= self._target_min_draws:
+                raise ValueError(f"target_sigma: n_max_samples {n_max} leaves no draws above target_min_draws "
+                                 f"{self._target_min_draws}, so no row could stop early (fail-closed)")
         self._pilot = pilot_settings(self._meta)
         self._run_seed = run_seed_from_meta(self._meta)
         self._run_dir = self._meta.get("run_dir")
@@ -350,6 +404,8 @@ class CupyNoLoop2DSkyBackend(ResidentBackend):
             "sky_proposal": self._sky_proposal_mode,
             "network_frame": self._R_net is not None,
             "b_tile": int(self._b_tile),
+            "target_sigma": self._target_sigma,
+            "target_min_draws": self._target_min_draws if self._target_sigma is not None else None,
             "pilot": dict(self._pilot),
             "run_seed": int(self._run_seed),
             "phase_marginalization": bool(self._phase_marginalization),
@@ -397,6 +453,7 @@ class CupyNoLoop2DSkyBackend(ResidentBackend):
             raise RuntimeError("sky_proposal_dict gives one proposal; sky_refit 'version' needs one per version (fail-closed)")
         if d_override is not None:
             self._sky_prop = proposal_from_artifact(dict(d_override), self.fit_settings(), "sky_proposal_dict")
+            self._sky_prop.source_sha16 = sky_dict_sha16(dict(d_override))
             if self._sky_prop.R is not None:
                 self._R_net = np.asarray(self._sky_prop.R, dtype=np.float64)
                 self._gmst = float(self._sky_prop.gmst)
@@ -406,8 +463,7 @@ class CupyNoLoop2DSkyBackend(ResidentBackend):
 
         file_path = self._meta.get("sky_proposal_file") or self._artifact_proposal_path()
         if file_path and os.path.exists(file_path):
-            with open(file_path, "r", encoding="utf-8") as fh:
-                self._sky_prop = proposal_from_artifact(json.load(fh), self.fit_settings(), file_path)
+            self._sky_prop = load_proposal_file(file_path, self.fit_settings())
             if self._sky_prop.R is not None:
                 self._R_net = np.asarray(self._sky_prop.R, dtype=np.float64)
                 self._gmst = float(self._sky_prop.gmst)
@@ -526,8 +582,7 @@ class CupyNoLoop2DSkyBackend(ResidentBackend):
         if art_path:
             write_json_if_absent(art_path, proposal_artifact(prop, self.fit_settings(), diag))
             if os.path.exists(art_path):
-                with open(art_path, "r", encoding="utf-8") as fh:
-                    self._sky_prop = proposal_from_artifact(json.load(fh), self.fit_settings(), art_path)
+                self._sky_prop = load_proposal_file(art_path, self.fit_settings())
                 if self._sky_version is not None:
                     self._sky_by_version[self._sky_version] = self._sky_prop
 
@@ -627,7 +682,9 @@ class CupyNoLoop2DSkyBackend(ResidentBackend):
         psi_c = rng.uniform(0.0, np.pi, n_cur, dtype=cp.float64)
         return ra_c, dec_c, phi_c, incl_c, psi_c, lw_sky
 
-    def _integrate_2d_sky_tiled(self, pk: dict[str, Any], key_seed: int, n_tot: int) -> tuple[float, float, float, float]:
+    def _integrate_2d_sky_tiled(self, pk: dict[str, Any], key_seed: int, n_tot: int) -> tuple[float, float, float, float, int]:
+        """(ln Z, sigma, n_eff, likelihood seconds, draws made).  Tiles come from one stream, so a
+        row stopped at a target sigma is the row of n_max_samples = its draws, bit for bit."""
         cp = self._cp
         rng = cp.random.default_rng(int(key_seed))
         uploaded = self._upload_packed_once(pk)
@@ -668,14 +725,17 @@ class CupyNoLoop2DSkyBackend(ResidentBackend):
             sw_fin = sw_fin * sp + float(cp.sum(wc))
             sw2_fin = sw2_fin * (sp * sp) + float(cp.sum(wc * wc))
             m_fin = m_new
+            if self._target_sigma is not None and self._target_min_draws <= s0 + n_cur < n_tot:
+                if target_sigma_met(sw_fin, sw2_fin, s0 + n_cur, self._target_sigma)[0]:
+                    n_tot = s0 + n_cur
+                    break
 
         if sw_fin <= 0.0:
-            return -float("inf"), float("inf"), 0.0, t_like
+            return -float("inf"), float("inf"), 0.0, t_like, n_tot
 
         lnZ = m_fin + float(math.log(sw_fin / float(n_tot)))
-        neff = (sw_fin * sw_fin) / max(sw2_fin, 1e-300)
-        sigma = float(math.sqrt(max(1.0 / max(neff, 1e-12) - 1.0 / float(n_tot), 0.0)))
-        return lnZ, sigma, neff, t_like
+        _, sigma, neff = target_sigma_met(sw_fin, sw2_fin, n_tot, None)
+        return lnZ, sigma, neff, t_like, n_tot
 
     def _integrate_av_tiled(self, pk: dict[str, Any], key_seed: int, n_tot: int) -> tuple[float, float, float, float]:
         cp = self._cp
@@ -823,20 +883,31 @@ class CupyNoLoop2DSkyBackend(ResidentBackend):
             and self._R_net_cp is not None
             and (self._sky_prop is None or not self._sky_prop.is_fitted)
         ):
-            n_pil = min(self._pilot["pilot_points"], n_lead)
-            pilot_items: list[tuple[tuple[float, ...], dict[str, Any]]] = []
-            for idx in range(n_pil):
-                if self._cancel_requested:
-                    break
-                row = rows[idx]
-                packed_i, t_pre_i = self._pool.get_row(idx)
-                self._row_idx_queue[row].popleft()
-                self._pilot_cache.setdefault(row, deque()).append((packed_i, t_pre_i))
-                pilot_items.append((row, packed_i))
+            pilot_items = self._pilot_items(rows, n_lead, lease_meta)
             if not self._cancel_requested:
                 self._fit_sky_proposal_from_pilot(pilot_items)
         if self._sky_proposal_mode == "network-2d" and not self._cancel_requested:
             self._require_2d_sky("prepare_lease")
+
+    def _pilot_items(self, rows, n_lead: int, lease_meta: dict) -> list[tuple[tuple[float, ...], dict[str, Any]]]:
+        """The pilot's points: the first keys of the pilot version's plan (see
+        _sky_proposal.plan_pilot_rows), so every worker of a run fits the same proposal."""
+        plan_rows: list[tuple[float, ...]] = []
+        if self._run_dir:
+            vers = list(lease_meta.get("versions") or [lease_meta.get("version")])
+            if vers and vers[0] is not None:
+                pv = pilot_version(str(self._run_dir), self._sky_refit, int(vers[0]))
+                plan_rows = plan_pilot_rows(str(self._run_dir), pv, self._pilot["pilot_points"])
+
+        def take(idx):
+            packed_i, t_pre_i = self._pool.get_row(idx)
+            self._row_idx_queue[tuple(rows[idx])].popleft()
+            self._pilot_cache.setdefault(tuple(rows[idx]), deque()).append((packed_i, t_pre_i))
+            return packed_i
+
+        return pilot_items_for_lease(rows, n_lead, plan_rows, self._pilot["pilot_points"], take,
+                                     lambda r: self._pool.precompute_one(r, lease_overrides=self._lease_overrides)[0],
+                                     lambda: self._cancel_requested)
 
     def _sky_2d_ready(self) -> bool:
         return self._sky_prop is not None and self._sky_prop.is_fitted and self._R_net_cp is not None
@@ -888,7 +959,7 @@ class CupyNoLoop2DSkyBackend(ResidentBackend):
         if self._sky_proposal_mode == "none":
             lnZ_raw, sigma_val, neff_val, t_like = self._integrate_av_tiled(packed, key_seed, n_tot)
         else:
-            lnZ_raw, sigma_val, neff_val, t_like = self._integrate_2d_sky_tiled(packed, key_seed, n_tot)
+            lnZ_raw, sigma_val, neff_val, t_like, n_tot = self._integrate_2d_sky_tiled(packed, key_seed, n_tot)
         self._cp.cuda.Stream.null.synchronize()
         t_int = float(time.monotonic() - t0)
 
@@ -903,6 +974,7 @@ class CupyNoLoop2DSkyBackend(ResidentBackend):
             "effsamp": float(neff_val),
             "ntotal": n_tot,
             "point": [float(x) for x in point_row],
+            "sky": getattr(self._sky_prop, "source_sha16", None) if self._sky_proposal_mode == "network-2d" else None,
             "t_pre": float(t_pre),
             "t_int": t_int,
             "t_like": float(t_like),

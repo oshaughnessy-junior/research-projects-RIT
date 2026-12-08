@@ -97,6 +97,11 @@ def engine_settings(backend: str, given: dict | None = None, environ=None) -> di
     return out
 
 
+# Settings whose value None means "off": a record made before they existed lacks them, and
+# reads as None.  Every other setting must be in the record.
+OPTIONAL_ENGINE_SETTINGS = frozenset({"target_sigma", "target_min_draws"})
+
+
 def engine_setting_keys(backend: str) -> list:
     """The engine.json keys :func:`engine_settings` writes for ``backend``."""
     return sorted(engine_settings(backend, environ={}))
@@ -110,6 +115,7 @@ __all__ = [
     "ResidentBackend",
     "assert_single_gpu_stack",
     "block_gpu_stacks",
+    "OPTIONAL_ENGINE_SETTINGS",
     "engine_setting_keys",
     "engine_settings",
     "register_backend",

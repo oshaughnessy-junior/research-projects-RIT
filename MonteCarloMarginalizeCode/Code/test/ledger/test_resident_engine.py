@@ -835,8 +835,10 @@ def test_resident_settings_recorded_at_first_start_and_read_from_the_record(tmp_
     and not from its environment; a record without them, a later start asking for other values,
     and options that do not apply to the backend all fail closed.
     Oracle: the option values given (65536 draws, 2 stages) and the documented defaults
-    (_sky_proposal.PILOT_DEFAULTS, cupy_tile 4096, xla_gpu_autotune_level 0 or the level
-    XLA_FLAGS sets); the run's config.json seed; SystemExit / RuntimeError."""
+    (_sky_proposal.PILOT_DEFAULTS, cupy_tile 4096, no target sigma, target_min_draws 65536 with
+    one, xla_gpu_autotune_level 0 or the level XLA_FLAGS sets); the run's config.json seed; a
+    record made before the target settings existed reads as no target; SystemExit /
+    RuntimeError / ValueError."""
     from RIFT.ledger import resident
     from RIFT.ledger.backends import engine_setting_keys, engine_settings
     from RIFT.ledger.backends._sky_proposal import pilot_settings, run_seed_from_meta
@@ -858,7 +860,8 @@ def test_resident_settings_recorded_at_first_start_and_read_from_the_record(tmp_
     cli.first_start(opts)
     eng = json.loads((run_dir / "engine.json").read_text(encoding="utf-8"))
     want = {"pilot_draws": 65536, "pilot_points": 8, "pilot_stages": 2, "pilot_resample": 25000,
-            "sky_components": 8, "cupy_tile": 4096, "sky_refit": "once"}
+            "sky_components": 8, "cupy_tile": 4096, "sky_refit": "once", "target_sigma": None,
+            "target_min_draws": None}
     assert {k: eng.get(k) for k in want} == want
     assert sorted(want) == engine_setting_keys("cupy-noloop-2dsky")
     assert not any(k.startswith("dist_") or k.startswith("xla") for k in eng)
@@ -884,6 +887,23 @@ def test_resident_settings_recorded_at_first_start_and_read_from_the_record(tmp_
         assert "--resident-pilot-draws" in str(exc)
     else:
         raise AssertionError("a later start changed pilot_draws")
+    # A record made before the target settings existed reads as no target.
+    (run_dir / "engine.json").write_text(json.dumps({k: v for k, v in eng.items() if not k.startswith("target_")}))
+    _args, meta = resident._load_meta_and_args(str(run_dir), [], "cupy-noloop-2dsky", "network-2d")
+    assert dict(pilot_settings(meta), **cupy_settings(meta)) == want
+    # A target sigma records its draw floor; a floor without a target is refused.
+    tgt_dir = tmp_path / "cupy_target"
+    cli.first_start(_parse_rift_run(cli, ["--run-dir", tgt_dir, "--resident-backend", "cupy-noloop-2dsky",
+                                          "--resident-target-sigma", "0.1"] + common))
+    eng_t = json.loads((tgt_dir / "engine.json").read_text(encoding="utf-8"))
+    assert (eng_t["target_sigma"], eng_t["target_min_draws"]) == (0.1, 65536)
+    for bad in ({"target_min_draws": 4096}, {"target_sigma": 0.0}, {"target_sigma": 0.1, "target_min_draws": 0}):
+        try:
+            engine_settings("cupy-noloop-2dsky", bad)
+        except ValueError as exc:
+            assert "fail-closed" in str(exc)
+        else:
+            raise AssertionError(f"engine_settings accepted {bad}")
     (run_dir / "engine.json").write_text(json.dumps({k: v for k, v in eng.items() if k != "pilot_stages"}))
     try:
         resident._load_meta_and_args(str(run_dir), [], "cupy-noloop-2dsky", "network-2d")

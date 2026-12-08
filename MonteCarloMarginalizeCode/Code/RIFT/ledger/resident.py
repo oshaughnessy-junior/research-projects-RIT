@@ -18,7 +18,7 @@ import time
 
 import numpy as np
 
-from .backends import assert_single_gpu_stack, engine_setting_keys, get_backend
+from .backends import OPTIONAL_ENGINE_SETTINGS, assert_single_gpu_stack, engine_setting_keys, get_backend
 from .backends.base import LEASE_PATH_KEY, read_lease
 from .engine import check_ile_arguments, derive_key_seed
 
@@ -138,7 +138,8 @@ def _load_meta_and_args(run_dir: str, trailing: list[str], backend_name: str, sk
     if backend_name.startswith(("cupy", "jax")):
         # The worker takes every setting that changes the proposal or a row from the run's
         # engine record, never from code defaults or its environment.
-        missing = [k for k in engine_setting_keys(backend_name) if eng_cfg.get(k) is None]
+        missing = [k for k in engine_setting_keys(backend_name)
+                   if eng_cfg.get(k) is None and k not in OPTIONAL_ENGINE_SETTINGS]
         if missing:
             raise RuntimeError(f"{eng_path} lacks the engine settings {missing} of backend {backend_name!r}; "
                                f"bin/rift-run writes them at a run's first start (fail-closed)")
@@ -227,6 +228,8 @@ def execute_lease(
                 t_int=float(res.get("t_int", 0.0)),
                 t_like=float(res.get("t_like", 0.0)),
             )
+            if res.get("sky") is not None:
+                row["sky"] = str(res["sky"])      # the sky proposal the row divided by (its file's sha256, 16 digits)
             try:
                 finite = lnl is not None and bool(np.isfinite(float(lnl)))
             except (TypeError, ValueError):

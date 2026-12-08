@@ -6,6 +6,7 @@ GPU backends share one deterministic sky-proposal representation.
 """
 from __future__ import annotations
 
+import glob
 import hashlib
 import json
 import math
@@ -635,6 +636,113 @@ def run_pilot(
         rec["t_s"] = round(time.monotonic() - t0, 3)
         prop = new
     return prop, diag, kept
+
+
+# Grid columns of a plan file: the last eight (controller.PLAN_COLUMNS ends with GRID_COLUMNS).
+_PLAN_GRID_COLUMNS = 8
+
+
+def pilot_version(run_dir: str, sky_refit: str, lease_version: int) -> int:
+    """The version whose plan holds the pilot points: the lease's under sky_refit "version",
+    the run's first planned version under "once" (whichever lease a worker holds first)."""
+    if sky_refit == "version":
+        return int(lease_version)
+    vers = sorted({int(os.path.basename(f)[6:8]) for f in glob.glob(os.path.join(run_dir, "plans", "plan-v*-i*-i*.dat"))})
+    return vers[0] if vers else int(lease_version)
+
+
+def plan_pilot_rows(run_dir: str, version: int, n: int) -> list[tuple[float, ...]]:
+    """Grid rows of the first ``n`` keys of ``version``'s plan that have a point (ok = 1), in
+    the plan's order.  These are the leading rows of the version's first lease at its first
+    start, and they do not depend on which lease a worker holds, so every worker fits the same
+    proposal.  Empty if the run directory has no plan for the version."""
+    out: list[tuple[float, ...]] = []
+    for f in sorted(glob.glob(os.path.join(run_dir, "plans", "plan-v%02d-i*-i*.dat" % int(version)))):
+        part = np.loadtxt(f, comments="#", ndmin=2)
+        for r in part:
+            if int(r[2]) == 1:
+                out.append(tuple(float(x) for x in r[-_PLAN_GRID_COLUMNS:]))
+                if len(out) == n:
+                    return out
+    return out
+
+
+def pilot_items_for_lease(rows: Sequence[tuple[float, ...]], n_lead: int, plan_rows: list[tuple[float, ...]],
+                          pilot_points: int, take_lease_row: Callable[[int], Any],
+                          precompute: Callable[[tuple[float, ...]], Any], cancelled: Callable[[], bool]):
+    """(row, packed) pairs the pilot fits to.  With plan rows: those rows, taken from the
+    lease's own leading rows when they are the same (one worker at a first start), else
+    precomputed apart from the lease.  Without (no run directory): the lease's leading rows,
+    as before the plan was read."""
+    if plan_rows and len(plan_rows) <= n_lead and [tuple(r) for r in rows[:len(plan_rows)]] == plan_rows:
+        idxs = list(range(len(plan_rows)))
+    elif plan_rows:
+        items = []
+        for row in plan_rows:
+            if cancelled():
+                break
+            items.append((row, precompute(row)))
+        return items
+    else:
+        idxs = list(range(min(int(pilot_points), int(n_lead))))
+    items = []
+    for idx in idxs:
+        if cancelled():
+            break
+        items.append((tuple(rows[idx]), take_lease_row(idx)))
+    return items
+
+
+def sky_sha16(raw: bytes) -> str:
+    """The name a row gives its sky proposal: the first 16 hex digits of the sha256 of the
+    proposal file's bytes."""
+    return hashlib.sha256(raw).hexdigest()[:16]
+
+
+def sky_dict_sha16(d: dict[str, Any]) -> str:
+    """The name of a proposal given as a dict in engine.json (sky_proposal_dict)."""
+    return "dict-" + sky_sha16(json.dumps(d, sort_keys=True, separators=(",", ":")).encode("utf-8"))
+
+
+def load_proposal_file(path: str, fit_settings: dict[str, Any]) -> Defensive2DNetworkSkyProposal:
+    """The proposal in the artifact ``path``, with ``source_sha16`` set to the name rows give it."""
+    with open(path, "rb") as fh:
+        raw = fh.read()
+    prop = proposal_from_artifact(json.loads(raw.decode("utf-8")), fit_settings, path)
+    prop.source_sha16 = sky_sha16(raw)
+    return prop
+
+
+def verify_sky_records(run_dir: str, rows: dict, engine: dict[str, Any]) -> dict[str, Any]:
+    """Check the sky proposal each row names (field ``sky``) against the run's files: every
+    name must be the hash of a proposal file in ``artifacts/`` (or of engine.json's
+    sky_proposal_file or sky_proposal_dict), and the rows of one version must name one
+    proposal.  Rows without the field (other backends, runs made before it) are counted."""
+    known: dict[str, str] = {}
+    paths = sorted(glob.glob(os.path.join(run_dir, "artifacts", "sky_proposal*.json")))
+    if engine.get("sky_proposal_file"):
+        paths.append(str(engine["sky_proposal_file"]))
+    for p in paths:
+        if os.path.exists(p):
+            with open(p, "rb") as fh:
+                known[sky_sha16(fh.read())] = os.path.basename(p)
+    if engine.get("sky_proposal_dict") is not None:
+        known[sky_dict_sha16(dict(engine["sky_proposal_dict"]))] = "engine.json:sky_proposal_dict"
+    by_version: dict[int, set] = {}
+    unknown, without = set(), 0
+    for key, r in rows.items():
+        name = r.get("sky")
+        if name is None:
+            without += 1
+            continue
+        by_version.setdefault(int(key[0]), set()).add(name)
+        if name not in known:
+            unknown.add(name)
+    two = sorted(v for v, names in by_version.items() if len(names) > 1)
+    return dict(files={v: k for k, v in known.items()}, rows_named=len(rows) - without, rows_unnamed=without,
+                unknown=sorted(unknown), versions_with_two=two,
+                per_version={str(v): sorted(n) for v, n in sorted(by_version.items())},
+                ok=not unknown and not two)
 
 
 def write_json_if_absent(path: str, payload: dict[str, Any]) -> None:

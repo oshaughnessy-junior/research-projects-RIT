@@ -107,6 +107,13 @@ def parse():
     ap.add_argument("--resident-sky-refit", choices=["once", "version"],
                     help="CuPy backend, first start: fit the sky proposal once, on the first lease's pilot, or once "
                          "per version, on the pilot of that version's first lease (default once)")
+    ap.add_argument("--resident-target-sigma", type=float,
+                    help="CuPy backend, first start: stop each row at the end of the first tile where its ln L "
+                         "sigma is at or below this and its n_eff at least 10; --n-max-samples stays the cap "
+                         "(default: none, every row draws --n-max-samples)")
+    ap.add_argument("--resident-target-min-draws", type=int,
+                    help="CuPy backend, first start, with --resident-target-sigma: draws a row makes before it may "
+                         "stop; fewer risks rows that have not yet found a narrow peak (default 65536)")
     ap.add_argument("--replay-keys", type=int, default=64)
     return ap.parse_args()
 
@@ -118,7 +125,8 @@ _SETTING_OPTION = {
     "pilot_draws": "--resident-pilot-draws", "pilot_points": "--resident-pilot-points",
     "pilot_stages": "--resident-pilot-stages", "pilot_resample": "--resident-pilot-resample",
     "sky_components": "--resident-sky-components", "cupy_tile": "--resident-cupy-tile",
-    "sky_refit": "--resident-sky-refit",
+    "sky_refit": "--resident-sky-refit", "target_sigma": "--resident-target-sigma",
+    "target_min_draws": "--resident-target-min-draws",
 }
 
 
@@ -296,8 +304,15 @@ def main():
         print(json.dumps(controller.status(run), indent=1))
     elif opts.command == "verify":
         out = controller.verify(run)
+        eng_path = os.path.join(run.path, "engine.json")
+        engine = json.load(open(eng_path)) if os.path.exists(eng_path) else {}
+        status = controller.verify_status(out)
+        if engine.get("mode") == "resident" and engine.get("backend", "").startswith(("cupy", "jax")):
+            from RIFT.ledger.backends._sky_proposal import verify_sky_records
+            out["sky_proposals"] = verify_sky_records(run.path, run.ledger()[0], engine)
+            status = status if out["sky_proposals"]["ok"] else 1
         print(json.dumps(out, indent=1))
-        return controller.verify_status(out)
+        return status
     elif opts.command == "replay":
         import subprocess
         lease = controller.replay_lease(run, opts.replay_keys)

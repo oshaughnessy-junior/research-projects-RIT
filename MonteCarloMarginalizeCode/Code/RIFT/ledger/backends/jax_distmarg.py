@@ -29,6 +29,9 @@ from RIFT.ledger.backends._sky_proposal import (
     proposal_from_artifact,
     run_pilot,
     run_seed_from_meta,
+    pilot_items_for_lease,
+    pilot_version,
+    plan_pilot_rows,
     write_json_if_absent,
 )
 from RIFT.ledger.backends.base import ResidentBackend, block_gpu_stacks, lease_rows_from_meta
@@ -963,16 +966,22 @@ class JaxDistMarg2DSkyBackend(ResidentBackend):
             and self._R_net is not None
             and (self._sky_prop is None or not self._sky_prop.is_fitted)
         ):
-            n_pil = min(self._pilot["pilot_points"], len(rows))
-            pilot_items: list[tuple[tuple[float, ...], dict[str, Any]]] = []
-            for idx in range(n_pil):
-                if self._cancel_requested:
-                    break
-                row = rows[idx]
+            plan_rows: list[tuple[float, ...]] = []
+            vers = list((lease_meta or {}).get("versions") or [(lease_meta or {}).get("version")])
+            if self._run_dir and vers and vers[0] is not None:
+                pv = pilot_version(str(self._run_dir), "once", int(vers[0]))
+                plan_rows = plan_pilot_rows(str(self._run_dir), pv, self._pilot["pilot_points"])
+
+            def take(idx):
                 packed_i, t_pre_i = self._pool.get_row(idx)
-                self._row_idx_queue[row].popleft()
-                self._pilot_cache.setdefault(row, deque()).append((packed_i, t_pre_i))
-                pilot_items.append((row, packed_i))
+                self._row_idx_queue[tuple(rows[idx])].popleft()
+                self._pilot_cache.setdefault(tuple(rows[idx]), deque()).append((packed_i, t_pre_i))
+                return packed_i
+
+            pilot_items = pilot_items_for_lease(
+                rows, len(rows), plan_rows, self._pilot["pilot_points"], take,
+                lambda r: self._pool.precompute_one(r, lease_overrides=self._lease_overrides)[0],
+                lambda: self._cancel_requested)
             if not self._cancel_requested:
                 self._fit_sky_proposal_from_pilot(pilot_items)
         if self._sky_proposal_mode == "network-2d" and not self._cancel_requested:

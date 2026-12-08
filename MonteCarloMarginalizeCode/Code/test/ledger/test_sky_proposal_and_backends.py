@@ -6,6 +6,7 @@ Runnable both via ``pytest`` and directly via ``python test_sky_proposal_and_bac
 from __future__ import annotations
 
 import copy
+import glob as glob_mod
 import json
 import math
 import os
@@ -918,6 +919,91 @@ def _lease_grid(n: int = 3, seed: int = 11) -> np.ndarray:
     return np.column_stack([m1, m1 - rng.uniform(1.0, 5.0, n), rng.uniform(-0.5, 0.5, (n, 6))])
 
 
+def test_every_worker_fits_the_pilot_on_the_first_keys_of_the_plan():
+    """Protects: the sky pilot's points do not depend on which lease a worker holds, so with
+    several engines every worker fits the same proposal; one worker at a first start uses its
+    own lease's leading rows, as before; under sky_refit "once" the pilot version is the run's
+    first.  Oracle: the controller's own plan file (its first rows with ok = 1, read with
+    numpy) and the two leases it writes for two engines; a plan whose first key has no point."""
+    from RIFT.ledger import controller
+    from RIFT.ledger.backends._sky_proposal import pilot_items_for_lease, pilot_version, plan_pilot_rows
+    from RIFT.ledger.backends.base import lease_rows_from_meta
+    from RIFT.ledger.space import Box
+
+    with tempfile.TemporaryDirectory() as run_dir:
+        controller.init(run_dir, Box([21.4, 42.0], [0.0454, 0.25], 0.99), seed=5, n_streams=4, learn_per_stream=16)
+        run = controller.Run(run_dir)
+        assert controller.tick(run, engines=2)["action"] == "again"
+        act = controller.tick(run, engines=2)
+        assert act["action"] == "run" and len(act["leases"]) == 2
+        plan_file = sorted(glob_mod.glob(os.path.join(run_dir, "plans", "plan-v01-*.dat")))[0]
+        plan = np.loadtxt(plan_file, comments="#", ndmin=2)
+        want = [tuple(r[-8:]) for r in plan if int(r[2]) == 1][:8]
+        assert len(want) == 8
+
+        got = []
+        for lease in act["leases"]:
+            rows, _hdr = lease_rows_from_meta({"lease": lease["lease"]})
+            taken, pre = [], []
+            items = pilot_items_for_lease(
+                rows, len(rows), plan_pilot_rows(run_dir, pilot_version(run_dir, "once", 1), 8), 8,
+                lambda i: taken.append(i) or ("lease", i), lambda r: pre.append(r) or ("pre", r), lambda: False)
+            got.append((items, taken, pre))
+        for items, _taken, _pre in got:
+            assert [r for r, _ in items] == want
+        assert got[0][1] == list(range(8)) and got[0][2] == []          # the first lease holds them
+        assert got[1][1] == [] and got[1][2] == want                     # the second computes them apart
+
+        assert pilot_version(run_dir, "once", 3) == 1 and pilot_version(run_dir, "version", 3) == 3
+        lines = open(plan_file, encoding="utf-8").read().splitlines()
+        first = next(j for j, ln in enumerate(lines) if not ln.startswith("#"))
+        cols = lines[first].split()
+        lines[first] = " ".join(cols[:2] + ["0"] + cols[3:])
+        with open(plan_file, "w", encoding="utf-8") as fh:
+            fh.write("\n".join(lines) + "\n")
+        assert plan_pilot_rows(run_dir, 1, 8) == [tuple(r[-8:]) for r in plan if int(r[2]) == 1][1:9]
+
+    # No run directory: the lease's leading rows, as before.
+    rows = [tuple(float(x) for x in g) for g in _lease_grid(5)]
+    items = pilot_items_for_lease(rows, 5, [], 8, lambda i: i, lambda r: None, lambda: False)
+    assert [r for r, _ in items] == rows and [p for _, p in items] == list(range(5))
+
+
+def test_rows_name_their_sky_proposal_and_verify_checks_the_names():
+    """Protects: a proposal loaded from a file carries the name rows give it, the sha256 of the
+    file's bytes; `rift-run verify` (verify_sky_records) fails a row that names no file of the
+    run and a version whose rows name two proposals, and counts rows that name none.
+    Oracle: hashlib on the files' bytes; rows built by hand."""
+    import hashlib
+
+    from RIFT.ledger.backends._sky_proposal import load_proposal_file, verify_sky_records, write_json_if_absent
+
+    with tempfile.TemporaryDirectory() as run_dir:
+        os.makedirs(os.path.join(run_dir, "artifacts"))
+        names = {}
+        for v, seed in ((1, 3), (2, 4)):
+            p_v, d_v, _ = _toy_pilot(1, seed)
+            path = os.path.join(run_dir, "artifacts", "sky_proposal.v%02d.json" % v)
+            write_json_if_absent(path, proposal_artifact(p_v, {"pilot_stages": 1}, d_v))
+            names[v] = hashlib.sha256(open(path, "rb").read()).hexdigest()[:16]
+            assert load_proposal_file(path, {"pilot_stages": 1}).source_sha16 == names[v]
+        assert names[1] != names[2]
+
+        rows = {(1, 0, i): {"sky": names[1]} for i in range(3)}
+        rows.update({(2, 0, i): {"sky": names[2]} for i in range(3)})
+        rows[(1, 1, 0)] = {}                                              # a row from before the field
+        out = verify_sky_records(run_dir, rows, {})
+        assert out["ok"] and out["rows_named"] == 6 and out["rows_unnamed"] == 1
+        assert out["per_version"] == {"1": [names[1]], "2": [names[2]]}
+
+        two = {**rows, (2, 1, 0): {"sky": names[1]}}
+        out = verify_sky_records(run_dir, two, {})
+        assert not out["ok"] and out["versions_with_two"] == [2] and out["unknown"] == []
+        stray = {**rows, (3, 0, 0): {"sky": "0123456789abcdef"}}
+        out = verify_sky_records(run_dir, stray, {})
+        assert not out["ok"] and out["unknown"] == ["0123456789abcdef"] and out["versions_with_two"] == []
+
+
 def test_lease_parsing_and_sky_proposal_artifact_persistence():
     """Protects: both GPU backends read a lease in the format the controller writes (two
     leading placeholder columns, then the 8 grid coordinates) under the one key "lease",
@@ -1317,6 +1403,99 @@ def test_cupy_sky_draw_matches_numpy_density():
     assert res["finite"]
     assert res["max_abs_z"] <= 4.0, res
     assert res["max_abs_dlw"] <= 1e-9, res
+
+
+class _NumpyAsCupy(types.SimpleNamespace):
+    """NumPy with the names the CuPy backend's row loop takes from cupy."""
+
+    def __init__(self):
+        super().__init__(**{k: getattr(np, k) for k in dir(np) if not k.startswith("__")})
+        self.random = types.SimpleNamespace(default_rng=_NumpyAsCupyRng)
+        self.cuda = types.SimpleNamespace(Stream=types.SimpleNamespace(null=types.SimpleNamespace(synchronize=lambda: None)))
+
+
+def _toy_row_backend(prop, shift, tile, target=None, min_draws=0):
+    """The CuPy backend's 2D-sky row loop on NumPy, with the toy sphere likelihood turned by
+    ``shift`` in phi_n standing in for the GPU kernel (evidence 1 over the isotropic prior)."""
+    be = CupyNoLoop2DSkyBackend()
+    be._cp, be._sky_prop, be._sky_cp_cache = _NumpyAsCupy(), prop, None
+    be._R_net_cp, be._gmst = np.asarray(prop.R, dtype=np.float64), prop.gmst
+    be._sky_proposal_mode, be._b_tile = "network-2d", tile
+    be._target_sigma, be._target_min_draws = target, min_draws
+    be._upload_packed_once = lambda _pk: None
+
+    def eval_tile(_uploaded, ra, dec, *_rest):
+        theta_n, phi_n = equatorial_to_network(ra, dec, prop.R, prop.gmst)
+        return _toy_sphere_logL(np.cos(theta_n), phi_n - shift)
+
+    be._eval_uploaded_tile = eval_tile
+    return be
+
+
+def test_target_sigma_row_is_the_fixed_row_cut_at_its_first_tile_within_target():
+    """Protects: with a target sigma a row is the fixed-draw row cut at the first tile end, at or
+    after target_min_draws, where sigma <= target and n_eff >= 10, and nothing else changes.
+    Where the proposal fits, stopped rows read as the full-draw rows; where it misses the toy's
+    narrow peak, stopped rows read no lower than fixed rows of target_min_draws draws (they read
+    lower than full-draw rows: a row that has not drawn near the peak looks precise).
+    Oracle: metamorphic (the same row stream at n_max = the draws made, bit for bit); paired
+    differences of the same seeds, within 4 paired standard errors (one-sided for the floor)."""
+    from RIFT.ledger.backends import cupy_noloop as cn
+
+    R = build_network_frame(_LOC_H1, _LOC_L1)
+    rng = np.random.default_rng(2027)
+    ct = rng.uniform(-1.0, 1.0, 50000)
+    ph = rng.uniform(0.0, 2.0 * np.pi, 50000)
+    prop = Defensive2DNetworkSkyProposal(R=R, gmst=_TEST_GMST).fit(ct, ph, _toy_sphere_logL(ct, ph - 0.5 * np.pi), seed=19)
+    tile, n_max, floor, target = _TS_TILE, _TS_NMAX, _TS_FLOOR, 0.1
+
+    # Sigma and n_eff at every tile end of the full row, from one pass: a target no row meets
+    # makes the loop evaluate the stop rule at each tile end.
+    seen = []
+    real_rule = cn.target_sigma_met
+
+    def spy(sw, sw2, n, tgt):
+        out = real_rule(sw, sw2, n, tgt)
+        seen.append((n, out[1], out[2]))
+        return out
+
+    # shift pi/2: the proposal fits the likelihood.  shift 2.0: it misses the narrow peak, as far
+    # off-peak rows' proposal does.
+    for shift, n_rows in ((0.5 * np.pi, 16), (2.0, _TS_ROWS)):
+        fixed = _toy_row_backend(prop, shift, tile)
+        probe = _toy_row_backend(prop, shift, tile, target=-1.0, min_draws=0)
+        tgt = _toy_row_backend(prop, shift, tile, target=target, min_draws=floor)
+        diffs, below_floor, stopped = [], [], 0
+        for seed in range(n_rows):
+            row = tgt._integrate_2d_sky_tiled(None, seed, n_max)
+            n = row[4]
+            assert floor <= n <= n_max and n % tile == 0
+            seen.clear()
+            cn.target_sigma_met = spy
+            try:
+                full = probe._integrate_2d_sky_tiled(None, seed, n_max)
+            finally:
+                cn.target_sigma_met = real_rule
+            ends = {m: (sg, ne) for m, sg, ne in seen if m < n_max}
+            assert sorted(ends) == list(range(tile, n_max, tile)) and full[4] == n_max
+            ref = full if n == n_max else fixed._integrate_2d_sky_tiled(None, seed, n)
+            assert ref[4] == n and (row[0], row[1], row[2]) == (ref[0], ref[1], ref[2]), (shift, seed, row, ref)
+            if n < n_max:
+                stopped += 1
+                assert row[1] <= target and row[2] >= cn.TARGET_MIN_NEFF and ends[n] == (row[1], row[2])
+            for m in range(floor, n, tile):           # no earlier tile end met the target
+                assert ends[m][0] > target or ends[m][1] < cn.TARGET_MIN_NEFF, (shift, seed, m, ends[m])
+            diffs.append(row[0] - full[0])
+            below_floor.append(row[0] - fixed._integrate_2d_sky_tiled(None, seed, floor)[0])
+        assert stopped > 0, shift
+        d, f = np.asarray(diffs), np.asarray(below_floor)
+        se_d, se_f = (float(np.std(x)) / math.sqrt(len(x)) for x in (d, f))
+        assert float(np.mean(f)) >= -4.0 * se_f - 1e-12, (shift, float(np.mean(f)), se_f, stopped)
+        if shift == 0.5 * np.pi:
+            assert abs(float(np.mean(d))) <= 4.0 * se_d + 1e-12, (shift, float(np.mean(d)), se_d, stopped)
+
+
+_TS_TILE, _TS_NMAX, _TS_FLOOR, _TS_ROWS = 512, 8192, 2048, 150
 
 
 # ---------------------------------------------------------------------------
