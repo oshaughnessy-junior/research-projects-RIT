@@ -28,6 +28,7 @@ import lalsimulation as lalsim
 import lal
 import functools
 import itertools
+import json
 
 
 from igwn_ligolw import lsctables, utils, ligolw
@@ -84,12 +85,30 @@ parser.add_argument("--mtot-range",default=None,help="Chirp mass range [mc1,mc2]
 parser.add_argument("--downselect-parameter",action='append', help='Name of parameter to be used to eliminate grid points. Note mc-range, eta-range,mtot-range are syntactic sugar for this usage ')
 parser.add_argument("--downselect-parameter-range",action='append',type=str)
 parser.add_argument("--reflect-parameter",action='append',type=str)
+parser.add_argument("--unwrap-parameter",action='append',type=str,help="Periodic parameter (must ALSO be given as a --parameter, and must be in lalsimutils.periodic_params, e.g. meanPerAno) to UNWRAP before the covariance is measured and the puff is drawn; the puffed values are wrapped back into [0,period) before export.  Without this, a posterior that straddles the 0/period seam has a spuriously huge raw variance and a wrong-sign correlation with the other parameters, so the puff is far too wide in this coordinate and points the wrong way along any ridge.  Repeatable.  Not combinable with --eccentric-phase-coordinates for meanPerAno (that mode already centers the angle).  Only meaningful if the samples leave an empty arc on the circle (a warning is printed if not).")
+parser.add_argument("--unwrap-center",default='gap',choices=['gap','mean'],help="Where to cut the circle when unwrapping.  'gap' (default): cut in the middle of the largest EMPTY arc of the samples (robust to multi-lobed or off-center samples).  'mean': center on the circular mean (cut opposite to it; fails for lobes spread around the circle).")
 parser.add_argument("--enforce-duration-bound",default=None,type=float,help="If present, enforce a duration bound. Used to prevent grid placement for obscenely long signals, when the window size is prescribed")
 parser.add_argument("--regularize",action='store_true',help="Add some ad-hoc terms based on priors, to help with nearly-singular matricies")
 parser.add_argument('--force-scatter',default=False,action='store_true',help='For hyperbolic analyses forces only scatter grid points.')
 parser.add_argument('--force-plunge',default=False,action='store_true',help='For hyperbolic analyses forces only plunge grid points.')
 parser.add_argument('--force-zoomwhirl',default=False,action='store_true',help='For hyperbolic analyses forces only zoomwhirl grid points.')
+from RIFT.misc import eccentric_phase_models
+eccentric_phase_models.add_arguments(parser)
+parser.add_argument("--eccentric-phase-coordinates",action='store_true',help="Puff in an effective PN eccentric phase and invert to the original waveform anomaly; no waveform or prior redefinition")
+parser.add_argument("--eccentric-phase-reference-frequency",type=float,default=10.,help="Frequency label for the effective coordinate only, in Hz; does not change fref/fmin")
+parser.add_argument("--eccentric-phase-target-frequency",type=float,default=20.,help="Target frequency label for the effective coordinate only, in Hz")
+parser.add_argument("--internal-scalar-spin-downselect",action='store_true',help="Test spin downselects per point after assignment, and read eccentric-path downselect values per point (for testing)")
+parser.add_argument("--random-seed",type=int,default=None,help="Optional reproducible seed for puff draws")
+parser.add_argument("--puff-coordinate-system", choices=['mu-random-transverse'], default=None,
+                    help="Opt-in fixed mu1,mu2,q,s2z covariance puff with independent RANDOM transverse spins; omit --parameter. Default: legacy puff.")
+parser.add_argument("--mu-puff-transverse-max", type=float, default=1.,
+                    help="Maximum random transverse radius for each spin in mu mode (default 1); further bounded by sqrt(1-siz^2). Independent of --puff-factor.")
+parser.add_argument("--mu-puff-n-proposals", type=int, default=None,
+                    help="Attempted proposal budget in mu mode; default: number of input seeds. No retries after rejection.")
+parser.add_argument("--integration-parameter-range",action='append',default=None,help="Hyperpipe extra grid columns only (named columns that are not ChooseWaveformParams parameters, e.g. lensing lambda carried by ILE/CIP): NAME:[a,b], the range of an extra column puffed with --parameter NAME.  Puffed values outside [a,b] are dropped (or reflected with --reflect-parameter NAME).  Same syntax as CIP.  Extra columns NOT given with --parameter are passed through unchanged, row by row.")
 opts=  parser.parse_args()
+if opts.random_seed is not None:
+    np.random.seed(opts.random_seed)
 
 force_options = [opts.force_scatter, opts.force_plunge, opts.force_zoomwhirl]  # Add more if needed
 if sum(bool(x) for x in force_options) > 1:
@@ -103,10 +122,48 @@ log_coord_names = ['lambda1', 'lambda2', 'LambdaTilde']
     
 # Extract parameter names
 coord_names = opts.parameter # Used  in fit
+if opts.puff_coordinate_system:
+    incompatible = [name for name in (
+        'parameter', 'no_correlation', 'random_parameter',
+        'append_with_random_parameter', 'eccentric_phase_coordinates', 'unwrap_parameter',
+        'regularize', 'force_away', 'force_scatter', 'force_plunge', 'force_zoomwhirl')
+        if getattr(opts, name)]
+    if incompatible:
+        parser.error('mu-random-transverse does not support ' + ', '.join(
+            '--' + name.replace('_', '-') for name in incompatible))
+    if any(name not in ('q', 's2z') for name in opts.reflect_parameter or []):
+        parser.error('mu puff --reflect-parameter supports only q and s2z; physical bounds are used, narrowed by native downselection')
+    if not np.isfinite(opts.puff_factor) or opts.puff_factor < 0:
+        parser.error('mu puff requires a finite nonnegative --puff-factor')
+    if not np.isfinite(opts.mu_puff_transverse_max) or not 0 <= opts.mu_puff_transverse_max <= 1:
+        parser.error('--mu-puff-transverse-max must lie in [0,1]')
+    if opts.mu_puff_n_proposals is not None and opts.mu_puff_n_proposals < 1:
+        parser.error('--mu-puff-n-proposals must be positive')
+    coord_names = []  # fixed chart; no legacy extraction or sequential assignment
+elif opts.mu_puff_n_proposals is not None or opts.mu_puff_transverse_max != 1.:
+    parser.error('--mu-puff-* options require --puff-coordinate-system mu-random-transverse')
 #if opts.parameter_nofit:
 #    coord_names = coord_names + opts.parameter_nofit
 if coord_names is None:
+    if opts.unwrap_parameter:
+        parser.error('--unwrap-parameter requires --parameter')
     sys.exit(0)
+if opts.eccentric_phase_coordinates and ('meanPerAno' in (opts.unwrap_parameter or [])):
+    raise ValueError('--unwrap-parameter meanPerAno cannot be combined with --eccentric-phase-coordinates: that mode already centers the effective angle')
+if opts.eccentric_phase_coordinates:
+    from RIFT.misc import eccentric_phase, eccentric_phase_puff
+    if (coord_names.count('meanPerAno') != 1 or
+            sum(name in coord_names for name in eccentric_phase.ECCENTRICITY_NAMES) != 1):
+        raise ValueError('Effective eccentric-phase puffing requires meanPerAno and exactly one eccentricity coordinate')
+    if len(coord_names) != len(set(coord_names)):
+        raise ValueError('Effective eccentric-phase puff coordinates must be unique')
+    if 'meanPerAno' in (opts.reflect_parameter or []):
+        raise ValueError('Effective phase puffing cannot reflect native meanPerAno bounds in the effective angular chart; use native downselection instead')
+    if opts.random_parameter:
+        raise ValueError('Effective eccentric-phase puffing does not support independent random-parameter overrides')
+    eccentric_phase.phase_advance(1.,1.,0.,opts.eccentric_phase_reference_frequency,
+                                  opts.eccentric_phase_target_frequency)
+    eccentric_phase_models.freeze(opts,opts.eccentric_phase_reference_frequency,opts.eccentric_phase_target_frequency)
 
 # match up pairs in --no-correlation
 corr_list = None
@@ -124,6 +181,37 @@ if not(opts.no_correlation is None):
 #        else:
 #            print i1, i2
 #    print opts.no_correlation, coord_names, corr_list
+
+# Named extra columns (lambda) of a Hyperpipe --inj-file: carried beside P (never stored on it),
+# puffed like any coordinate when given with --parameter, else passed through unchanged.
+from RIFT.misc import hyperpipeline_io as _hpio
+_extra_all = ()
+if opts.inj_file and (_hpio.is_active() or _hpio.sniff(opts.inj_file)):
+    _extra_all = _hpio.extra_column_names(_hpio.read_header(opts.inj_file), known=lalsimutils.valid_params)
+_extra_puff = [n for n in (coord_names or []) if n in _extra_all]
+_extra_ranges = {}
+for _spec in (opts.integration_parameter_range or []):
+    _name, _, _rng = _spec.partition(':')
+    if _name not in _extra_puff:
+        parser.error("--integration-parameter-range {}: {} is not an extra column of --inj-file puffed with "
+                     "--parameter (extra columns: {})".format(_spec, _name, list(_extra_all)))
+    _extra_ranges[_name] = [float(v) for v in eval(_rng)]
+if _extra_all:
+    _bad = [flag for flag, on in (("--puff-coordinate-system", opts.puff_coordinate_system),
+                                  ("--eccentric-phase-coordinates", opts.eccentric_phase_coordinates)) if on]
+    _bad += ["--random-parameter " + n for n in opts.random_parameter if n in _extra_all]
+    if _bad:
+        parser.error("--inj-file carries extra column(s) {}; not supported with {}".format(list(_extra_all), _bad))
+    if _extra_puff and not [n for n in coord_names if n not in _extra_puff]:
+        parser.error("--parameter puffs only extra column(s) {}: also puff at least one intrinsic "
+                     "parameter (the mass downselects need one; a lambda-only puff would export "
+                     "no rows)".format(_extra_puff))
+    for _name in _extra_puff:
+        if _name not in _extra_ranges:
+            parser.error("extra column {} is puffed (--parameter): give its range with "
+                         "--integration-parameter-range {}:[a,b]".format(_name, _name))
+    print(" Extra grid columns: puffed ", _extra_ranges, "; passed through ",
+          [n for n in _extra_all if n not in _extra_puff])
 
 downselect_dict = {}
 reflect_dict={}
@@ -153,10 +241,12 @@ if len(dlist) != len(dlist_ranges):
     print(" downselect parameters inconsistent", dlist, dlist_ranges)
 for indx in np.arange(len(dlist_ranges)):
     downselect_dict[dlist[indx]] = dlist_ranges[indx]
+for _name in _extra_puff:
+    downselect_dict[_name] = _extra_ranges[_name]
 
 indx_reflect=[]
 rlist=[]
-if opts.reflect_parameter:
+if opts.reflect_parameter and not opts.puff_coordinate_system:
     rlist  = opts.reflect_parameter
     indx_reflect = [coord_names.index(param) for param in opts.reflect_parameter]
 if len(rlist) > len(coord_names):
@@ -169,6 +259,19 @@ for indx in np.arange(len(rlist)):
         raise Exception(" Reflection requires parameter range specified as a downselection ")
     reflect_dict[rlist[indx]] = downselect_dict[rlist[indx]]
 
+# periodic parameters to unwrap before the covariance is measured: validate
+unwrap_dict = {}
+for name in (opts.unwrap_parameter or []):
+    if not(name in coord_names):
+        raise Exception(" --unwrap-parameter {} must also be specified as a --parameter ".format(name))
+    if not(name in lalsimutils.periodic_params):
+        raise Exception(" --unwrap-parameter {} is not periodic: lalsimutils.periodic_params has {} ".format(name, list(lalsimutils.periodic_params.keys())))
+    if coord_names.count(name) != 1:
+        parser.error('--unwrap-parameter requires a unique coordinate: ' + name)
+    if name in reflect_dict:
+        parser.error('--unwrap-parameter cannot reflect the same angular coordinate: ' + name)
+    unwrap_dict[name] = lalsimutils.periodic_params[name]
+
 
 
 # ----------------------------------------------------------------------
@@ -178,7 +281,6 @@ for indx in np.arange(len(rlist)):
 # input file's column header is preserved on output so puffball is a
 # format pass-through (perturbed rows, same columns).
 # ----------------------------------------------------------------------
-from RIFT.misc import hyperpipeline_io as _hpio
 _hpip_in = _hpio.is_active() or _hpio.sniff(opts.inj_file)
 if _hpip_in:
     print(" Hyperpipeline ASCII input detected for --inj-file ", opts.inj_file)
@@ -187,10 +289,40 @@ if _hpip_in:
         P_factory=lalsimutils.ChooseWaveformParams,
         lal_module=lal,
         valid_params=lalsimutils.valid_params)
+    if _extra_all:
+        # read_table rows are in the same order as read_grid_to_P_list's P_list
+        _arr_in, _ = _hpio.read_table(opts.inj_file)
+        _lam_in = np.column_stack([np.atleast_1d(_arr_in[n]).astype(float) for n in _extra_all])
 else:
     _hpip_in_columns = None
     # Load data
     P_list = lalsimutils.xml_to_ChooseWaveformParams_array(opts.inj_file)
+
+if opts.puff_coordinate_system:
+    from RIFT.misc import mu_puffball
+    if len(dlist) != len(dlist_ranges):
+        parser.error('mu puff requires one range for every downselect parameter')
+    P_out, summary = mu_puffball.waveform_proposals(
+        P_list, count=opts.mu_puff_n_proposals, scale=opts.puff_factor,
+        transverse_max=opts.mu_puff_transverse_max, rng=opts.random_seed,
+        reflect_parameters=opts.reflect_parameter,
+        downselect=downselect_dict, fref=opts.fref, fmin=opts.fmin,
+        duration_bound=opts.enforce_duration_bound)
+    print(' Mu/random-transverse puff:', json.dumps(summary, sort_keys=True))
+    if opts.fail_if_empty and not P_out:
+        raise ValueError('mu/random-transverse puff has no surviving proposals')
+    if _hpip_in or _hpio.is_active():
+        columns = _hpip_in_columns if _hpip_in_columns is not None else _hpio.build_column_list()
+        _hpio.write_grid_from_P_list(opts.inj_file_out, P_out, columns,
+                                    lal_module=lal, lalsimutils_module=lalsimutils)
+    else:
+        # An empty export must not refer to a nonexistent last proposed object.
+        output_fref = opts.fref if opts.fref is not None else P_list[0].fref
+        lalsimutils.ChooseWaveformParams_array_to_xml(
+            P_out, fname=opts.inj_file_out, fref=output_fref)
+    with open(opts.inj_file_out + '_mu_puff.json', 'w') as f:
+        json.dump(dict(summary, random_seed=opts.random_seed), f, indent=2)
+    sys.exit(0)
 
 # extract parameters to measure the coordinates. 
 dat_out = []
@@ -205,6 +337,9 @@ for P in P_list:
         fac=1
         if coord_names[x] in ['mc','m1','m2','mtot']:
             fac = lal.MSUN_SI
+        if coord_names[x] in _extra_puff:
+            line_out[x] = _lam_in[len(dat_out), _extra_all.index(coord_names[x])]
+            continue
         line_out[x] = P.extract_param(coord_names[x])/fac
         
     dat_out.append(line_out)
@@ -214,12 +349,40 @@ for P in P_list:
 # relabel data
 dat_out = np.array(dat_out)
 X =dat_out[:,0:len(coord_names)]
+if opts.eccentric_phase_coordinates:
+    phase_column = coord_names.index('meanPerAno')
+    theta = eccentric_phase.forward(
+        np.array([p.m1/lal.MSUN_SI for p in P_list]),
+        np.array([p.m2/lal.MSUN_SI for p in P_list]),
+        np.array([p.eccentricity for p in P_list]),X[:,phase_column],
+        reference_frequency=opts.eccentric_phase_reference_frequency,
+        target_frequency=opts.eccentric_phase_target_frequency,
+        s1z=np.array([p.s1z for p in P_list]),s2z=np.array([p.s2z for p in P_list]),
+        **eccentric_phase_models.worker_options(opts))
+    X[:,phase_column], phase_center = eccentric_phase_puff.centered_angles(theta)
 
 # Perform log transformation on variables
 for indx, name  in enumerate(coord_names):
     if name in log_coord_names:
         print(" log transform for ", name)
         X[:,indx] = np.log(X[:,indx])
+
+# Unwrap periodic parameters, so that the covariance below is measured on ONE connected cloud
+#   rather than on a cloud split across the 0/period seam (which inflates the variance and flips the sign of correlations)
+for name, period in unwrap_dict.items():
+    indx = coord_names.index(name)
+    ang = np.mod(X[:,indx], period)
+    s_ang = np.sort(ang); gaps = np.diff(np.r_[s_ang, s_ang[0]+period]); k_gap = np.argmax(gaps)       # largest empty arc of the samples
+    resultant = np.abs(np.mean(np.exp(2j*np.pi*ang/period)))
+    if opts.unwrap_center == 'mean':
+        center = np.mod(np.angle(np.mean(np.exp(2j*np.pi*ang/period))), 2*np.pi)*period/(2*np.pi)    # circular mean
+    else:
+        center = np.mod(s_ang[k_gap] + gaps[k_gap]/2. + period/2., period)                          # cut in the middle of the largest empty arc
+    std_raw = np.std(ang)
+    X[:,indx] = center + (np.mod(ang - center + period/2., period) - period/2.)                       # now within +- period/2 of the center
+    print(" Unwrapped {} ({} rule): center {:.4f}, cut at {:.4f}, period {:.4f}; std {:.4f} -> {:.4f}; largest empty arc {:.3f}; mean resultant length {:.3f}".format(name, opts.unwrap_center, center, np.mod(center+period/2., period), period, std_raw, np.std(X[:,indx]), gaps[k_gap], resultant))
+    if gaps[k_gap] < period/6.:
+        print(" ===> WARNING: {} samples leave no large empty arc on the circle (largest empty arc {:.3f} < period/6): unwrapping is not meaningful here <=== ".format(name, gaps[k_gap]))
 
 # Measure covariance matrix and generate random errors
 if len(coord_names) >1:
@@ -250,7 +413,7 @@ if len(coord_names) >1:
         print(" ANISOTROPIC puff: per-parameter scales ", dict(zip(coord_names, s)))
 
     # Check for singularities
-    if np.min(np.linalg.eig(cov)[0])<1e-10:
+    if np.min(np.linalg.eig(cov)[0])<1e-10 and not ((opts.eccentric_phase_coordinates or unwrap_dict) and opts.puff_factor==0):
         print(" ===> WARNING: SINGULAR MATRIX: are you sure you varied this parameters? <=== ")
         icov_pseudo = np.linalg.pinv(cov)
         # Prior range for each parameter is 1000, so icov diag terms are 10^(-6)
@@ -303,9 +466,12 @@ if len(coord_names) >1:
         X_out[:,indx_eta] = np.where(X_out[:,indx_eta] > 1/4, 1/2- X_out[:,indx_eta], X_out[:,indx_eta]) # reflection boundary condition, preserve points
         X_out[:,indx_eta] = np.where(X_out[:,indx_eta] < 0, -X_out[:,indx_eta], X_out[:,indx_eta]) # reflection on other side
 else:
-    sigma = np.std(X)
+    sigma = np.std(X) * (opts.puff_factor if unwrap_dict else 1.)
     cov = sigma*sigma
-    delta_X =np.random.normal(size=len(coord_names), scale=sigma)
+    cov_orig = np.atleast_2d(cov)
+    delta_X = np.random.normal(size=len(X) if unwrap_dict else len(coord_names), scale=sigma)
+    if unwrap_dict:
+        delta_X = delta_X[:, None]
     X_out = X+delta_X
     if 'eta' in coord_names:
         indx_eta = coord_names.index('eta')
@@ -330,16 +496,121 @@ for indx, name  in enumerate(coord_names):
 
 # Apply downselect constraints, using conversion utility for speed
 #   WARNING: For spin, we are NOT retaining transverse DOF by default!
-names_downselect = list(set(downselect_dict.keys()) - set(rlist)) # make sure to remove the unneeded conversions
-x_out_down = lalsimutils.convert_waveform_coordinates(X_out, coord_names=names_downselect, low_level_coord_names=coord_names)
+names_downselect = list(set(downselect_dict.keys()) - set(rlist))
+names_downselect_extra = [p for p in names_downselect if p in _extra_puff]   # tested directly on X_out
+names_downselect = [p for p in names_downselect if p not in _extra_puff]
+# chieff_aligned holds each point's own s1z, s2z difference, which the converter (fresh spin-free P
+# per row) cannot see.  Test spin-dependent ranges on the assigned point instead, below.
+names_downselect_late = []
+if 'chieff_aligned' in coord_names:
+    spin_names = ['chi1', 'chi2', 's1z', 's2z', 's1z_bar', 's2z_bar', 'xi', 'chiz_plus', 'chiz_minus',
+                  'chi1_perp', 'chi2_perp', 'cos_theta1', 'cos_theta2', 'theta1', 'theta2']
+    names_downselect_late = [p for p in names_downselect if p in spin_names and p not in coord_names]
+    names_downselect = [p for p in names_downselect if p not in names_downselect_late]
+if opts.eccentric_phase_coordinates:
+    P_list, X_native = eccentric_phase_puff.native_proposals(
+        P_list,X_out,coord_names,opts.eccentric_phase_reference_frequency,
+        opts.eccentric_phase_target_frequency,**eccentric_phase_models.worker_options(opts))
+    # Each candidate already holds the spins the loop below writes, unless a mass coordinate follows
+    # chieff_aligned or a coordinate outside this list has its own spin setter.
+    mass_names = ['mc', 'delta_mc', 'eta', 'm1', 'm2', 'mtot', 'q']
+    if names_downselect_late and not opts.internal_scalar_spin_downselect and \
+            all(coord_names.index(p) < coord_names.index('chieff_aligned') for p in coord_names if p in mass_names) and \
+            set(coord_names) <= set(mass_names) | {'chieff_aligned', 'eccentricity', 'meanPerAno', 'lambda1', 'lambda2',
+                                                   'LambdaTilde', 'DeltaLambdaTilde', 'a6c', 'E0', 'p_phi0', 'dist'}:
+        names_downselect += names_downselect_late
+        names_downselect_late = []
+    # Mass and Cartesian-spin names convert in one pass; the rest are read from each candidate.
+    names_cart = [p for p in names_downselect if not opts.internal_scalar_spin_downselect and
+                  (p in mass_names + ['chi1', 'chi2', 's1z', 's2z'] or (p == 'xi' and lalsimutils.spin_convention == 'L'))]
+    x_cart = lalsimutils.convert_waveform_coordinates(
+        np.array([[p.m1/lal.MSUN_SI, p.m2/lal.MSUN_SI, p.s1x, p.s1y, p.s1z, p.s2x, p.s2y, p.s2z] for p in P_list]).reshape(-1, 8),
+        coord_names=names_cart, low_level_coord_names=['m1', 'm2', 's1x', 's1y', 's1z', 's2x', 's2y', 's2z'])
+    x_out_down = np.array([[p.extract_param(name)/(lal.MSUN_SI if name in ['mc','m1','m2','mtot'] else 1.)
+                            if name not in names_cart else 0. for name in names_downselect] for p in P_list]).reshape(-1, len(names_downselect))
+    for indx, name in enumerate(names_cart):
+        x_out_down[:, names_downselect.index(name)] = x_cart[:, indx]
+elif _extra_puff:
+    X_native = X_out
+    # lalsimutils cannot convert lambda (its per-row fallback would assign it to P and exit):
+    # convert the standard columns alone.
+    _std = [i for i, n in enumerate(coord_names) if n not in _extra_puff]
+    # Physical cuts use wrapped angles, as in the branch below (O4d #528).
+    _X_std = X_out[:, _std].copy()
+    for _col, _i in enumerate(_std):
+        if coord_names[_i] in lalsimutils.periodic_params:
+            _X_std[:, _col] %= lalsimutils.periodic_params[coord_names[_i]]
+    x_out_down = lalsimutils.convert_waveform_coordinates(_X_std, coord_names=names_downselect,
+                                                          low_level_coord_names=[coord_names[i] for i in _std])
+else:
+    X_native = X_out
+    # Physical cuts use wrapped angles; keep the covariance chart for distances.
+    X_wrapped = X_out.copy()
+    for column, name in enumerate(coord_names):
+        if name in lalsimutils.periodic_params:
+            X_wrapped[:, column] %= lalsimutils.periodic_params[name]
+    if unwrap_dict and len(coord_names) == 1:
+        # A lone angle does not supply masses to the vector converter. Preserve
+        # each parent's physical masses/spins when testing the default eta cut.
+        candidates = [p.copy() for p in P_list]
+        for p, row in zip(candidates, X_wrapped):
+            p.assign_param(coord_names[0], row[0])
+        x_out_down = np.array([[p.extract_param(name)/(lal.MSUN_SI if name in ['mc','m1','m2','mtot'] else 1.)
+                                for name in names_downselect] for p in candidates])
+    else:
+        x_out_down = lalsimutils.convert_waveform_coordinates(X_wrapped, coord_names=names_downselect, low_level_coord_names=coord_names)
 indx_ok = np.ones(len(x_out_down),dtype=bool)
+for name in names_downselect_extra:
+    _v = X_out[:, coord_names.index(name)]
+    indx_ok &= (_v >= downselect_dict[name][0]) & (_v <= downselect_dict[name][1])
+    print('   Increment downselect : {} {} '.format(name, np.sum(indx_ok) ))
+if opts.eccentric_phase_coordinates:
+    indx_ok &= np.all(np.isfinite(X_native),axis=1)
 for indx, name in enumerate(names_downselect):
     indx_ok = np.logical_and(indx_ok,  np.logical_not(np.isnan(x_out_down[:,indx])))
     indx_ok = np.logical_and(indx_ok,  x_out_down[:,indx]<= downselect_dict[name][1] )
     indx_ok = np.logical_and(indx_ok,  x_out_down[:,indx]>= downselect_dict[name][0] )
     print('   Increment downselect : {} {} '.format(name, np.sum(indx_ok) ))
+# Vectorized form of the late spin test: when a mass pair assigned before chieff_aligned fixes the
+# masses, the written s1z, s2z follow from X_native and each P's current spins.  Rows whose mass
+# assignment the loop below skips, other coordinate sets, and other names keep the per-point test.
+late_rows = np.ones(len(X_native), dtype=bool)
+names_late_rows_only = []
+names_vec = [p for p in names_downselect_late
+             if p in ['chi1', 'chi2', 's1z', 's2z'] or (p == 'xi' and lalsimutils.spin_convention == 'L')]
+others = [p for p in coord_names if p != 'chieff_aligned']
+pair = [p for p in others if p in ['mc', 'delta_mc', 'eta', 'm1', 'm2']]
+if names_vec and not opts.eccentric_phase_coordinates and not opts.internal_scalar_spin_downselect and \
+        set(pair) in [{'mc', 'delta_mc'}, {'mc', 'eta'}, {'m1', 'm2'}] and \
+        max(coord_names.index(p) for p in pair) < coord_names.index('chieff_aligned') and \
+        set(others) - set(pair) <= {'lambda1', 'lambda2', 'LambdaTilde', 'DeltaLambdaTilde', 'eccentricity', 'a6c', 'E0', 'p_phi0', 'dist'}:
+    m12 = lalsimutils.convert_waveform_coordinates(X_native[:, [coord_names.index(p) for p in pair]],
+                                                   coord_names=['m1', 'm2'], low_level_coord_names=pair)
+    spins = np.array([[p.s1x, p.s1y, p.s1z, p.s2x, p.s2y, p.s2z] for p in P_list]).reshape(-1, 6)
+    spins[:, 2], spins[:, 5] = lalsimutils.chieff_aligned_spins(m12[:, 0], m12[:, 1], spins[:, 2], spins[:, 5],
+                                                                X_native[:, coord_names.index('chieff_aligned')])
+    x_spin = lalsimutils.convert_waveform_coordinates(np.c_[m12, spins], coord_names=names_vec,
+                                                      low_level_coord_names=['m1', 'm2', 's1x', 's1y', 's1z', 's2x', 's2y', 's2z'])
+    if 'delta_mc' in pair:
+        dmc = X_native[:, coord_names.index('delta_mc')]
+        late_rows = (dmc < 0) | (dmc > 1)
+    elif 'eta' in pair:
+        eta = X_native[:, coord_names.index('eta')]
+        late_rows = (eta < 1e-5) | (eta > 0.25)
+    else:
+        late_rows = np.zeros(len(X_native), dtype=bool)
+    for indx, name in enumerate(names_vec):
+        val = x_spin[:, indx]
+        indx_ok &= late_rows | ((val >= downselect_dict[name][0]) & (val <= downselect_dict[name][1]))
+        print('   Increment downselect : {} {} '.format(name, np.sum(indx_ok)))
+    names_downselect_late = [p for p in names_downselect_late if p not in names_vec]
+    names_late_rows_only = names_vec
 print(" Range downselect : ", np.sum(indx_ok), len(indx_ok))
 X_out = X_out[indx_ok]
+X_native = X_native[indx_ok]
+late_rows = late_rows[indx_ok]
+if _extra_all:
+    _lam_in = _lam_in[indx_ok]
 P_list = list(itertools.compress(P_list, indx_ok))  # https://stackoverflow.com/questions/18665873/filtering-a-list-based-on-a-list-of-booleans
 
 # Discard points which are 'close' to the original data set
@@ -347,7 +618,40 @@ P_list = list(itertools.compress(P_list, indx_ok))  # https://stackoverflow.com/
 if opts.force_away > 0 or opts.force_away_quantile is not None:
     _fa_cov = cov_unpuffed if opts.force_away_unpuffed else cov_orig
     icov= np.linalg.pinv(_fa_cov)
-    Y = np.min(scipy.spatial.distance.cdist(X,X_out, metric='mahalanobis',VI=icov),axis=0)
+    periodic_columns = [coord_names.index(n) for n in unwrap_dict]
+    periodic_periods = list(unwrap_dict.values())
+    if opts.eccentric_phase_coordinates:
+        periodic_columns += [phase_column]
+        periodic_periods += [2*np.pi]
+    # Covariance was measured before exponentiating tidal coordinates.
+    # Exclusion must use that same chart, not physical lambda values.
+    X_metric = X_out.copy()
+    if periodic_columns:
+        for column, name in enumerate(coord_names):
+            if name in log_coord_names:
+                X_metric[:, column] = np.log(X_metric[:, column])
+    if not np.any(icov):
+        # A zero-factor puff has zero distance to its parents. No angular
+        # inverse exists, but every proposal belongs to the exclusion set.
+        Y = np.zeros(len(X_out))
+    elif len(periodic_columns) > 1:
+        from RIFT.misc import periodic_puff
+        outside = periodic_puff.outside_neighborhood(
+            X, X_metric, icov, periodic_columns, periodic_periods, opts.force_away)
+        Y = np.where(outside, np.inf, 0.)
+    elif opts.eccentric_phase_coordinates:
+        Y = eccentric_phase_puff.minimum_periodic_distances(X,X_metric,icov,phase_column)
+    elif unwrap_dict:
+        from RIFT.misc import eccentric_phase_puff
+        name, period = next(iter(unwrap_dict.items()))
+        column = coord_names.index(name)
+        # Reuse the exact one-angle metric in its 2pi units.
+        factors = np.ones(len(coord_names))
+        factors[column] = 2*np.pi/period
+        Y = eccentric_phase_puff.minimum_periodic_distances(
+            X*factors, X_metric*factors, icov/np.outer(factors, factors), column)
+    else:
+        Y = np.min(scipy.spatial.distance.cdist(X,X_out, metric='mahalanobis',VI=icov),axis=0)
     _fa_thresh = opts.force_away
     if opts.force_away_quantile is not None:
         if not (0.0 < opts.force_away_quantile < 1.0):
@@ -374,6 +678,10 @@ if opts.force_away > 0 or opts.force_away_quantile is not None:
                 int(np.sum(~Y_id)), float(np.median(_cp[~Y_id])), float(np.median(_cp[Y_id])) if np.sum(Y_id) else float('nan')))
     print(" Puffball distance rejection size change " , np.sum(Y_id), len(Y_id))
     X_out = X_out[Y_id]
+    X_native = X_native[Y_id]
+    late_rows = late_rows[Y_id]
+    if _extra_all:
+        _lam_in = _lam_in[Y_id]
     P_list = list(itertools.compress(P_list, Y_id))  # https://stackoverflow.com/questions/18665873/filtering-a-list-based-on-a-list-of-booleans
 
 
@@ -402,14 +710,27 @@ else:
 
 print(" The number of raw points is ", len(P_list))
 
+# Wrap unwrapped periodic parameters back into [0,period)  (the export loop below assigns from X_native)
+for name, period in unwrap_dict.items():
+    indx = coord_names.index(name)
+    X_out[:,indx] = np.mod(X_out[:,indx], period)
+    X_native[:,indx] = np.mod(X_native[:,indx], period)
+
 
 
 # Copy parameters back in.  MAKE SURE THIS IS POSSIBLE
 P_out = []
+_lam_out = []   # one lambda row (ordered as _extra_all) per P_out entry
 for indx_P in np.arange(len(P_list)):
     include_item=True
     P = P_list[indx_P]
+    if _extra_all:
+        _lam_row = np.array(_lam_in[indx_P], dtype=float)   # pass-through values
+        for _name in _extra_puff:
+            _lam_row[_extra_all.index(_name)] = X_native[indx_P, coord_names.index(_name)]
     for indx in np.arange(len(coord_names)):
+        if coord_names[indx] in _extra_puff:
+            continue   # carried in _lam_row, not on P
         fac=1
         # sanity check restrictions, which may cause problems with the coordinate converters
         if coord_names[indx] == 'eta' and (X_out[indx_P,indx]>0.25 or X_out[indx_P,indx]<1e-5) :
@@ -419,10 +740,10 @@ for indx_P in np.arange(len(P_list)):
         if coord_names[indx] in ['mc','m1','m2','mtot']:
             fac = lal.MSUN_SI
         if coord_names[indx] in lalsimutils.periodic_params:
-            X_out[indx_P] = np.mod(X_out[indx_P], lalsimutils.periodic_params[coord_names[indx]])
-        P_list[indx_P].assign_param( coord_names[indx], X_out[indx_P,indx]*fac)
+            X_native[indx_P,indx] = np.mod(X_native[indx_P,indx], lalsimutils.periodic_params[coord_names[indx]])
+        P_list[indx_P].assign_param( coord_names[indx], X_native[indx_P,indx]*fac)
 
-    if np.isnan(P.m1) or np.isnan(P.m2):  # don't allow nan mass
+    if not np.all(np.isfinite([P.m1, P.m2, P.s1x, P.s1y, P.s1z, P.s2x, P.s2y, P.s2z])):  # don't allow nan mass or spin
         continue
 
     if not(opts.enforce_duration_bound is None):
@@ -431,6 +752,10 @@ for indx_P in np.arange(len(P_list)):
     # Apply unit spin magnitude constraint, which can ONLY be applied with the P_list construction, which has all spin information
     if P_list[indx_P].extract_param('chi1')>1 or P_list[indx_P].extract_param('chi2')>1:
         include_item =False
+    for param in names_downselect_late + (names_late_rows_only if late_rows[indx_P] else []):
+        val = P.extract_param(param)
+        if not (downselect_dict[param][0] <= val <= downselect_dict[param][1]):
+            include_item = False
     # for param in downselect_dict:
     #     val = P.extract_param(param)
     #     if np.isnan(val):
@@ -475,6 +800,8 @@ for indx_P in np.arange(len(P_list)):
                 include_item = False
     if include_item:
         P_out.append(P)
+        if _extra_all:
+            _lam_out.append(_lam_row)
 
 
 
@@ -515,12 +842,17 @@ if opts.append_with_random_parameter:
             raise Exception(" --append-with-random-parameter {} requires --append-with-random-parameter-range".format(_param))
     _n_extra = int(np.ceil(opts.append_with_random_fraction * len(P_out)))
     P_extra = []
+    _lam_extra = []
     for _indx_base in np.random.randint(0, len(P_out), size=_n_extra):
         P = P_out[_indx_base].manual_copy()
+        if _extra_all:
+            _lam_row = np.array(_lam_out[_indx_base], dtype=float)
         _ok = True
         for _param in _app_params:
             _lo, _hi = _app_ranges[_param]
-            if _param in ['chi1_perp', 'chi2_perp']:
+            if _param in _extra_all:
+                _lam_row[_extra_all.index(_param)] = np.random.uniform(_lo, _hi)
+            elif _param in ['chi1_perp', 'chi2_perp']:
                 # re-draw the transverse magnitude AND azimuth (azimuth is undefined for
                 # aligned points, which dominate contracted grids), capping so the total
                 # spin magnitude respects the chi bound
@@ -550,6 +882,8 @@ if opts.append_with_random_parameter:
             if lalsimutils.estimateWaveformDuration(P) > opts.enforce_duration_bound:
                 continue
         P_extra.append(P)
+        if _extra_all:
+            _lam_extra.append(_lam_row)
     print(" append-with-random: appended {} randomized points ({} requested) in {}".format(len(P_extra), _n_extra, _app_params))
     P_out = P_out + P_extra
     # SHUFFLE the combined rows: downstream consumers may read grids in order and/or
@@ -557,8 +891,20 @@ if opts.append_with_random_parameter:
     # sit at the END and can be silently dropped, defeating the tail-guard.
     _perm = np.random.permutation(len(P_out))
     P_out = [P_out[_i] for _i in _perm]
+    if _extra_all:
+        _lam_out = _lam_out + _lam_extra
+        _lam_out = [_lam_out[_i] for _i in _perm]
 
 print(" The number of exported points is ", len(P_out))
+if opts.eccentric_phase_coordinates:
+    with open(opts.inj_file_out+'_eccentric_phase.json','w') as f:
+        json.dump(dict(coordinate='effective_eccentric_phase',
+            reference_frequency=opts.eccentric_phase_reference_frequency,
+            target_frequency=opts.eccentric_phase_target_frequency,
+            **eccentric_phase_models.worker_options(opts),
+            circular_chart_center=phase_center,exported_points=len(P_out),
+            original_waveform_parameters=['eccentricity','meanPerAno'],
+            prior_change=False),f,indent=2)
 
 if opts.fail_if_empty and len(P_out)<1:
     raise Exception(" Puff file will be empty ! Fail  without output ! You probably have settings which lead to either (a) a singular puff matrix (eg., duplicated coordinates or unused variables) or (b) your puff is far too large")
@@ -571,9 +917,15 @@ if opts.fail_if_empty and len(P_out)<1:
 if _hpip_in or _hpio.is_active():
     _cols_out = _hpip_in_columns if _hpip_in_columns is not None \
         else _hpio.build_column_list()
+    _extra_cols_out = None
+    if _extra_all:
+        _cols_out = tuple(c for c in _cols_out if c not in _extra_all)
+        _lam_mat = np.asarray(_lam_out, dtype=float).reshape(len(P_out), len(_extra_all))
+        _extra_cols_out = [(n, _lam_mat[:, k]) for k, n in enumerate(_extra_all)]
     _hpio.write_grid_from_P_list(opts.inj_file_out, P_out, _cols_out,
                                  lal_module=lal,
-                                 lalsimutils_module=lalsimutils)
+                                 lalsimutils_module=lalsimutils,
+                                 extra_columns=_extra_cols_out)
 else:
     lalsimutils.ChooseWaveformParams_array_to_xml(P_out,fname=opts.inj_file_out,fref=P.fref)
 

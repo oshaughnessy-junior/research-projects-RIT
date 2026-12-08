@@ -168,6 +168,7 @@ import numpy as np
 
 __all__ = [
     "TIME_QUADRATURE_CHOICES",
+    "NOLOOP_ONLY_TIME_QUADRATURES",
     "UPSAMPLE_SAFETY",
     "UPSAMPLE_FACTOR_MAX",
     "EDGE_GUARD_FRACTION",
@@ -180,13 +181,24 @@ __all__ = [
     "ILE_TIME_QUADRATURE_FLAG",
     "refuse_unless_time_quadrature_emitted",
     "refuse_unhonourable_time_quadrature",
+    "refuse_jax_unsupported_time_quadrature",
     "find_time_quadrature_in_ile_args",
     "draw_piecewise_linear_log_posterior",
     "time_marginalize_bandlimited",
     "last_report",
 ]
 
-TIME_QUADRATURE_CHOICES = ("simpson", "bandlimited", "peak-local")
+TIME_QUADRATURE_CHOICES = ("simpson", "bandlimited", "peak-local", "trapezoid")
+
+#: 'trapezoid' is a fixed-grid rule like 'simpson', not a refinement: it is
+#: implemented by factored_likelihood.time_quadrature_rule and never reaches this
+#: module's band-limited machinery.
+
+#: Choices the batchmode NoLoop likelihood implements and the JAX ILE driver does
+#: not (its own list is jax_ile.core._TIME_QUAD_CHOICES, which imports jax and so
+#: cannot be read by the pipeline scripts).  test_time_quadrature_rule.py pins this
+#: against the JAX list.
+NOLOOP_ONLY_TIME_QUADRATURES = ("peak-local", "trapezoid")
 
 #: 'peak-local' lives in RIFT.likelihood.time_marginalization_peak_local and
 #: reuses this module's helpers wholesale (width estimator, derived factor, row
@@ -287,7 +299,70 @@ def _fft_rows(x, inverse=False, n=None, xpy=np):
         fn = scipy_fft.ifft if inverse else scipy_fft.fft
         return fn(x, n=n, axis=-1, workers=_cpu_fft_workers())
     fn = xpy.fft.ifft if inverse else xpy.fft.fft
+    if getattr(xpy, "__name__", None) == "cupy" and x.ndim > 1:
+        return _gpu_fft_rows(x, fn, n=n, xpy=xpy)
     return fn(x, n=n, axis=-1)
+
+
+def _gpu_fft_rows(x, fn, n=None, xpy=None):
+    """Bound FFT batch shapes without changing any row's time samples.
+
+    Varying AV acceptance counts otherwise create hundreds of cuFFT plans and
+    allocator size classes. On CUDA 11.8, plan churn also retains memory outside
+    the CuPy pool even after cache cleanup. Use one fixed power-of-two capacity
+    per time length, and tile larger groups. Zero dummy rows are independent
+    transforms and are discarded before any likelihood evaluation.
+
+    The capacity is at most 64 and each padded complex128 array at most 8 MiB
+    (or one row for longer transforms). This bounds workspace batches; the
+    caller still owns the complete output and its existing dense-row budget.
+    One-dimensional chirp transforms have no varying batch axis.
+    """
+    length = int(x.shape[-1])
+    out_length = length if n is None else int(n)
+    row_bytes = max(length, out_length) * np.dtype(np.complex128).itemsize
+    limit = max(1, min(64, (8 * 1024**2) // max(1, row_bytes)))
+    capacity = 1 << (int(limit).bit_length() - 1)
+    rows = x.reshape((-1, length))
+    count = int(rows.shape[0])
+    result = None
+    for start in range(0, count, capacity):
+        take = min(capacity, count - start)
+        # Always pack contiguously, including strided inputs and partial tiles,
+        # so strides cannot introduce another family of cuFFT plan keys.
+        packed = xpy.zeros((capacity, length), dtype=x.dtype)
+        packed[:take] = rows[start:start + take]
+        transformed = fn(packed, n=n, axis=-1)
+        if count <= capacity:
+            return transformed[:count].reshape(x.shape[:-1] + (out_length,))
+        if result is None:
+            # Keep assembled output allocations in a bounded geometric family
+            # too, rather than reserving a separate pool block for every AV
+            # row count. At most twice the caller's requested output is held.
+            padded_count = 1 << (count - 1).bit_length()
+            result = xpy.empty((padded_count, out_length), dtype=transformed.dtype)
+        result[start:start + take] = transformed[:take]
+        del packed, transformed
+    if result is None:
+        result = xpy.empty((count, out_length), dtype=np.complex128)
+    return result[:count].reshape(x.shape[:-1] + (out_length,))
+
+
+def is_gpu_resource_error(exc):
+    """Recognize GPU/library allocation failures without importing CuPy.
+
+    Some cuFFT errors contain neither 'CUDA' nor 'cuda'. Type provenance also
+    catches allocation exceptions whose message is just a byte count.
+    """
+    if isinstance(exc, MemoryError):
+        return True
+    for cls in type(exc).__mro__:
+        if cls.__module__.startswith(("cupy.cuda", "cupy_backends.cuda")):
+            return True
+    message = str(exc).lower()
+    return any(word in message for word in (
+        "cuda", "cufft", "cublas", "compilation", "out of memory",
+        "std::bad_alloc", "resource exhausted"))
 
 
 class _RetainedFFTUnsupported(RuntimeError):
@@ -455,9 +530,10 @@ def _reflected_upsample_for_integration(x, factor, plan_cache,
                                          transform_report, xpy=np):
     """Use the retained-grid transform, visibly falling back to the reference.
 
-    An optimization failure is not a waveform or likelihood failure.  Any
-    unsupported input or transform exception therefore retries the established
-    full-padding implementation and records why.  The likelihood callback is
+    Only an explicit unsupported capability retries the established full-padding
+    implementation. Resource and unexpected transform errors must propagate:
+    retrying a larger FFT can exhaust the device or crash its context.
+    The likelihood callback is
     deliberately outside this function, so its failures are never mislabeled or
     swallowed as FFT fallbacks.
     """
@@ -482,7 +558,7 @@ def _reflected_upsample_for_integration(x, factor, plan_cache,
         _record_transform(transform_report, "retained_fft", x.shape[0],
                           period, factor, plan)
         return out
-    except Exception as exc:
+    except _RetainedFFTUnsupported as exc:
         reason = "%s: %s" % (type(exc).__name__, str(exc))
         reasons = transform_report["full_fft_fallback_reasons"]
         reasons[reason] = reasons.get(reason, 0) + int(x.shape[0])
@@ -699,6 +775,20 @@ def refuse_unhonourable_time_quadrature(time_quadrature, ile_args, where):
                 time_quadrature, where, "; ".join(missing)))
 
 
+def refuse_jax_unsupported_time_quadrature(ile_args, where):
+    """Raise if ``ile_args`` selects a quadrature the JAX ILE driver does not implement.
+
+    Reads the bytes, so a value passed by hand (``--manual-extra-ile-args``, ini) is
+    caught as well as the pipeline option.  optparse takes the last occurrence.
+    """
+    found = [q for q in find_time_quadrature_in_ile_args(ile_args) if q is not None]
+    if found and found[-1] in NOLOOP_ONLY_TIME_QUADRATURES:
+        raise ValueError(
+            "--use-jax-ile: {} carries --time-marginalization-quadrature {!r}, which "
+            "bin/integrate_likelihood_extrinsic_jax does not implement, so every ILE job "
+            "would fail at startup.".format(where, found[-1]))
+
+
 def refuse_unless_time_quadrature_emitted(time_quadrature, ile_args, where):
     """Raise unless the REQUESTED quadrature is the one the bytes actually carry.
 
@@ -905,9 +995,8 @@ def _default_simps(simps, xpy):
     scipy's ``simpson`` raises ``TypeError: Implicit conversion to a NumPy array is
     not allowed`` on a cupy array, and that default is exactly how every
     ``--vectorized --gpu`` run of this option crashed.  Refuse rather than leave the
-    trap armed -- and note the two rules are not interchangeable even where both run
-    (the vendored GPU copy is an old scipy with ``even='avg'``), so a fallback row
-    must be integrated by the rule the caller's own likelihood uses.
+    trap armed.  A fallback row must be integrated by the rule the caller's own
+    likelihood uses (factored_likelihood.time_quadrature_rule).
     """
     if simps is not None:
         return simps
@@ -915,8 +1004,8 @@ def _default_simps(simps, xpy):
         raise ValueError(
             "time marginalization: `simps` must be supplied for a non-numpy backend "
             "-- scipy's Simpson rule cannot consume a device array, and the fallback "
-            "rows must use the rule the caller's own likelihood uses (on GPU, "
-            "optimized_gpu_tools.simps).")
+            "rows must use the rule the caller's own likelihood uses "
+            "(factored_likelihood.time_quadrature_rule).")
     from scipy import integrate
     return getattr(integrate, 'simpson', None) or integrate.simps
 
@@ -1013,10 +1102,9 @@ def _safe_offset(off, xpy=np):
 def _log_simps_rows(lnL_t, dx, simps, xpy=np):
     """``log \\int exp(lnL) dt`` by the caller's Simpson rule, per row.
 
-    The caller's rule, not a private copy: on GPU the likelihood integrates with
-    ``optimized_gpu_tools.simps``, so a scipy copy here would agree on CPU and
-    quietly disagree on the device -- and the whole point of this path is to
-    reproduce what the historical code would have returned for these rows.
+    The caller's rule, not a private copy: scipy cannot consume a device array, and
+    the whole point of this path is to reproduce what the caller's own likelihood
+    returns for these rows (factored_likelihood.time_quadrature_rule).
     """
     off = _safe_offset(xpy.max(lnL_t, axis=-1, keepdims=True), xpy=xpy)
     return off[..., 0] + xpy.log(simps(xpy.exp(lnL_t - off), dx=float(dx), axis=-1))

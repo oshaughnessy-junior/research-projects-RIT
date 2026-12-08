@@ -19,11 +19,28 @@ import functools
 import inspect
 
 
+def _select_av_stopping_statistic(max_weight, kish, metric="max-weight"):
+    """Select stopping statistic without changing the conservative native return."""
+    if metric not in ("max-weight", "kish"):
+        raise ValueError("av_stop_metric must be max-weight or kish")
+    return max_weight if metric == "max-weight" else kish
+
+
+def _av_weight_statistics_from_log(log_weights):
+    """Stable counts of the retained weighted sample; neither is an output count."""
+    values = np.asarray(log_weights, dtype=float)
+    if values.ndim != 1 or not len(values) or not np.all(np.isfinite(values)):
+        raise ValueError("retained log weights must be a nonempty finite vector")
+    weights = np.exp(values - np.max(values))
+    total = np.sum(weights)
+    return {"max_weight": float(total), "kish": float(total ** 2 / np.sum(weights ** 2))}
+
+
 @functools.lru_cache(maxsize=None)
 def _prior_pdf_accepts_xpy(fn):
-    """True if a prior_pdf callable takes an `xpy` kwarg.  Many of the mcsamplerGPU prior
-    helpers default xpy=cupy, so evaluating them on the host CPU copy (as prior_prod does)
-    would feed a numpy array to cupy and raise; we pass xpy=numpy to those that accept it."""
+    """True if a prior_pdf callable takes an `xpy` kwarg.  prior_prod passes xpy=numpy to
+    those that accept it, so a prior that binds a device backend still evaluates on the
+    host CPU copy."""
     try:
         return 'xpy' in inspect.signature(fn).parameters
     except (TypeError, ValueError):
@@ -319,7 +336,8 @@ def seed_affine_rank(pts, box_lo, box_hi, axes=None, tol=1e-9):
 
 
 def make_warm_seed_reserve(X, lnL, params_ordered, n_max=20000,
-                           log_joint_prior=None, log_joint_s_prior=None, rng=None):
+                           log_joint_prior=None, log_joint_s_prior=None, rng=None,
+                           force_peak=True):
     """A bounded copy of the points a pass RETAINED, for a later warm start -> dict.
 
     THE ONE BUILDER, because every sampler that can be L0-rescued needs the identical
@@ -356,6 +374,34 @@ def make_warm_seed_reserve(X, lnL, params_ordered, n_max=20000,
     the PEAK row, appended unconditionally because the seed is defined relative to it and a
     subsample can drop it; at one row in n_max its effect on either estimate is negligible.
 
+    force_peak IS FOR A SEED, NOT FOR AN EXPORT.  Appending the peak row unconditionally
+    costs a seed nothing ("at one row in n_max its effect on either estimate is
+    negligible") because a seed is a SET of points and the peak defines its centre.  A
+    consumer that reads the reserve as a WEIGHTED SAMPLE sees something else.  Uniform
+    subsampling without replacement gives every row the same inclusion probability, which
+    cancels in a normalized histogram; that histogram is a RATIO of two unbiased estimators,
+    so it carries an O(1/n) bias rather than none (measured at +1.5 to +3.9 sigma in the
+    small-mass bins over 4000 seeds, i.e. negligible beside the MC noise, but not zero).
+    Forcing one row in at probability 1 while the rest come in at n_max/n_finite is a
+    different thing entirely: a bias that does not shrink with n.
+
+    HOW BIG DEPENDS ENTIRELY ON HOW DOMINANT THE PEAK IS, so the numbers below are a
+    measured range and not a constant.  On 8000 rows capped at 800, median of 15 subsample
+    seeds, as the top weight is lifted above the rest: no dominant row, ESS 506 forced
+    against 506 free (no effect at all); 3 e-folds up, 223 against 505; 6 e-folds, 3.6
+    against 505.  On a real starved GMM extrinsic pass (180,000 retained rows capped at
+    20,000, 20 seeds) the forced version reported ESS 33 where the population has 1163,
+    and displaced the exported curve by up to 1.22 nats in a bin against 0.72 free.
+
+    force_peak therefore stays True everywhere, and the .dgrid exporter divides that row by
+    its own inclusion probability instead (reserve_distance_and_ln_weights), which is why
+    n_subsample is recorded below.  Dropping the row instead is worse than it sounds: the
+    unforced subsample then usually misses the dominant row entirely and reports ESS 506
+    where the population has 99, against 87 for the forced-and-corrected version.
+
+    Neither setting makes the SUBSAMPLE's own ESS a description of the population -- that
+    is what ess_finite, recorded below before the cap, is for.
+
     ISOLATED RNG.  This reserve is built unconditionally -- including when
     --sampler-warmstart-retry-neff is unset and nothing will ever read it -- so drawing the
     subsample from the global numpy stream would advance it before the fair draw, before the
@@ -391,24 +437,146 @@ def make_warm_seed_reserve(X, lnL, params_ordered, n_max=20000,
     #    otherwise identical warm reserve that does not would then reject a valid warm pass on
     #    nothing but subsample luck.  Captured here, the gate never sees that error at all.
     ln_sum_w = None
+    ess_finite = None
     if 'log_joint_prior' in extra and 'log_joint_s_prior' in extra:
         _lw = lnL + extra['log_joint_prior'] - extra['log_joint_s_prior']
         _lw = _lw[np.isfinite(_lw)]
         if _lw.size:
             _mx = float(np.max(_lw))
             ln_sum_w = float(_mx + np.log(np.sum(np.exp(_lw - _mx))))
+            # AND THE POPULATION'S EFFECTIVE SAMPLE SIZE, captured here for the same reason
+            # as the total above: a bounded record cannot reconstruct it afterwards, and a
+            # uniform subsample is not merely a noisier estimate of it.  Where one row
+            # carries the weight -- the starved, high-amplitude pass this whole area exists
+            # for -- the subsample either drops that row and reports a healthy ESS for a
+            # population that has none, or keeps it and reports a collapsed one.  Measured
+            # on 8000 rows capped at 800, varying how far the top weight sits above the
+            # rest: with the top row 9 e-folds up, the population ESS is 2.1 while the
+            # median uncapped-peak subsample reports 505.
+            _p = np.exp(_lw - ln_sum_w)
+            _den = float(np.sum(_p ** 2))
+            ess_finite = (1.0 / _den) if _den > 0 else None
     # 3. bound, uniformly over that population, on a stream of our own
     n_max = int(n_max)
-    if n_max > 0 and n_fin > n_max:
+    capped = bool(n_max > 0 and n_fin > n_max)
+    if capped:
         rng = rng if rng is not None else np.random.RandomState(20260811)
         idx = rng.choice(n_fin, size=n_max, replace=False)
-        idx = np.unique(np.append(idx, int(np.nanargmax(lnL))))
+        if force_peak:
+            idx = np.unique(np.append(idx, int(np.nanargmax(lnL))))
+        else:
+            idx = np.unique(idx)
         X, lnL = X[idx], lnL[idx]
         extra = {k: v[idx] for k, v in extra.items()}
     out = dict(X=X, lnL=lnL, n_retained=int(n_ret), n_finite=int(n_fin),
-               ln_sum_w_finite=ln_sum_w, params_ordered=list(params_ordered))
+               ln_sum_w_finite=ln_sum_w, ess_finite=ess_finite,
+               params_ordered=list(params_ordered),
+               capped=capped, force_peak=bool(force_peak),
+               # The INCLUSION PROBABILITY of an ordinary row is n_subsample/n_finite, and
+               # the forced peak's is 1.  A consumer reading this as a weighted sample needs
+               # both numbers to undo that; neither is recoverable from the kept rows.
+               n_subsample=(int(n_max) if capped else None))
     out.update(extra)
     return out
+
+
+def make_reserve_from_rvs(rvs, params_ordered, n_max=20000, integrand_is_log=None,
+                          convert=None):
+    """The retained-set reserve for a sampler that still has its rows in ``_rvs`` -> dict.
+
+    ONE adapter in front of make_warm_seed_reserve, for the backends that reach the fair
+    draw with the retained set still in ``_rvs``: mcsampler, mcsamplerGPU (both entry
+    points), mcsamplerEnsemble and mcsamplerNFlow.  AV builds its own from allx/allloglkl
+    because it never keeps them in ``_rvs``; the portfolio aggregates its members' rows.
+
+    WHY THESE BACKENDS NEED ONE AT ALL.  Until now the reserve existed only for the L0
+    rescue, so only AV and the portfolio built it and ``reserve=None`` elsewhere was
+    described as "the honest answer, not a gap".  It is a gap for anything that EXPORTS a
+    shape: the fair draw below replaces ``_rvs`` with min(--fairdraw-extrinsic-output-n-max
+    (5 by default), 1.5*eff_samp, 1.5*neff) rows taken WITH REPLACEMENT, and the .dgrid
+    exporter then binned those five rows as though they were a likelihood-vs-distance
+    curve.  The retained rows are right here; keeping a bounded copy of them costs one
+    subsample and lets the exporter use the sample set instead of its export resample.
+
+    BOTH CONVENTIONS.  ``integrand`` is lnL on some backends and linear L on others, and
+    the sampler is the only thing that knows which (see RvsRecord.integrand_is_log).  The
+    log columns are preferred where they exist; otherwise the linear ones are converted
+    here.  log(0) is -inf, which make_warm_seed_reserve drops as a zero-weight row.
+    """
+    conv = convert if convert is not None else identity_convert
+
+    def _col(key):
+        return np.asarray(conv(rvs[key]), dtype=float).ravel()
+
+    with np.errstate(divide='ignore', invalid='ignore'):
+        if 'log_integrand' in rvs:
+            lnL = _col('log_integrand')
+        elif integrand_is_log:
+            lnL = _col('integrand')
+        else:
+            lnL = np.log(_col('integrand'))
+        if 'log_joint_prior' in rvs:
+            ln_prior = _col('log_joint_prior')
+        else:
+            ln_prior = np.log(_col('joint_prior'))
+        if 'log_joint_s_prior' in rvs:
+            ln_s_prior = _col('log_joint_s_prior')
+        else:
+            ln_s_prior = np.log(_col('joint_s_prior'))
+
+    # ONE CONJUNCTIVE KEEP-MASK, not three independent logs.  RvsRecord.log_weights()
+    # documents why: term-by-term, a row with a zero prior AND a zero sampling prior gives
+    # -inf - (-inf) = NaN rather than "no weight", and a single NaN propagates through
+    # _logsumexp to take the WHOLE export down.  Rows that cannot carry weight are marked
+    # -inf here, which make_warm_seed_reserve then drops as non-finite.
+    bad = ~(np.isfinite(lnL) & np.isfinite(ln_prior) & np.isfinite(ln_s_prior))
+    if np.any(bad):
+        lnL = np.where(bad, -np.inf, lnL)
+        ln_prior = np.where(bad, 0.0, ln_prior)
+        ln_s_prior = np.where(bad, 0.0, ln_s_prior)
+
+    # TUPLE KEYS ARE A REAL LAYOUT, not a curiosity: --skymap-file registers
+    # ("declination","right_ascension") as ONE parameter, so _rvs[key] is (2, N) and a
+    # plain ravel makes the vstack ragged -- which silently cost those runs their reserve.
+    # Flatten to component names so the reserve is addressable by coordinate either way.
+    names, cols = [], []
+    for name in params_ordered:
+        arr = np.asarray(conv(rvs[name]), dtype=float)
+        if isinstance(name, tuple):
+            arr = arr.reshape(len(name), -1)
+            for i, part in enumerate(name):
+                names.append(part)
+                cols.append(arr[i])
+        else:
+            names.append(name)
+            cols.append(arr.ravel())
+    X = np.vstack(cols).T
+    # The DEFAULT force_peak=True, deliberately, so every reserve in the tree is built the
+    # same way and one correction covers all of them.  Dropping the peak instead leaves the
+    # subsample looking healthier than the population it came from -- measured on 8000 rows
+    # capped at 800 with a dominant row, the unforced subsample reports ESS 506 where the
+    # population has 99, because it usually misses that row altogether.  Keeping it and
+    # dividing by its inclusion probability (reserve_distance_and_ln_weights) gives 87.
+    return make_warm_seed_reserve(X, lnL, names, n_max=n_max,
+                                  log_joint_prior=ln_prior,
+                                  log_joint_s_prior=ln_s_prior)
+
+
+def keep_reserve_from_rvs(sampler, label, integrand_is_log=None):
+    """Attach ``sampler._warm_seed_reserve`` from its own ``_rvs``, or leave it None.
+
+    Provenance for an export, never a reason to lose a completed integral -- the same
+    contract AV and the portfolio already use at their own reserve sites.
+    """
+    try:
+        sampler._warm_seed_reserve = make_reserve_from_rvs(
+            sampler._rvs, sampler.params_ordered,
+            n_max=getattr(sampler, 'n_warm_seed_reserve', 20000),
+            integrand_is_log=integrand_is_log,
+            convert=getattr(sampler, 'identity_convert', None))
+    except Exception as _e_res:
+        sampler._warm_seed_reserve = None
+        print("  [{}] retained-set reserve not kept (".format(label), _e_res, ")")
 
 
 def lnZ_from_reserve(reserve):
@@ -673,7 +841,175 @@ def sample_from_bins(xrange, dx, bu, ninbin, reject_out_of_range=False):
         return x
 
 
+def unique_rows(a, return_index=False, return_inverse=False, return_counts=False):
+    """np.unique(a, axis=0) for a 2-D integer array, with the same rows, order, dtype and extras
+    (the inverse comes back 1-D).
+
+    Each row is flattened to one int64 key in row-major order over shape = max + 1, so sorted
+    keys decode to the lexicographic row order np.unique returns.  Sorting int64 keys is far
+    cheaper than sorting rows.  np.unique itself handles the cases keys cannot: a negative
+    entry, a key range that would overflow int64, more columns than ravel_multi_index takes,
+    an empty array, or a non-integer dtype."""
+    a = np.asarray(a)
+    extras = dict(return_index=return_index, return_inverse=return_inverse, return_counts=return_counts)
+    keyed = a.ndim == 2 and a.dtype.kind in 'iu' and a.shape[0] > 0 and 0 < a.shape[1] <= 30
+    if keyed:
+        top = a.max(axis=0)
+        keyed = a.min() >= 0 and np.prod(top.astype(float) + 1.0) < 2.0**62
+    if not keyed:
+        return np.unique(a, axis=0, **extras)
+    shape = tuple(int(v) + 1 for v in top)
+    keys = np.ravel_multi_index(tuple(a.T), shape)
+    if return_index or return_inverse or return_counts:
+        keys, *rest = np.unique(keys, **extras)
+    else:
+        keys.sort()     # np.unique hashes from numpy 2.3 on, which is slower when most keys differ
+        keys, rest = keys[np.concatenate(([True], keys[1:] != keys[:-1]))], []
+    rows = np.stack(np.unravel_index(keys, shape), axis=1).astype(a.dtype, copy=False)
+    return (rows, *rest) if rest else rows
+
+
+def _same_bin_widths(dx, dx_prev):
+    """True when two cycles used the same bin widths, so bins found at one hold at the other."""
+    return dx_prev is not None and np.array_equal(dx, dx_prev)
+
+
+def dilate_bins(bins, nbins, axes, layers=1):
+    """Occupied bins plus their axis neighbours (``layers`` steps along each axis in ``axes``),
+    clipped to the grid.  The occupied set is built from retained points, so it misses the part
+    of the live region that holds no point yet; the neighbour layer keeps that part drawable."""
+    bins = np.asarray(bins).astype(np.int64)
+    if layers <= 0 or len(bins) == 0 or len(axes) == 0:
+        return bins
+    nb_max = np.ceil(np.asarray(nbins, dtype=float) - 1e-9).astype(np.int64)
+    for _ in range(int(layers)):
+        parts = [bins]
+        for ax in axes:
+            for step in (-1, 1):
+                nb = bins.copy()
+                nb[:, ax] += step
+                parts.append(nb[(nb[:, ax] >= 0) & (nb[:, ax] < nb_max[ax])])
+        bins = unique_rows(np.vstack(parts))
+    return bins
+
+
+class _BinSet(object):
+    """Occupied bins of one grid as sorted int64 keys with a count per key (rows only if keys
+    would overflow).  Bins projected onto fewer dimensions can coincide; the count is how many
+    original bins sit at each projected location, since draw_simple draws from every one."""
+
+    def __init__(self, bins, n_bins=None):
+        bins = np.asarray(bins).astype(np.int64)
+        self.n_bins = len(bins) if n_bins is None else int(n_bins)
+        self.shape = bins.max(axis=0) + 1 if len(bins) else np.ones(bins.shape[1], dtype=np.int64)
+        self.keys = self.rows = self.counts = None
+        if bins.shape[1] == 0:
+            return
+        if np.prod([float(v) for v in self.shape]) < 2.0**62:
+            self.keys, self.counts = np.unique(np.ravel_multi_index(tuple(bins.T), self.shape),
+                                               return_counts=True)
+        else:
+            self.rows, self.counts = np.unique(bins, axis=0, return_counts=True)
+
+    def multiplicity(self, idx):
+        """Number of bins at each point's projected location (0 if none)."""
+        if len(self.shape) == 0:          # every dimension pinned: all bins share one location
+            return np.full(len(idx), self.n_bins, dtype=np.int64)
+        out = np.zeros(len(idx), dtype=np.int64)
+        if self.rows is not None:
+            _, inv = np.unique(np.vstack([self.rows, idx]), axis=0, return_inverse=True)
+            inv = np.asarray(inv).ravel()
+            where = {int(v): j for j, v in enumerate(inv[:len(self.rows)])}
+            hit = np.array([where.get(int(v), -1) for v in inv[len(self.rows):]], dtype=np.int64)
+            out[hit >= 0] = self.counts[hit[hit >= 0]]
+            return out
+        if self.keys is None or len(self.keys) == 0 or len(idx) == 0:
+            return out
+        ok = np.all((idx >= 0) & (idx < self.shape), axis=1)
+        k = np.ravel_multi_index(tuple(np.where(ok[:, None], idx, 0).T), self.shape)
+        pos = np.minimum(np.searchsorted(self.keys, k), len(self.keys) - 1)
+        hit = ok & (self.keys[pos] == k)
+        out[hit] = self.counts[pos[hit]]
+        return out
+
+    def contains(self, idx):
+        return self.multiplicity(idx) > 0
+
+
+def log_retained_density(X, origin, grids, box_lo, dx0, pinned_dims=()):
+    """Per-point log density of the retained set, for the deterministic-mixture estimator.
+
+    grids[k] = (dx, bins, n_drawn) is the proposal integrate_log drew cycle k from: uniform
+    over the occupied bins (an (M, ndim) array, or a _BinSet over the non-pinned dims),
+    density 1/|B_k|.  The pooled draws come from the mixture sum_k n_k 1[x in B_k]/|B_k|;
+    dividing by the retained count gives a density for which
+    logsumexp(lnL + ln p - ln p_s) - ln(n_retained) is the balance-heuristic estimate
+    (1/N) sum L p / q_mix.  origin[i] is the cycle that drew point i, which is a member of
+    its own grid by construction (guards rounding at a bin's upper edge).  Pinned
+    dimensions are not drawn from the bins, so they enter with their full width.
+    """
+    X = np.asarray(X, dtype=float)
+    origin = np.asarray(origin, dtype=int)
+    dx0 = np.asarray(dx0, dtype=float)
+    box_lo = np.asarray(box_lo, dtype=float)
+    keep = np.ones(len(dx0), dtype=bool)
+    if len(pinned_dims):
+        keep[np.asarray(pinned_dims, dtype=int)] = False
+    log_dx0_pinned = float(np.sum(np.log(dx0[~keep])))
+    acc = np.full(len(X), -np.inf)
+    X_keep, lo_keep, dx_binned = X[:, keep], box_lo[keep], None
+    for k, (dx, bins, n_k) in enumerate(grids):
+        dx = np.asarray(dx, dtype=float)
+        if not isinstance(bins, _BinSet):
+            bins = np.asarray(bins).astype(np.int64)
+            bins = _BinSet(bins[:, keep], n_bins=len(bins))
+        log_vol = np.log(bins.n_bins) + np.sum(np.log(dx[keep])) + log_dx0_pinned
+        if not _same_bin_widths(dx[keep], dx_binned):
+            # Bin the points once per bin width (consecutive cycles share it when bin counts
+            # are integers), and keep the distinct point bins so each is looked up once.
+            dx_binned = dx[keep]
+            idx = np.floor((X_keep - lo_keep) / dx_binned).astype(np.int64)
+            point_bins, bin_of_point = unique_rows(idx, return_inverse=True)
+            bin_of_point = np.asarray(bin_of_point).ravel()
+        mult = bins.multiplicity(point_bins)[bin_of_point]
+        mult[(mult == 0) & (origin == k)] = 1
+        member = mult > 0
+        acc[member] = np.logaddexp(acc[member], np.log(n_k) + np.log(mult[member]) - log_vol)
+    return acc - np.log(len(X))
+
+
+# Above this, unseen_fraction warns.  On S250114ax (one intrinsic point, six sky configurations,
+# 3 runs each) healthy configurations read <= 0.036 and those 0.9-4 nats low read >= 0.066.
+COVERAGE_UNSEEN_WARN = 0.05
+
+
+def unseen_fraction(X, lnw, box_lo, dx, axes):
+    """Good-Turing estimate of the posterior mass the grid does not cover: the weight exp(lnw)
+    of live points alone in their bin, as a fraction of the total, binning only `axes`.
+
+    Grids hold only bins with a live point and retained points stay in every later grid, so
+    log_retained_density over-counts where points remain when the live set leaves bins empty.
+    Diagnostic only; see DESIGN_av_coverage_diagnostic.md."""
+    X = np.asarray(X, dtype=float)
+    axes = np.asarray(axes, dtype=int)
+    if len(X) == 0 or len(axes) == 0:
+        return 0.0
+    w = np.asarray(lnw, dtype=float)
+    w = np.exp(w - np.max(w))
+    idx = np.floor((X[:, axes] - np.asarray(box_lo)[axes]) / np.asarray(dx)[axes]).astype(np.int64)
+    _, inv, counts = unique_rows(idx, return_inverse=True, return_counts=True)
+    return float(np.sum(w[counts[np.asarray(inv).ravel()] == 1]) / np.sum(w))
+
+
 class MCSampler(SamplerOutputMixin, object):
+
+    # PORTFOLIO MEMBER CONTRACT.  draw_simplified() reports p_s on this sampler's own scale
+    # (V_s/V), which is NOT a normalized density -- see the note in draw_simplified.  A portfolio
+    # must therefore never use it as a stratified denominator; sampling_density() below is the
+    # contract and does return the density.  mcsamplerPortfolio reads this flag to tell a member
+    # whose joint_p_s it may pool from one whose it may not.
+    joint_p_s_is_normalized_density = False
+
     # COMPACT SUPPORT: this sampler's density is EXACTLY ZERO outside its contracted live volume,
     # so once seeded or contracted it cannot serve as the mixture's coverage guarantee.
     # mcsamplerPortfolio reads this to decide whether it must hold one member cold.
@@ -751,6 +1087,9 @@ class MCSampler(SamplerOutputMixin, object):
         # broad -- distance/inclination), instead of the default equal split.  Keeps the same
         # total bin budget (prod(nbins)=1/delta_V) so the estimator is unchanged.  Default off.
         self.anisotropic_bins = False
+        # Axis-neighbour layers added to the occupied bins each cycle in integrate_log (see
+        # dilate_bins).  0 draws only from bins that hold a retained point.
+        self.dilate_layers = 0
 
 
     def setup(self, **kwargs):
@@ -770,6 +1109,9 @@ class MCSampler(SamplerOutputMixin, object):
         self.V_s = np.prod([ self.rlim[x] - self.llim[x] for x in self.llim])  # global sampling volume
         self.lnL_thresh = -np.inf
         self.enc_prob = 0.999
+        # Live set, threshold and truncated probability carried between
+        # update_sampling_prior_selfish calls; None = start cold on the next call.
+        self._selfish_state = None
 
         self.is_varaha=True
 
@@ -837,8 +1179,8 @@ class MCSampler(SamplerOutputMixin, object):
         for param in self.params_ordered:
             fn = self.prior_pdf[param]
             xc = x_cpu[:, indx]
-            # Force host evaluation: several mcsamplerGPU prior helpers default xpy=cupy, which
-            # would raise on the numpy host copy when cupy is importable (e.g. GPU container runs).
+            # Force host evaluation: a prior_pdf may bind a device backend, which would raise on
+            # the numpy host copy when cupy is importable (e.g. GPU container runs).
             val = fn(xc, xpy=numpy) if _prior_pdf_accepts_xpy(fn) else fn(xc)
             p_out *= identity_convert_togpu(val)
             indx += 1
@@ -858,6 +1200,8 @@ class MCSampler(SamplerOutputMixin, object):
         warm = getattr(self, '_warm', None)
         if warm is None or getattr(self, '_warm_applied', False):
             return
+        # A new grid invalidates the selfish step's live set and threshold.
+        self._selfish_state = None
         try:
             self.binunique = np.array(warm['binunique'])
             self.dx = np.array(warm['dx'])
@@ -902,6 +1246,13 @@ class MCSampler(SamplerOutputMixin, object):
             rv = rv[keep]
             log_p = log_p[keep]
         p = np.exp(log_p)
+        # NOT A DENSITY, DELIBERATELY.  The points are uniform over the live volume, whose
+        # measure is V_s*V (V_s = full box, V = live FRACTION), so the density they come from is
+        # 1/(V_s*V) -- what sampling_density() returns.  What is reported here is V_s/V, larger by
+        # V_s**2.  It is kept for callers that read this scale; integrate_log does not use it.
+        # A PORTFOLIO MUST NOT USE THIS AS A MIXTURE DENOMINATOR: sampling_density() is the member
+        # contract (see mcsamplerPortfolio.integrate_log).  Mixing this scale with a member that
+        # does report a density cost 0.63 nats on a constant integrand whose exact ln Z is 1.386.
         ps = self.xpy.ones(len(p))*self.V_s/self.V   # sampling prior, full hypercube normalized to 1
         rv = rv.T
         return ps, p, rv
@@ -928,13 +1279,13 @@ class MCSampler(SamplerOutputMixin, object):
 
         VARAHA draws uniformly over its live volume -- the union of the
         currently-occupied hypercubes (self.binunique), each of width self.dx.
-        The density is therefore the SAME constant this sampler reports in
-        integrate_log's log_joint_s_prior,
+        The density of the CURRENT grid is therefore the constant
 
-            q_live = 1 / (n_occupied_bins * prod(dx))   (== 1/(V*prod(dx0))
-                                                          for VARAHA's geometric V),
+            q_live = 1 / (n_occupied_bins * prod(dx))
 
-        inside the live volume and 0 outside it.  We use the geometric form
+        inside the live volume and 0 outside it.  (integrate_log's own
+        log_joint_s_prior is the mixture of every grid it drew from; see
+        log_retained_density.)  We use the geometric form
         1/(n_bins*prod(dx)) directly: it is *exactly* the density of the points
         draw_simple() produces (equal draws per occupied bin, uniform within a
         bin), so a multiple-importance-sampling denominator built from it is
@@ -964,8 +1315,11 @@ class MCSampler(SamplerOutputMixin, object):
         # in integrate_log to build binidx), then test membership in the occupied
         # set.  Points outside the box floor out of range and are excluded below.
         binidx = np.floor((X - box_lo) / dx).astype(np.int64)
-        binset = set(map(tuple, bins.tolist()))
-        inside = np.array([tuple(row) in binset for row in binidx], dtype=bool)
+        if bins.shape[1] <= 30 and bins.min() >= 0:
+            inside = _BinSet(bins).contains(binidx)
+        else:       # bins that _BinSet cannot key
+            binset = set(map(tuple, bins.tolist()))
+            inside = np.array([tuple(row) in binset for row in binidx], dtype=bool)
         inside &= np.all((X >= box_lo) & (X <= box_hi), axis=1)
         q_live = 1.0 / (float(n_bins) * float(np.prod(dx)))
         q = np.zeros(X.shape[0], dtype=float)
@@ -1008,6 +1362,46 @@ class MCSampler(SamplerOutputMixin, object):
             nbins[adaptive] = np.exp(c[adaptive] / csum * total_log)  # prod(adaptive)=1/delta_V
         return nbins
 
+    @staticmethod
+    def _at_final_threshold(trunc_p, enc_prob=0.999):
+        """The test integrate_log uses to stop moving the likelihood threshold."""
+        return np.round(enc_prob/trunc_p) - np.round(enc_prob/(1 - enc_prob)) == 0
+
+    def reset_selfish_state(self):
+        """Start a new integration pass: forget the live set and threshold, keep the grid.
+
+        A new pass may use a different integrand (e.g. the calmarg burn-in followed by the
+        full likelihood), so a threshold carried from the previous pass could exclude every
+        new draw.  If the previous pass had reached the final threshold, the grid is frozen
+        as adapted for the new pass: the selfish step then does nothing, so the grid is
+        neither contracted again nor re-binned.  Otherwise contraction restarts from the
+        current grid."""
+        state = getattr(self, '_selfish_state', None)
+        if state is not None and (state.get('frozen')
+                                  or self._at_final_threshold(state['trunc_p'])):
+            self._selfish_state = dict(frozen=True)
+        else:
+            self._selfish_state = None
+
+    def _cap_selfish_live_set(self, loglkl, first_in_bin, nsel):
+        """Indices of the carried live set to keep, or None to keep all.
+
+        After the final threshold nothing is removed from the live set, so without a cap it
+        grows by about n_chunk per call.  Keep one point per occupied bin (so the rebuilt grid
+        and live volume do not change), the nsel highest-lnL points (which set the threshold),
+        and a random fill up to the cap."""
+        cap = int(getattr(self, 'selfish_live_set_cap', 0) or 4 * self.n_chunk)
+        n = len(loglkl)
+        if n <= cap:
+            return None
+        must = np.union1d(np.asarray(first_in_bin, dtype=int),
+                          np.argsort(np.asarray(loglkl))[-int(nsel):])
+        rest = np.setdiff1d(np.arange(n), must, assume_unique=True)
+        n_fill = max(cap - len(must), 0)
+        if n_fill < len(rest):
+            rest = np.random.choice(rest, size=n_fill, replace=False)
+        return np.sort(np.concatenate([must, rest]))
+
     def update_sampling_prior_selfish(self, lnF, *args, xpy=xpy_default,no_protect_names=True,**kwargs):
         """
       update_sampling_prior
@@ -1019,22 +1413,39 @@ class MCSampler(SamplerOutputMixin, object):
 
       We therefore do a single pure step of VARAHA, including *independent* draws.  We will keep state about 'V' etc from previous iterations.
         We therefore also have to know about the function we are integrating. However, we do not keep track of the integral result here -- the top -level routine does this.
+
+      One call is one cycle of integrate_log's loop, so the cycle state persists between
+      calls in self._selfish_state: the live set (allx/allloglkl/allp), the threshold and
+      the truncated probability trunc_p.  Restarted on every call, each call would keep
+      only the top nsel of its own draws, V would shrink by n_chunk/nsel per call, the
+      final threshold would never be reached, and the live volume would contract without
+      limit.  The state is cleared by setup(), by installing a warm seed, and by
+      reset_selfish_state(), which mcsamplerPortfolio calls at the start of each pass.
+      The carried live set is capped (_cap_selfish_live_set) to bound memory and cost.
        """
         xpy_here = self.xpy
         enforce_bounds=True
 
         # VT specific items
-        loglkl_thr = -1e15
         enc_prob = 0.999 #The approximate upper limit on the final probability enclosed by histograms.
         V = self.V  # nominal scale factor for hypercube volume
         ndim = len(self.params_ordered)
-        allx, allloglkl = np.transpose([[]] * ndim), []
-        allp = []
-        trunc_p = 1e-10 #How much probability analysis removes with evolution
         nsel = 1000# number of largest log-likelihood samples selected to estimate lkl_thr for the next cycle.
-        if cupy_ok:
-          allx = identity_convert_togpu(allx)
-          allloglkl = identity_convert_togpu(allloglkl)
+        nsel = np.min([nsel, int(0.1*self.n_chunk)]) #  if chunk size is small, don't pick too many points
+        state = getattr(self, '_selfish_state', None)
+        if state is not None and state.get('frozen'):
+            return   # grid adapted by an earlier pass; see reset_selfish_state
+        if state is None:
+            allx, allloglkl = np.transpose([[]] * ndim), []
+            allp = []
+            loglkl_thr = -1e15
+            trunc_p = 1e-10 #How much probability analysis removes with evolution
+            if cupy_ok:
+              allx = identity_convert_togpu(allx)
+              allloglkl = identity_convert_togpu(allloglkl)
+        else:
+            allx, allloglkl, allp = state['allx'], state['allloglkl'], state['allp']
+            loglkl_thr, trunc_p = state['loglkl_thr'], state['trunc_p']
 
         ntotal_true = 0
         if True: # while (eff_samp < neff and ntotal_true < nmax ): #  and (not bConvergenceTests):
@@ -1045,16 +1456,48 @@ class MCSampler(SamplerOutputMixin, object):
               rv = identity_convert_togpu(rv) # send random numbers to GPU : ugh
               log_joint_p_prior = identity_convert_togpu(log_joint_p_prior)    # send to GPU if required. Don't waste memory reassignment otherwise
 
-            # Evaluate function, protecting argument order
-            if True: #'no_protect_names' in kwargs:
-                unpacked0 = rv.T
-                lnL = lnF(*unpacked0)  # do not protect order
-            # else:
-            #     unpacked = dict(list(zip(self.params_ordered,rv.T)))
-            #     lnL= lnF(**unpacked)  # protect order using dictionary
+            # Evaluate the integrand, device-first with a remembered host retry -- the
+            # same contract as integrate_log() below and as mcsamplerPortfolio.  The
+            # production ILE likelihood is device-native; a host-only integrand (CI toy,
+            # benchmark, a user's CPU likelihood) raises TypeError on a cupy array.  The
+            # host copy is the MODULE-level identity_convert, the counterpart of the
+            # identity_convert_togpu that put rv on the device three lines up.
+            #
+            # Argument order is positional here as it always has been: no_protect_names is
+            # a named parameter of this method, so it can never reach **kwargs and the dict
+            # branch integrate_log keys on was already unreachable.
+            #
+            # Two things this site needs that integrate_log does not, both because
+            # mcsamplerPortfolio hands this method a verdict it did not learn itself:
+            #   - a propagated verdict can be WRONG (the portfolio may have latched on a
+            #     transient ValueError from a device-native likelihood).  Unlatch and go
+            #     back to the device instead of dying on an unguarded host call.
+            def _eval_integrand(samples):
+                return lnF(*samples.T)  # do not protect order
+            if not cupy_ok:
+                # no device exists, so there is no second array to try: call ONCE.  Retrying
+                # the identical host array would run a legitimately-failing integrand twice
+                # (doubled side effects, doubled RNG draws in a marginalizing likelihood).
+                lnL = _eval_integrand(rv)
+            elif getattr(self, '_integrand_wants_host', False):
+                try:
+                    lnL = _eval_integrand(identity_convert(rv))
+                except (TypeError, ValueError):
+                    self._integrand_wants_host = False
+                    print("  [AV selfish-update] host evaluation refused; returning to the device backend")
+                    lnL = _eval_integrand(rv)
+            else:
+                try:
+                    lnL = _eval_integrand(rv)
+                except (TypeError, ValueError):
+                    self._integrand_wants_host = True
+                    print("  [AV selfish-update] integrand refused a device array; evaluating on the host from here on")
+                    lnL = _eval_integrand(identity_convert(rv))
             # take log if we are NOT using lnL
             if cupy_ok:
               if not(isinstance(lnL,cupy.ndarray)):
+                if getattr(lnL, 'dtype', None) == RiftFloat:
+                    lnL = lnL.astype(np.float64)   # cupy has no extended precision (CIP's fit returns RiftFloat)
                 lnL = identity_convert_togpu(lnL)  # send to GPU, if not already there
 
 
@@ -1069,20 +1512,20 @@ class MCSampler(SamplerOutputMixin, object):
             # or, if ALL are non-finite, yields an empty set -> the reported crash chain
             # (get_likelihood_threshold max of empty array; then this method's max at line ~532).
             idxsel = xpy_here.where(xpy_here.logical_and(loglkl > loglkl_thr, xpy_here.isfinite(loglkl)))
+            n_new = len(idxsel[0])
+            if n_new == 0:
+                # Nothing finite in the live volume this step (cold portfolio member / degenerate
+                # draw).  Leave V, the threshold and the grid UNCHANGED: re-thresholding the
+                # carried live set on no new evidence would shrink V for nothing (integrate_log
+                # has the same guard).  The portfolio's other members carry this step.
+                print("  [AV selfish-update] no finite in-volume samples this step; live volume unchanged")
+                self.V = V
+                return
             #only admit samples that lie inside the live volume, i.e. one that cross likelihood threshold
             allx = xpy_here.append(allx, rv[idxsel], axis = 0)
             allloglkl = xpy_here.append(allloglkl, loglkl[idxsel])
             allp = xpy_here.append(allp, log_joint_p_prior[idxsel])
             ninj = len(allloglkl)
-            if ninj == 0:
-                # Nothing finite in the live volume this step (cold portfolio member / degenerate
-                # draw).  Leave V and the grid UNCHANGED rather than crashing on empty-array
-                # reductions downstream.  The portfolio's other members carry this step; a later
-                # draw with finite samples lets AV resume training.  (This method is a SINGLE
-                # selfish step, so an early return is correct -- unlike integrate_log's loop.)
-                print("  [AV selfish-update] no finite in-volume samples this step; live volume unchanged")
-                self.V = V
-                return
 
 
             #just some test to verify if we dont discard more than 1 - Pthr probability
@@ -1130,13 +1573,24 @@ class MCSampler(SamplerOutputMixin, object):
             self.dx = np.diff(self.my_ranges, axis = 1).flatten() / self.nbins   # update bin widths
             binidx = ( (( identity_convert(allx) - self.my_ranges.T[0]) / self.dx.T).astype(int)  ) #bin indexs of the samples ... sent back to CPU as needed
 
-            self.binunique = np.unique(binidx, axis = 0)
+            self.binunique, first_in_bin = unique_rows(binidx, return_index=True)
             self.ninbin = ((self.n_chunk // self.binunique.shape[0] + 1) * np.ones(self.binunique.shape[0])).astype(int)
 
             self.cycle += 1
 
+            # Cap only once the threshold is final: before then a fixed-size set can hold
+            # trunc_p just short of final while the threshold keeps rising.
+            keep = None
+            if self._at_final_threshold(trunc_p, enc_prob):
+                keep = self._cap_selfish_live_set(identity_convert(allloglkl), first_in_bin, nsel)
+            if keep is not None:
+                keep = xpy_here.asarray(keep) if cupy_ok else keep
+                allx, allloglkl, allp = allx[keep], allloglkl[keep], allp[keep]
+
         self.V = V
         self.delta_V  = delta_V
+        self._selfish_state = dict(allx=allx, allloglkl=allloglkl, allp=allp,
+                                   loglkl_thr=loglkl_thr, trunc_p=trunc_p)
 
 
     ###
@@ -1151,9 +1605,8 @@ class MCSampler(SamplerOutputMixin, object):
     #
     # These methods seed the live-volume state (`self._warm`) from prior
     # information; integrate_log() then starts from that concentrated grid.  The
-    # seeded fractional volume is set GEOMETRICALLY (n_occupied_bins / prod(nbins))
-    # so the final integral normalization (log_joint_s_prior = log(1/V) - sum log dx0)
-    # stays unbiased regardless of how the state was produced.
+    # seeded fractional volume is set GEOMETRICALLY (n_occupied_bins / prod(nbins)),
+    # which sizes the first contraction's bins.
 
     def _order_columns(self, samples, params=None):
         """Return samples as an (M, ndim) array whose columns are in
@@ -1249,7 +1702,7 @@ class MCSampler(SamplerOutputMixin, object):
         # for a WIDE seed (e.g. a full PE posterior + cover_frac spanning the box).
         nb_int = np.maximum(nbins.astype(np.int64), 1)
         binidx = np.clip(((pts - box_lo) / dx).astype(np.int64), 0, nb_int - 1)
-        binunique = np.unique(binidx, axis=0)
+        binunique = unique_rows(binidx)
         # SAFETY dilation: grow occupied bins by axis-neighbor layers along the
         # adaptive dims, clipped to [0, nbins-1].  Uses a bounded 2*d_adaptive
         # neighborhood per layer (not the full 3^d) so the volume grows linearly.
@@ -1560,6 +2013,8 @@ class MCSampler(SamplerOutputMixin, object):
         #
         nmax = kwargs["nmax"] if "nmax" in kwargs else float("inf")
         neff = kwargs["neff"] if "neff" in kwargs else RiftFloat("inf")
+        av_stop_metric = kwargs.get("av_stop_metric", "max-weight")
+        _select_av_stopping_statistic(0, 0, av_stop_metric)  # validate before drawing
         n = int(kwargs["n"] if "n" in kwargs else min(100000, nmax))
         convergence_tests = kwargs["convergence_tests"] if "convergence_tests" in kwargs else None
         save_no_samples = kwargs["save_no_samples"] if "save_no_samples" in kwargs else None
@@ -1590,6 +2045,8 @@ class MCSampler(SamplerOutputMixin, object):
         # opt-in anisotropic (per-axis) bin allocation; also settable as a sampler attribute
         if "anisotropic_bins" in kwargs:
             self.anisotropic_bins = bool(kwargs["anisotropic_bins"])
+        if kwargs.get("dilate_layers") is not None:
+            self.dilate_layers = int(kwargs["dilate_layers"])
         # FIXME: The adaptive step relies on the _rvs cache, so this has to be
         # on in order to work
         if n_adapt > 0 and tempering_exp > 0.0:
@@ -1622,8 +2079,9 @@ class MCSampler(SamplerOutputMixin, object):
         if bShowEvaluationLog:
             print(" .... mcsampler : providing verbose output ..... ")
 
-        current_log_aggregate = None
+        n_evaluated = 0   # integrand evaluations so far
         eff_samp = 0  # ratio of max weight to sum of weights
+        stop_eff_samp = 0
         maxlnL = -np.inf  # max lnL
         maxval=0   # max weight
         outvals=None  # define in top level scope
@@ -1680,9 +2138,9 @@ class MCSampler(SamplerOutputMixin, object):
                     "?" if n_warm_seed_rank is None else n_warm_seed_rank,
                     "?" if n_warm_seed_dim is None else n_warm_seed_dim))
 
-        var_lnV = 0.0  # accumulated variance of ln(V): V is a stochastic product of per-cycle
-                       # binomial survival fractions, and Z ~ V*mean(w), so Var(lnV) is a
-                       # component of the lnZ error the weight variance is structurally blind to
+        var_lnV = 0.0  # accumulated variance of ln(V), V a stochastic product of per-cycle
+                       # binomial survival fractions; reported as sigma_lnV.  V sizes the bins
+                       # only; it does not enter lnZ (see log_retained_density)
         if cupy_ok:
           allx = identity_convert_togpu(allx)
           allloglkl = identity_convert_togpu(allloglkl)
@@ -1692,14 +2150,40 @@ class MCSampler(SamplerOutputMixin, object):
         n_live_collapses = 0    # cycles in which the threshold would have emptied the live set
         collapse_reported = False
         nrec = 0
-        allloglkl_prev, allp_prev, allx_prev = allloglkl, allp, allx
+        allcyc = np.zeros(0, dtype=int)   # index into draw_grids of the cycle that drew each retained point
+        draw_grids = []                   # (dx, binunique, n_drawn) of every proposal drawn from
+        _pinned = [self.params_ordered.index(p) for p in self.params_pinned_vals]
+        _keep_dims = np.setdiff1d(np.arange(ndim), _pinned)   # bins of pinned dims are not stored
+        allloglkl_prev, allp_prev, allx_prev, allcyc_prev = allloglkl, allp, allx, allcyc
         loglkl_thr_prev = loglkl_thr
+        occupied = occupied_dx = None     # undilated bins of the retained points, and their widths
 
         ntotal_true = 0
-        while (eff_samp < neff and ntotal_true < nmax ): #  and (not bConvergenceTests):
+        while (stop_eff_samp < neff and ntotal_true < nmax ): #  and (not bConvergenceTests):
             # Draw samples. Note state variables binunique, ninbin -- so we can re-use the sampler later outside the loop
             rv, log_joint_p_prior = self.draw_simple()  # Beware reversed order of rv
             ntotal_true += len(rv)
+            _bu = np.asarray(identity_convert(self.binunique))
+            draw_grids.append((np.array(identity_convert(self.dx)), _BinSet(_bu[:, _keep_dims], n_bins=len(_bu)), len(rv)))
+            # nbins is not an integer, so the last bin on an axis overhangs the parameter limits.
+            # A draw outside the limits has integrand zero: it counts in n_drawn above but is
+            # neither evaluated nor retained.  Retained, it added mass from outside the box and
+            # seeded out-of-box bins, so the live set crept outward cycle by cycle.
+            # Evidence: RIFT_roboto_paper analyses/av_rosenbrock_bias_20261114.
+            _rv_h = np.asarray(identity_convert(rv))
+            _inbox = np.all((_rv_h[:, _keep_dims] >= self.my_ranges[_keep_dims, 0])
+                            & (_rv_h[:, _keep_dims] <= self.my_ranges[_keep_dims, 1]), axis=1)
+            if not np.all(_inbox):
+              rv = _rv_h[_inbox]
+              log_joint_p_prior = np.asarray(identity_convert(log_joint_p_prior))[_inbox]
+            if len(rv) == 0:
+              # every draw fell in a bin's out-of-box slice: nothing to evaluate, and the
+              # likelihood and log aggregate must not see a zero-length chunk.  The draws still
+              # count (draw_grids, ntotal_true), so nmax ends the loop.
+              cycle += 1
+              if cycle > 1000:
+                break
+              continue
             if cupy_ok:
               rv = identity_convert_togpu(rv) # send random numbers to GPU : ugh
               log_joint_p_prior = identity_convert_togpu(log_joint_p_prior)    # send to GPU if required. Don't waste memory reassignment otherwise
@@ -1716,29 +2200,32 @@ class MCSampler(SamplerOutputMixin, object):
                 if 'no_protect_names' in kwargs:
                     return lnF(*samples.T)
                 return lnF(**dict(list(zip(self.params_ordered, samples.T))))
-            if getattr(self, '_integrand_wants_host', False):
+            # `or not cupy_ok` matches mcsamplerPortfolio and mcsamplerNFlow: with no cupy
+            # identity_convert is the identity, so without it a legitimately-failing
+            # integrand is invoked a second time with the identical array before the
+            # exception propagates.
+            if getattr(self, '_integrand_wants_host', False) or not cupy_ok:
                 lnL = _eval_integrand(identity_convert(rv))
             else:
                 try:
                     lnL = _eval_integrand(rv)
                 except (TypeError, ValueError):
                     self._integrand_wants_host = True
+                    print("  [AV] integrand refused a device array; evaluating on the host from here on")
                     lnL = _eval_integrand(identity_convert(rv))
             # take log if we are NOT using lnL
             if cupy_ok:
               if not(isinstance(lnL,cupy.ndarray)):
+                if getattr(lnL, 'dtype', None) == RiftFloat:
+                    lnL = lnL.astype(np.float64)   # cupy has no extended precision (CIP's fit returns RiftFloat)
                 lnL = identity_convert_togpu(lnL)  # send to GPU, if not already there
 
 
             # For now: no prior, just duplicate VT algorithm
             log_integrand =lnL  + log_joint_p_prior
 #            log_weights = tempering_exp*lnL + log_joint_p_prior
-            # log aggregate: NOT USED at present, remember the threshold is floating
-            if current_log_aggregate is None:
-              current_log_aggregate = init_log(log_integrand,xpy=xpy,special=xpy_special_default)
-            else:
-              current_log_aggregate = update_log(current_log_aggregate, log_integrand,xpy=xpy,special=xpy_special_default)
-            
+            n_evaluated += len(log_integrand)
+
             loglkl = log_integrand # note we are putting the prior in here
 
             # Admit only FINITE samples above threshold.  A +inf lnL (overflow in a
@@ -1751,12 +2238,13 @@ class MCSampler(SamplerOutputMixin, object):
             # detect LEADING empty chunks.  Once a single sample has survived, a later chunk
             # contributing nothing would sail past such a test and re-threshold the recycled
             # live set -- shedding a point and shrinking V every cycle on no new evidence at
-            # all, which biases lnZ (Z ~ V*mean(w)).  Measured before this guard: 20 live
+            # all, which contracts the grid on no evidence.  Measured before this guard: 20 live
             # points and ln V decreasing monotonically -0.05, -0.11, -0.16, -0.22, ... over
             # chunks that each returned zero finite samples.
             n_new = len(idxsel[0])
             #only admit samples that lie inside the live volume, i.e. one that cross likelihood threshold
             allx = xpy_here.append(allx, rv[idxsel], axis = 0)
+            allcyc = np.append(allcyc, np.full(n_new, len(draw_grids) - 1, dtype=int))
             allloglkl = xpy_here.append(allloglkl, loglkl[idxsel])
             allp = xpy_here.append(allp, log_joint_p_prior[idxsel])
             ninj = len(allloglkl)
@@ -1800,6 +2288,7 @@ class MCSampler(SamplerOutputMixin, object):
             allloglkl = allloglkl[idxsel]
             allp = allp[idxsel]
             allx = allx[idxsel]
+            allcyc = allcyc[identity_convert(idxsel[0])]
             nrec = len(allloglkl)   # recovered size of active volume at present, after selection
 
             _av_trace("cycle {}: after selection at thr={:.6g}: nrec={} (was ninj={})".format(
@@ -1812,7 +2301,8 @@ class MCSampler(SamplerOutputMixin, object):
                 n_live_collapses += 1
                 print("  [AV collapse] cycle {}: threshold {:.6g} emptied a live volume of {}; ".format(cycle, loglkl_thr, ninj)
                       + "restoring it and stopping contraction.")
-                allloglkl, allp, allx = allloglkl_prev, allp_prev, allx_prev
+                allloglkl, allp, allx, allcyc = allloglkl_prev, allp_prev, allx_prev, allcyc_prev
+                draw_grids.pop()   # this cycle's draws are discarded, so its grid leaves the mixture
                 loglkl_thr = loglkl_thr_prev
                 nrec = len(allloglkl)
                 if nrec == 0:
@@ -1823,13 +2313,14 @@ class MCSampler(SamplerOutputMixin, object):
                 break
 
             # remember the last GOOD state, so a degenerate contraction can be undone
-            allloglkl_prev, allp_prev, allx_prev, loglkl_thr_prev = allloglkl, allp, allx, loglkl_thr
+            allloglkl_prev, allp_prev, allx_prev, allcyc_prev, loglkl_thr_prev = allloglkl, allp, allx, allcyc, loglkl_thr
 
             # Weights
             lw = allloglkl - xpy_here.max(allloglkl)
             w = xpy_here.exp(lw)
             neff_varaha = identity_convert(xpy_here.sum(w) ** 2 / xpy_here.sum(w ** 2))
             eff_samp = identity_convert(xpy_here.sum(w)/xpy_here.max(w))  # to CPU as needed
+            stop_eff_samp = _select_av_stopping_statistic(eff_samp, neff_varaha, av_stop_metric)
 
             #New live volume based on new likelihood threshold
             V *= (nrec / ninj)
@@ -1849,11 +2340,20 @@ class MCSampler(SamplerOutputMixin, object):
               self.nbins = np.floor(self.nbins)
 
             self.dx = np.diff(self.my_ranges, axis = 1).flatten() / self.nbins   # update bin widths
-            binidx = ( (( identity_convert(allx) - self.my_ranges.T[0]) / self.dx.T).astype(int)  ) #bin indexs of the samples ... sent back to CPU as needed
+            # A cycle that dropped no point and kept the bin widths leaves the earlier points in
+            # the bins found last cycle, so only its new points (the tail of allx) are binned.
+            n_binned = nrec - n_new
+            if nrec != ninj or not _same_bin_widths(self.dx, occupied_dx):
+                occupied, n_binned = None, 0
+            binidx = ( (( identity_convert(allx[n_binned:]) - self.my_ranges.T[0]) / self.dx.T).astype(int)  ) #bin indexs of the samples ... sent back to CPU as needed
+            occupied = unique_rows(binidx if occupied is None else np.vstack([occupied, binidx]))
+            occupied_dx = self.dx
 
-            self.binunique = np.unique(binidx, axis = 0)
+            self.binunique = occupied
+            if self.d_adaptive > 0:
+              self.binunique = dilate_bins(self.binunique, self.nbins, self.indx_adaptive, self.dilate_layers)
             self.ninbin = ((self.n_chunk // self.binunique.shape[0] + 1) * np.ones(self.binunique.shape[0])).astype(int)
-            self.ntotal = current_log_aggregate[0]
+            self.ntotal = n_evaluated
             # accumulate the binomial variance of this cycle's ln(V) update:
             # Var(ln p_hat) ~= (1-p_hat)/(n p_hat) = (1-nrec/ninj)/nrec.  Cycles reuse
             # surviving samples, so this is an approximate (disclosed) budget rather
@@ -1884,17 +2384,27 @@ class MCSampler(SamplerOutputMixin, object):
                 "extrinsic prior or seed the sampler (--sampler-warmstart-retry-neff).".format(
                     cycle, ntotal_true))
 
+        try:
+            unseen_frac = unseen_fraction(identity_convert(allx), identity_convert(allloglkl),
+                                          self.my_ranges.T[0], self.dx, self.indx_adaptive)
+        except Exception as _e_unseen:
+            print(" mcsamplerAdaptiveVolume: coverage diagnostic failed ({}); continuing.".format(_e_unseen))
+            unseen_frac = float('nan')
+
         # write in variables requested in the standard format
         for indx in np.arange(len(self.params_ordered)):
             self._rvs[self.params_ordered[indx]] = allx[:,indx]  # pull out variable
         # write out log integrand
         self._rvs['log_integrand']  = allloglkl - allp  # remember 'allloglkl' really is Lp -- despite the misleading name! --  so we are *undoing* that
         self._rvs['log_joint_prior'] = allp
-        # ones_like(allloglkl) follows allloglkl's backend (cupy via numpy's
-        # __array_function__ dispatch when on GPU); xpy_here.ones(len) would
-        # instead create a host array, leaving this term on a different backend
-        # than log_integrand / log_joint_prior and breaking the arithmetic below.
-        self._rvs['log_joint_s_prior'] = xpy_here.ones_like(allloglkl)*(np.log(1/V) - np.sum(np.log(self.dx0)))  # effective uniform sampling on this volume
+        # Sampling density of the retained set: the mixture of every grid drawn from, not
+        # 1/(V*prod(dx0)).  V (the product of per-cycle survival fractions nrec/ninj) is
+        # biased high whenever a cycle's occupied bins miss part of the previous live
+        # region, because the missed part is its low-likelihood rim; V now only sizes bins.
+        # Result is put on allloglkl's backend so the arithmetic below stays on one backend.
+        _log_ps = log_retained_density(identity_convert(allx), allcyc, draw_grids,
+                                       self.my_ranges.T[0], self.dx0, pinned_dims=_pinned)
+        self._rvs['log_joint_s_prior'] = xpy_here.ones_like(allloglkl)*(identity_convert_togpu(_log_ps) if cupy_ok else _log_ps)
 
         # WARM-SEED RESERVE: keep a bounded copy of the points this pass actually RETAINED,
         # before the fair draw below overwrites self._rvs in place.
@@ -1936,23 +2446,18 @@ class MCSampler(SamplerOutputMixin, object):
         log_wt = self._rvs["log_integrand"] + self._rvs["log_joint_prior"] - self._rvs["log_joint_s_prior"]
         log_wt = identity_convert(log_wt)  # convert to CPU
         log_int = special.logsumexp( log_wt) - np.log(len(log_wt))  # mean value
-        rel_var_mc = np.var( np.exp(log_wt - log_int))/len(log_wt)   # error in integral, estimated: just taking int = <w> , so error is V(w_k)/N (sample mean/variance)
-        # Total DISCLOSED relative variance: the naive weight-variance term above is
-        # structurally blind to (a) the stochasticity of the live volume V itself
-        # (Z ~ V*mean(w); var_lnV accumulated per cycle) and (b) the probability
-        # deliberately truncated by the likelihood threshold (trunc_p, a one-sided
-        # systematic entered here as a variance in quadrature).  Add them.
-        rel_var = rel_var_mc + var_lnV + trunc_p**2
+        # Relative variance of (1/N_drawn) sum w over ALL draws: rejected draws are zeros in that
+        # average, so the count is N_drawn, not the retained count.
+        _w = np.exp(log_wt - np.max(log_wt))
+        _n_drawn = float(sum(g[2] for g in draw_grids))
+        rel_var_mc = max(float(np.sum(_w**2) / np.sum(_w)**2) - 1.0 / _n_drawn, 0.0)
+        # Total DISCLOSED relative variance: the weight-variance term above plus the
+        # probability deliberately truncated by the likelihood threshold (trunc_p, a
+        # one-sided systematic entered here as a variance in quadrature).  var_lnV is not
+        # added: V no longer enters the estimate (see log_joint_s_prior above).
+        rel_var = rel_var_mc + trunc_p**2
         eff_samp = np.sum(np.exp(log_wt - np.max(log_wt)))
         maxval = np.max(allloglkl)  # max of log
-
-        # Integral value: NOT RELIABLE b/c not just using samples in 
-#        outvals = finalize_log(current_log_aggregate,xpy=xpy)
-#        log_wt_tmp = allloglkl[np.isfinite(allloglkl)]  # remove infinite entries
-#        outvals = init_log(log_wt_tmp)
-#        print(outvals, log_int, maxval, current_log_aggregate)
-#        eff_samp = xpy.exp(  outvals[0]+np.log(len(allloglkl)) - maxval)   # integral value minus floating point, which is maximum
-#        rel_var = np.exp(outvals[1]/2  - outvals[0]  - np.log(self.ntotal)/2 )
 
         # Do a fair draw of points, if option is set. CAST POINTS BACK TO NUMPY, IDEALLY
         # (DESIGN_rvs_naming.md) _rvs is the RETAINED set at this point -- pruned,
@@ -2009,11 +2514,22 @@ class MCSampler(SamplerOutputMixin, object):
             if isinstance(self._rvs[name],xpy_default.ndarray):
               self._rvs[name] = identity_convert(self._rvs[name])   # this is trivial if xpy_default is numpy, and a conversion otherwise
 
-        dict_return = {}
+        try:
+            self.last_stopping_statistics = _av_weight_statistics_from_log(log_wt)
+        except ValueError:
+            if av_stop_metric == "kish":
+                raise
+            # Diagnostic only on the default path; never fail a run that used to complete.
+            self.last_stopping_statistics = {"max_weight": float(eff_samp), "kish": float("nan")}
+        self.last_stopping_statistics.update({
+            "metric": av_stop_metric, "target": float(neff), "total_draws": int(ntotal_true),
+            "selected": float(_select_av_stopping_statistic(
+                self.last_stopping_statistics["max_weight"], self.last_stopping_statistics["kish"], av_stop_metric)),
+            "native_return_metric": "max-weight", "retained_rows": int(len(log_wt))})
+        dict_return = {"av_stopping_statistics": self.last_stopping_statistics.copy()}
+
         # MC-error diagnostics: disclose the components and the weight-tail state.
-        # NOTE the AV estimator assigns the surviving (threshold-selected) samples a
-        # pretend-uniform density on the final live volume, so the naive term is if
-        # anything MORE optimistic than for the other samplers -- k-hat matters here.
+        # sigma_lnV describes the grid-sizing volume V, which no longer enters lnZ.
         try:
             mc_diag = {'sigma_lnZ_mc': float(np.sqrt(rel_var_mc)),
                        'sigma_lnV': float(np.sqrt(var_lnV)),
@@ -2023,14 +2539,14 @@ class MCSampler(SamplerOutputMixin, object):
                 mc_diag['pareto_khat'] = _kh
             mc_diag['n_ESS'] = ess_from_log_weights(log_wt)
             if np.sqrt(rel_var) > 0.3:
-                _q = bootstrap_lnZ_quantiles(log_wt, n_total=len(log_wt))
+                _q = bootstrap_lnZ_quantiles(log_wt, n_total=len(log_wt), n_drawn=_n_drawn)
                 if _q is not None:
                     mc_diag['lnZ_ci90'] = _q
             dict_return.update(mc_diag)
-            print(" [AV mc diag] sigma_mc={:.4f} sigma_lnV={:.4f} trunc_p={:.2e} khat={} ESS={}".format(
+            print(" [AV mc diag] sigma_mc={:.4f} sigma_lnV={:.4f} trunc_p={:.2e} khat={} ESS={} unseen={:.3f}".format(
                 mc_diag['sigma_lnZ_mc'], mc_diag['sigma_lnV'], mc_diag['trunc_p'],
                 round(mc_diag['pareto_khat'],3) if 'pareto_khat' in mc_diag else None,
-                round(mc_diag['n_ESS'],1) if 'n_ESS' in mc_diag else None))
+                round(mc_diag['n_ESS'],1) if 'n_ESS' in mc_diag else None, unseen_frac))
         except Exception as _e_diag:
             print(" mcsamplerAdaptiveVolume: MC-error diagnostics failed ({}); continuing.".format(_e_diag))
 
@@ -2050,6 +2566,11 @@ class MCSampler(SamplerOutputMixin, object):
         dict_return['n_live_final'] = n_live_final
         dict_return['n_empty_cycles'] = int(n_empty_cycles)
         dict_return['n_live_collapses'] = int(n_live_collapses)
+        dict_return['unseen_frac_final'] = float(unseen_frac)
+        if unseen_frac > COVERAGE_UNSEEN_WARN:
+            print(" [AV coverage] {:.3f} of the live weight sits in bins holding one point (warn above"
+                  " {:.2f}): the grid misses part of the posterior and lnZ may read low.".format(
+                      unseen_frac, COVERAGE_UNSEEN_WARN))
         if n_warm_seed is not None:
             dict_return['n_warm_seed'] = int(n_warm_seed)
             if n_warm_seed_rank is not None:

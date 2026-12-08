@@ -44,6 +44,29 @@ OUT = os.path.join(HERE, "lisa_drift_ledger.json")
 # First match wins.
 # ---------------------------------------------------------------------------------------
 RULES = [
+    (r"^FUNC:_calibration_envelope_types$", "NA",
+     "Ground-detector calibration-envelope handoff between FD prior conversion and "
+     "the TDGS template FIR. LISA exposes neither calibration envelopes nor TDGS; "
+     "see the --calibration-* and TD-option reasons."),
+    (r"^FUNC:_series_deltaF$", "PHYSICS",
+     "Frequency spacing of a loaded data series, used by the td-gs (finite-covariance "
+     "time-domain) set-up. The LISA driver has no td-gs code path; see the TD option "
+     "reason below."),
+    # Extra-parameter waveform-transform seam (RIFT/likelihood/hlm_transform.py).
+    (r"^(OPTION:--supplementary-waveform-transform-.*|FUNC:_waveform_transform_extra_rows(\._is_known)?)$", "PHYSICS",
+     "Extra-parameter seam: a plugin transfer function F(f; lambda, P) multiplies the "
+     "ground-based h_lm banks inside PrecomputeLikelihoodTerms, with lambda read from "
+     "declared Hyperpipe grid columns and echoed into the output row. The LISA driver has "
+     "its own precompute and TDI response; whether F acts before or after the response, "
+     "and whether a lensing-type F is response-independent for LISA, is a physics decision "
+     "to make with LISA-specific validation, not a passthrough to copy."),
+    # Ground-based TD operators: only this explicitly reviewed option set.
+    (r"^(OPTION:--(internal-ile-inner-product|td-subsample|td-calibration-correction-type|td-calibration-fir-half-length|td-highpass|td-u-svd-tol|td-mref|td-piece|td-piece-ifo|td-ifo-time-offset|td-acf-file|td-acf-cond|td-dense-max-n|td-u-stride|td-u-method|td-whiteness-check|td-solver|td-acf-duration|td-analysis-start|td-analysis-end|td-gap|glitch-basis|glitch-basis-file|glitch-sigma|glitch-sigma-grid-snr|glitch-uprime)|FUNC:analyze_event\._noloop_glitch)$", "PHYSICS",
+     "The ground-based Toeplitz/cropped-precision and Gaussian-glitch factory is not "
+     "wired into the LISA driver. Porting requires a TDI-channel covariance, boundary "
+     "and response-model decision with LISA-specific validation; copying the "
+     "ground-based option passthrough would not establish that model."),
+
 
     # ---------------------------------------------------------------- the fair-draw family
     # PORTED in this pass.  These are the PR #87 correctness helpers.  They are pure
@@ -138,6 +161,17 @@ RULES = [
      "Hoisted to module level rather than nested, because this driver has TWO "
      "analyze_event variants. The audit matches FUNC items on the bare name for exactly "
      "this reason."),
+    (r"^(FUNC:make_zero_likelihood_standin(\.[A-Za-z_]+)?|CONST:_SUPPLEMENT_[A-Z_]+)$", "PORT",
+     "The --zero-likelihood stand-in, built with the SAME SIGNATURE as the likelihood it "
+     "replaces and applying a --supplementary-likelihood-factor-*. LISA has the identical "
+     "shape at both of its `like_to_integrate = zero_like` sites, the same supplementary hook "
+     "and the same eight-signature likelihood_function, so it carries both defects this "
+     "replaced: --zero-likelihood silently discards a supplementary factor, and a *args "
+     "stand-in reports co_argcount 0 to mcsampler, which kills --sampler-method "
+     "adaptive_cartesian. LISA's two sites additionally still read opts.internal_use_lnL "
+     "rather than return_lnL as the convention, which is a separate, already-fixed-here "
+     "defect they would need to take at the same time. Nothing in the helper is "
+     "ground-based-specific: it is signature plumbing."),
     (r"^OPTION:--sampler-sequential-warmstart$", "PORT",
      "Warm-start each intrinsic point from the previous one's cloud. Applies whenever "
      "--n-events-to-analyze>1, which LISA supports. Its snapshot/restore prerequisites "
@@ -150,6 +184,14 @@ RULES = [
      "for it is if anything stronger there: the LISA extrinsic axes are no more "
      "isotropic than the ground-based ones, and a sky pair that localizes tightly "
      "while distance stays broad is the exact case this exists for."),
+    (r"^OPTION:--sampler-av-dilate-layers$", "PORT",
+     "AV axis-neighbour bin dilation each cycle. Pure AV plumbing (a sampler attribute "
+     "set at construction), so it applies to LISA as it does to the ground-based driver."),
+    (r"^(OPTION:--sampler-av2-args|FUNC:_apply_av2_args)$", "PORT",
+     "Construction keywords for the opt-in AV2 (Varaha v2) sampler. Pure sampler plumbing, "
+     "like --sampler-av-dilate-layers, so it would apply to LISA unchanged. Low priority: "
+     "AV2 is not recommended for extrinsic ILE (DESIGN_varaha2.md), and the LISA driver "
+     "does not offer --sampler-method AV2."),
     (r"^OPTION:--sampler-(save|load)-state$", "PORTED",
      "AV live-volume state serialization. AV is wired in LISA; the state is the "
      "sampler's own internal grid, so it carries no LIGO-specific convention."),
@@ -229,6 +271,14 @@ RULES = [
      "LISA has the same skip-on-no-shrink and serialization boundary, so port this "
      "with --fairdraw-extrinsic-output-n-max while preserving its larger LISA default."),
 
+    # --------------------------------------------- ground-based noise-only evidence
+    (r"^OPTION:--log-noise-evidence-(only|output)$", "NA",
+     "Writes the fixed-PSD Gaussian noise likelihood from the ground-based detector "
+     "data_dict/psd_dict and ComplexIP conditioning path. The LISA driver uses a "
+     "different response and likelihood construction, so this implementation cannot "
+     "be ported by exposing the same options; a LISA-specific normalization mechanism "
+     "would need its own convention and implementation."),
+
     # ------------------------------------------------------- LIGO/Virgo calibration envelopes
     (r"^OPTION:--calibration-", "NA",
      "LIGO/Virgo spline calibration-envelope marginalization. The LISA driver models no "
@@ -236,7 +286,7 @@ RULES = [
      "response is applied analytically by factored_likelihood_LISA. LISA calibration, if "
      "it is ever modelled, will not have this data product or this spline parameterization, "
      "so porting the LIGO machinery would be actively misleading."),
-    (r"^FUNC:(_cal_setup_prior_with_nodes|_draw_more_calibration_draws)$", "NA",
+    (r"^FUNC:(_cal_setup_prior_with_nodes|_draw_more_calibration_draws|_redraw_calibration_bank_for_point)$", "NA",
      "Calibration-envelope internals; see the --calibration-* reason."),
     (r"^FUNC:_cal_rng$", "NA",
      "Per-stream RNG for the calibration-side auxiliary draws (the error probe and the "
@@ -246,7 +296,7 @@ RULES = [
      "RIFT.integrators.seeding.derived_rng, which is a shared module both drivers already "
      "import, and the LISA driver calls seed_everything on the same footing as the main "
      "one. If LISA ever models calibration, it wants derived_rng directly, not this wrapper."),
-    (r"^FUNC:analyze_event\._cal_error_probe(\._draw_dist)?$", "NA",
+    (r"^FUNC:analyze_event\._cal_error_probe(_body)?(\._draw_dist)?$", "NA",
      "Calibration Monte-Carlo error probe; see the --calibration-* reason."),
     (r"^FUNC:fused_calmarg_in_use$", "NA",
      "THE predicate for 'will the fused in-loop calibration kernel actually run?', shared by "
@@ -274,6 +324,20 @@ RULES = [
      "(CE/ET), built on lalsimulation detector geometry and an arm-length override in "
      "metres. LISA's finite-size response is not an add-on: it is the whole point of "
      "the TDI response the LISA driver already applies."),
+    (r"^OPTION:--(check-slowrot-pmax|check-finite-size-[Qq]max|"
+     r"choose-slowrot-pmax|choose-(finite-size|slowrot)-Qmax)$", "NA",
+     "Order checks and selectors for the Earth-rotation and 3G ground-detector finite-arm "
+     "approximations. LISA uses neither expansion: its time-dependent heliocentric, "
+     "finite-arm response is already evaluated by the TDI response, so applying these "
+     "orders would test or truncate the wrong detector model."),
+    (r"^OPTION:--response-order-", "NA",
+     "Tolerance, reference-order, angular-design and memory controls used only by the "
+     "ground-detector slow-rotation and finite-arm order estimator. That estimator does "
+     "not represent LISA's TDI response, so none of its tuning surface applies."),
+    (r"^FUNC:analyze_event\._apply_order_control$", "NA",
+     "Nested dispatcher for the ground-detector response-order estimator. It is reachable "
+     "only from the check/choose controls classified above, and LISA's TDI response has no "
+     "corresponding pmax or Qmax truncation to dispatch."),
     (r"^OPTION:--e-freq$", "NA",
      "TEOBResumS eccentric-frequency convention. Tied to a ground-based eccentric "
      "waveform path the LISA driver does not offer (it takes --modes / h5 frames)."),
@@ -376,6 +440,10 @@ RULES = [
     (r"^OPTION:--internal-use-gwpy$", "NA",
      "gwpy low-level frame io. The LISA driver reads its data from h5 frames "
      "(--h5-frame/--h5-frame-FD), not from GWF via gwpy."),
+    (r"^OPTION:--gwsignal-mode-conditioning$", "NA",
+     "Selects native conditioning only for ground-based SEOBNRv5HM/PHM. "
+     "The LISA mode/frame path does not offer this model-specific conditioning "
+     "policy; unsupported LISA requests must not silently select a different waveform."),
     (r"^OPTION:--internal-waveform-(taper|extra-kwargs)$", "NA",
      "lalsimulation taper / extra-kwargs passthrough for the ground-based waveform "
      "path. The LISA driver has its own passthroughs for the generator it uses "
@@ -385,6 +453,12 @@ RULES = [
      "Separate internal sampling rate for the ground-based precompute. LISA's "
      "precompute takes its rate from the h5 frame and P.deltaT; there is no second "
      "internal rate to set."),
+    (r"^OPTION:--early-time-multirate(-backend|-waveform)?$", "NA",
+     "Opt-in two-rate precompute (PR #436) for ground-based detector strain: it wraps "
+     "PrecomputeLikelihoodTerms, decimates each IFO's C^-1 d, and builds lalsimulation FD "
+     "modes per |m|. The LISA driver precomputes through PrecomputeAlignedSpinLISA with the "
+     "TDI response and has no per-IFO strain to decimate. A LISA multirate path would be "
+     "its own design, not a port of this one."),
     (r"^OPTION:--srate-resample-time-marginalization$", "PORT",
      "Interpolate the lnL time series onto a finer grid before time resampling. LISA "
      "already has --resample-time-marginalization and its own time-resampling block, "
@@ -430,6 +504,15 @@ RULES = [
     (r"^OPTION:--check-good-enough$", "PORT",
      "Early-exit when the pipeline has written an 'ile_good_enough' sentinel. Pipeline "
      "plumbing, detector-agnostic."),
+    (r"^OPTION:--zero-likelihood-data-free$", "PORT",
+     "Explicit indexed-grid validation mode layered on --zero-likelihood. LISA already "
+     "supports --zero-likelihood and --sim-grid, so the same data-free pipeline gate is "
+     "applicable, but should be ported with a LISA end-to-end consumer rather than as an "
+     "untested parser-only option."),
+    (r"^FUNC:(_load_hyperpipeline_io|_run_data_free_early_exit)$", "PORT",
+     "Implementation helpers for --zero-likelihood-data-free. They are detector-neutral "
+     "indexed-grid and output plumbing and therefore travel with that option when its "
+     "LISA end-to-end consumer is ported."),
     (r"^OPTION:--random-event$", "PORT",
      "Pick a random event from the input file. Detector-agnostic; flagged dangerous in "
      "its own help text for oversampling reasons that apply equally to LISA."),
@@ -444,6 +527,15 @@ RULES = [
      "The LISA driver does not call that waveform path or write its a6c/E0/p_phi0 "
      "composite layout."),
     (r"^OPTION:--calibration-spline-count$", "NA", "See the --calibration-* reason."),
+    (r"^OPTION:--psi-marginalization$", "NA",
+     "Analytic polarization-angle marginalization via "
+     "factored_likelihood.NetworkLogLikelihoodPolarizationMarginalized. Per its own help "
+     "text, this is only reachable on the legacy scalar (non-vectorized, non-GPU, "
+     "non-time-marginalized) likelihood path -- the main driver itself REFUSES it with "
+     "--vectorized, --gpu, and --time-marginalization, among others. The LISA driver has "
+     "no such scalar path: analyze_event there is vectorized/time-marginalized by "
+     "construction, so this option would be refused there too if it existed. Not a gap "
+     "to close -- porting it would add an option that is dead on arrival."),
     (r"^CONST:_SEQ_WS_PENDING$", "PORT",
      "Sentinel for the deferred sequential warm-start capture; ports with "
      "--sampler-sequential-warmstart."),

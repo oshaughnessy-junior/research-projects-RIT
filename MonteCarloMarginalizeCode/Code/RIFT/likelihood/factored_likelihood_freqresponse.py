@@ -215,6 +215,31 @@ def response_coefficients(det, RA, DEC, psi, tref, Qmax, L_arm=None):
     return b
 
 
+def response_coefficients_vector(det, RA, DEC, psi, tref, Qmax, L_arm=None):
+    """``response_coefficients`` for a BLOCK of extrinsic samples: {p: (npts_ex,) complex}.
+
+    Same algebra as the scalar routine, evaluated once for the whole block.  The two things
+    that do NOT depend on the sample -- the detector geometry (LAL lookup, arm unit vectors,
+    response tensor) and gmst(tref) -- are computed once here rather than once per sample;
+    everything that does depend on the sample (the polarization triad, the long-wavelength
+    contraction, the arm projections, beta_q) is an array operation over the block.
+
+    The rotation path's ``factored_likelihood_with_rotation.rotation_coefficients_vector`` is
+    the same idea for the sidereal-harmonic coefficients; this is its finite-size twin.
+    """
+    import lal
+    RA = np.atleast_1d(np.asarray(RA, dtype=float))
+    DEC = np.atleast_1d(np.asarray(DEC, dtype=float))
+    psi = np.atleast_1d(np.asarray(psi, dtype=float))
+    gmst = float(lal.GreenwichMeanSiderealTime(lal.LIGOTimeGPS(float(tref))))
+    geom = sfr.finite_size_geometry_vector(det, RA, DEC, psi, gmst=gmst, L_arm=L_arm)
+    beta = sfr.finite_size_beta(geom, Qmax)                  # (Qmax+1, npts_ex)
+    b = {0: np.asarray(geom['F0'], dtype=complex)}
+    for q in range(Qmax + 1):
+        b[1 + q] = np.asarray(beta[q], dtype=complex)
+    return b
+
+
 def FactoredLogLikelihoodFreqResponse(extr_params, rholms_intp_fr, crossTerms_fr,
                                       crossTermsV_fr, meta, Lmax):
     """Finite-size analogue of factored_likelihood.FactoredLogLikelihood.
@@ -382,14 +407,15 @@ def DiscreteFactoredLogLikelihoodFreqResponseNoLoop(
     for det in rho_by_p:
         n_lms = len(lookupNKDict[det])
         Ylms = FL.ComputeYlmsArrayVector(lookupNKDict[det], incl, -phiref).T  # (npts_ex,n_lms)
-        # per-sample response coefficients b_p (npts_ex,)
-        bvec = {}
-        for i in range(npts_ex):
-            bi = response_coefficients(det, float(RA[i]), float(DEC[i]), float(psi[i]),
-                                       P_vec.tref, Qmax, L_arm=_L_of(det))
-            for p in p_list:
-                bvec.setdefault(p, np.zeros(npts_ex, dtype=complex))
-                bvec[p][i] = bi[p]
+        # per-sample response coefficients b_p (npts_ex,), for the whole block at once.
+        # This was a Python loop over samples calling the scalar response_coefficients.  It
+        # dominated the likelihood: in a profiled five-detector CE+ET+K run it re-did the
+        # detector geometry 1.4e6 times for five distinct answers, and the eager default of
+        # `bvec.setdefault(p, np.zeros(npts_ex))` allocated an npts_ex-long array on every
+        # (sample, p) iteration -- 8.5e6 allocations, a quarter of the integration.
+        # DESIGN_freqresponse_vectorized_coefficients.md carries the measurement.
+        bvec = response_coefficients_vector(det, RA, DEC, psi, P_vec.tref, Qmax,
+                                            L_arm=_L_of(det))
 
         t_ref = epochDict[det]
         # Precision-preserving time reference (see rotation NoLoop): keep (tref - epoch) and the
@@ -412,7 +438,6 @@ def DiscreteFactoredLogLikelihoodFreqResponseNoLoop(
         else:
             ifirst = np.floor(sample_first).astype(int)
             frac_first = (sample_first - np.floor(sample_first)).astype(np.float64)
-        ilast = ifirst + npts
 
         # Device-side arrays for the heavy contraction (identity on CPU; host->device on GPU).
         Ylms_d = xpy.asarray(Ylms); conjY_d = xpy.conj(Ylms_d)
@@ -429,16 +454,15 @@ def DiscreteFactoredLogLikelihoodFreqResponseNoLoop(
                 res = FL._q_inner_product_gpu(Q, conjY_d, ifirst_i32, frac_d, npts, time_interp)
                 term1 += xpy.conj(b_d[p])[:, None] * res
         else:
+            # Tiled over extrinsic rows (FL._q_inner_product_numpy), so no (n_ex,npts,n_lms)
+            # window either.  Zero extension at the edges, as on the GPU branch above.
+            conjY = np.conj(Ylms)
+            frac_cpu = None if time_interp == 'nearest' else frac_first
             for p in p_list:
                 det_rho = rho_by_p[det][p]
-                if time_interp == 'nearest':
-                    Qa = np.empty((npts_ex, npts, n_lms), dtype=np.complex128)
-                    for i in range(npts_ex):
-                        Qa[i] = det_rho[..., ifirst[i]:ilast[i]].T
-                else:
-                    Qa = FL._q_window_numpy_interp(det_rho.T, ifirst, frac_first, npts,
-                                                  time_interp)
-                term1 += np.conj(bvec[p])[:, None] * np.einsum('xi,xti->xt', np.conj(Ylms), Qa)
+                res = FL._q_inner_product_numpy(det_rho.T, conjY, ifirst, frac_cpu, npts,
+                                                time_interp)
+                term1 += np.conj(bvec[p])[:, None] * res
         term1 = term1.real * inv_dist[:, None]
 
         term2 = xpy.zeros(npts_ex, dtype=np.complex128)
@@ -455,6 +479,6 @@ def DiscreteFactoredLogLikelihoodFreqResponseNoLoop(
     if array_output:
         return lnL_t
     lnLmax = xpy.max(lnL_t, axis=-1, keepdims=True)
-    simps = FL.optimized_gpu_tools.simps if on_gpu else FL.my_simps
+    simps = FL.time_quadrature_rule("simpson", xpy)  # same rule on CPU and GPU
     L = simps(xpy.exp(lnL_t - lnLmax), dx=P_vec.deltaT, axis=-1)
     return lnLmax[..., 0] + xpy.log(L)

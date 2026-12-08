@@ -15,11 +15,17 @@ rosDebug=False
 import numpy as np
 import os
 import sys
+import warnings
 import lal
 import lalsimulation as lalsim
 from scipy.integrate import quad
 import scipy.interpolate as interp
 import scipy
+
+from RIFT.physics.lalsim_eos_compat import (
+    LALSimNeutronStarFamilyAdapter,
+    create_family,
+)
 
 try:
     from natsort import natsorted
@@ -72,16 +78,76 @@ class EOSConcrete:
         self.eos_fam = None
         return None
 
-    def lambda_from_m(self, m):
-        eos_fam = self.eos_fam
+    def _set_lalsim_family(self, minimal=True, multipart=False,
+                            log_pressure_min=None):
+        """Create and cache a released-or-multibranch LAL family."""
+        self._lalsim_multipart = bool(multipart)
+        self._lalsim_family_adapter = create_family(
+            self.eos, minimal=minimal, multipart=multipart,
+            lalsim_module=lalsim, log_pressure_min=log_pressure_min
+        )
+        self.eos_fam = self._lalsim_family_adapter.family
+        self.mMaxMsun = self._lalsim_family_adapter.maximum_mass() / lal.MSUN_SI
+        # The family is bounded below as well as above.  Released LALSimulation
+        # publishes this as SimNeutronStarFamMinimumMass and the reviewed API as
+        # the per-branch minimum, so the adapter can answer it on either build;
+        # consumers that mask draws need both ends.  A build that cannot answer
+        # leaves the attribute None, which those consumers read as "unbounded
+        # below", i.e. the historical behaviour.
+        try:
+            self.mMinMsun = (
+                self._lalsim_family_adapter.minimum_mass() / lal.MSUN_SI
+            )
+        except Exception:
+            self.mMinMsun = None
+        return self.eos_fam
+
+    def _get_lalsim_family_adapter(self):
+        adapter = getattr(self, "_lalsim_family_adapter", None)
+        if adapter is None or adapter.family is not self.eos_fam:
+            adapter = LALSimNeutronStarFamilyAdapter.from_family(
+                self.eos_fam,
+                multipart=getattr(self, "_lalsim_multipart", False),
+                lalsim_module=lalsim
+            )
+            self._lalsim_family_adapter = adapter
+        return adapter
+
+    def branches_for_m(self, m):
+        """Return stable LAL family branches available at mass ``m``."""
+        if m < 10**15:
+            m = m * lal.MSUN_SI
+        return self._get_lalsim_family_adapter().branches_for_mass(m)
+
+    def for_branch(self, branch_id):
+        """Return a legacy-scalar view restricted to one stable LAL branch.
+
+        Existing RIFT consumers call ``lambda_from_m(m)`` without a branch
+        keyword.  The view preserves that API while making the branch choice
+        explicit at construction time.
+        """
+        if getattr(self, "_lalsim_family_adapter", None) is None:
+            raise TypeError(
+                "branch selection requires a LALSimulation-backed EOS family"
+            )
+        return EOSBranchView(self, branch_id)
+
+    def radius_from_m(self, m, branch_id=None):
+        """Return radius in metres; require ``branch_id`` for twin stars."""
+        if m < 10**15:
+            m = m * lal.MSUN_SI
+        return self._get_lalsim_family_adapter().radius(m, branch_id=branch_id)
+
+    def lambda_from_m(self, m, branch_id=None):
         if m<10**15:
             m=m*lal.MSUN_SI
 
         if m/lal.MSUN_SI > 0.999*self.mMaxMsun:
             return 1e-8  # not exactly zero, but tiny
 
-        k2=lalsim.SimNeutronStarLoveNumberK2(m, eos_fam)
-        r=lalsim.SimNeutronStarRadius(m, eos_fam)
+        family = self._get_lalsim_family_adapter()
+        k2 = family.love_number_k2(m, branch_id=branch_id)
+        r = family.radius(m, branch_id=branch_id)
 
         m=m*lal.G_SI/lal.C_SI**2
         lam=2./(3*lal.G_SI)*k2*r**5
@@ -89,17 +155,11 @@ class EOSConcrete:
 
         return dimensionless_lam
 
-    def lambda_from_m_vector(self, m):
-        # vectorize above. Naive vectorization, will depend on improved swig interface
-        # alternative is to store meta-information and re-interpolatie
-        if not(isinstance(m, np.ndarray)):
-            return self.lambda_from_m(m)
-        else:
-            # horribly inefficient right now!  Hopefully vectorized code available soon
-            out = np.array([self.lambda_from_m(m_here) for m_here in m])
-            return out
+    def lambda_from_m_vector(self, m, branch_id=None):
+        from RIFT.physics.lalsim_eos_compat import evaluate_eos_lambda
+        return evaluate_eos_lambda(self, m, use_vector=False, branch_id=branch_id)
 
-    def estimate_baryon_mass_from_mg(self,m):
+    def estimate_baryon_mass_from_mg(self, m, branch_id=None):
         r"""
         Estimate m_b = m_g + m_g^2/(R_{1.4}/km) based on https://arxiv.org/pdf/1905.03784.pdf Eq. (6)
         Note baryon mass can be computed exactly with a TOV solution integral (e.g., Eq. 6.21 of Haensel's book)
@@ -107,7 +167,7 @@ class EOSConcrete:
         but lalsuite doesn't provide access to this low-level info
         !! This function is only for use when LALEOS is created. Use RePrimAnd's baryon_mass_from_mg preferably for most other purposes!!
         """
-        r1p4 =lalsim.SimNeutronStarRadius(1.4*lal.MSUN_SI, self.eos_fam)/1e3
+        r1p4 = self.radius_from_m(1.4, branch_id=branch_id) / 1e3
         return m + (1./r1p4)*m**2
     
     def pressure_density_on_grid_alternate(self,logrho_grid,enforce_causal=False):
@@ -178,7 +238,8 @@ class EOSConcrete:
         else:
             return True
 
-    def test_speed_of_sound_causal(self, test_only_under_mmax=True,fast_test=True):
+    def test_speed_of_sound_causal(
+            self, test_only_under_mmax=True, fast_test=True, branch_id=None):
         """
         Test if EOS satisfies speed of sound.
         Relies on low-level lalsimulation interpolation routines to get v(h) and as such is not very reliable
@@ -193,20 +254,56 @@ class EOSConcrete:
         eos = self.eos
         fam = self.eos_fam
         # Largest NS provides largest attained central pressure
-        m_max_SI = self.mMaxMsun*lal.MSUN_SI
+        family = self._get_lalsim_family_adapter()
+        m_max_SI = family.maximum_mass(branch_id) if branch_id is not None else self.mMaxMsun*lal.MSUN_SI
+        multipart = getattr(self, "_lalsim_multipart", False)
+        if multipart:
+            pseudo_enthalpy_of_pressure = getattr(
+                lalsim,
+                "SimNeutronStarEOSMultiPartsPseudoEnthalpyOfPressure",
+                None,
+            )
+            multipart_speed_of_sound = getattr(
+                lalsim,
+                "SimNeutronStarEOSMultiPartsSpeedOfSoundOfPseudoEnthalpy",
+                None,
+            )
+            if (pseudo_enthalpy_of_pressure is None
+                    or multipart_speed_of_sound is None):
+                return False
+            # Unlike the legacy Geometerized callable, the multipart accessor
+            # returns SI m/s. Preserve the dimensionless v/c threshold below.
+            speed_of_sound = lambda h, eos_here: (
+                multipart_speed_of_sound(h, eos_here) / lal.C_SI
+            )
+        else:
+            pseudo_enthalpy_of_pressure = (
+                lalsim.SimNeutronStarEOSPseudoEnthalpyOfPressure
+            )
+            speed_of_sound = lalsim.SimNeutronStarEOSSpeedOfSoundGeometerized
         if not test_only_under_mmax:
-            hmax = lalsim.SimNeutronStarEOSMaxPseudoEnthalpy(eos)
+            if multipart:
+                max_enthalpy = getattr(
+                    lalsim,
+                    "SimNeutronStarEOSMultiPartsMaxPseudoEnthalpy",
+                    None,
+                )
+                if max_enthalpy is None:
+                    return False
+                hmax = max_enthalpy(eos)
+            else:
+                hmax = lalsim.SimNeutronStarEOSMaxPseudoEnthalpy(eos)
         else:
             try:
-                pmax = lalsim.SimNeutronStarCentralPressure(m_max_SI,fam)  
-                hmax = lalsim.SimNeutronStarEOSPseudoEnthalpyOfPressure(pmax,eos)
+                pmax = family.central_pressure(m_max_SI, branch_id=branch_id)
+                hmax = pseudo_enthalpy_of_pressure(pmax, eos)
             except:
                 # gatch gsl interpolation errors for example
                 return False  
         if fast_test: 
             # https://git.ligo.org/lscsoft/lalsuite/blob/lalinference_o2/lalinference/src/LALInference.c#L2513
             try:
-                vsmax = lalsim.SimNeutronStarEOSSpeedOfSoundGeometerized(hmax, eos)
+                vsmax = speed_of_sound(hmax, eos)
                 return vsmax <1.1
             except:
                 # catch gsl interpolation errors for example
@@ -218,10 +315,100 @@ class EOSConcrete:
 #        h = np.linspace(0.0001,lalsim.SimNeutronStarEOSMinAcausalPseudoEnthalpy(eos),npts_internal)
         vs_internal = np.zeros(npts_internal)
         for indx in np.arange(npts_internal):
-            vs_internal[indx] =  lalsim.SimNeutronStarEOSSpeedOfSoundGeometerized(h[indx],eos)
+            vs_internal[indx] = speed_of_sound(h[indx], eos)
             if rosDebug:
                 print(h[indx], vs_internal[indx])
         return not np.any(vs_internal>1.1)   # allow buffer, so we have some threshold
+
+
+class EOSBranchView:
+    """A selected stable-family branch with the historical scalar EOS surface.
+
+    This wrapper is deliberately small: attributes not related to the stellar
+    family are delegated to the source EOS, while all mass-radius-tidal queries
+    are pinned to ``branch_id``.  It is the compatibility bridge for callers
+    such as CIP and hyperpipe that cannot pass a branch keyword on every lookup.
+
+    A branch is bounded at BOTH ends: a twin-star branch typically starts well
+    above the family minimum mass, so ``mMinMsun`` is published next to
+    ``mMaxMsun`` and consumers that mask draws should mask against both.
+    """
+
+    #: lambda_from_m value for a mass with no stable star on this branch.
+    #: Legacy consumers mask only on mMaxMsun, so masses below mMinMsun still
+    #: reach us; returning the same flag lalsimutils uses for its own failed
+    #: conversions keeps one such draw from aborting an entire batch.  It is a
+    #: flag, not a tidal deformability: the consumer must reject the row, which
+    #: is why CIP filters nonfinite converted coordinates ahead of the
+    #: likelihood fit and drops such samples on export.
+    LAMBDA_OUT_OF_BRANCH = -np.inf
+
+    def __init__(self, source, branch_id):
+        self.source = source
+        self.branch_id = int(branch_id)
+        adapter = source._get_lalsim_family_adapter()
+        adapter._validate_branch_id(self.branch_id)
+        self.name = "{}[branch={}]".format(source.name, self.branch_id)
+        self.eos = source.eos
+        self.eos_fam = source.eos_fam
+        self.mMinMsun = (
+            adapter.minimum_mass(self.branch_id) / lal.MSUN_SI
+        )
+        self.mMaxMsun = (
+            adapter.maximum_mass(self.branch_id) / lal.MSUN_SI
+        )
+
+    def branches_for_m(self, m):
+        available = self.source.branches_for_m(m)
+        return [self.branch_id] if self.branch_id in available else []
+
+    def radius_from_m(self, m):
+        return self.source.radius_from_m(m, branch_id=self.branch_id)
+
+    def lambda_from_m(self, m):
+        m_msun = m / lal.MSUN_SI if m > 10**15 else m
+        if m_msun > 0.999 * self.mMaxMsun:
+            return 1e-8
+        if m_msun < self.mMinMsun:
+            return self.LAMBDA_OUT_OF_BRANCH
+        try:
+            return self.source.lambda_from_m(m, branch_id=self.branch_id)
+        except ValueError:
+            # The Msun <-> SI round trip inside that call can put a mass quoted
+            # exactly at the branch edge a fraction outside it.  That is still
+            # an out-of-branch draw, not a caller error, so flag it rather than
+            # raising through a batch conversion.
+            return self.LAMBDA_OUT_OF_BRANCH
+
+    def lambda_from_m_vector(self, m):
+        from RIFT.physics.lalsim_eos_compat import evaluate_eos_lambda
+        return evaluate_eos_lambda(self, m, use_vector=False)
+
+    def estimate_baryon_mass_from_mg(self, m):
+        """Estimate baryonic mass using this branch's 1.4-Msun radius."""
+        try:
+            return self.source.estimate_baryon_mass_from_mg(
+                m, branch_id=self.branch_id
+            )
+        except ValueError as exc:
+            raise ValueError(
+                "cannot estimate baryonic mass on branch {} because that "
+                "branch does not contain the 1.4-Msun reference star".format(
+                    self.branch_id
+                )
+            ) from exc
+
+    def test_speed_of_sound_causal(
+            self, test_only_under_mmax=True, fast_test=True):
+        """Test causality only up to this branch's maximum-mass star."""
+        return self.source.test_speed_of_sound_causal(
+            test_only_under_mmax=test_only_under_mmax,
+            fast_test=fast_test,
+            branch_id=self.branch_id,
+        )
+
+    def __getattr__(self, name):
+        return getattr(self.source, name)
 
 ###
 ### SERVICE 1: lalsimutils structure
@@ -232,9 +419,59 @@ class EOSLALSimulation(EOSConcrete):
         self.name=name
         
         self.eos       = lalsim.SimNeutronStarEOSByName(name)
-        self.eos_fam   = lalsim.CreateSimNeutronStarFamily(self.eos)
-        self.mMaxMsun  = lalsim.SimNeutronStarMaximumMass(self.eos_fam) / lal.MSUN_SI
+        self._set_lalsim_family()
         return None
+
+
+class EOSLALSimulationFromFile(EOSConcrete):
+    """Load a released two-column or reviewed nine-column LAL EOS table.
+
+    The reviewed LALSimulation reader detects clean phase transitions in both
+    formats and preserves all thermodynamic columns in the new format. Set
+    ``dirty_phase_transitions`` to request its opt-in correction of numerically
+    imperfect pressure plateaus.
+    """
+
+    def __init__(self, fname, name=None, dirty_phase_transitions=False,
+                 skip_family=False, minimal_family=True,
+                 phase_transition_aware=False,
+                 family_log_pressure_min=None):
+        self.name = name or os.path.basename(fname)
+        self.fname = fname
+        self.eos = None
+        self.eos_fam = None
+        phase_transition_reader = getattr(
+            lalsim, "SimNeutronStarEOSFromFilePhaseTransition", None
+        )
+        if family_log_pressure_min is not None:
+            family_log_pressure_min = float(family_log_pressure_min)
+            if not np.isfinite(family_log_pressure_min):
+                raise ValueError(
+                    "family_log_pressure_min must be finite ln(Pc / Pa)"
+                )
+        multipart = bool(
+            phase_transition_aware
+            or dirty_phase_transitions
+            or not minimal_family
+            or family_log_pressure_min is not None
+        )
+        self._lalsim_multipart = multipart
+        if multipart:
+            if phase_transition_reader is None:
+                raise NotImplementedError(
+                    "the requested multipart EOS family requires the reviewed "
+                    "LALSimulation phase-transition interface"
+                )
+            self.eos = phase_transition_reader(fname)
+        else:
+            self.eos = lalsim.SimNeutronStarEOSFromFile(fname)
+        if not skip_family:
+            self._set_lalsim_family(
+                minimal=minimal_family, multipart=multipart,
+                log_pressure_min=family_log_pressure_min
+            )
+        else:
+            self.mMaxMsun = None
 
 
 
@@ -335,7 +572,7 @@ class EOSFromTabularData(EOSConcrete):
         self.eos = lalsim.SimNeutronStarEOSFromFile(eos_fname)
         self.eos_fam = None
         if not(skip_family):
-            self.eos_fam = lalsim.CreateSimNeutronStarFamily(self.eos)
+            self._set_lalsim_family()
         return None
 
 
@@ -390,13 +627,15 @@ class EOSFromDataFile(EOSConcrete):
             eos_fname = "./" +eos_name + "_geom.dat" # assume write acces
             np.savetxt(eos_fname, np.transpose((press, edens)), delimiter='\t')
             eos = lalsim.SimNeutronStarEOSFromFile(eos_fname)
-            fam = lalsim.CreateSimNeutronStarFamily(eos)
+            family_adapter = create_family(eos)
+            fam = family_adapter.family
 
         else:
             print(" No such file ", self.fname)
             sys.exit(0)
 
-        self.mMaxMsun = lalsim.SimNeutronStarMaximumMass(fam) / lal.MSUN_SI
+        self._lalsim_family_adapter = family_adapter
+        self.mMaxMsun = family_adapter.maximum_mass() / lal.MSUN_SI
         return eos, fam
 
     def p_rho_arrays(self):
@@ -496,8 +735,7 @@ class EOSPiecewisePolytrope(EOSConcrete):
         self.mMaxMsun=None
 
         self.eos=lalsim.SimNeutronStarEOS4ParameterPiecewisePolytrope(param_dict['logP1'], param_dict['gamma1'], param_dict['gamma2'], param_dict['gamma3'])
-        self.eos_fam=lalsim.CreateSimNeutronStarFamily(self.eos)
-        self.mMaxMsun = lalsim.SimNeutronStarMaximumMass(self.eos_fam) / lal.MSUN_SI
+        self._set_lalsim_family()
 
         return None
 
@@ -532,22 +770,16 @@ class EOSLindblomSpectral(EOSConcrete):
             if check_cs_builtin:
                 # this
                 valid = self.test_speed_of_sound_causal_builtin()   # call parent class method
-                self.eos_fam = lalsim.CreateSimNeutronStarFamily(self.eos)
-                mmass = lalsim.SimNeutronStarMaximumMass(self.eos_fam) / lal.MSUN_SI
-                self.mMaxMsun = mmass
+                self._set_lalsim_family()
             else:
                 # this test requires these quantities to be built *first*
-                self.eos_fam = lalsim.CreateSimNeutronStarFamily(self.eos)
-                mmass = lalsim.SimNeutronStarMaximumMass(self.eos_fam) / lal.MSUN_SI
-                self.mMaxMsun = mmass
+                self._set_lalsim_family()
                 valid = self.test_speed_of_sound_causal()   # call parent class method
             if not valid:
                 raise Exception(" EOS : spectral sound speed violates speed of light ")
         elif not(no_eos_fam):
             # must create these if not performing the test
-            self.eos_fam = lalsim.CreateSimNeutronStarFamily(self.eos)
-            mmass = lalsim.SimNeutronStarMaximumMass(self.eos_fam) / lal.MSUN_SI
-            self.mMaxMsun = mmass
+            self._set_lalsim_family()
         else:
             self.eos_fam=None
             self.mMaxMsun = None
@@ -691,8 +923,7 @@ class EOSLindblomSpectralSoundSpeedVersusPressure(EOSConcrete):
             cwd = os.getcwd()
             self.eos=lalsim.SimNeutronStarEOSFromFile(cwd+"/"+name+"_geom.dat")
         if not(no_eos_fam):
-            self.eos_fam = lalsim.CreateSimNeutronStarFamily(self.eos)
-            self.mMaxMsun = lalsim.SimNeutronStarMaximumMass(self.eos_fam) / lal.MSUN_SI
+            self._set_lalsim_family()
         else:
             self.eos_fam=None
             self.mMaxMsun = None
@@ -1102,26 +1333,86 @@ def epsilon(x, p0, eps0, coeffs,use_ode=True):
 ###
 
 # Les-like
-def make_mr_lambda_lal(eos,n_bins=100):
+def _resolve_multipart_keyword(multipart, reviewed_multibranch):
+    """Resolve the canonical keyword and its O4c compatibility alias."""
+    if reviewed_multibranch is not None:
+        warnings.warn(
+            "reviewed_multibranch is deprecated; use multipart",
+            DeprecationWarning,
+            stacklevel=3,
+        )
+    if multipart is None and reviewed_multibranch is None:
+        return False
+    if multipart is None:
+        return bool(reviewed_multibranch)
+    if reviewed_multibranch is None:
+        return bool(multipart)
+    if bool(multipart) != bool(reviewed_multibranch):
+        raise ValueError(
+            "multipart and reviewed_multibranch specify conflicting values"
+        )
+    return bool(multipart)
+
+
+def make_mr_lambda_lal(eos, n_bins=100, branch_id=None, multipart=None,
+                       family_adapter=None, reviewed_multibranch=None):
     '''
     Construct mass-radius curve from EOS
     Based on modern code resources (https://git.ligo.org/publications/gw170817/bns-eos/blob/master/scripts/eos-params.py) which access low-level structures
+
+    ``branch_id`` is optional for released/single-branch LALSimulation.  It is
+    required for a multibranch family so an overlapping twin-star interval is
+    never collapsed silently.
     '''
-    fam=lalsim.CreateSimNeutronStarFamily(eos)
-    max_m = lalsim.SimNeutronStarMaximumMass(fam)/lal.MSUN_SI
-    min_m = lalsim.SimNeutronStarFamMinimumMass(fam)/lal.MSUN_SI
+    multipart = _resolve_multipart_keyword(multipart, reviewed_multibranch)
+    family = family_adapter or create_family(eos, multipart=multipart)
+    if family.number_of_branches > 1 and branch_id is None:
+        raise ValueError(
+            "multibranch LAL family requires branch_id; use "
+            "make_mr_lambda_lal_branches() to construct every stable branch"
+        )
+    max_m = family.maximum_mass(branch_id=branch_id)/lal.MSUN_SI
+    min_m = family.minimum_mass(branch_id=branch_id)/lal.MSUN_SI
     mgrid = np.linspace(min_m,max_m, n_bins)
     mrL_dat = np.zeros((n_bins,3))
     mrL_dat[:,0] = mgrid
     for indx in np.arange(n_bins):
        mass_now = mgrid[indx]
-       r = lalsim.SimNeutronStarRadius(mass_now*lal.MSUN_SI,fam)/1000.
+       r = family.radius(mass_now*lal.MSUN_SI, branch_id=branch_id)/1000.
        mrL_dat[indx,1] = r
-       k = lalsim.SimNeutronStarLoveNumberK2(mass_now*lal.MSUN_SI,fam)
+       k = family.love_number_k2(mass_now*lal.MSUN_SI, branch_id=branch_id)
        c = mass_now * lal.MRSUN_SI / (r*1000.)
        mrL_dat[indx,2] = (2. / 3.) * k / c**5.
 
     return mrL_dat
+
+
+def make_mr_lambda_lal_branches(eos, n_bins=100, multipart=None,
+                                family_adapter=None,
+                                reviewed_multibranch=None):
+    """Return ``{branch_id: [M, R, Lambda]}`` for every stable LAL branch."""
+    multipart = _resolve_multipart_keyword(multipart, reviewed_multibranch)
+    family = family_adapter or create_family(eos, multipart=multipart)
+    return {
+        branch_id: _make_mr_lambda_for_family(family, n_bins, branch_id)
+        for branch_id in range(family.number_of_branches)
+    }
+
+
+def _make_mr_lambda_for_family(family, n_bins, branch_id):
+    min_m = family.minimum_mass(branch_id=branch_id) / lal.MSUN_SI
+    max_m = family.maximum_mass(branch_id=branch_id) / lal.MSUN_SI
+    mgrid = np.linspace(min_m, max_m, n_bins)
+    result = np.zeros((n_bins, 3))
+    result[:, 0] = mgrid
+    for indx, mass_now in enumerate(mgrid):
+        mass_si = mass_now * lal.MSUN_SI
+        radius_m = family.radius(mass_si, branch_id=branch_id)
+        k2 = family.love_number_k2(mass_si, branch_id=branch_id)
+        compactness = mass_now * lal.MRSUN_SI / radius_m
+        result[indx, 1] = radius_m / 1000.0
+        result[indx, 2] = (2.0 / 3.0) * k2 / compactness**5
+    return result
 
 # Rizzo
 def make_mr_lambda(eos,use_lal=False):
@@ -1132,7 +1423,8 @@ def make_mr_lambda(eos,use_lal=False):
    if use_lal:
        make_mr_lambda_lal(eos)
 
-   fam=lalsim.CreateSimNeutronStarFamily(eos)
+   family = create_family(eos)
+   fam = family.family
  
    r_cut = 40   # Some EOS we consider for PE purposes will have very large radius!
 
@@ -1166,8 +1458,9 @@ def make_mr_lambda(eos,use_lal=False):
    #   - very frustrating...this data is embedded in the C code
    fac_max=1.6
    r_fin=20.
-   m_ref = lalsim.SimNeutronStarMaximumMass(fam)/lal.MSUN_SI
-   r_ref = lalsim.SimNeutronStarRadius(lalsim.SimNeutronStarMaximumMass(fam), fam)/(10**3)
+   m_ref_si = family.maximum_mass()
+   m_ref = m_ref_si/lal.MSUN_SI
+   r_ref = family.radius(m_ref_si)/(10**3)
    answer=None
    while r_fin > r_ref  or r_fin < 7:
        #print "Trying min:"
@@ -1572,15 +1865,228 @@ class EOSSequenceNMB(EOSSequenceLandry):
     """
 
     @staticmethod
-    def _stable_rising(M, R, Lam, stable):
-        ok = np.isfinite(M) & (M > 0)
-        M, R, Lam, st = M[ok], R[ok], Lam[ok], stable[ok] > 0.5
-        if M.size < 2:
-            return M, R, Lam
-        imax = int(np.argmax(np.where(st, M, -np.inf)))
-        M, R, Lam = M[:imax + 1], R[:imax + 1], Lam[:imax + 1]
-        o = np.argsort(M)
-        return M[o], R[o], Lam[o]
+    def _stable_branches(M, R, Lam, stable):
+        """Split an h_c-ordered sequence into stable, mass-rising branches.
+
+        ``NSSequence`` stores central-enthalpy order.  Filtering only at the
+        global maximum silently mixed disconnected stable branches with the
+        unstable interval between them.  Runs are therefore split whenever the
+        stored stability flag is false or mass ceases to rise.
+        """
+        M = np.asarray(M); R = np.asarray(R); Lam = np.asarray(Lam)
+        valid = (np.isfinite(M) & np.isfinite(R) & np.isfinite(Lam)
+                 & (M > 0) & (np.asarray(stable) > 0.5))
+        branches = []
+        start = None
+        for k in range(len(M)):
+            continues = (valid[k] and start is not None
+                         and k > 0 and valid[k - 1] and M[k] > M[k - 1])
+            if valid[k] and start is None:
+                start = k
+            elif valid[k] and not continues:
+                if k - start >= 2:
+                    branches.append((M[start:k], R[start:k], Lam[start:k]))
+                start = k
+            elif not valid[k] and start is not None:
+                if k - start >= 2:
+                    branches.append((M[start:k], R[start:k], Lam[start:k]))
+                start = None
+        if start is not None and len(M) - start >= 2:
+            branches.append((M[start:], R[start:], Lam[start:]))
+        return branches
+
+    @classmethod
+    def _stable_rising(cls, M, R, Lam, stable):
+        """Return the primary stable branch used by the NMB v1 RIFT contract."""
+        branches = cls._stable_branches(M, R, Lam, stable)
+        if branches:
+            return branches[0]
+        empty = np.array([], dtype=float)
+        return empty, empty.copy(), empty.copy()
+
+    _TOV_DTYPE = [("M", "f8"), ("R", "f8"), ("Lambda", "f8")]
+
+    @staticmethod
+    def _stable_branch_bounds(M, R, Lam, stable):
+        """Vectorized :meth:`_stable_branches` over a whole sequence.
+
+        Inputs are ``(n_eos, n_pts)`` arrays in central-coordinate order.
+        Returns integer arrays ``(eos, start, stop)``, one entry per stable
+        branch, so that ``M[eos, start:stop]`` is exactly the branch
+        ``_stable_branches`` returns for that row.  Entries are ordered by
+        ``eos`` and then by ``start``, so branch 0 of each EOS is its primary
+        branch.
+        """
+        M = np.atleast_2d(np.asarray(M)); R = np.atleast_2d(np.asarray(R))
+        Lam = np.atleast_2d(np.asarray(Lam))
+        stable = np.atleast_2d(np.asarray(stable))
+        valid = (np.isfinite(M) & np.isfinite(R) & np.isfinite(Lam)
+                 & (M > 0) & (stable > 0.5))
+        # cont[:, k]: row k extends the run that contains row k - 1.
+        cont = np.zeros_like(valid)
+        cont[:, 1:] = valid[:, 1:] & valid[:, :-1] & (M[:, 1:] > M[:, :-1])
+        cont_next = np.zeros_like(valid)
+        cont_next[:, :-1] = cont[:, 1:]
+        e_start, k_start = np.nonzero(valid & ~cont)
+        _, k_last = np.nonzero(valid & ~cont_next)
+        k_stop = k_last + 1
+        keep = (k_stop - k_start) >= 2
+        return e_start[keep], k_start[keep], k_stop[keep]
+
+    def _install_branches(self, M, R, Lam, stable):
+        """Populate ``eos_ns_tov`` (primary) and ``eos_ns_tov_branches`` (all).
+
+        ``eos_ns_tov_branches[name]`` lists every stable branch of one EOS in
+        central-coordinate order; element 0 is the same record as
+        ``eos_ns_tov[name]``, the v1 primary-branch contract.
+        """
+        n_eos = M.shape[0]
+        e, a, b = self._stable_branch_bounds(M, R, Lam, stable)
+        self.stable_branch_counts = np.bincount(e, minlength=n_eos).astype(int)
+        self.eos_ns_tov = {}
+        self.eos_ns_tov_branches = {}
+        branches = [[] for _ in range(n_eos)]
+        for k, start, stop in zip(e.tolist(), a.tolist(), b.tolist()):
+            rec = np.zeros(stop - start, dtype=self._TOV_DTYPE)
+            rec["M"] = M[k, start:stop]
+            rec["R"] = R[k, start:stop]
+            rec["Lambda"] = Lam[k, start:stop]
+            branches[k].append(rec)
+        for k in range(n_eos):
+            name = "eos_{}".format(k)
+            if branches[k]:
+                self.eos_ns_tov[name] = branches[k][0]
+            else:
+                self.eos_ns_tov[name] = np.zeros(0, dtype=self._TOV_DTYPE)
+            self.eos_ns_tov_branches[name] = branches[k]
+
+    @staticmethod
+    def _radius_unit_SI(units):
+        """Metres per stored radius unit; NMB files store R in km."""
+        import json
+        if units is None:
+            return 1e3
+        try:
+            unit = str(json.loads(units).get("R", "km")).strip().lower()
+        except Exception:
+            return 1e3
+        return {"km": 1e3, "m": 1.0, "cm": 1e-2}.get(unit, 1e3)
+
+    # ---- branch-aware accessors -------------------------------------------
+    # ``branch_id=None`` (or ``"primary"``) is the v1 contract and calls the
+    # inherited primary-branch code unchanged, including its np.interp
+    # clamping.  Integer branch ids select one stable branch (0 = primary) and
+    # return NaN outside that branch's closed [Mmin, Mmax].
+
+    def _name_of_indx(self, indx):
+        """EOS name for ``indx``, using the inherited sorted-order lookup."""
+        if self.eos_ns_tov is None:
+            raise Exception(" Did not load TOV results ")
+        indx_here = indx
+        if self.oned_order_sorted:   # undo  sorting, look up using ORIGINAL INDEXING
+            indx_here = self.oned_order_indx_original[indx]
+        return self.eos_names[indx_here]
+
+    def branches_of_indx(self, indx):
+        """List of ``{M, R, Lambda}`` records, one per stable branch."""
+        return self.eos_ns_tov_branches[self._name_of_indx(indx)]
+
+    def n_branches_of_indx(self, indx):
+        """Number of stable branches of EOS ``indx``."""
+        return len(self.branches_of_indx(indx))
+
+    @staticmethod
+    def _is_primary(branch_id):
+        return branch_id is None or (isinstance(branch_id, str)
+                                     and branch_id == "primary")
+
+    @classmethod
+    def _normalize_branch_id(cls, branch_id, n_branches):
+        """Return None for the primary contract, else a validated int."""
+        if cls._is_primary(branch_id):
+            return None
+        if isinstance(branch_id, str):
+            raise ValueError("unknown branch selector {!r}".format(branch_id))
+        if isinstance(branch_id, (bool, np.bool_)) or not isinstance(
+                branch_id, (int, np.integer)):
+            raise ValueError(
+                "branch_id must be an integer, None or 'primary', not "
+                "{!r}".format(branch_id))
+        branch_id = int(branch_id)
+        if branch_id < 0 or branch_id >= n_branches:
+            raise ValueError("branch_id {} outside [0, {})".format(
+                branch_id, n_branches))
+        return branch_id
+
+    def _branch_rec(self, indx, branch_id):
+        recs = self.branches_of_indx(indx)
+        return recs, self._normalize_branch_id(branch_id, len(recs))
+
+    def branches_at_m_indx(self, m_Msun, indx):
+        """Ids of the stable branches whose closed [Mmin, Mmax] contains m_Msun."""
+        return [b for b, rec in enumerate(self.branches_of_indx(indx))
+                if rec["M"][0] <= m_Msun <= rec["M"][-1]]
+
+    @staticmethod
+    def _interp_on_branch(m_Msun, M, log_val):
+        m = np.asarray(m_Msun, dtype=float)
+        out = np.exp(np.interp(m, M, log_val))
+        out = np.where((m >= M[0]) & (m <= M[-1]), out, np.nan)
+        return out[()] if out.ndim == 0 else out
+
+    def lambda_of_m_indx(self, m_Msun, indx, branch_id=None):
+        """Lambda(m) for EOS ``indx``; see the branch-aware accessor notes."""
+        if self._is_primary(branch_id):
+            return EOSSequenceLandry.lambda_of_m_indx(self, m_Msun, indx)
+        recs, b = self._branch_rec(indx, branch_id)
+        rec = recs[b]
+        return self._interp_on_branch(m_Msun, rec["M"], np.log(rec["Lambda"]))
+
+    def R_of_m_indx(self, m_Msun, indx, branch_id=None):
+        """R(m) in the file's units (km) for EOS ``indx``."""
+        if self._is_primary(branch_id):
+            return EOSSequenceLandry.R_of_m_indx(self, m_Msun, indx)
+        recs, b = self._branch_rec(indx, branch_id)
+        rec = recs[b]
+        return self._interp_on_branch(m_Msun, rec["M"], np.log(rec["R"]))
+
+    @staticmethod
+    def _branch_selector(branch, branch_id):
+        """Merge the ``branch`` and ``branch_id`` keywords of m_max/m_min."""
+        if branch_id is None:
+            return branch
+        if not (isinstance(branch, str) and branch == "primary"):
+            raise ValueError("pass only one of branch= and branch_id=")
+        return branch_id
+
+    def m_max_of_indx(self, indx, branch="primary", branch_id=None):
+        """Maximum stable mass of EOS ``indx``.
+
+        ``branch`` is ``"primary"`` (v1 default), ``"all"`` (largest mass on
+        any stable branch), or an integer branch id; ``branch_id`` is an
+        alias for ``branch``.
+        """
+        branch = self._branch_selector(branch, branch_id)
+        if self._is_primary(branch):
+            return EOSSequenceLandry.m_max_of_indx(self, indx)
+        if isinstance(branch, str) and branch == "all":
+            recs = self.branches_of_indx(indx)
+            if not recs:
+                return EOSSequenceLandry.m_max_of_indx(self, indx)
+            return max(np.max(rec["M"]) for rec in recs)
+        recs, b = self._branch_rec(indx, branch)
+        return np.max(recs[b]["M"])
+
+    def m_min_of_indx(self, indx, branch="primary", branch_id=None):
+        """Minimum stored stable mass of EOS ``indx`` (``branch`` as in m_max_of_indx)."""
+        branch = self._branch_selector(branch, branch_id)
+        if self._is_primary(branch):
+            return np.min(self.eos_ns_tov[self._name_of_indx(indx)]["M"])
+        recs = self.branches_of_indx(indx)
+        if isinstance(branch, str) and branch == "all":
+            return min(np.min(rec["M"]) for rec in recs)
+        recs, b = self._branch_rec(indx, branch)
+        return np.min(recs[b]["M"])
 
     def __init__(self, name=None, fname=None, load_eos=False, load_ns=True,
                  oned_order_name=None, oned_order_mass=None, no_sort=True,
@@ -1611,18 +2117,14 @@ class EOSSequenceNMB(EOSSequenceLandry):
             fields = json.loads(f.attrs["fields"])
             col = {k: j for j, k in enumerate(fields)}
             seq = f["sequence"][:]                      # (n_eos, n_pts, n_fields)
+            units = f.attrs.get("units", None)
 
         n_eos = seq.shape[0]
         self.eos_names = np.array(["eos_{}".format(k) for k in range(n_eos)], dtype=str)
         self.eos_ids = list(range(n_eos))
-        self.eos_ns_tov = {}
-        for k in range(n_eos):
-            s = seq[k]
-            M, R, Lam = self._stable_rising(s[:, col["M"]], s[:, col["R"]],
-                                            s[:, col["Lambda"]], s[:, col["stable"]])
-            rec = np.zeros(M.size, dtype=[("M", "f8"), ("R", "f8"), ("Lambda", "f8")])
-            rec["M"], rec["R"], rec["Lambda"] = M, R, Lam
-            self.eos_ns_tov["eos_{}".format(k)] = rec
+        self.R_unit_SI = self._radius_unit_SI(units)
+        self._install_branches(seq[:, :, col["M"]], seq[:, :, col["R"]],
+                               seq[:, :, col["Lambda"]], seq[:, :, col["stable"]])
 
         # Build the 1-D ordering statistic exactly as EOSSequenceLandry does.
         create_order = False
@@ -1660,6 +2162,14 @@ class EOSSequencePCA(EOSSequenceNMB):
     EOS's curves, take the stable rising branch, and populate the same in-memory
     ``eos_ns_tov`` dict EOSSequenceLandry/EOSSequenceNMB use -- so every inherited
     accessor works unchanged.  Self-contained (numpy only); no nmbackend dependency.
+
+    Branch ids are representation-specific.  The file carries no stability
+    flag, so a point counts as stable when M rises (``diff(M) > 0``).
+    Reconstruction wiggles therefore split curves into extra short branches
+    (17 branches of at most 6 points in the paper-1 prior archive), so the
+    branch count and ids of an EOS can differ from its ``nss`` original.  A
+    wiggle can also end the primary branch early (0.81 vs 1.59 Msun for some
+    EOS); this primary-branch behaviour is the v1 reader's and is unchanged.
     """
 
     def __init__(self, name=None, fname=None, load_eos=False, load_ns=True,
@@ -1683,17 +2193,18 @@ class EOSSequencePCA(EOSSequenceNMB):
         iM, iR, iL = (channels.index("M"), channels.index("R"),
                       channels.index("logLambda"))
         n_eos = coeffs.shape[0]
+        n_pts = mean.shape[-1]
         self.eos_names = np.array(["eos_{}".format(k) for k in range(n_eos)], dtype=str)
         self.eos_ids = list(range(n_eos))
-        self.eos_ns_tov = {}
+        self.R_unit_SI = 1e3   # NMB stores R in km
+        M = np.empty((n_eos, n_pts)); R = np.empty((n_eos, n_pts))
+        Lam = np.empty((n_eos, n_pts)); stable = np.empty((n_eos, n_pts))
         for k in range(n_eos):
+            # Per-EOS reconstruction kept as in the v1 reader (bitwise).
             rec_curves = mean + np.einsum("ck,ckp->cp", coeffs[k], comps)
-            M, R, Lam = rec_curves[iM], rec_curves[iR], np.exp(rec_curves[iL])
-            stable = np.concatenate([[True], np.diff(M) > 0])
-            Mb, Rb, Lb = self._stable_rising(M, R, Lam, stable.astype(float))
-            rec = np.zeros(Mb.size, dtype=[("M", "f8"), ("R", "f8"), ("Lambda", "f8")])
-            rec["M"], rec["R"], rec["Lambda"] = Mb, Rb, Lb
-            self.eos_ns_tov["eos_{}".format(k)] = rec
+            M[k], R[k], Lam[k] = rec_curves[iM], rec_curves[iR], np.exp(rec_curves[iL])
+            stable[k] = np.concatenate([[True], np.diff(M[k]) > 0])
+        self._install_branches(M, R, Lam, stable)
         self._build_ordering(oned_order_name, no_sort)
         return None
 
@@ -1732,19 +2243,107 @@ class EOSSequenceSingleIndex:
     realization, MARG-style) for tabular/compressed sequence files -- the
     reference computation against which the ordering-statistic (tabular
     hyperpipeline) approximation is validated.
+
+    Branch surface (NMB sequences only), mirroring :class:`EOSConcrete`:
+    ``branches_for_m``, ``for_branch``, and a ``branch_id`` keyword on
+    ``lambda_from_m``, ``lambda_from_m_vector``, ``radius_from_m`` and
+    ``R_from_m``.  ``branch_id=None`` keeps the v1 primary-branch projection
+    (it never raises for twin-star masses); ``mMaxMsun`` is the primary-branch
+    maximum and ``mMaxMsun_all`` the maximum over every stable branch.
     """
 
-    def __init__(self, fname=None, index=0, name=None):
+    def __init__(self, fname=None, index=0, name=None, sequence=None):
         self.name = name or "nmbseq_{}_{}".format(fname, index)
         self.fname = fname
         self.index = int(index)
-        self._seq = EOSSequenceFromFile(fname=fname, load_ns=True, no_sort=True)
+        self._seq = (sequence if sequence is not None else
+                     EOSSequenceFromFile(fname=fname, load_ns=True, no_sort=True))
         if not (0 <= self.index < len(self._seq.eos_names)):
             raise ValueError("EOS index {} out of range (n={})".format(
                 self.index, len(self._seq.eos_names)))
         self.mMaxMsun = float(self._seq.m_max_of_indx(self.index))
+        if self._has_branches():
+            self.number_of_branches = int(self._seq.n_branches_of_indx(self.index))
+            self.mMaxMsun_all = float(self._seq.m_max_of_indx(self.index, branch="all"))
+        else:
+            self.number_of_branches = 1
+            self.mMaxMsun_all = self.mMaxMsun
 
-    def lambda_from_m(self, m):
+    def _has_branches(self):
+        return isinstance(self._seq, EOSSequenceNMB)
+
+    @staticmethod
+    def _mass_msun(m):
+        # unit auto-detection as in EOSConcrete.branches_for_m
+        return m / lal.MSUN_SI if m >= 10**15 else m
+
+    def _validate_branch_id(self, branch_id):
+        if not self._has_branches():
+            raise TypeError(
+                "branch selection requires an NMB (nss/pca) sequence file")
+        branch_id = EOSSequenceNMB._normalize_branch_id(
+            branch_id, self.number_of_branches)
+        if branch_id is None:
+            raise ValueError("an explicit integer branch_id is required")
+        return branch_id
+
+    _is_primary = staticmethod(EOSSequenceNMB._is_primary)
+
+    def branch_minimum_mass_msun(self, branch_id):
+        b = self._validate_branch_id(branch_id)
+        return float(self._seq.m_min_of_indx(self.index, branch=b))
+
+    def branch_maximum_mass_msun(self, branch_id):
+        b = self._validate_branch_id(branch_id)
+        return float(self._seq.m_max_of_indx(self.index, branch=b))
+
+    def _resolve_branch(self, m_Msun, branch_id):
+        """Validate ``branch_id`` and require ``m_Msun`` on that branch."""
+        b = self._validate_branch_id(branch_id)
+        available = self._seq.branches_at_m_indx(m_Msun, self.index)
+        if b not in available:
+            raise ValueError(
+                "mass {!r} Msun is outside stable branch {} (available "
+                "branches: {})".format(m_Msun, b, available))
+        return b
+
+    def branches_for_m(self, m):
+        """Return stable branch ids whose closed mass interval contains ``m``."""
+        if not self._has_branches():
+            raise TypeError(
+                "branch selection requires an NMB (nss/pca) sequence file")
+        return self._seq.branches_at_m_indx(self._mass_msun(m), self.index)
+
+    def for_branch(self, branch_id):
+        """Return a legacy-scalar view restricted to one stable branch.
+
+        ``"primary"`` selects branch 0.
+        """
+        if self._is_primary(branch_id):
+            branch_id = 0
+        return EOSSequenceBranchView(self, branch_id)
+
+    def _lambda_on_branch(self, m_Msun, b, collapse_above_Msun):
+        """Lambda on branch ``b``: inside the branch, interpolate (no cutoff);
+        above ``collapse_above_Msun``, 1e-8; otherwise raise ValueError."""
+        if b not in self._seq.branches_at_m_indx(m_Msun, self.index):
+            if m_Msun > collapse_above_Msun:
+                return 1e-8
+            self._resolve_branch(m_Msun, b)   # raises with the branch list
+        val = float(self._seq.lambda_of_m_indx(m_Msun, self.index, branch_id=b))
+        return LALSimNeutronStarFamilyAdapter._finite_observable("Lambda", val)
+
+    def lambda_from_m(self, m, branch_id=None):
+        """Dimensionless Lambda(m); m in Msun or SI kg.
+
+        ``branch_id=None`` (or ``"primary"``): v1 primary branch, 1e-8 above
+        ``0.999 * mMaxMsun``.  Integer ``branch_id``: interpolate inside that
+        branch, 1e-8 above ``0.999 * mMaxMsun_all``, ValueError otherwise.
+        """
+        if not self._is_primary(branch_id):
+            b = self._validate_branch_id(branch_id)
+            return self._lambda_on_branch(self._mass_msun(m), b,
+                                          0.999 * self.mMaxMsun_all)
         # unit auto-detection as in EOSConcrete.lambda_from_m
         m_Msun = m / lal.MSUN_SI if m > 1e15 else m
         if m_Msun > 0.999 * self.mMaxMsun:
@@ -1752,13 +2351,68 @@ class EOSSequenceSingleIndex:
         val = self._seq.lambda_of_m_indx(m_Msun, self.index)
         return float(val) if np.isfinite(val) else 1e-8
 
-    def lambda_from_m_vector(self, m):
+    def lambda_from_m_vector(self, m, branch_id=None):
+        if not self._is_primary(branch_id):
+            from RIFT.physics.lalsim_eos_compat import evaluate_eos_lambda
+            self._validate_branch_id(branch_id)
+            return evaluate_eos_lambda(self, m, use_vector=False, branch_id=branch_id)
         if not isinstance(m, np.ndarray):
             return self.lambda_from_m(m)
         return np.array([self.lambda_from_m(x) for x in m])
 
+    def radius_from_m(self, m, branch_id=None):
+        """Return radius in metres.
+
+        ``branch_id=None`` uses the primary-branch projection (as R_from_m);
+        an explicit branch raises ValueError outside that branch.
+        """
+        m_Msun = self._mass_msun(m)
+        unit = getattr(self._seq, "R_unit_SI", 1e3)
+        if self._is_primary(branch_id):
+            return float(self._seq.R_of_m_indx(m_Msun, self.index)) * unit
+        b = self._resolve_branch(m_Msun, branch_id)
+        val = float(self._seq.R_of_m_indx(m_Msun, self.index, branch_id=b)) * unit
+        return LALSimNeutronStarFamilyAdapter._finite_observable("radius", val)
+
+    def R_from_m(self, m_Msun, branch_id=None):
+        """Radius in the file's units (km); NaN outside an explicit branch."""
+        if self._is_primary(branch_id):
+            return self._seq.R_of_m_indx(m_Msun, self.index)
+        b = self._validate_branch_id(branch_id)
+        return self._seq.R_of_m_indx(m_Msun, self.index, branch_id=b)
+
+
+class EOSSequenceBranchView(EOSBranchView):
+    """:class:`EOSBranchView` for one stable branch of an NMB sequence EOS.
+
+    Mass-radius-tidal queries are pinned to ``branch_id``; ``mMinMsun`` and
+    ``mMaxMsun`` (and ``mMaxMsun_all``) are that branch's mass bounds and
+    ``number_of_branches`` is 1.  ``branches_for_m`` still reports the
+    source's branch id.
+    ``lambda_from_m`` interpolates inside the branch, returns 1e-8 above it,
+    and raises ValueError below it.
+    """
+
+    def __init__(self, source, branch_id):
+        self.source = source
+        self.branch_id = source._validate_branch_id(branch_id)
+        self.name = "{}[branch={}]".format(source.name, self.branch_id)
+        self.eos = None
+        self.eos_fam = None
+        # A branch is bounded at BOTH ends, so publish mMinMsun next to
+        # mMaxMsun: mass_in_eos_support reads a missing bound as unbounded and
+        # would admit a sub-branch draw that lambda_from_m then rejects.
+        self.mMinMsun = source.branch_minimum_mass_msun(self.branch_id)
+        self.mMaxMsun = source.branch_maximum_mass_msun(self.branch_id)
+        self.mMaxMsun_all = self.mMaxMsun
+        self.number_of_branches = 1
+
+    def lambda_from_m(self, m):
+        return self.source._lambda_on_branch(
+            self.source._mass_msun(m), self.branch_id, self.mMaxMsun)
+
     def R_from_m(self, m_Msun):
-        return self._seq.R_of_m_indx(m_Msun, self.index)
+        return self.source.R_from_m(m_Msun, branch_id=self.branch_id)
 
 
 def EOSSequenceFromFile(fname=None, **kwargs):

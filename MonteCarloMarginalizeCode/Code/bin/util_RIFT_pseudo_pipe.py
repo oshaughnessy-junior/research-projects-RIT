@@ -16,19 +16,42 @@
 
 import numpy as np
 import argparse
+import json
 import os
+import re
 import shlex
 import subprocess
 import sys
 import lal
 import lalsimulation as lalsim
 import RIFT.lalsimutils as lalsimutils
+from RIFT.misc import hyperpipeline_io
+from RIFT.misc import dag_utils_generic
+from RIFT.misc import cip_pipeline
+from RIFT.misc import extrinsic_stage
 import configparser as ConfigParser
 
 if ( 'RIFT_LOWLATENCY'  in os.environ):
     assume_lowlatency = True
 else:
     assume_lowlatency=False
+
+# Selecting the alternate hyperpipe writer is itself an opt-in to the
+# hyperpipeline ASCII contract.  Detect it before argparse and before any grid
+# is materialized; waiting until the final builder dispatch would leave the
+# earlier pseudo-pipe stages producing XML for a .dat-only workflow.
+def _argv_requests_hyperpipe(argv):
+    for indx, token in enumerate(argv):
+        if token == "--pipeline-builder" and indx + 1 < len(argv):
+            return argv[indx + 1] == "Hyperpipe"
+        if token.startswith("--pipeline-builder="):
+            return token.split("=", 1)[1] == "Hyperpipe"
+    return False
+
+
+if _argv_requests_hyperpipe(sys.argv[1:]):
+    os.environ["RIFT_HYPERPIPELINE_FORMAT"] = "1"
+
 
 # ----------------------------------------------------------------------
 # Hyperpipeline ASCII grid format (opt-in via env var).  When set, every
@@ -54,7 +77,7 @@ if _use_hpip_pp:
 
 # Backward compatibility
 from RIFT.misc.dag_utils_generic import which
-from RIFT.misc.cip_pipeline import flag_final_group_unique
+from RIFT.misc.cip_pipeline import flag_final_group_unique, configure_eccentricity_prior
 # leaf module: numpy only, so this does not drag numba/cupy into the pipeline script
 from RIFT.likelihood.time_interp_choice import (
     BARE_FLAG_SENTINEL, CROSSOVER_GUIDANCE, resolve_interpolate_time_request)
@@ -63,11 +86,127 @@ from RIFT.likelihood.time_interp_choice import (
 # likelihood -- the pipeline would accept 'bandlimted', forward it, and the mistake
 # would only surface when the first ILE job died.
 from RIFT.likelihood.time_marginalization_quadrature import (
-    TIME_QUADRATURE_CHOICES, validate_time_quadrature,
-    refuse_unhonourable_time_quadrature, refuse_unless_time_quadrature_emitted)
+    TIME_QUADRATURE_CHOICES, NOLOOP_ONLY_TIME_QUADRATURES, validate_time_quadrature,
+    refuse_unhonourable_time_quadrature, refuse_unless_time_quadrature_emitted,
+    refuse_jax_unsupported_time_quadrature)
+# Same reason, same leaf-module discipline, for the Q_lm pregrid factor.
+from RIFT.likelihood.q_time_pregrid import (
+    Q_TIME_PREGRID_CHOICES, validate_q_time_pregrid_factor,
+    refuse_unhonourable_q_time_pregrid, refuse_unless_q_time_pregrid_emitted)
 ligolw_prefix = 'igwn_'
 if not(which(ligolw_prefix + "ligolw_add")):
     ligolw_prefix = ''
+
+
+def _render_generic_job_arguments(job):
+    """Render a dag_utils_generic job as a backend-neutral argument string."""
+    parts = []
+    for name, value in job.opts:
+        if value is None or value == "":
+            parts.append("--{}".format(name))
+        else:
+            parts.append("--{}={}".format(name, value))
+    for name, value in job.short_opts:
+        parts.append("-{} {}".format(name, value))
+    for name, value in job.file_opts:
+        parts.append("--{}={}".format(name, value))
+    if job.var_opts:
+        raise ValueError(
+            "cannot adapt a generic job with unresolved variable options")
+    parts.extend(str(arg) for arg in job.arguments)
+    return " ".join(parts)
+
+
+def _job_condor_commands(job):
+    """Return last-value-wins HTCondor commands from a generic job."""
+    return {str(key): value for key, value in job.condor_cmds}
+
+
+def _load_extra_terminal_stages(path, generated_stages):
+    """Read a user terminal-stage manifest and check it against ours.
+
+    The generated manifest is pseudo_pipe's alone; this is the one place a user
+    may add to it.
+
+    These checks buy MESSAGE QUALITY, not safety.  Mutation-testing them showed
+    the contract loader already rejects every one of these manifests
+    downstream, so removing a check here does not produce a pipeline that
+    builds and does the wrong thing -- it produces a build that fails with a
+    worse explanation.  Two things are checked here rather than there because
+    only here do we know which stages we generated:
+
+    * a user stage may not take a generated stage's name.  The loader would
+      catch the duplicate, but it would report it as "names must be unique"
+      over a list of eleven, which tells the user nothing about which side is
+      theirs or that renaming their own stage is the fix.
+    * a user stage naming a generated stage in `depends_on` must name one that
+      this build actually emitted.  Most generated stages are conditional on an
+      option, so `depends_on: ["calibration_reweight"]` in a run without
+      `--calibration-reweighting` is a live mistake, and the loader would say
+      only "unknown or forward dependencies".
+
+    Paths in the extra file resolve exactly as they do in the generated one:
+    relative to the RUN DIRECTORY, not to the extra file.  That is the only
+    self-consistent rule, because a stage's `args` string is text we cannot
+    rewrite and its paths are necessarily run-relative; splitting the rule by
+    key would make `exe: ./x.sh` and `args: ./x.dat` mean different directories.
+    """
+    path = os.path.abspath(os.path.expanduser(path))
+    if not os.path.isfile(path):
+        raise SystemExit(
+            "pseudo_pipe: --terminal-stage-extra-file does not exist: "
+            + path)
+    try:
+        with open(path) as stream:
+            raw = json.load(stream)
+    except ValueError as exc:
+        raise SystemExit(
+            "pseudo_pipe: --terminal-stage-extra-file is not valid JSON ({}): "
+            "{}".format(path, exc))
+    if not isinstance(raw, dict) or raw.get("version") != 1:
+        raise SystemExit(
+            "pseudo_pipe: --terminal-stage-extra-file must be an object with "
+            "version 1: " + path)
+    extra = raw.get("stages")
+    if not isinstance(extra, list) or not extra:
+        raise SystemExit(
+            "pseudo_pipe: --terminal-stage-extra-file requires a non-empty "
+            "stages list: " + path)
+
+    generated = [str(stage.get("name")) for stage in generated_stages]
+    known = set(generated) | {"pipeline"}
+    seen = set()
+    for stage in extra:
+        if not isinstance(stage, dict) or not stage.get("name"):
+            raise SystemExit(
+                "pseudo_pipe: every stage in --terminal-stage-extra-file "
+                "requires a name: " + path)
+        name = str(stage["name"])
+        if name in generated:
+            raise SystemExit(
+                "pseudo_pipe: --terminal-stage-extra-file stage {!r} collides "
+                "with a stage this build generates. Rename your stage; the "
+                "generated names are an interface (see "
+                "RIFT.misc.terminal_stage_products) and are not yours to "
+                "reuse.".format(name))
+        if name in seen:
+            raise SystemExit(
+                "pseudo_pipe: --terminal-stage-extra-file defines stage {!r} "
+                "twice".format(name))
+        seen.add(name)
+        depends_on = stage.get("depends_on", ["pipeline"])
+        if isinstance(depends_on, str):
+            depends_on = [depends_on]
+        missing = [str(item) for item in depends_on
+                   if str(item) not in known and str(item) not in seen]
+        if missing:
+            raise SystemExit(
+                "pseudo_pipe: --terminal-stage-extra-file stage {!r} depends "
+                "on {} which this build does not emit. Stages generated here: "
+                "{}. Most are conditional on an option -- see "
+                "RIFT.misc.terminal_stage_products for which.".format(
+                    name, missing, generated or ["(none)"]))
+    return list(extra)
 
 
     
@@ -206,9 +345,28 @@ def _lisa_data_products_from_ini(opts):
         opts.lisa_psd_file = _dict_to_assignments("lalinference", "psds")
 
 
+def extra_helper_arguments(value):
+    """--extra-args-helper: a file of helper arguments, or the arguments themselves."""
+    if os.path.isfile(value):
+        with open(value) as extra:
+            value = extra.read()
+    return shlex.split(value)
+
+
 def run_lisa_known_sky_surface(opts):
     if opts.approx is None:
         print(" --lisa-known-sky requires --approx ")
+        sys.exit(1)
+    if opts.use_jax_ile:
+        # This path hardcodes integrate_likelihood_extrinsic_batchmode_lisa below
+        # (a separate, LISA-specific driver) and never reads opts.use_jax_ile; it is
+        # not "the same code" as the LDG/OSG ILE selection, so silently ignoring the
+        # flag would leave a user believing they got the JAX driver when they did
+        # not.  Refuse rather than run the wrong driver silently.
+        print(" --use-jax-ile has no effect on --lisa-known-sky: this path always "
+              "runs integrate_likelihood_extrinsic_batchmode_lisa, a separate "
+              "LISA-specific driver with no JAX equivalent in this repository.  "
+              "Drop --use-jax-ile for LISA runs.")
         sys.exit(1)
     if opts.use_ini is not None:
         # LISA production-ini path: scalars/algorithm options come from the
@@ -284,8 +442,7 @@ def run_lisa_known_sky_surface(opts):
     for assignment in opts.lisa_psd_file or []:
         helper_cmd.extend(["--psd-file", assignment])
     if opts.extra_args_helper:
-        with open(opts.extra_args_helper) as extra:
-            helper_cmd.extend(shlex.split(extra.read()))
+        helper_cmd.extend(extra_helper_arguments(opts.extra_args_helper))
 
     print(" LISA known-sky helper command: ", " ".join(shlex.quote(x) for x in helper_cmd))
     subprocess.run(helper_cmd, check=True)
@@ -328,6 +485,12 @@ def run_lisa_known_sky_surface(opts):
         "--transfer-file-list",
         os.path.join(workdir, "helper_transfer_files.txt"),
     ]
+    if opts.internal_ile_request_disk:
+        cepp_cmd += ["--ile-request-disk", str(opts.internal_ile_request_disk)]
+    if opts.internal_cip_request_disk:
+        cepp_cmd += ["--cip-request-disk", str(opts.internal_cip_request_disk)]
+    if opts.internal_general_request_disk:
+        cepp_cmd += ["--general-request-disk", str(opts.internal_general_request_disk)]
     # Container: let write_ILE_sub_simple emit the singularity + file-transfer
     # wiring (the LDG path's native mechanism) rather than any LISA-specific code.
     # Needs SINGULARITY_RIFT_IMAGE (+ SINGULARITY_BASE_EXE_DIR) in the env.
@@ -365,7 +528,9 @@ parser = argparse.ArgumentParser()
 parser.add_argument("--skip-reproducibility",action='store_true')
 parser.add_argument("--use-production-defaults",action='store_true',help="Use production defaults. Intended for use with tools like asimov or by nonexperts who just want something to run on a real event.  Will require manual setting of other arguments!")
 parser.add_argument("--use-subdags",action='store_true',help="Use CEPP_Alternate instead of CEPP_BasicIteration. Note this writes an adaptively-sized DAG each iteration, but doesn't otherwise optimize yet.")
-parser.add_argument("--pipeline-builder",default=None,choices=["BasicIteration","AlternateIteration","BasicMultiApproxIteration"],help="Explicitly select the create_event_parameter_pipeline_* iteration builder, as a drop-in hot-swap for side-by-side A/B testing. Overrides the implicit --use-subdags routing. If unset, the builder is chosen by --use-subdags (Alternate) vs. the default (Basic).")
+parser.add_argument("--pipeline-builder",default=None,choices=["BasicIteration","AlternateIteration","BasicMultiApproxIteration","Hyperpipe"],help="Explicitly select the low-level iteration builder, as a drop-in hot-swap for side-by-side A/B testing. The create_event_parameter_pipeline_* names select those builders directly; Hyperpipe is opt-in and uses the generic .dat pipeline with ILE as its indexed-grid MARG evaluator. Overrides the implicit --use-subdags routing. If unset, the builder is chosen by --use-subdags (Alternate) vs. the default (Basic).")
+parser.add_argument("--hyperpipe-eos-post-condor-commands", default=None, help="JSON native runtime/resource policy for Hyperpipe posterior and prior workers; transport/placement keys are reserved")
+parser.add_argument("--terminal-stage-extra-file",default=None,type=str,help="Path to a user terminal-stage manifest (version 1, same schema as the generated terminal_stage_specs.json) whose stages are appended to the ones this pipeline generates. Its stages may name generated stages in depends_on; see RIFT.misc.terminal_stage_products for the stable stage names and the file each writes. Relative paths resolve against the run directory. Requires --pipeline-builder Hyperpipe.")
 parser.add_argument("--use-ile-subdags",action='store_true',help="Use ILE subdag system (new)")
 parser.add_argument("--bilby-ini-file",default=None,type=str,help="Pass ini file for parsing. Intended to use for calibration reweighting. Full path recommended")
 parser.add_argument("--bilby-pickle-file",default=None,type=str,help="Bilby Pickle file with event settings. Intended to use for calibration reweighting. Full path recommended")
@@ -385,6 +550,7 @@ parser.add_argument("--calibration-reweighting-osg",action='store_true',help="At
 # postprocessing --calibration-reweighting path above.  Setting the envelope directory
 # enables it and threads the corresponding flags into the ILE arguments (args_ile.txt).
 parser.add_argument("--calmarg-envelope-directory",default=None,type=str,help="Enable IN-LOOP calibration marginalization in ILE. Directory with per-IFO calibration envelope files named <IFO>.txt (e.g. H1.txt, L1.txt, V1.txt). Threaded to ILE as --calibration-envelope-directory (absolute path).")
+parser.add_argument("--calmarg-correction-type", default=None, help="Envelope convention: data, template, or per-detector H1:data,L1:data,V1:template (bilby-pipe defaults if omitted).")
 parser.add_argument("--calmarg-n-realizations",default=100,type=int,help="Number of calibration realizations for in-loop calmarg. Threaded to ILE as --calibration-n-realizations.")
 parser.add_argument("--calmarg-spline-count",default=10,type=int,help="Number of spline nodes for in-loop calmarg envelopes. Threaded to ILE as --calibration-spline-count.")
 parser.add_argument("--calmarg-fused-kernel",action='store_true',help="Use the fused GPU kernel (Option C) for in-loop calmarg. GPU only; ILE falls back to the loop method otherwise. Threaded to ILE as --calibration-fused-kernel.")
@@ -399,7 +565,7 @@ parser.add_argument("--calmarg-export-posterior",action='store_true',help="In-lo
 parser.add_argument("--extrinsic-handoff",action='store_true',help="Extrinsic handoff (GMM sampler only): each iteration's wide ILE jobs write a per-event extrinsic GMM proposal (--extrinsic-proposal-output) of their extrinsic posterior; a per-iteration consolidation picks the most representative one and SEEDS the next iteration's wide ILE jobs via --extrinsic-proposal-breadcrumb, so the extrinsic sampler starts on the answer instead of cold.  Requires --ile-sampler-method GMM.  See RIFT/calmarg/DESIGN_extrinsic_handoff.md.")
 parser.add_argument("--extrinsic-handoff-select",default="lnL",help="Metric the extrinsic consolidation ranks per-event proposals by (lnL|neff|n_samples). Default lnL (most peak-representative).")
 parser.add_argument("--distance-reweighting",action='store_true',help="Option to add job to DAG to reweight posterior samples due to different distance prior (LVK prod prior)")
-parser.add_argument("--extra-args-helper",action=None, help="Filename with arguments for the helper. Use to provide alternative channel names and other advanced configuration (--channel-name, data type)!")
+parser.add_argument("--extra-args-helper",action=None, help="Arguments for the helper, or the name of a file holding them. Use to provide alternative channel names and other advanced configuration (--channel-name, data type)!")
 parser.add_argument("--manual-postfix",default='',type=str)
 parser.add_argument("--gracedb-id",default=None,type=str)
 parser.add_argument("--gracedb-exe",default="gracedb")
@@ -456,6 +622,8 @@ parser.add_argument("--use-meanPerAno",action='store_true', help="Add meanPerAno
 parser.add_argument("--use-EOB-parameters",action='store_true', help="Add sampling in EOB parameters; currently only a6c")
 parser.add_argument("--assume-hyperbolic",action='store_true', help="Add hyperbolic options for each part of analysis")
 parser.add_argument("--internal-cip-use-periodic-ecc-vars",action='store_true', help="use e cos ell, e sin ell as fitting variables ")
+from RIFT.misc import eccentric_phase_pipeline, eccentric_phase_models
+eccentric_phase_pipeline.add_arguments(parser)
 parser.add_argument("--assume-lowlatency-tradeoffs",action='store_true', help="Force analysis with various low-latency tradeoffs (e.g., drop spin 2, use aligned, etc)")
 parser.add_argument("--assume-highq",action='store_true', help="Force analysis with the high-q strategy, neglecting spin2. Passed to 'helper'")
 parser.add_argument("--assume-well-placed",action='store_true',help="If present, the code will adopt a strategy that assumes the initial grid is very well placed, and will minimize the number of early iterations performed. Not as extrme as --propose-flat-strategy")
@@ -495,6 +663,7 @@ parser.add_argument("--internal-ile-srate-time-resampling",default=None, help=" 
 parser.add_argument("--internal-ile-srate-internal",default=None, help=" Adds --srate-internal to ILE, modifying how calculations are performed internally to use a higher sampling rate ")
 parser.add_argument("--internal-ile-interpolate-time",nargs='?',const=BARE_FLAG_SENTINEL,default=None,type=str,help="Enable sub-sample interpolation of Q_lm at fractional detector arrival times in the maintained NoLoop likelihood. REQUIRES AN EXPLICIT STENCIL: nearest|cubic|sinc -- automatic selection was removed as measurably unreliable, and a bare flag is rejected rather than silently doing nothing. MEASURED GUIDANCE (SEOBNRv4, an IMR model): %s. Forwarded verbatim to helper_LDG_Events.py, which validates it. Full tables, limitations and provenance: RIFT/likelihood/DESIGN_q_window_stencil.md." % CROSSOVER_GUIDANCE)
 parser.add_argument("--internal-ile-time-marginalization-quadrature",default=None,type=str,choices=list(TIME_QUADRATURE_CHOICES),help="Rule for the TIME integral of the marginalized likelihood in ILE: %s. Default None = pass nothing, so the ILE default ('simpson', the historical fixed-deltaT Simpson rule) is unchanged and the emitted args_ile.txt is byte-identical to today. 'bandlimited' resolves the integrand instead of the data: exp(lnL(t)) is a peak of width sigma_t = 1/(2 pi rho sigma_f), which SHRINKS AS 1/rho, while the grid spacing deltaT=1/srate is fixed by the data -- so production under-resolves its own integrand, worse at higher SNR (measured: rigidly scanning the grid phase moves the reported lnL by 1.649 nats at srate 4096, rho=40). Forwarded verbatim to helper_LDG_Events.py, which validates it and puts --time-marginalization-quadrature on the ILE command line; from args_ile.txt it reaches every ILE*.sub INCLUDING ILE_extr.sub. REFUSED, not ignored, at DAG-BUILD TIME if this workflow cannot honour it (calibration marginalization, --rotation-slow, --freqresponse, or a configuration without --time-marginalization/--vectorized/--gpu). IMPORTANT -- INI OVERRIDE: the RIFT ini parser OVERRIDES the command line for non-boolean options, and this is a string option, so NEVER set it in a --use-ini that a Makefile or wrapper also sets on the command line; the ini value would win silently. Rationale, measured tables and exclusions: RIFT/likelihood/DESIGN_time_marginalization_quadrature.md." % ("|".join(TIME_QUADRATURE_CHOICES),))
+parser.add_argument("--internal-ile-q-time-pregrid-factor",default=None,type=int,choices=list(Q_TIME_PREGRID_CHOICES),help="OPT-IN certified Q_lm pregrid in ILE (PR #261): %s. Default None = pass nothing, so the ILE default (factor 1, the historical unchanged path) is unchanged and the emitted args_ile.txt is byte-identical to today. Factor 8 reflects each finite Q window, FFT-interpolates it onto an 8x finer grid once after packing, and evaluates detector arrival times off that grid with four-tap CUBIC interpolation -- the geocentric time-integration grid is left at the data deltaT. Forwarded verbatim to helper_LDG_Events.py, which validates it and puts --q-time-pregrid-factor on the ILE command line. REFUSED, not ignored, at DAG-BUILD TIME if this workflow cannot honour it (calibration marginalization, --rotation-slow, --freqresponse, a configuration without --vectorized, or an explicit --internal-ile-interpolate-time naming a stencil other than cubic -- factor 8 forces cubic and will not silently override a different explicit request). IMPORTANT -- INI OVERRIDE: the RIFT ini parser OVERRIDES the command line for non-boolean options, so NEVER set this in a --use-ini that a Makefile or wrapper also sets on the command line. Rationale: bin/integrate_likelihood_extrinsic_batchmode (grep q_time_pregrid)." % ("|".join(str(c) for c in Q_TIME_PREGRID_CHOICES),))
 parser.add_argument("--internal-ile-n-chunk",default=None,type=int,help="Override the extrinsic chunk size (--n-chunk) passed to ILE, via the helper. Default behaviour (helper): 40000, scaled linearly with SNR above 40 and capped at 160000, because at high SNR the posterior is a vanishing fraction of the prior volume and a small chunk gives few informative samples per adaptation step. Larger chunks cost GPU memory but measured HOST memory (what RequestMemory governs) is flat, so no memory-request change is normally needed. EXPERTS ONLY.")
 parser.add_argument("--batch-extrinsic",action='store_true')
 parser.add_argument("--fmin",default=20,type=int,help="Mininum frequency for integration. template minimum frequency (we hope) so all modes resolved at this frequency")  # should be 23 for the BNS
@@ -517,9 +686,12 @@ parser.add_argument("--ile-no-gpu",action='store_true')
 parser.add_argument("--ile-xpu",action='store_true',help='Request ILE run on both GPU and CPU. Disables ile_force_gpu, if provided!')
 parser.add_argument("--ile-force-gpu",action='store_true')
 parser.add_argument("--ile-gpu-fanout",default=None,help="Multi-GPU ILE fan-out: split each ILE batch's intrinsic-grid range across N GPUs on the node (one shard per GPU).  Integer N (also requests N GPUs+CPUs) or 'auto' (split across whatever GPUs are visible at runtime).  Baked into the generated ile_pre.sh, so it needs no runtime environment.  Equivalent to setting RIFT_ILE_GPU_FANOUT.  Requires --ile-force-gpu.")
+parser.add_argument("--ile-exe",default=None,type=str,help="Path to the ILE executable used for this workflow's ILE/ILE_puff/ILE_fetch/ILE_extr jobs (forwarded to create_event_parameter_pipeline_* as --ile-exe).  Default: `which integrate_likelihood_extrinsic_batchmode`, or `which integrate_likelihood_extrinsic_jax` if --use-jax-ile is set.  Mutually exclusive with --use-jax-ile.")
+parser.add_argument("--use-jax-ile",action='store_true',help="Use `which integrate_likelihood_extrinsic_jax` as the ILE executable in place of the default batchmode driver, for every ILE/ILE_puff/ILE_fetch/ILE_extr job.  The JAX driver does not implement calibration marginalization, ROM/NR-lookup templates, supplementary likelihood factors, --zero-likelihood, or --maximize-only (see check_critical_and_report in bin/integrate_likelihood_extrinsic_jax); combining it with --calmarg-envelope-directory is REFUSED at DAG-build time rather than left to fail at the first ILE job.  Mode-specific JAX options (--mode, --angle-marg-scheme, and the rest of that driver's surface) are not separate pseudo_pipe options -- pass them through --manual-extra-ile-args.  OSG/SINGULARITY CAVEAT: --use-osg unconditionally adds --use-singularity, and write_ILE_sub_simple then rewrites the condor executable to <SINGULARITY_BASE_EXE_DIR or /usr/bin/>/integrate_likelihood_extrinsic_jax (basename preserved) -- but no container this repository builds (Dockerfile, containers/rift_container.def.in, rift_container_family.yaml) installs JAX or that driver, so every ILE job would fail at runtime.  --use-jax-ile with --use-osg is therefore REFUSED at DAG-build time unless --jax-ile-container-ok is also given, which asserts the named SINGULARITY_RIFT_IMAGE/SINGULARITY_BASE_EXE_DIR image actually provides integrate_likelihood_extrinsic_jax and JAX.  Also REFUSED with --lisa-known-sky, which always runs the separate integrate_likelihood_extrinsic_batchmode_lisa driver and has no JAX equivalent.")
+parser.add_argument("--jax-ile-container-ok",action='store_true',help="Override the --use-jax-ile + --use-osg refusal (see --use-jax-ile help).  Pass this ONLY when the container named by SINGULARITY_RIFT_IMAGE / resolved via SINGULARITY_BASE_EXE_DIR actually provides both a JAX installation and the integrate_likelihood_extrinsic_jax executable -- no container built by this repository does.  Has no effect without --use-jax-ile, and does not affect the separate --lisa-known-sky refusal.")
 parser.add_argument("--fake-data-cache",type=str)
 parser.add_argument("--spin-magnitude-prior",default='default',type=str,help="options are default [uniform mag for precessing, zprior for aligned], volumetric, uniform_mag_prec, uniform_mag_aligned, zprior_aligned")
-parser.add_argument("--eccentricity-prior",default='uniform',type=str,choices=['uniform','log_uniform'],help="options are uniform in e ('uniform') and uniform in log(e) ('log_uniform')")  # constrained: the value is forwarded verbatim to CIP, which only branches on the exact string 'log_uniform', so an unrecognized value here would silently run the uniform prior instead of failing
+parser.add_argument("--eccentricity-prior",default='uniform',type=str,choices=['uniform','log_uniform'],help="Target prior for convergence subdags and the final CIP group: uniform in e ('uniform') or uniform in log(e) ('log_uniform'). Preliminary eccentric PE groups use uniform.")  # constrained: the value is forwarded verbatim to CIP, which only branches on the exact string 'log_uniform', so an unrecognized value here would silently run the uniform prior instead of failing
 parser.add_argument("--force-lambda-max",default=None,type=float,help="Provide this value to override the value of lambda-max provided") 
 parser.add_argument("--force-lambda-small-max",default=None,type=float,help="Provide this value to override the value of lambda-small-max provided") 
 parser.add_argument("--force-lambda-no-linear-init",action='store_true',help="Disables use of priors focused towards small lambda for initial iterations. Designed for PP plot tests with wide/uniform priors.")
@@ -570,12 +742,16 @@ parser.add_argument("--n-output-samples-last",type=int,default=20000,help="Numbe
 parser.add_argument("--internal-last-iteration-extrinsic-samples-per-ile",default=5,type=int,help="Draw this many samples from each ILE job")
 parser.add_argument("--internal-last-iteration-extrinsic-samples-per-ile-internal",default=10,type=int,help="Draw this many samples from each ILE job")
 parser.add_argument("--internal-cip-cap-neff",type=int,default=500,help="Largest value for CIP n_eff to use for *non-final* iterations. ALWAYS APPLIED. ")
+parser.add_argument("--internal-cip-neff-internal",type=int,default=None,help="If set, the per-worker CIP --n-eff for every iteration group except the last. Replaces the default, which is min(n_output_samples/cip_explode_jobs, internal_cip_cap_neff/cip_explode_jobs + 1). Default unset (no change).")
+parser.add_argument("--internal-cip-neff-internal-last",type=int,default=None,help="If set, the per-worker CIP --n-eff for the last iteration group. Replaces the default n_output_samples/cip_explode_jobs_last. Default unset (no change).")
+parser.add_argument("--internal-cip-neff-lower-bound",type=int,default=None,help="If set, a floor on the per-worker CIP --n-eff for every iteration group, applied after the defaults and --internal-cip-neff-internal[-last]. Use when many CIP workers drive internal_cip_cap_neff/cip_explode_jobs too low. Default unset (no change).")
 # --- Alt config: resolve transverse-spin (chi1_perp) tails, esp. low mass (transverse-spin study) ---
 # The interim CIP posterior is the COMBINATION of the cip-explode-jobs worker cohort; its NET
 # effective-sample count (not any single worker's n_eff) is what resolves the transverse tails.
 # The shipped default caps that net count via --internal-cip-cap-neff=500 and n-output-samples=5000,
 # and stops on the tail-blind Gaussian 'lame' convergence test -> chi1_perp under-extends vs bilby.
 # This opt-in bundle lifts the NET samples-out and switches to a tail-sensitive stop.
+parser.add_argument("--rf-transverse-spin-coordinates", choices=["off","auto","physics3","geometric4","geometric4-phase-excess"], default=None, help="Pass opt-in geometric4 RF fit basis to applicable full precessing stages; auto selects geometric4. physics3 is retired and refused")
 parser.add_argument("--internal-cip-transverse-tails",action='store_true',help="OPT-IN alt config for resolving transverse-spin (chi1_perp) tails, esp. at low mass. Bundles: (a) tail-sensitive convergence test (passes --internal-test-convergence-method js_lame to helper_LDG_Events.py, unless overridden); (b) raises the NET interim posterior samples across the CIP worker cohort by lifting --internal-cip-cap-neff and --n-output-samples and scaling up --cip-explode-jobs (MORE WORKERS -> more net samples-out, NOT larger per-worker n_eff) -- the raised interim sample count is what makes js_lame's quantile-drift tolerance statistically meaningful; (c) transverse TAIL-GUARD in the puffball: --append-with-random-parameter chi1_perp appends+shuffles uniformly-random transverse draws into every puff, so the proposed grid keeps offering chi1_perp tail coverage even after the posterior contracts (the measured tail-starvation feedback), and puff is kept active through all iterations. REQUIRES A PRECESSING ANALYSIS (precessing approximant or --assume-precessing): the tail guard proposes nonzero transverse spin, so combining this with --assume-nospin/--assume-nonprecessing or an aligned-spin approximant is REJECTED rather than silently changing the spin model analyzed. Tune with the --internal-cip-transverse-tails-* flags. Default OFF (behavior unchanged). See results_triage/CONVERGENCE_PROTOCOL_2026-07-23.md.")
 parser.add_argument("--internal-cip-transverse-tails-cap-neff",type=int,default=4000,help="With --internal-cip-transverse-tails: raise --internal-cip-cap-neff to at least this (the interim net-n_eff throttle; shipped base is 500).")
 parser.add_argument("--internal-cip-transverse-tails-nout",type=int,default=20000,help="With --internal-cip-transverse-tails: raise interim --n-output-samples to at least this (net samples out, combined across workers).")
@@ -584,6 +760,10 @@ parser.add_argument("--internal-cip-transverse-tails-puff-fraction",type=float,d
 parser.add_argument("--internal-test-convergence-method",type=str,default=None,help="Convergence-test method passed to helper_LDG_Events.py (lame|ks1d|KL_1d|js_additive|js_lame). If js_lame is requested, --internal-cip-transverse-tails is AUTO-ENABLED (the raised interim sample count is required for js_lame's drift tolerance) and therefore js_lame REQUIRES A PRECESSING ANALYSIS -- it is rejected with --assume-nospin/--assume-nonprecessing or an aligned-spin approximant, where there is no transverse tail to score. If unset: helper default (lame), or js_lame when --internal-cip-transverse-tails is on.")
 parser.add_argument('--internal-cip-tripwire',type=float,help="Passed to CIP")
 parser.add_argument("--internal-cip-temper-log",action='store_true',help="Use temper_log in CIP.  Helps stabilize adaptation for high q for example")
+parser.add_argument("--internal-ile-deduplicate-grid",action='store_true',help="Create separate exact unique ordinary ILE grids while retaining posterior weights and exports.")
+parser.add_argument("--internal-cip-singularity-image",default=None,help="Independent CIP/builder runtime image; does not replace the ILE image.")
+parser.add_argument("--internal-cip-request-gpus",default=0,type=int,help="GPU devices requested by every CIP fit producer and sampling worker.")
+parser.add_argument("--internal-cip-require-gpus",default=None,help="Condor RequireGPUs expression for the selected CIP CUDA runtime.")
 parser.add_argument("--internal-cip-request-memory",default=None,type=int,help="ILE memory request in Mb. Only experts should change this.")
 parser.add_argument("--internal-ile-sky-network-coordinates",action='store_true',help="Passthrough to ILE ")
 parser.add_argument("--internal-ile-sky-network-coordinates-raw",action='store_true',help="Passthrough to ILE ")
@@ -610,10 +790,64 @@ parser.add_argument("--internal-cip-use-lnL",action='store_true')
 parser.add_argument("--manual-initial-grid",default=None,type=str,help="Filename (full path) to initial grid. Copied into proposed-grid.<suffix>, overwriting any grid assignment done here. Suffix is .xml.gz by default and .dat when RIFT_HYPERPIPELINE_FORMAT is set; the source file's format must match the active mode.")
 parser.add_argument("--manual-initial-grid-supplements",action='store_true', help="Manual inital grid used to SUPPLEMENT output of the default helper grid.")
 parser.add_argument("--manual-extra-ile-args",default=None,type=str,help="Avenue to adjoin extra ILE arguments.  Needed for unusual configurations (e.g., if channel names are not being selected, etc)")
+parser.add_argument(
+    "--ile-zero-likelihood-data-free", action='store_true',
+    help=("Hyperpipe-only lightweight validation mode: run indexed ILE with "
+          "--zero-likelihood --zero-likelihood-data-free so MARG shards are "
+          "produced without frame or PSD access. Intended for small local "
+          "end-to-end pipeline tests, not scientific analysis."))
 parser.add_argument("--internal-ile-force-adapt-all",action='store_true', help="Syntactic sugar to prevent need to add manual-extra-ile-args for this: easier on user")
+parser.add_argument("--transverse-seed-climb",default=None,choices=["setup","dag","parallel","composite"],help="Seed the initial grid with near-peak points across transverse spin, found by hillclimbing a fast marginalized likelihood (util_TransverseSeedClimb.py: CMA-ES in mu1,mu2,q,s2z,chi1_perp,phi1; free climbs plus a ladder of pinned chi1_perp).  'setup' runs it here, on this host, and appends to proposed-grid.xml.gz.  'dag' adds a node before the iteration-0 ILE jobs (GPU with --transverse-seed-climb-request-gpu) that appends to overlap-grid-0.  'parallel' runs that node alongside iteration 0 and gives its points their own ILE_seed jobs, which join the iteration-0 consolidation; iteration 0 is not delayed.  'composite' runs the node after iteration 0, climbing from the best ILE-scored lines of all.net beside CIP 0; its ILE_seed jobs join the iteration-1 consolidation (needs >= 2 iterations).  The seeds are proposals: ILE re-scores them.  Off by default.")
+parser.add_argument("--transverse-seed-climb-args",default="",type=str,help="Extra arguments for util_TransverseSeedClimb.py (e.g. '--chi1-perp-ladder 0.2,0.5,0.8 --n-seed-points 400 --climb-approx IMRPhenomXPHM').")
+parser.add_argument("--transverse-seed-climb-n-max",default=1000,type=int,help="'dag', 'parallel', 'composite' modes: most points the climb may add (seed ILE batches are sized for it).")
+parser.add_argument("--transverse-seed-climb-request-gpu",action='store_true',help="DAG modes: the climb node requests a GPU.")
+parser.add_argument("--transverse-seed-climb-singularity-image",default=None,help="DAG modes with containers: image for the climb node (needs JAX; the ILE image has none).  Default: $SINGULARITY_RIFT_SEED_CLIMB_IMAGE.")
+parser.add_argument("--transverse-seed-climb-condor-commands",default=None,help="DAG modes: condor commands file for the climb node (--ile-condor-commands format).  Default: the ILE condor commands.")
+parser.add_argument("--transverse-seed-climb-exe",default=None,help="DAG modes: climb executable.  Default: `which util_TransverseSeedClimb.py`.  In a container this path is resolved inside the image, so it must exist there or on a bound filesystem (/scratch, /cvmfs).")
+# --- Time-domain (Toeplitz) inner product + glitch marginalization passthroughs ---
+#   ALL default None/OFF => byte-identical pipeline behavior (the ILE default inner product
+#   is the classic fd-diagonal lsu.ComplexIP/ComplexOverlap).  These are thin passthroughs to
+#   the ILE binary flags of the same name; they exist so an ini-driven PRODUCTION run can
+#   enable the TD path + glitch marginalization without --manual-extra-ile-args string surgery,
+#   and (crucially) so the --glitch-basis-file .npz rides the condor transfer_input_files list.
+parser.add_argument("--internal-ile-inner-product",default=None,type=str,help="Passthrough to ILE --internal-ile-inner-product: 'fd-diagonal' (default OFF, classic), 'td-toeplitz' (time-domain Toeplitz precision kernel, plan T3) or 'td-gs' (fully time-domain code path: unwindowed data, untapered templates, Toeplitz covariance on hard-cut pieces, U(t)/V(t); see --internal-ile-td-mref/-piece/-acf-file). EXPERIMENTAL. Enables the TD/glitch flags below.")
+parser.add_argument("--internal-ile-td-mref",default=None,type=float,help="Passthrough to ILE --td-mref MSUN (td-gs: time unit of the pieces).")
+parser.add_argument("--internal-ile-td-piece-ifo",action='append',default=None,help="Passthrough to ILE --td-piece-ifo 'IFO:START,END' (td-gs; repeatable): pieces for one detector, replacing --internal-ile-td-piece there.")
+parser.add_argument("--internal-ile-td-piece",action='append',default=None,help="Passthrough to ILE --td-piece 'START,END' in units of M_ref relative to the event time (td-gs; repeatable). In an ini give a list literal or a single quoted string.")
+parser.add_argument("--internal-ile-td-ifo-time-offset",action='append',default=None,help="Passthrough to ILE --td-ifo-time-offset 'IFO:SECONDS' (td-gs; repeatable).")
+parser.add_argument("--internal-ile-td-acf-file",action='append',default=None,help="Passthrough to ILE --td-acf-file 'IFO:path.npy' (td-gs; repeatable; tdanalysis (2,N) [tau,R] format). The .npy is ADDED TO THE ILE CONDOR TRANSFER LIST and the flag rewritten to the transferred basename on OSG, as for --internal-ile-glitch-basis-file.")
+parser.add_argument("--internal-ile-td-dense-max-n",default=None,type=int,help="Passthrough to ILE --td-dense-max-n (td-gs).")
+parser.add_argument("--internal-ile-td-u-stride",default=None,type=int,help="Passthrough to ILE --td-u-stride (td-gs).")
+parser.add_argument("--internal-ile-td-u-method",default=None,type=str,help="Passthrough to ILE --td-u-method {auto,prefix,recursion,batched,chunked} (td-gs).")
+parser.add_argument("--internal-ile-td-subsample",default=None,type=int,help="Passthrough to ILE --td-subsample K (td-gs: templates placed to 1/K of a sample with tdanalysis' Lanczos resampler; Precompute cost x K; default 1 = whole samples).")
+parser.add_argument("--internal-ile-td-highpass",default=None,type=float,help="Passthrough to ILE --td-highpass FREQ (td-gs, or td-toeplitz with --internal-ile-td-gap where it is required: zero-phase high-pass of the data, e.g. 10 Hz for real strain with walled ACFs; default off).")
+parser.add_argument("--internal-ile-td-u-svd-tol",default=None,type=float,help="Passthrough to ILE --td-u-svd-tol TOL (td-gs: SVD-over-time compression of U(t),V(t); recommended 1e-13; default off).")
+parser.add_argument("--internal-ile-td-acf-cond",default=None,type=float,help="Passthrough to ILE --td-acf-cond (td-gs PSD->ACF target condition number).")
+parser.add_argument("--internal-ile-td-calibration-correction-type",default=None,type=str,help="Passthrough to ILE --td-calibration-correction-type {rift,bilby} (td-gs with in-loop calmarg: how a realization becomes the template factor; rift = RIFT's FD convention, bilby = per-detector bilby_pipe semantics).")
+parser.add_argument("--internal-ile-td-calibration-fir-half-length",default=None,type=int,help="Passthrough to ILE --td-calibration-fir-half-length (td-gs calmarg: force the FIR half-length; default exact).")
+parser.add_argument("--internal-ile-td-whiteness-check",action='store_true',default=False,help="Passthrough to ILE --td-whiteness-check (td-gs).")
+parser.add_argument("--internal-ile-td-solver",default=None,type=str,help="Passthrough to ILE --td-solver {auto,dense,pcg} (TD path only).")
+parser.add_argument("--internal-ile-td-acf-duration",default=None,type=float,help="Passthrough to ILE --td-acf-duration [s] (TD truncated-segment path).")
+parser.add_argument("--internal-ile-td-analysis-start",default=None,type=float,help="Passthrough to ILE --td-analysis-start [s] (template-frame segment start, plan T5/D1).")
+parser.add_argument("--internal-ile-td-analysis-end",default=None,type=float,help="Passthrough to ILE --td-analysis-end [s] (template-frame segment end, plan T5/D1).")
+parser.add_argument("--internal-ile-td-gap",action='append',default=None,help="Passthrough to ILE --td-gap 'tstart,tend' (geocenter s rel. event, repeatable; requires --internal-ile-td-highpass). On the command line write a negative start as --internal-ile-td-gap=-.1,.1. In an ini give a Python list literal or a single quoted string.")
+parser.add_argument("--internal-ile-glitch-basis",action='append',default=None,help="Passthrough to ILE --glitch-basis 'IFO:t1,t2,f1,f2[:r]' (analytic Slepian glitch marginalization, G3). Repeatable. Requires --internal-ile-inner-product td-toeplitz. In an ini give a list literal or a single quoted string.")
+parser.add_argument("--internal-ile-glitch-basis-file",action='append',default=None,help="Data-informed glitch basis for one detector, 'IFO:path.npz' (G4, glitschen/BayesWave PCA/SVD). Repeatable. The .npz is ADDED TO THE ILE CONDOR TRANSFER LIST and the ILE flag is rewritten to reference the transferred basename, so it works on execute nodes / OSG. Requires --internal-ile-inner-product td-toeplitz. In an ini give a list literal or a single quoted string.")
+parser.add_argument("--internal-ile-glitch-sigma",default=None,type=str,help="Passthrough to ILE --glitch-sigma (glitch amplitude hyperparameter mode; only 'profile' is wired).")
+# --- Extra-parameter waveform-transform seam (ILE --supplementary-waveform-transform-*) ---
+parser.add_argument("--internal-ile-supplementary-waveform-transform-code",default=None,type=str,help="EXPERTS ONLY. Passthrough to ILE --supplementary-waveform-transform-code (RIFT/likelihood/hlm_transform.py): a transfer-function plugin F(f; lambda) applied to every h_lm before the U/V/Q precompute, lambda being extra columns of the Hyperpipe grid.  REQUIRES --pipeline-builder Hyperpipe and a --manual-initial-grid carrying the declared columns; refused with --add-extrinsic and --use-jax-ile.  Give a FILE PATH: it is ADDED TO THE ILE TRANSFER LIST and rewritten to the transferred basename under --use-osg (a dotted module name is refused under --use-osg).  Every declared lambda must be fit or pinned by every CIP iteration and puffed or passed through by PUFF: use --internal-supplementary-waveform-transform-parameter-range / -pin (or hand-supplied --manual-extra-cip-args / --manual-extra-puff-args); the final CIP and PUFF lines are checked before the DAG is built.  See RIFT/misc/waveform_transform_pipeline.py.")
+parser.add_argument("--internal-ile-supplementary-waveform-transform-function",default=None,type=str,help="Passthrough to ILE --supplementary-waveform-transform-function.")
+parser.add_argument("--internal-ile-supplementary-waveform-transform-ini",default=None,type=str,help="Passthrough to ILE --supplementary-waveform-transform-ini; the file is staged like the plugin.")
+parser.add_argument("--internal-ile-supplementary-waveform-transform-parameter",action='append',default=None,help="Passthrough to ILE --supplementary-waveform-transform-parameter (repeatable): an extra grid column passed to the plugin, besides its EXTRA_PARAMETERS.")
+parser.add_argument("--internal-supplementary-waveform-transform-parameter-range",action='append',default=None,help="With --internal-ile-supplementary-waveform-transform-code: NAME:[a,b] (repeatable, one per extra parameter).  Fit and sample the declared extra parameter NAME on [a,b] (uniform prior) in EVERY CIP iteration (adds --parameter NAME --integration-parameter-range NAME:[a,b]) and puff it inside [a,b] (same arguments on the PUFF line).  Every --manual-initial-grid value of NAME must lie in [a,b].")
+parser.add_argument("--internal-supplementary-waveform-transform-parameter-pin",action='append',default=None,help="With --internal-ile-supplementary-waveform-transform-code: NAME:VALUE (repeatable).  Pin the declared extra parameter NAME in every CIP iteration (adds --extra-column-pin NAME:VALUE: CIP keeps only rows at VALUE and writes VALUE back to the grid); PUFF passes it through.  Some --manual-initial-grid row must have NAME = VALUE.")
+parser.add_argument("--internal-supplementary-waveform-transform-parameter-reflect",action='append',default=None,help="With --internal-supplementary-waveform-transform-parameter-range NAME:[a,b]: NAME (repeatable).  PUFF reflects NAME into [a,b] (--reflect-parameter NAME) instead of dropping puffed points outside it.")
+parser.add_argument("--puff-periodic-mode", choices=["off", "gap", "mean"], default="off", help="Unwrap every native periodic puff coordinate before covariance estimation. gap cuts at the largest empty arc; mean cuts opposite the circular mean. Opt-in pending campaign backtests; effective eccentric phase retains its own chart.")
 parser.add_argument("--internal-puff-transverse",action='store_true', help=" appends the following arguments: --parameter phi1 --parameter phi2 --parameter chi1_perp_u --parameter chi2_perp_u ")
 parser.add_argument("--internal-puff-anisotropic",action='store_true', help="Requires --internal-puff-transverse.  Narrows the puff in the TIGHTLY-CONSTRAINED directions (masses, aligned spins) while leaving the transverse spread at the global --puff-factor.  The isotropic puff buys transverse reach by also displacing mc/eta/chi_eff, where the likelihood is sharp, so the reach arrives off-peak: measured on a real grid, 20.7 percent of puffed points clear bilby chi1_perp p90 but sit at median Mahalanobis 6.15 from the lnL shell, only 0.97 percent within 1.  Narrowing the parallel block gives 14x the top-decile-likelihood fraction at 2.5x lower cost per point.")
 parser.add_argument("--internal-puff-force-away-quantile",default=None,type=float, help="Sets force-away by TARGET REJECTION FRACTION (0.3-0.5 recommended) against the unpuffed grid covariance, instead of by distance.  A fixed distance does not transfer: rejection goes as 1-exp(-(r/delta)^d), whose 10-to-90 window is a factor 1.47 at d=8, and delta moves from 0.23 at d=4 to 1.01 at d=8 -- so the default --force-away 0.05 rejects exactly zero points at d=8.")
+parser.add_argument("--internal-puff-mu-random-transverse", action='store_true',
+                    help="Opt-in BBH/BasicIteration: use mu1,mu2,q,s2z puff plus RANDOM transverse spins for the first CIP batch; later batches (including refinement subdags) use internal-puff-transverse covariance puff. Default: unchanged legacy puff.")
 parser.add_argument("--manual-extra-puff-args",default=None,type=str,help="Avenue to adjoin extra PUFF arguments.  ")
 parser.add_argument("--manual-extra-test-args",default=None,type=str,help="Avenue to adjoin extra TEST arguments.  ")
 parser.add_argument("--manual-extra-cip-args",default=None,type=str,help="Avenue to adjoin extra CIP arguments.  Needed for external priors or likelihoods in CIP stage")
@@ -636,7 +870,7 @@ parser.add_argument("--use-osg-public",action='store_true',help="Activate public
 parser.add_argument("--archive-pesummary-label",default=None,help="If provided, creates a 'pesummary' directory and fills it with this run's final output at the end of the run")
 parser.add_argument("--archive-pesummary-event-label",default="this_event",help="Label to use on the pesummary page itself")
 parser.add_argument("--internal-mitigate-fd-J-frame",default="L_frame",help="L_frame|rotate, choose method to deal with ChooseFDWaveform being in wrong frame. Default is to request L frame for inputs")
-parser.add_argument("--internal-force-puff-iterations", default=4, type=int, help="Number of iterations to be puffed")
+parser.add_argument("--internal-force-puff-iterations", default=None, type=int, help="Explicitly override the helper-selected number of puffed iterations. Use -1 to disable puff nodes.")
 parser.add_argument("--first-iteration-jumpstart",action='store_true',help="No ILE jobs the first iteration.  Assumes you already have .composite files and want to get going. Particularly helpful for subdag systems")
 parser.add_argument("--use-mtot-coords",action='store_true',help="Passed to the helper to configure CIP and PUFF for mtot instead of mc.")
 parser.add_argument("--force-scatter-grids",action='store_true',help="Eliminates all non-scatter intrinsic points from hyperbolic grids throughout the workflow.")
@@ -725,6 +959,23 @@ if (opts.use_ini):
             val = rift_items[item].strip()
             ile_condor_commands.append([item, val])
 
+if opts.puff_periodic_mode not in ('off', 'gap', 'mean'):
+    parser.error('--puff-periodic-mode must be off, gap, or mean')
+if opts.puff_periodic_mode != 'off' and opts.internal_use_amr:
+    parser.error('--puff-periodic-mode requires the covariance puff workflow, not AMR')
+
+# After the ini, which can set the mode.
+if eccentric_phase_pipeline.requested(opts):
+    if not opts.assume_eccentric or not opts.use_meanPerAno:
+        parser.error('--eccentric-phase-coordinates requires --assume-eccentric and --use-meanPerAno')
+    if opts.internal_cip_use_periodic_ecc_vars or opts.internal_use_amr:
+        parser.error('Effective eccentric-phase coordinates cannot be combined with the legacy periodic-ecc basis or AMR')
+    eccentric_phase_pipeline.validate_request(opts)
+
+if opts.rf_transverse_spin_coordinates == 'physics3':
+    from RIFT.misc.rf_transverse_spin import RETIRED_MESSAGE
+    parser.error(RETIRED_MESSAGE)
+
 # Multi-GPU ILE fan-out: funnel --ile-gpu-fanout (CLI) OR ile-gpu-fanout=... (ini
 # [rift-pseudo-pipe]) through RIFT_ILE_GPU_FANOUT.  Done AFTER the ini is parsed so an
 # ini-only value also lands.  create_event_parameter_pipeline_BasicIteration (run via
@@ -732,6 +983,31 @@ if (opts.use_ini):
 # size request_GPUs/CPUs and bake the value into ile_pre.sh.
 if opts.ile_gpu_fanout is not None:
     os.environ['RIFT_ILE_GPU_FANOUT'] = str(opts.ile_gpu_fanout)
+
+# JAX ILE selection.  Placed AFTER the --use-ini block above: the ini can set both
+# use-jax-ile and calmarg-envelope-directory via [rift-pseudo-pipe], and a check
+# above that block would validate values the ini is about to replace.
+if opts.use_jax_ile and opts.ile_exe:
+    raise ValueError(
+        "--use-jax-ile and --ile-exe are mutually exclusive: --use-jax-ile already "
+        "resolves to `which integrate_likelihood_extrinsic_jax`.  Pass that "
+        "executable's path via --ile-exe directly instead of setting both.")
+if opts.use_jax_ile and opts.ile_zero_likelihood_data_free:
+    raise ValueError(
+        "--ile-zero-likelihood-data-free needs the batchmode early exit; "
+        "integrate_likelihood_extrinsic_jax refuses that flag.")
+if opts.use_jax_ile and opts.calmarg_envelope_directory:
+    raise ValueError(
+        "--use-jax-ile is incompatible with in-loop calibration marginalization "
+        "(--calmarg-envelope-directory): bin/integrate_likelihood_extrinsic_jax does "
+        "not implement --calibration-* options (see check_critical_and_report in "
+        "that driver).  Drop --calmarg-envelope-directory or drop --use-jax-ile.")
+if opts.use_jax_ile and opts.internal_ile_time_marginalization_quadrature in NOLOOP_ONLY_TIME_QUADRATURES:
+    raise ValueError(
+        "--use-jax-ile is incompatible with --internal-ile-time-marginalization-quadrature "
+        "%r: bin/integrate_likelihood_extrinsic_jax does not implement it, so every ILE "
+        "job would fail at startup.  Drop one of the two."
+        % opts.internal_ile_time_marginalization_quadrature)
 
 # TIME-MARGINALIZATION QUADRATURE, part 1 of 2: everything refusable WITHOUT running the
 # helper.  Deliberately placed AFTER the --use-ini block above: the ini parser OVERRIDES the
@@ -767,9 +1043,170 @@ if opts.internal_ile_time_marginalization_quadrature is not None:
             "this pipeline's own options (checked before the helper runs, so the failure is "
             "immediate rather than after a workflow has been built)")
 
+# Q_lm PREGRID FACTOR, part 1 of 2: everything refusable WITHOUT running the helper.  Same
+# placement reasoning as the quadrature block just above (after --use-ini, so a bad ini value
+# is not checked before the ini is about to replace it).
+if opts.internal_ile_q_time_pregrid_factor is not None:
+    # Validate through the LIBRARY function as well as argparse `choices`, so this script and
+    # the ILE driver can never disagree about what the legal set is.
+    validate_q_time_pregrid_factor(opts.internal_ile_q_time_pregrid_factor)
+    if opts.lisa_known_sky:
+        # Same reasoning as the quadrature check: --lisa-known-sky builds args_ile.txt through
+        # helper_LISA_Events.py, which does not carry this option either.
+        raise ValueError(
+            "--internal-ile-q-time-pregrid-factor is not supported on the --lisa-known-sky "
+            "path: that path builds args_ile.txt through helper_LISA_Events.py, which does not "
+            "carry the option, so the request would be silently dropped.")
+    # What this script knows before the helper runs: calibration marginalization is added HERE,
+    # not by the helper, and --manual-extra-ile-args can carry any ILE flag at all (including a
+    # conflicting explicit --interpolate-time).
+    _qp_early = ""
+    if opts.calmarg_envelope_directory:
+        _qp_early += " --calibration-envelope-directory " + str(opts.calmarg_envelope_directory)
+    if opts.manual_extra_ile_args:
+        _qp_early += " " + str(opts.manual_extra_ile_args)
+    if _qp_early:
+        # Only the EXCLUSIONS (and a manually-passed stencil conflict) are checkable this early
+        # -- the NoLoop flags are added by the helper -- so append them to keep the
+        # message about what is actually wrong.
+        refuse_unhonourable_q_time_pregrid(
+            opts.internal_ile_q_time_pregrid_factor,
+            "--time-marginalization --vectorized --gpu " + _qp_early,
+            "this pipeline's own options (checked before the helper runs, so the failure is "
+            "immediate rather than after a workflow has been built)")
+
 if opts.lisa_known_sky:
     run_lisa_known_sky_surface(opts)
     sys.exit(0)
+
+_alternate_builder_selected = (
+    opts.pipeline_builder == "AlternateIteration" or
+    (opts.pipeline_builder is None and
+     (opts.use_subdags or opts.internal_use_amr)))
+if _use_hpip_pp and _alternate_builder_selected:
+    raise SystemExit(
+        "pseudo_pipe: AlternateIteration does not support "
+        "RIFT_HYPERPIPELINE_FORMAT; this legacy builder is XML-only. "
+        "Unset RIFT_HYPERPIPELINE_FORMAT or select "
+        "--pipeline-builder Hyperpipe.")
+
+if opts.hyperpipe_eos_post_condor_commands:
+    if opts.pipeline_builder != "Hyperpipe":
+        raise ValueError("--hyperpipe-eos-post-condor-commands requires --pipeline-builder Hyperpipe")
+    # The ini has resolved, and the caller's working directory is still active.
+    # Resolve before chdir into the new run so relative CLI paths stay meaningful.
+    opts.hyperpipe_eos_post_condor_commands = os.path.abspath(
+        os.path.expanduser(opts.hyperpipe_eos_post_condor_commands))
+    from RIFT.hyperpipe.execution_contract import normalize_posterior_commands
+    with open(opts.hyperpipe_eos_post_condor_commands) as stream:
+        normalize_posterior_commands(json.load(stream))
+
+if opts.pipeline_builder == "Hyperpipe":
+    _unsupported_hyperpipe = []
+    _hyperpipe_feature_checks = [
+        (opts.use_subdags, "--use-subdags"),
+        (opts.use_ile_subdags, "--use-ile-subdags"),
+        (opts.internal_use_amr, "--internal-use-amr"),
+        (opts.use_gauss_early, "--use-gauss-early (G schedule groups)"),
+        (opts.calmarg_pilot, "--calmarg-pilot"),
+        (opts.extrinsic_handoff, "--extrinsic-handoff"),
+        (opts.external_fetch_native_from is not None, "--external-fetch-native-from"),
+        (opts.add_extrinsic and not opts.add_extrinsic_time_resampling,
+         "--add-extrinsic without --add-extrinsic-time-resampling"),
+        (opts.batch_extrinsic and not opts.add_extrinsic_time_resampling,
+         "--batch-extrinsic without --add-extrinsic-time-resampling"),
+        (opts.calibration_reweighting and not opts.add_extrinsic,
+         "--calibration-reweighting without --add-extrinsic"),
+        (opts.calibration_reweighting and not opts.bilby_pickle_file and
+         not opts.bilby_ini_file,
+         "--calibration-reweighting without either --bilby-pickle-file "
+         "or --bilby-ini-file"),
+        (opts.calibration_reweighting and
+         opts.calibration_reweighting_batchsize is not None and
+         opts.calibration_reweighting_batchsize <= 0,
+         "non-positive --calibration-reweighting-batchsize"),
+        (opts.calibration_reweighting and
+         opts.calibration_reweighting_count is not None and
+         opts.calibration_reweighting_count <= 0,
+         "non-positive --calibration-reweighting-count"),
+        (opts.distance_reweighting and not opts.add_extrinsic,
+         "--distance-reweighting without --add-extrinsic"),
+        (opts.archive_pesummary_label is not None and not opts.add_extrinsic,
+         "--archive-pesummary-label without --add-extrinsic"),
+        (opts.export_marginal_distance_grid and not opts.add_extrinsic,
+         "--export-marginal-distance-grid without --add-extrinsic"),
+        (bool(opts.export_distance_slices) and not opts.add_extrinsic,
+         "--export-distance-slices without --add-extrinsic"),
+        (opts.ile_zero_likelihood_data_free and opts.add_extrinsic,
+         "--ile-zero-likelihood-data-free with --add-extrinsic"),
+    ]
+    for active, label in _hyperpipe_feature_checks:
+        if active:
+            _unsupported_hyperpipe.append(label)
+    if _unsupported_hyperpipe:
+        raise SystemExit(
+            "pseudo_pipe: --pipeline-builder Hyperpipe does not yet support: {}. "
+            "Use BasicIteration/AlternateIteration or disable these features; "
+            "the Hyperpipe writer refuses to silently omit them.".format(
+                ", ".join(_unsupported_hyperpipe)))
+    if (opts.calibration_reweighting and opts.calibration_reweighting_osg and
+            not os.environ.get("SINGULARITY_RIFT_IMAGE")):
+        raise SystemExit(
+            "pseudo_pipe: Hyperpipe OSG calibration reweighting requires "
+            "SINGULARITY_RIFT_IMAGE")
+elif opts.ile_zero_likelihood_data_free:
+    raise SystemExit(
+        "pseudo_pipe: --ile-zero-likelihood-data-free requires "
+        "--pipeline-builder Hyperpipe")
+
+# Extra-parameter waveform-transform seam: refuse what it cannot serve BEFORE any helper
+# runs.  The checks live in RIFT.misc.waveform_transform_pipeline so tests can reach them.
+from RIFT.misc import waveform_transform_pipeline as _wt_pipeline
+_wt_requested = _wt_pipeline.requested(opts)
+_wt_names = []
+if _wt_requested:
+    _wt_bad = _wt_pipeline.build_time_refusals(opts)
+    if _wt_bad:
+        raise SystemExit("pseudo_pipe: {}-*: refusing: {}".format(
+            _wt_pipeline.PREFIX, "; ".join(_wt_bad)))
+    try:
+        _wt_names = _wt_pipeline.declared_parameters(opts)
+        _wt_bad = _wt_pipeline.check_grid(opts.manual_initial_grid, _wt_names, hyperpipeline_io)
+    except Exception as _wt_exc:
+        _wt_bad = ["{}: {}".format(type(_wt_exc).__name__, _wt_exc)]
+    if _wt_bad:
+        raise SystemExit("pseudo_pipe: {}-*: refusing: {}".format(
+            _wt_pipeline.PREFIX, "; ".join(_wt_bad)))
+    # CIP/PUFF treatment of each lambda from the convenience options; the final CIP/PUFF lines
+    # (which may also carry hand-supplied treatments) are checked again before the DAG.
+    _wt_ranges, _wt_pins, _wt_reflect, _wt_bad = _wt_pipeline.option_treatments(opts, _wt_names)
+    if not _wt_bad:
+        _wt_bad = _wt_pipeline.check_grid_treatments(
+            opts.manual_initial_grid,
+            dict([(n, ("fit", r)) for n, r in _wt_ranges.items()]
+                 + [(n, ("pin", v)) for n, v in _wt_pins.items()]),
+            hyperpipeline_io, label="--manual-initial-grid")
+    if _wt_bad:
+        raise SystemExit("pseudo_pipe: {}-*: refusing: {}".format(
+            _wt_pipeline.PREFIX, "; ".join(_wt_bad)))
+    # Resolve file paths now: the run directory becomes the cwd before the ILE line is built.
+    if _wt_pipeline.plugin_loader.spec_looks_like_path(opts.internal_ile_supplementary_waveform_transform_code):
+        opts.internal_ile_supplementary_waveform_transform_code = os.path.abspath(
+            os.path.expanduser(opts.internal_ile_supplementary_waveform_transform_code))
+    if opts.internal_ile_supplementary_waveform_transform_ini:
+        opts.internal_ile_supplementary_waveform_transform_ini = os.path.abspath(
+            os.path.expanduser(opts.internal_ile_supplementary_waveform_transform_ini))
+    print(" Extra-parameter waveform transform: {} with extra parameters {}".format(
+        opts.internal_ile_supplementary_waveform_transform_code, _wt_names))
+
+if (opts.terminal_stage_extra_file
+        and opts.pipeline_builder != "Hyperpipe"):
+    # Only the Hyperpipe writer consumes a terminal-stage manifest.  Accepting
+    # the option elsewhere would build a pipeline missing the user's stages and
+    # exit zero, which is the worst of the available failures.
+    raise SystemExit(
+        "pseudo_pipe: --terminal-stage-extra-file requires "
+        "--pipeline-builder Hyperpipe")
 
 
 
@@ -781,6 +1218,26 @@ if opts.use_osg_public:
     opts.condor_local_nonworker=True
     opts.condor_local_nonworker_igwn_prefix=False
     opts.condor_nogrid_nonworker=False
+
+# --use-jax-ile + --use-osg: --use-osg unconditionally pairs with --use-singularity
+# (see the cmd built below), and write_ILE_sub_simple then rewrites the condor
+# executable to <SINGULARITY_BASE_EXE_DIR or /usr/bin/>/<basename>, discarding the
+# `which integrate_likelihood_extrinsic_jax` resolution above.  No container this
+# repository builds carries JAX or that driver, so every ILE job would fail at
+# runtime, silently at build time.  Placed here (after opts.use_osg_public is
+# folded into opts.use_osg) so it sees the final value of opts.use_osg regardless
+# of which flag or ini key set it.
+if opts.use_jax_ile and opts.use_osg and not opts.jax_ile_container_ok:
+    raise ValueError(
+        "--use-jax-ile with --use-osg is REFUSED at DAG-build time: --use-osg "
+        "always adds --use-singularity, and write_ILE_sub_simple rewrites the "
+        "condor executable to <SINGULARITY_BASE_EXE_DIR or /usr/bin/>/<basename>, "
+        "but no container this repository builds (Dockerfile, "
+        "containers/rift_container.def.in, rift_container_family.yaml) installs "
+        "JAX or integrate_likelihood_extrinsic_jax -- every ILE job would fail at "
+        "runtime.  If SINGULARITY_RIFT_IMAGE/SINGULARITY_BASE_EXE_DIR names an "
+        "image you have verified provides both, pass --jax-ile-container-ok to "
+        "proceed.  Otherwise drop --use-jax-ile or --use-osg.")
 
 if opts.ile_copies <=0:
     raise Exception(" Must have 1 or more ILE instances per intrinsic point")
@@ -1022,8 +1479,18 @@ if opts.manual_postfix:
 # Override run directory name
 if opts.use_rundir:
     dirname_run = opts.use_rundir
+extra_args_helper = []
+if opts.extra_args_helper:
+    extra_args_helper = extra_helper_arguments(opts.extra_args_helper)  # before the chdir below: a relative file path
 os.mkdir(dirname_run)
 os.chdir(dirname_run)
+
+# Manual-time analyses do not obtain detector metadata from GraceDB/coinc.
+# Preserve the explicitly supplied list in the same event-dictionary field
+# used by helper setup, file-transfer checks, and optional terminal stages.
+if "IFOs" not in event_dict and opts.manual_ifo_list:
+    event_dict["IFOs"] = [
+        ifo.strip() for ifo in opts.manual_ifo_list.split(",") if ifo.strip()]
 
 
 if not(opts.use_ini is None):
@@ -1153,6 +1620,20 @@ def approx_supports_precession(approx_name):
         return None
     return support in precessing_support
 
+if opts.internal_puff_mu_random_transverse:
+    if (opts.assume_nospin or opts.assume_nonprecessing or not (
+            is_analysis_precessing or approx_supports_precession(opts.approx))):
+        raise ValueError('--internal-puff-mu-random-transverse requires a precessing analysis')
+    if (opts.assume_matter or opts.assume_eccentric or opts.assume_hyperbolic
+            or opts.use_EOB_parameters or opts.internal_use_amr
+            or opts.use_subdags or opts.approx_extra
+            or opts.pipeline_builder not in (None, 'BasicIteration')
+            or opts.internal_cip_transverse_tails
+            or opts.internal_test_convergence_method == 'js_lame'):
+        raise ValueError('early mu/random-transverse puff currently supports precessing BBH with BasicIteration; incompatible with nuisance-coordinate puffing, Alternate/MultiApprox, AMR and the transverse-tails bundle')
+    is_analysis_precessing = True
+    opts.internal_puff_transverse = True
+
 if opts.internal_cip_transverse_tails or opts.internal_test_convergence_method == 'js_lame':
     # "precessing approximant or --assume-precessing" is the contract, so ask lalsimulation about
     # the approximant rather than trusting only the name list.  The forced flags still win, since
@@ -1187,6 +1668,8 @@ if opts.internal_use_gracedb_bayestar:
     cmd += " --internal-use-gracedb-bayestar "
 if opts.internal_use_amr:
     cmd += " --internal-use-amr " # minimal support performed in this routine, mainly for puff
+if eccentric_phase_pipeline.requested(opts):
+    cmd += eccentric_phase_pipeline.build_arguments(opts)
 if opts.internal_use_aligned_phase_coordinates:
     cmd += " --internal-use-aligned-phase-coordinates "
 if opts.internal_use_rescaled_transverse_spin_coordinates:
@@ -1241,6 +1724,8 @@ if opts.internal_propose_converge_last_stage:
     cmd += " --propose-converge-last-stage "
 if opts.internal_test_convergence_threshold: # pass argument if provided
     cmd += " --internal-test-convergence-threshold {}  ".format(opts.internal_test_convergence_threshold)
+if opts.rf_transverse_spin_coordinates:
+    cmd += ' --rf-transverse-spin-coordinates {} '.format(opts.rf_transverse_spin_coordinates)
 if not(opts.cip_fit_method is None):
     cmd += " --force-fit-method {} ".format(opts.cip_fit_method)
     if opts.cip_fit_method == 'rf':
@@ -1432,6 +1917,9 @@ if opts.internal_ile_time_marginalization_quadrature is not None:
     # ILE argument construction, so the flag must enter args_ile.txt where every other ILE
     # argument does.  `is not None` rather than a truthiness test -- the option takes a VALUE.
     cmd += " --internal-ile-time-marginalization-quadrature " + str(opts.internal_ile_time_marginalization_quadrature) + " "
+if opts.internal_ile_q_time_pregrid_factor is not None:
+    # HELPER passthrough, exactly like the two options above and for the same reason.
+    cmd += " --internal-ile-q-time-pregrid-factor " + str(opts.internal_ile_q_time_pregrid_factor) + " "
 if not(opts.internal_ile_n_chunk is None):
     cmd += " --internal-ile-n-chunk {} ".format(int(opts.internal_ile_n_chunk))
 # If user provides ini file *and* ini file has fake-cache field, generate a local.cache file, and pass it as argument
@@ -1470,6 +1958,8 @@ if opts.fake_data_cache:
     if len(event_dict["IFOs"]) >0 :
         short_list = " {} ".format(event_dict['IFOs'])        
         cmd += " --manual-ifo-list {} ".format(short_list.replace(' ',''))
+if extra_args_helper:
+    cmd += " " + " ".join(shlex.quote(x) for x in extra_args_helper) + " "
 print( cmd)
 if os.path.exists('helper_ile_args.txt'):
     # This is generated output, not an input.  Remove it before invoking the
@@ -1482,6 +1972,14 @@ if _helper_rc != 0:
     print(" FAILURE: helper call exited nonzero; refusing to use any pre-existing "
           "helper_ile_args.txt")
     sys.exit(1)
+if eccentric_phase_pipeline.requested(opts):
+    if _helper_rc != 0:
+        raise RuntimeError('Helper failed before freezing the eccentric-phase mass anchor')
+    from RIFT.misc import eccentric_phase_policy
+    eccentric_phase_build = eccentric_phase_policy.read_into(opts)
+    if not opts.skip_reproducibility:
+        with open('reproducibility/the_arguments_used.json','w') as f:
+            json.dump(vars(opts),f)
 # we MUST make helper_ile_args.txt
 if not(os.path.exists('helper_ile_args.txt')):
     print(" FAILURE: helper call failed to generate required file helper_ile_args.txt")
@@ -1584,6 +2082,118 @@ if not(opts.manual_extra_ile_args is None):
     line += " {} ".format(opts.manual_extra_ile_args)  # embed with space on each side, avoid collisions
     if '--declination ' in opts.manual_extra_ile_args:   # if we are pinning dec, we aren't using a cosine coordinate. Don't mess up.
         line = line.replace('--declination-cosine-sampler', '')
+# --- Time-domain (Toeplitz) inner product + glitch marginalization passthroughs ---
+#   Default None/OFF => nothing appended => byte-identical args_ile.txt.  When the TD inner
+#   product is requested, thread the ILE flags of the same name into args_ile.txt.  The
+#   --glitch-basis-file .npz files are additionally routed onto the ILE condor transfer list
+#   (via ile_additional_files_to_transfer, the same mechanism/idiom PSD-independent auxiliary
+#   files already use) and the ILE flag is rewritten to the transferred BASENAME on OSG /
+#   file-transfer (mirroring the PSD --psd-file convention: abspath in the transfer list =
+#   condor source, basename on the execute node), while a shared-FS (non-OSG) run keeps the
+#   absolute path exactly as PSD files do.
+def _as_list(_v):
+    # append-action gives a list on the CLI; an ini's eval() of a quoted scalar gives a str.
+    if _v is None:
+        return []
+    return _v if isinstance(_v, (list, tuple)) else [_v]
+if opts.internal_ile_inner_product:
+    line += " --internal-ile-inner-product {} ".format(opts.internal_ile_inner_product)
+    if opts.internal_ile_td_solver:
+        line += " --td-solver {} ".format(opts.internal_ile_td_solver)
+    if not(opts.internal_ile_td_acf_duration is None):
+        line += " --td-acf-duration {} ".format(opts.internal_ile_td_acf_duration)
+    if not(opts.internal_ile_td_analysis_start is None):
+        line += " --td-analysis-start {} ".format(opts.internal_ile_td_analysis_start)
+    if not(opts.internal_ile_td_analysis_end is None):
+        line += " --td-analysis-end {} ".format(opts.internal_ile_td_analysis_end)
+    if _as_list(opts.internal_ile_td_gap) and opts.internal_ile_td_highpass is None:
+        print(" FAILURE: --internal-ile-td-gap requires --internal-ile-td-highpass FREQ (e.g. 10)")
+        sys.exit(1)
+    for _gap in _as_list(opts.internal_ile_td_gap):
+        line += " --td-gap {} ".format(_gap)
+    for _gb in _as_list(opts.internal_ile_glitch_basis):
+        line += " --glitch-basis {} ".format(_gb)
+    if opts.internal_ile_glitch_sigma:
+        line += " --glitch-sigma {} ".format(opts.internal_ile_glitch_sigma)
+    for _spec in _as_list(opts.internal_ile_glitch_basis_file):
+        _ifo, _path = _spec.split(":", 1)
+        _path_abs = os.path.abspath(os.path.expanduser(_path))
+        if not os.path.isfile(_path_abs):
+            print(" FAILURE: --internal-ile-glitch-basis-file {}: no such file {}".format(_ifo, _path_abs))
+            sys.exit(1)
+        if opts.use_osg:
+            for _source in (opts.ile_additional_files_to_transfer or "").split(","):
+                if not _source:
+                    continue
+                _source_abs = os.path.abspath(os.path.expanduser(_source))
+                if (os.path.basename(_source_abs) == os.path.basename(_path_abs)
+                        and os.path.realpath(_source_abs) != os.path.realpath(_path_abs)):
+                    print(" FAILURE: OSG glitch basis basename collision: {} and {}".format(
+                        _source_abs, _path_abs))
+                    sys.exit(1)
+        # abspath onto the transfer list (condor source); basename on OSG execute nodes.
+        opts.ile_additional_files_to_transfer = (
+            (opts.ile_additional_files_to_transfer + "," + _path_abs)
+            if opts.ile_additional_files_to_transfer else _path_abs)
+        _ref = os.path.basename(_path_abs) if opts.use_osg else _path_abs
+        line += " --glitch-basis-file {}:{} ".format(_ifo, _ref)
+    # td-gs flags (fully time-domain code path)
+    if not(opts.internal_ile_td_mref is None):
+        line += " --td-mref {} ".format(opts.internal_ile_td_mref)
+    for _piece in _as_list(opts.internal_ile_td_piece):
+        line += " --td-piece {} ".format(_piece)
+    for _piece in _as_list(opts.internal_ile_td_piece_ifo):
+        line += " --td-piece-ifo {} ".format(_piece)
+    for _off in _as_list(opts.internal_ile_td_ifo_time_offset):
+        line += " --td-ifo-time-offset {} ".format(_off)
+    if not(opts.internal_ile_td_dense_max_n is None):
+        line += " --td-dense-max-n {} ".format(opts.internal_ile_td_dense_max_n)
+    if not(opts.internal_ile_td_u_stride is None):
+        line += " --td-u-stride {} ".format(opts.internal_ile_td_u_stride)
+    if opts.internal_ile_td_u_method:
+        line += " --td-u-method {} ".format(opts.internal_ile_td_u_method)
+    if not(opts.internal_ile_td_subsample is None):
+        line += " --td-subsample {} ".format(opts.internal_ile_td_subsample)
+    if not(opts.internal_ile_td_highpass is None):
+        line += " --td-highpass {} ".format(opts.internal_ile_td_highpass)
+    if not(opts.internal_ile_td_u_svd_tol is None):
+        line += " --td-u-svd-tol {} ".format(opts.internal_ile_td_u_svd_tol)
+    if not(opts.internal_ile_td_acf_cond is None):
+        line += " --td-acf-cond {} ".format(opts.internal_ile_td_acf_cond)
+    if opts.internal_ile_td_calibration_correction_type:
+        line += " --td-calibration-correction-type {} ".format(opts.internal_ile_td_calibration_correction_type)
+    if not(opts.internal_ile_td_calibration_fir_half_length is None):
+        line += " --td-calibration-fir-half-length {} ".format(opts.internal_ile_td_calibration_fir_half_length)
+    if opts.internal_ile_td_whiteness_check:
+        line += " --td-whiteness-check "
+    for _spec in _as_list(opts.internal_ile_td_acf_file):
+        _ifo, _path = _spec.split(":", 1)
+        _path_abs = os.path.abspath(os.path.expanduser(_path))
+        if not os.path.isfile(_path_abs):
+            print(" FAILURE: --internal-ile-td-acf-file {}: no such file {}".format(_ifo, _path_abs))
+            sys.exit(1)
+        opts.ile_additional_files_to_transfer = (
+            (opts.ile_additional_files_to_transfer + "," + _path_abs)
+            if opts.ile_additional_files_to_transfer else _path_abs)
+        _ref = os.path.basename(_path_abs) if opts.use_osg else _path_abs
+        line += " --td-acf-file {}:{} ".format(_ifo, _ref)
+elif (opts.internal_ile_td_gap or opts.internal_ile_glitch_basis or
+      opts.internal_ile_glitch_basis_file or opts.internal_ile_glitch_sigma or
+      opts.internal_ile_td_solver or opts.internal_ile_td_analysis_start is not None or
+      opts.internal_ile_td_analysis_end is not None or opts.internal_ile_td_acf_duration is not None or
+      opts.internal_ile_td_mref is not None or opts.internal_ile_td_piece or opts.internal_ile_td_piece_ifo or
+      opts.internal_ile_td_ifo_time_offset or opts.internal_ile_td_acf_file or
+      opts.internal_ile_td_dense_max_n is not None or opts.internal_ile_td_u_stride is not None or
+      opts.internal_ile_td_u_method or opts.internal_ile_td_acf_cond is not None or
+      opts.internal_ile_td_u_svd_tol is not None or opts.internal_ile_td_highpass is not None or
+      opts.internal_ile_td_whiteness_check or opts.internal_ile_td_subsample is not None or
+      opts.internal_ile_td_calibration_correction_type is not None or
+      opts.internal_ile_td_calibration_fir_half_length is not None):
+    print(" FAILURE: --internal-ile-td-* / --internal-ile-glitch-* require "
+          "--internal-ile-inner-product td-toeplitz or td-gs")
+    sys.exit(1)
+if opts.ile_zero_likelihood_data_free:
+    line += " --zero-likelihood --zero-likelihood-data-free "
 if opts.internal_ile_force_adapt_all:
     line += " --force-adapt-all "
 # NOTE on per-distance export (grid/slices): the --last-iteration-export-*
@@ -1620,6 +2230,15 @@ if opts.internal_ile_srate_time_resampling:
 # distance-marginalization code path (kept in args_ile.txt); the fused kernel
 # additionally requires GPU and falls back to the loop method otherwise.
 if opts.calmarg_envelope_directory:
+    from RIFT.calmarg.calibration import correction_types_argument
+    _cal_td_gs = opts.internal_ile_inner_product == "td-gs"
+    if _cal_td_gs and opts.calmarg_correction_type is not None:
+        parser.error("td-gs uses --internal-ile-td-calibration-correction-type; "
+                     "--calmarg-correction-type is for the frequency-domain routes")
+    _cal_envelope_type = "template" if _cal_td_gs else opts.calmarg_correction_type
+    cal_types_arg = correction_types_argument(_cal_envelope_type, event_dict["IFOs"])
+    if not _cal_td_gs:
+        line += " --calibration-correction-type {} ".format(cal_types_arg)
     cal_dir = os.path.abspath(opts.calmarg_envelope_directory)
     cal_dir_arg = cal_dir
     if opts.use_osg_file_transfer:
@@ -1660,7 +2279,8 @@ if opts.calmarg_envelope_directory:
             try:
                 import RIFT.calmarg.generate_realizations as _genr_ph, RIFT.calmarg.breadcrumbs as _bcr_ph
                 _cal_ph = _genr_ph.prior_cal_breadcrumb_dict(cal_dir, list(event_dict["IFOs"]),
-                              fmin_template, srate/2. - 1., opts.calmarg_spline_count)
+                              fmin_template, srate/2. - 1., opts.calmarg_spline_count,
+                              correction_types=_cal_envelope_type)
                 _bcr_ph.save(_cal_ph_path, cal=_cal_ph, meta=dict(placeholder=True, iteration=-1))
             except Exception as _e_calph:
                 print("  WARNING: could not build prior cal placeholder ({}); writing 0-byte placeholder (needs the ILE empty-breadcrumb guard).".format(_e_calph))
@@ -1714,7 +2334,35 @@ if opts.extrinsic_handoff:
 # opts-keyed version skipped entirely.  Called unconditionally for that reason.
 refuse_unless_time_quadrature_emitted(
     opts.internal_ile_time_marginalization_quadrature, line, "args_ile.txt")
+# The early --use-jax-ile refusal reads only the pipeline option; a quadrature passed by
+# hand through --manual-extra-ile-args reaches the JAX driver too, so check the bytes.
+if opts.use_jax_ile:
+    refuse_jax_unsupported_time_quadrature(line, "args_ile.txt")
+# Same discipline, same reason, for the Q_lm pregrid factor -- including the forced-cubic-stencil
+# conflict, which can only be checked here: --interpolate-time is resolved and emitted by the
+# helper, so it is not visible to this script until `line` is fully assembled.
+# Extra-parameter waveform-transform seam (validated above).  The plugin/ini ride the ILE
+# transfer list as absolute paths and are referenced by basename on OSG, as the glitch-basis
+# files are.  The seam runs only on NoLoop, so --force-xpy is added (inert where cupy loads)
+# and the finished line is checked against ILE's own refusal list.
+if _wt_requested:
+    try:
+        _wt_text, opts.ile_additional_files_to_transfer = _wt_pipeline.ile_arguments(
+            opts, opts.ile_additional_files_to_transfer, bool(opts.use_osg))
+    except ValueError as _wt_exc:
+        raise SystemExit("pseudo_pipe: {}".format(_wt_exc))
+    line += _wt_text
+    if "--force-xpy" not in shlex.split(line):
+        line += " --force-xpy "
+    _wt_bad = _wt_pipeline.ile_argument_refusals(line)
+    if _wt_bad:
+        raise SystemExit("pseudo_pipe: {}-*: the ILE line would be refused: {}".format(
+            _wt_pipeline.PREFIX, "; ".join(_wt_bad)))
+refuse_unless_q_time_pregrid_emitted(
+    opts.internal_ile_q_time_pregrid_factor, line, "args_ile.txt")
 
+if eccentric_phase_pipeline.requested(opts):
+    eccentric_phase_policy.check_final_ile(eccentric_phase_build,line)
 with open('args_ile.txt','w') as f:
         f.write(line)
 
@@ -1755,6 +2403,14 @@ with open ("helper_test_args.txt",'r') as f:
 with open("helper_cip_arg_list.txt",'r') as f:
         raw_lines = f.readlines()
 
+# RF transverse opt-in: the helper may switch an unforced fit to rf. Build the DAG as an
+# explicit --cip-fit-method rf run (flat CIP workers).
+if opts.rf_transverse_spin_coordinates and opts.cip_fit_method is None and any(
+        '--fit-method rf' in ' '.join(line.split()) for line in raw_lines):
+    opts.cip_fit_method = 'rf'
+    npts_it *= 2  # as for explicit rf, above
+    print(" RF transverse-spin: helper selected rf; building as --cip-fit-method rf ")
+
 # MODIFY EXPLODE REQUEST
 if opts.cip_explode_jobs_auto and event_dict["SNR"]:
     snr = event_dict["SNR"]
@@ -1791,6 +2447,25 @@ if opts.internal_cip_transverse_tails:
     opts.cip_explode_jobs_last = int(np.ceil(_base_last * _sc))
     print("  [transverse-tails] scaled CIP worker cohort x{}: cip-explode-jobs {} -> {}, -last {} -> {}".format(_sc, _base, opts.cip_explode_jobs, _base_last, opts.cip_explode_jobs_last))
 
+def cip_n_eff_for_group(is_last, n_sample_target, n_workers, n_workers_last, cap_neff,
+                        neff_internal=None, neff_internal_last=None, neff_lower_bound=None):
+    """Per-worker CIP --n-eff for one iteration group.
+
+    With the three overrides unset this is the historical value, unchanged.
+    """
+    if not is_last:
+        n_eff = int(n_sample_target/n_workers)
+        n_eff = np.amin([cap_neff/n_workers + 1, n_eff]) # n_eff: make sure to do *less* than the limit. Lowering this saves immensely on internal/exploration runtime
+        if neff_internal is not None:
+            n_eff = neff_internal
+    else:
+        n_eff = int(n_sample_target/n_workers_last)
+        if neff_internal_last is not None:
+            n_eff = neff_internal_last
+    if (neff_lower_bound is not None) and (n_eff < neff_lower_bound):
+        n_eff = neff_lower_bound
+    return n_eff
+
 # Add arguments to the file we will use
 instructions_cip = list(map(lambda x: x.rstrip().split(' '), raw_lines))#np.loadtxt("helper_cip_arg_list.txt", dtype=str)
 n_iterations =0
@@ -1817,12 +2492,10 @@ for indx in np.arange(len(instructions_cip)):
     n_workers_last =n_workers
     if opts.cip_explode_jobs_last:
         n_workers_last = opts.cip_explode_jobs_last
-    n_eff_cip_last = int(n_sample_target/n_workers_last)
-    if indx < len(instructions_cip)-1: # on all but 
-        n_eff_cip_here= int(n_sample_target/n_workers)
-        n_eff_cip_here = np.amin([opts.internal_cip_cap_neff/n_workers + 1, n_eff_cip_here]) # n_eff: make sure to do *less* than the limit. Lowering this saves immensely on internal/exploration runtime
-    else:
-        n_eff_cip_here = n_eff_cip_last
+    n_eff_cip_here = cip_n_eff_for_group(indx == len(instructions_cip)-1, n_sample_target, n_workers, n_workers_last, opts.internal_cip_cap_neff,
+                                         neff_internal=opts.internal_cip_neff_internal,
+                                         neff_internal_last=opts.internal_cip_neff_internal_last,
+                                         neff_lower_bound=opts.internal_cip_neff_lower_bound)
     n_sample_min_per_worker = int(n_eff_cip_here/100)+2  # need at least 2 samples, and don't have any worker fall down on the job too much compared to the target
 
     # Analyze the iteration report
@@ -1869,11 +2542,13 @@ for indx in np.arange(len(instructions_cip)):
         # Must use mtotal, q coordinates!  Change defaults
         line = line.replace('parameter mc', 'parameter mtot')
         line = line.replace('parameter delta_mc', 'parameter q')
+        line = line.replace('parameter-nofit mc ', 'parameter-nofit mtot ')  # mu1/mu2 fit basis samples mc as nofit
         line += " --prior-tapered-mass-ratio "
     elif opts.hierarchical_merger_prior_2g:
         # Must use mtotal, q coordinates! Change defaults
         line = line.replace('parameter mc', 'parameter mtot')
         line = line.replace('parameter delta_mc', 'parameter q')
+        line = line.replace('parameter-nofit mc ', 'parameter-nofit mtot ')
         line += " --prior-gaussian-mass-ratio --prior-gaussian-spin1-magnitude "   # should require precessing analysis
     elif opts.assume_highq and ('s1z' in line):
         if opts.cip_sampler_method not in {'GMM', 'AV', 'portfolio'}:
@@ -1938,10 +2613,11 @@ for indx in np.arange(len(instructions_cip)):
 
     if opts.fit_save_gp:
         line += " --fit-save-gp my_gp "  # fiducial filename, stored in each iteration
-    line += " --eccentricity-prior {}".format(opts.eccentricity_prior)
+    if not eccentric_phase_pipeline.requested(opts):
+        line += " --eccentricity-prior {}".format(opts.eccentricity_prior)
     if opts.use_EOB_parameters:
         line += " --use-EOB-parameters --parameter a6c --a6c-min {} --a6c-max {} ".format(opts.force_a6c_min,opts.force_a6c_max)
-    if opts.assume_eccentric:
+    if opts.assume_eccentric and not eccentric_phase_pipeline.requested(opts):
         if opts.use_meanPerAno:
             line += " --parameter meanPerAno --use-meanPerAno "
         if opts.use_eccentricity_squared:
@@ -2006,7 +2682,7 @@ if opts.cip_quadratic_first:
     lines[0]=lines[0].replace(' --fit-method gp ', ' --fit-method quadratic ')
     lines[0]=lines[0].replace(' --parameter delta_mc ', ' --parameter eta ')   # almost without fail we are using mc, delta_mc, xi  as zeroth layer
 
-if opts.assume_eccentric:
+if opts.assume_eccentric and not eccentric_phase_pipeline.requested(opts):
     # iteration 0 is eccentricity_squared and nofit meanPerAno
     lines[0] = lines[0].replace('--parameter eccentricity ','--parameter eccentricity_squared ')
     if opts.use_meanPerAno:
@@ -2040,16 +2716,52 @@ if opts.internal_use_amr:
         if not(opts.assume_lowlatency_tradeoffs):
             lines[0] += " --intrinsic-param spin2z "
 
+# Final CIP lines: a retired RF mode from any route (e.g. --manual-extra-cip-args) fails here, not after ILE.
+from RIFT.misc.rf_transverse_spin import retired_problem
+for indx_rf, line_rf in enumerate(lines):
+    if retired_problem(line_rf):
+        raise ValueError('CIP stage {}: {}'.format(indx_rf, retired_problem(line_rf)))
+
+if eccentric_phase_pipeline.requested(opts):
+    eccentric_phase_build=eccentric_phase_policy.finalize_map(opts,eccentric_phase_build,lines)
+    if not opts.skip_reproducibility:
+        with open('reproducibility/the_arguments_used.json','w') as f:
+            json.dump(vars(opts),f)
+    lines = [eccentric_phase_pipeline.stage_arguments(line,
+        opts.eccentric_phase_reference_frequency,opts.eccentric_phase_target_frequency,
+        **eccentric_phase_models.worker_options(opts)) for line in lines]
+    if not any(eccentric_phase_pipeline.FLAG in line for line in lines):
+        raise ValueError('No CIP stage fits native eccentricity/anomaly for the requested effective coordinates')
+
+if _wt_requested:
+    # Every CIP iteration fits or pins each lambda (the guard before the DAG checks the result).
+    _wt_cip_text = _wt_pipeline.cip_injection(_wt_ranges, _wt_pins)
+    lines = [line.rstrip("\n") + _wt_cip_text + "\n" for line in lines]
+
 with open("args_cip_list.txt",'w') as f:
    if not(opts.internal_truncate_cip_arg_list is None):
+       if opts.internal_truncate_cip_arg_list < 1:
+           parser.error("--internal-truncate-cip-arg-list must be positive")
        lines = lines[-opts.internal_truncate_cip_arg_list:]  # truncate the cip arg list file
+       n_iterations = sum(1 if line.split()[0] == "Z" else int(line.split()[0].lstrip("G")) for line in lines)
+   if opts.assume_eccentric and not opts.internal_use_amr:
+       lines = configure_eccentricity_prior(lines, opts.eccentricity_prior)
    # The final CIP group produces both the published posterior and the downstream grid,
    # so it gets the duplicate-free fair draw (capped at sum(w)/max(w)).  Internal
    # iterations keep the fair draw with duplicates allowed, so successive iterations feed
    # an unbiased convergence test.  AMR arg lines drive a different executable that does
    # not accept the flag, so that path is left untouched.
-   if not(opts.internal_use_amr):
+   if not(opts.internal_use_amr) and not opts.internal_ile_deduplicate_grid:
        lines = flag_final_group_unique(lines)
+   if (opts.hierarchical_merger_prior_1g or opts.hierarchical_merger_prior_2g) and not opts.internal_use_amr:
+       # CIP exits 0 with no samples, after ILE has run, if its mass/spin prior lacks its coordinate
+       _needed = {'q', 'chi1'} if opts.hierarchical_merger_prior_2g else {'q'}
+       for indx, line in enumerate(lines):
+           _tokens = ' '.join(line.split()).replace('--parameter=', '--parameter ').replace('--parameter-nofit=', '--parameter-nofit ').split()
+           _sampled = {b for a, b in zip(_tokens, _tokens[1:]) if a in ('--parameter', '--parameter-nofit')}
+           if not _needed <= _sampled or 'mc' in _sampled:
+               print(" FAILURE: hierarchical merger prior needs CIP to sample {} and not mc; CIP line {} samples {}. Other options rewrote the mass coordinates.".format(sorted(_needed), indx, sorted(_sampled)))
+               sys.exit(1)
    for line in lines:
            f.write(line.rstrip("\n") + "\n")
 
@@ -2065,19 +2777,23 @@ with open("args_cip_list.txt",'w') as f:
 
 # Write puff file
 #puff_params = " --parameter mc --parameter delta_mc --parameter chieff_aligned "
-puff_max_it = opts.internal_force_puff_iterations
+puff_max_it = 4
 #  Read puff args from file, if present
 try:
     with open("helper_puff_max_it.txt",'r') as f:
         puff_max_it = int(f.readline())
 except:
     print( " No puff file ")
+if opts.internal_force_puff_iterations is not None:
+    puff_max_it = opts.internal_force_puff_iterations
 
 instructions_puff = np.loadtxt("helper_puff_args.txt", dtype=str)  # should be one line
 puff_params = ' '.join(instructions_puff)
 if opts.internal_puff_transverse:
     puff_params = puff_params.replace('--parameter chieff_aligned', '--parameter s1z_bar --parameter s2z_bar ')
     puff_params +=  ' --parameter phi1 --parameter phi2 --parameter chi1_perp_u --parameter chi2_perp_u --reflect-parameter chi1_perp_u --downselect-parameter chi1_perp_u  --downselect-parameter-range [0,1]  --reflect-parameter chi2_perp_u --downselect-parameter chi2_perp_u  --downselect-parameter-range [0,1] '
+    # s_z_bar past +-1 gives |chi|>1, which the chi1/chi2 downselect would discard: reflect instead.
+    puff_params += ' --reflect-parameter s1z_bar --downselect-parameter s1z_bar --downselect-parameter-range [-1,1] --reflect-parameter s2z_bar --downselect-parameter s2z_bar --downselect-parameter-range [-1,1] '
 puff_args_late = ''   # appended AFTER the force-away string surgery below; see the note there
 if opts.internal_puff_anisotropic:
     # ANISOTROPIC puff (transverse-spin study 2026-08).  Leave the global --puff-factor alone -- the
@@ -2106,6 +2822,10 @@ if opts.internal_cip_transverse_tails:
     # safe to append them unconditionally here.
     puff_params += ' --append-with-random-parameter chi1_perp --append-with-random-fraction {} '.format(opts.internal_cip_transverse_tails_puff_fraction)
     puff_max_it = max(puff_max_it, 30)
+if eccentric_phase_pipeline.requested(opts):
+    puff_params = eccentric_phase_pipeline.puff_arguments(puff_params,
+        opts.eccentric_phase_reference_frequency,opts.eccentric_phase_target_frequency,
+        **eccentric_phase_models.worker_options(opts))
 if opts.assume_matter:
 #    puff_params += " --parameter LambdaTilde "  # should already be present
     puff_max_it +=5   # make sure we resolve the correlations
@@ -2179,9 +2899,26 @@ with open("args_puff.txt",'w') as f:
         # --manual-extra-puff-args is.
         if puff_args_late:
             puff_args += " {} ".format(puff_args_late)
+        if _wt_requested:
+            puff_args += _wt_pipeline.puff_injection(_wt_ranges, _wt_reflect)
         if not(opts.manual_extra_puff_args is None):
             puff_args += " {} ".format(opts.manual_extra_puff_args)  # embed with space on each side, avoid collisions
+        from RIFT.misc import periodic_puff_pipeline
+        puff_args = periodic_puff_pipeline.arguments(puff_args, opts.puff_periodic_mode)
         f.write("X " + puff_args)
+
+if opts.internal_puff_mu_random_transverse:
+    from RIFT.misc import mu_puffball_pipeline
+    # The refinement grid has measured transverse covariance. The early aligned
+    # grid does not: keep its RANDOM transverse discovery out of that covariance.
+    # Each puff line is paired with a CIP batch, including its count/Z/G prefix.
+    # Keep args_puff.txt as the legacy single configuration for other consumers.
+    scheduled_puff_args = mu_puffball_pipeline.stage_arguments(lines, puff_args)
+    with open('args_puff_list.txt', 'w') as f:
+        f.write('\n'.join(scheduled_puff_args) + '\n')
+    # Ensure the first batch can actually puff. Preserve the existing stop
+    # policy for subsequent outer batches; subdags retain their normal policy.
+    puff_max_it = max(puff_max_it, int(lines[0].split()[0].lstrip('G')) - 1)
 
 # Create archive dag.  Based on Udall's experience/code
 #    * if ini file, use it
@@ -2189,11 +2926,33 @@ with open("args_puff.txt",'w') as f:
 if opts.archive_pesummary_label:
     os.mkdir("pesummary")
     rundir = base_dir+"/"+dirname_run
+    # When calibration reweighting runs, BOTH posteriors are published: the
+    # extrinsic samples as produced, and the calibration-reweighted ones.  A
+    # single page carrying both is what a reviewer actually wants -- the
+    # question is nearly always "what did calibration do to this?" -- and it
+    # removes a divergence between the two pipeline builders, which had been
+    # publishing different single posteriors under identical flags.
+    labels = [opts.archive_pesummary_label]
     if opts.add_extrinsic:
-        samplestr = " --samples " + rundir +"/extrinsic_posterior_samples.dat "
+        samples = [rundir + "/extrinsic_posterior_samples.dat"]
+        if opts.calibration_reweighting:
+            samples.append(rundir + "/reweighted_posterior_samples.dat")
+            labels.append(opts.archive_pesummary_label + "_calmarg")
     else:
-        samplestr = " --samples " + rundir + "/posterior_samples-$(macroiteration).dat "
-    labelstr = " --labels {} ".format(opts.archive_pesummary_label)
+        samples = [rundir + "/posterior_samples-$(macroiteration).dat"]
+    # ONE --samples taking every file, not one flag per file.  pesummary's
+    # --samples is a plain store action with nargs='+', not append, so a second
+    # occurrence REPLACES the first: `--samples A --samples B` publishes only B
+    # while --labels still carries two names, so the page is one posterior
+    # wearing the wrong label and the counts silently disagree.  Verified
+    # against pesummary's own parser rather than its documentation.
+    samplestr = " --samples {} ".format(" ".join(samples))
+    labelstr = " --labels {} ".format(" ".join(labels))
+    if len(labels) != len(samples):
+        raise SystemExit(
+            "pseudo_pipe: internal error -- {} pesummary labels for {} sample "
+            "files. The archived page would mislabel its posteriors.".format(
+                len(labels), len(samples)))
     configstr=""
     if opts.use_ini:
         configstr = " -c " +opts.use_ini
@@ -2227,6 +2986,59 @@ if not (opts.manual_initial_grid is None):
         # shutil.copyfile is format-agnostic: works for either .xml.gz or
         # .dat as long as the source matches the active mode.
         shutil.copyfile(opts.manual_initial_grid, "proposed-grid." + grid_suffix_pp)
+        if _use_hpip_pp:
+            proposed_grid = "proposed-grid.dat"
+            if not hyperpipeline_io.sniff(proposed_grid):
+                raise SystemExit(
+                    "pseudo_pipe: Hyperpipe --manual-initial-grid must be a "
+                    "self-describing hyperpipeline ASCII grid with a "
+                    "RIFT_HYPERPIPELINE_V1 marker or '# lnL sigma_lnL ...' "
+                    "header: {}".format(opts.manual_initial_grid))
+            try:
+                table, columns = hyperpipeline_io.read_table(proposed_grid)
+            except (OSError, ValueError, TypeError) as exc:
+                raise SystemExit(
+                    "pseudo_pipe: unable to read Hyperpipe manual grid {}: {}"
+                    .format(opts.manual_initial_grid, exc))
+            if tuple(columns[:2]) != ("lnL", "sigma_lnL"):
+                raise SystemExit(
+                    "pseudo_pipe: Hyperpipe manual grid must begin with "
+                    "lnL sigma_lnL columns; got {}".format(columns))
+            missing = [name for name in ("m1", "m2") if name not in columns]
+            if missing:
+                raise SystemExit(
+                    "pseudo_pipe: Hyperpipe manual grid is missing required "
+                    "ILE columns {}".format(missing))
+            if len(np.atleast_1d(table)) == 0:
+                raise SystemExit(
+                    "pseudo_pipe: Hyperpipe manual grid contains no data rows")
+
+# Transverse-spin seed climb, setup-time variant: append seeds to the proposed grid
+if opts.transverse_seed_climb == "setup":
+    if _use_hpip_pp:
+        raise SystemExit("pseudo_pipe: --transverse-seed-climb writes sim_inspiral XML; incompatible with RIFT_HYPERPIPELINE_FORMAT")
+    cmd_climb = "util_TransverseSeedClimb.py --ile-args args_ile.txt --inj-file proposed-grid.xml.gz --inj-file-out proposed-grid --append-to-input --output-json seed_climb.json --output-dat seed_climb_history.dat " + opts.transverse_seed_climb_args
+    # local.cache is staged into the run directory only later in this script
+    if not os.path.exists("local.cache") and opts.fake_data_cache and "--cache" not in opts.transverse_seed_climb_args:
+        cmd_climb += " --cache {} ".format(opts.fake_data_cache)
+    if "--psd-file" not in opts.transverse_seed_climb_args:
+        with open("args_ile.txt") as f:
+            _toks = shlex.split(f.read())
+        _psds = []
+        for _k, _tok in enumerate(_toks):
+            if _tok in ("--psd-file", "-p") and _k + 1 < len(_toks):
+                _psds.append(_toks[_k + 1])
+            elif _tok.startswith("--psd-file="):
+                _psds.append(_tok.split("=", 1)[1])
+            elif _tok.startswith("-p") and not _tok.startswith("--") and len(_tok) > 2:
+                _psds.append(_tok[2:])
+        _missing = [_psd.split("=", 1)[1] for _psd in _psds
+                    if not os.path.exists(_psd.split("=", 1)[1])]
+        if _missing:
+            raise SystemExit("pseudo_pipe: --transverse-seed-climb setup needs the PSD files {} in the run directory at setup time; pass --psd-file IFO=/abs/path in --transverse-seed-climb-args, or use 'dag' mode".format(_missing))
+    print(" Transverse seed climb (setup): ", cmd_climb)
+    if os.system(cmd_climb) != 0:
+        raise SystemExit("pseudo_pipe: util_TransverseSeedClimb.py failed; see output above")
 
 # override npts_it if needed
 if opts.internal_n_evaluations_per_iteration:
@@ -2259,9 +3071,26 @@ if opts.pipeline_builder:  # explicit override wins, for clean side-by-side A/B 
     if opts.use_subdags and opts.pipeline_builder != "AlternateIteration":
         # use_subdags is set either by the user or force-set by --internal-use-amr (which REQUIRES the Alternate builder)
         print(" WARNING: --pipeline-builder {} overrides --use-subdags routing; AMR/subdag runs require AlternateIteration ".format(opts.pipeline_builder))
-    cepp = "create_event_parameter_pipeline_" + opts.pipeline_builder
-print(" Pipeline builder (create_event_parameter_pipeline_*): ", cepp)
-cmd =cepp+ "  --ile-n-events-to-analyze {} --input-grid proposed-grid.{} --ile-exe  `which integrate_likelihood_extrinsic_batchmode`   --ile-args `pwd`/args_ile.txt --cip-args-list args_cip_list.txt --test-args args_test.txt --request-memory-CIP {} --request-memory-ILE {} --n-samples-per-job ".format(n_jobs_per_worker,grid_suffix_pp,cip_mem,ile_mem) + str(npts_it) + " --working-directory `pwd` --n-iterations " + str(n_iterations) + ("" if use_multiapprox else " --n-iterations-subdag-max {} ".format(opts.internal_n_iterations_subdag_max)) + "  --n-copies {} ".format(opts.ile_copies) + "   --ile-retries "+ str(opts.ile_retries) + " --general-retries " + str(opts.general_retries)
+    if opts.pipeline_builder == "Hyperpipe":
+        cepp = "create_eos_posterior_pipeline"
+    else:
+        cepp = "create_event_parameter_pipeline_" + opts.pipeline_builder
+print(" Pipeline builder: ", cepp)
+# Resolve the ILE executable: --use-jax-ile wins (mutual exclusion with --ile-exe was
+# already enforced above), then an explicit --ile-exe, then the historical default.
+if opts.use_jax_ile:
+    resolved_ile_exe = "`which integrate_likelihood_extrinsic_jax`"
+elif opts.ile_exe:
+    resolved_ile_exe = "'{}'".format(opts.ile_exe)
+else:
+    resolved_ile_exe = "`which integrate_likelihood_extrinsic_batchmode`"
+cmd =cepp+ "  --ile-n-events-to-analyze {} --input-grid proposed-grid.{} --ile-exe  {}   --ile-args `pwd`/args_ile.txt --cip-args-list args_cip_list.txt --test-args args_test.txt --request-memory-CIP {} --request-memory-ILE {} --n-samples-per-job ".format(n_jobs_per_worker,grid_suffix_pp,resolved_ile_exe,cip_mem,ile_mem) + str(npts_it) + " --working-directory `pwd` --n-iterations " + str(n_iterations) + ("" if use_multiapprox else " --n-iterations-subdag-max {} ".format(opts.internal_n_iterations_subdag_max)) + "  --n-copies {} ".format(opts.ile_copies) + "   --ile-retries "+ str(opts.ile_retries) + " --general-retries " + str(opts.general_retries)
+if opts.use_ini:
+    from RIFT.compression.config import enabled as auto_fit_enabled
+    if auto_fit_enabled(opts.use_ini):
+        if cepp != "create_event_parameter_pipeline_BasicIteration":
+            raise ValueError("auto-fit is currently supported by BasicIteration; use the standalone executable for other generators")
+        cmd += " --auto-fit-config " + shlex.quote(os.path.abspath(opts.use_ini))
 if use_multiapprox:
     # Every model on the SAME grid.  --approx is the primary; --approx-extra the
     # rest.  The builder marginalizes over them point by point in the loop and
@@ -2293,7 +3122,10 @@ if opts.assume_matter or opts.assume_eccentric or opts.assume_hyperbolic:
 if not(opts.ile_runtime_max_minutes is None):
     cmd += " --ile-runtime-max-minutes {} ".format(opts.ile_runtime_max_minutes)
 if not(opts.internal_use_amr) or opts.internal_use_amr_puff:
-    cmd+= " --puff-exe `which util_ParameterPuffball.py` --puff-cadence 1 --puff-max-it " + str(puff_max_it)+ " --puff-args `pwd`/args_puff.txt "
+    if opts.internal_puff_mu_random_transverse:
+        cmd += " --puff-exe `which util_ParameterPuffball.py` --puff-cadence 1 --puff-max-it {} --puff-args-list `pwd`/args_puff_list.txt ".format(puff_max_it)
+    else:
+        cmd+= " --puff-exe `which util_ParameterPuffball.py` --puff-cadence 1 --puff-max-it " + str(puff_max_it)+ " --puff-args `pwd`/args_puff.txt "
 if opts.use_EOB_parameters:
     cmd += " --use-EOB-parameters "
 if opts.calmarg_pilot:
@@ -2343,20 +3175,27 @@ if opts.calibration_reweighting and (not opts.bilby_pickle_file):
         cmd += " --calibration-reweighting-extra-args '{}' ".format(opts.calibration_reweighting_extra_args)
     if opts.calibration_reweighting_osg:
         cmd += " --calibration-reweighting-osg "
-        opts.calibration_reweighting_initial_extra_args += " --use_local_cal_files "
+        opts.calibration_reweighting_initial_extra_args = (
+            (opts.calibration_reweighting_initial_extra_args or "") +
+            " --use_local_cal_files ")
     if opts.calibration_reweighting_initial_extra_args:
-        cmd += " --calibration-reweighting-initial-extra-args '{}' ".format(opts.calibration_reweighting_initial_extra_args)
+        cmd += " --calibration-reweighting-initial-extra-args {} ".format(shlex.quote(opts.calibration_reweighting_initial_extra_args))
 elif opts.calibration_reweighting and opts.bilby_pickle_file:
     cmd += " --calibration-reweighting --calibration-reweighting-exe `which calibration_reweighting.py` --bilby-pickle-file {} ".format(str(opts.bilby_pickle_file))
     if opts.calibration_reweighting_count:
         cmd+= " --calibration-reweighting-count {} ".format(opts.calibration_reweighting_count)
+    if opts.calibration_reweighting_batchsize:
+        cmd += " --calibration-reweighting-batchsize {} ".format(
+            opts.calibration_reweighting_batchsize)
     if opts.calibration_reweighting_extra_args:
         cmd += " --calibration-reweighting-extra-args '{}' ".format(opts.calibration_reweighting_extra_args)
     if opts.calibration_reweighting_osg:
         cmd += " --calibration-reweighting-osg "
-        opts.calibration_reweighting_initial_extra_args += " --use_local_cal_files "
+        opts.calibration_reweighting_initial_extra_args = (
+            (opts.calibration_reweighting_initial_extra_args or "") +
+            " --use_local_cal_files ")
     if opts.calibration_reweighting_initial_extra_args:
-        cmd += " --calibration-reweighting-initial-extra-args '{}' ".format(opts.calibration_reweighting_initial_extra_args)
+        cmd += " --calibration-reweighting-initial-extra-args {} ".format(shlex.quote(opts.calibration_reweighting_initial_extra_args))
 if opts.internal_tabular_eos_file:
     cmd += " --use-tabular-eos-file "
 if opts.distance_reweighting:
@@ -2365,6 +3204,20 @@ if opts.use_gauss_early:
     cmd += " --cip-exe-G `which util_ConstructIntrinsicPosterior_GaussianResampling.py ` "
 if opts.first_iteration_jumpstart:
     cmd += " --first-iteration-jumpstart "
+if opts.transverse_seed_climb in ("dag", "parallel", "composite"):
+    if cepp != "create_event_parameter_pipeline_BasicIteration":
+        raise SystemExit("pseudo_pipe: --transverse-seed-climb dag is wired only for BasicIteration (got {}); use 'setup'".format(cepp))
+    with open("seed_climb_args.txt", "w") as f:
+        f.write("X " + opts.transverse_seed_climb_args)
+    cmd += " --seed-climb-exe {} --seed-climb-args `pwd`/seed_climb_args.txt --seed-climb-n-max {} ".format(opts.transverse_seed_climb_exe or "`which util_TransverseSeedClimb.py`", opts.transverse_seed_climb_n_max)
+    _sc_image = opts.transverse_seed_climb_singularity_image or os.environ.get("SINGULARITY_RIFT_SEED_CLIMB_IMAGE")
+    if _sc_image:
+        cmd += " --seed-climb-singularity-image {} ".format(_sc_image)
+    if opts.transverse_seed_climb_condor_commands:
+        cmd += " --seed-climb-condor-commands {} ".format(os.path.abspath(opts.transverse_seed_climb_condor_commands))
+    cmd += " --seed-climb-mode {} ".format({"dag": "prepend"}.get(opts.transverse_seed_climb, opts.transverse_seed_climb))
+    if opts.transverse_seed_climb_request_gpu:
+        cmd += " --seed-climb-request-gpu "
 if opts.internal_use_amr:
     print(" AMR prototype: Using hardcoded aligned-spin settings, assembling grid, requires coinc!")
     if _use_hpip_pp and opts.manual_initial_grid is None:
@@ -2434,7 +3287,7 @@ if opts.external_fetch_native_from:
     fetch_dict = {}
     fetch_dict['method'] = 'native'
     fetch_dict['source'] = opts.external_fetch_native_from
-    fetch_dict['n_max'] = 1000  # should tune this to grid structure needs; 1000 is probably safe; not yet implemented
+    fetch_dict['n_max'] = 1000  # NOW ENFORCED by util_FetchExternalGrid (it was previously computed and discarded): every native fetch is capped at the 1000 newest points, sorted by basename index.  Tune to grid structure needs.
     with open("my_dict.json",'w') as f:
         json.dump(fetch_dict,f)
     with open("fetch_args.txt",'w') as f:
@@ -2457,8 +3310,16 @@ if opts.batch_extrinsic:
     cmd += " --last-iteration-extrinsic-batched-convert "
 if opts.internal_ile_request_disk:
     cmd += " --ile-request-disk {} ".format(opts.internal_ile_request_disk)
+if opts.internal_ile_deduplicate_grid:
+    cmd += " --ile-deduplicate-grid "
+if opts.internal_cip_singularity_image:
+    cmd += " --cip-singularity-image {} ".format(shlex.quote(opts.internal_cip_singularity_image))
+if opts.internal_cip_request_gpus:
+    cmd += " --request-gpus-CIP {} ".format(opts.internal_cip_request_gpus)
+if opts.internal_cip_require_gpus:
+    cmd += " --require-gpus-CIP {} ".format(shlex.quote(opts.internal_cip_require_gpus))
 if opts.internal_cip_request_disk:
-    cmd += " --cip-request-disk {} ".format(opts.internal_ile_request_disk)
+    cmd += " --cip-request-disk {} ".format(opts.internal_cip_request_disk)
 if opts.internal_general_request_disk:
     cmd += " --general-request-disk {} ".format(opts.internal_general_request_disk)
 if opts.use_ile_subdags:
@@ -2467,11 +3328,17 @@ if opts.cip_explode_jobs_dag:  # note name does not match name used in next leve
     cmd += " --cip-explode-jobs-subdag --cip-explode-jobs-dag --cip-explode-jobs 2 "  
 if opts.cip_explode_jobs:
    cmd+= " --cip-explode-jobs  " + str(opts.cip_explode_jobs) + " --cip-explode-jobs-dag "  # use dag workers
-   if opts.cip_fit_method and not(opts.cip_fit_method == 'gp'):
+   if opts.cip_fit_method and opts.cip_fit_method not in ('gp', 'gp-matern'):
        # if we are not using default GP fit, so all fit instances are equal
-       cmd += " --cip-explode-jobs-flat "  
+       cmd += " --cip-explode-jobs-flat "
    if opts.cip_explode_jobs_last:
        cmd += " --cip-explode-jobs-last {} ".format(opts.cip_explode_jobs_last)
+# Effective phase coordinates need flat workers for EVERY fit method, including the default gp:
+# CIP refuses stored fits (--fit-load-gp) with these coordinates, so each exploded worker must
+# compute its own fresh fit.  Either explode route above creates workers.
+if eccentric_phase_pipeline.requested(opts) and (opts.cip_explode_jobs or opts.cip_explode_jobs_dag) \
+   and ' --cip-explode-jobs-flat ' not in cmd:
+    cmd += " --cip-explode-jobs-flat "
 if opts.make_bw_psds:
     cmd+= " --use-bw-psd --bw-exe `which BayesWave` --bw-post-exe `which BayesWavePost` "
 if opts.use_osg:
@@ -2481,17 +3348,7 @@ if opts.use_osg:
     if not(opts.use_osg_file_transfer):
         cmd += " --use-cvmfs-frames "
     elif (opts.internal_truncate_files_for_osg_file_transfer):  # attempt to make copies of frame files, and set up to transfer them with *every* job (!)
-        if os.path.exists('local.cache'):
-            os.system("util_ForOSG_MakeTruncatedLocalFramesDir.sh .")
-        else:
-            print(" --- WARNING --- ")
-            print(" File truncation not yet performed")
-        # if environment variable active, check that frames were created! Fail otherwise
-        if 'RIFT_TRUNCATE_CHECK' in os.environ:
-            fnames_gwf = os.listdir('./frames_dir/')
-            if len(fnames_gwf)< len(event_dict["IFOs"]):
-                raise Exception(" Pipeline build failure: Problem generating truncated frames for OSG")
-            
+        # Frame staging is performed once, with checked failure handling, below.
 #        os.system("echo ../frames_dir >> helper_transfer_files.txt")
         cmd += " --frames-dir `pwd`/frames_dir "
     elif opts.use_osg_file_transfer:
@@ -2524,40 +3381,66 @@ if opts.calibration_reweighting:
         my_extra_string += " --use-eccentricity "
     if opts.manual_extra_ile_args:
          print(" calmarg: Parsing  ", opts.manual_extra_ile_args)
-         my_str_list = opts.manual_extra_ile_args.lstrip().split("--")
-         my_revised_args = []
-         # MANUAL PARSING, SO STUPID, but argparse does not do what I want
-         for arg_item in my_str_list:
-             if 'internal-waveform-extra-lalsuite-args' in arg_item:
-                 my_revised_args += ['--internal-waveform-extra-lalsuite-args', arg_item.replace('internal-waveform-extra-lalsuite-args', '')]
-             if 'internal-waveform-extra-kwargs' in arg_item:
-                 my_revised_args += ['--internal-waveform-extra-kwargs', arg_item.replace('internal-waveform-extra-kwargs', '')]
-        
-         # Parse string for waveform arguments
-         # Currently: fork off the lmax_nyquist (the most common scenario), leave the rest to a unified dictionary to pass on
-         # ISSUE: argparse parsing does not seem to work, fall back to optparse
-         my_parser=argparse.ArgumentParser()
-         my_parser.add_argument("--internal-waveform-extra-lalsuite-args",type=str,default=None)
-         my_parser.add_argument("--internal-waveform-extra-kwargs",type=str, default=None)
-         my_opts, unknown_opts =my_parser.parse_known_args(my_revised_args )
+         # Preserve shell argument boundaries, including nested dictionaries
+         # whose string values contain '--', apostrophes or double quotes.
+         my_parser = argparse.ArgumentParser()
+         my_parser.add_argument("--use-gwsignal", action='store_true')
+         my_parser.add_argument("--gwsignal-mode-conditioning", choices=("legacy", "native"), default="legacy")
+         my_parser.add_argument("--use-gwsignal-lmax-nyquist", type=int, default=None)
+         my_parser.add_argument("--internal-waveform-fd-L-frame", action='store_true')
+         my_parser.add_argument("--internal-waveform-fd-no-condition", action='store_true')
+         my_parser.add_argument("--internal-waveform-extra-lalsuite-args", type=str, default=None)
+         my_parser.add_argument("--internal-waveform-extra-kwargs", type=str, default=None)
+         my_opts, unknown_opts = my_parser.parse_known_args(shlex.split(opts.manual_extra_ile_args))
          print(' calmarg: parsed args ', my_opts, " and others ", unknown_opts)
+         effective_gwsignal = opts.use_gwsignal or my_opts.use_gwsignal
+         if my_opts.use_gwsignal and not opts.use_gwsignal:
+             my_extra_string += ' --use-gwsignal '
+         if my_opts.internal_waveform_fd_L_frame:
+             my_extra_string += ' --internal-waveform-fd-L-frame '
+         if my_opts.internal_waveform_fd_no_condition:
+             my_extra_string += ' --internal-waveform-fd-no-condition '
+         if effective_gwsignal and my_opts.internal_waveform_extra_lalsuite_args is not None:
+             my_parser.error("--internal-waveform-extra-lalsuite-args cannot be used with --use-gwsignal; "
+                             "use --internal-waveform-extra-kwargs for GWSignal backend options")
          my_extra_args = {}
-         if my_opts.internal_waveform_extra_kwargs:
-             my_arg_dict = eval(my_opts.internal_waveform_extra_kwargs)
-             # due to quoting, might not evaluate to a dictionary
-             if not(isinstance(my_arg_dict, dict)):
-                 my_arg_dict = eval(my_arg_dict)
-             if 'lmax_nyquist' in my_arg_dict:
-                 my_extra_string+= " --use-gwsignal-lmax-nyquist {} ".format(my_arg_dict['lmax_nyquist'])
-                 del my_arg_dict['lmax_nyquist'] # remove key
-             my_extra_args.update(my_arg_dict)
+         if my_opts.gwsignal_mode_conditioning == "native" and not effective_gwsignal:
+             my_parser.error("--gwsignal-mode-conditioning native requires --use-gwsignal")
+         if my_opts.gwsignal_mode_conditioning == 'native' and my_opts.internal_waveform_fd_no_condition:
+             my_parser.error('--gwsignal-mode-conditioning native conflicts with --internal-waveform-fd-no-condition')
+         if effective_gwsignal:
+             my_extra_args['gwsignal_mode_conditioning'] = my_opts.gwsignal_mode_conditioning
+         gwsignal_lmax_nyquist = my_opts.use_gwsignal_lmax_nyquist
+         if gwsignal_lmax_nyquist is not None and not effective_gwsignal:
+             # ILE does not select GWSignal merely because lmax was set.
+             # Keep the option in native wrapper kwargs to match that route.
+             my_extra_args['lmax_nyquist'] = gwsignal_lmax_nyquist
          if my_opts.internal_waveform_extra_lalsuite_args:
              my_arg_dict = eval(my_opts.internal_waveform_extra_lalsuite_args)
-             if not(isinstance(my_arg_dict, dict)):
+             if isinstance(my_arg_dict, str):
                  my_arg_dict = eval(my_arg_dict)
-             my_extra_args.update(my_arg_dict)
+             if not isinstance(my_arg_dict, dict):
+                 raise TypeError("--internal-waveform-extra-lalsuite-args must be a dictionary")
+             my_extra_args['extra_waveform_args'] = my_arg_dict
+         if my_opts.internal_waveform_extra_kwargs:
+             my_arg_dict = eval(my_opts.internal_waveform_extra_kwargs)
+             if isinstance(my_arg_dict, str):
+                 my_arg_dict = eval(my_arg_dict)
+             if not isinstance(my_arg_dict, dict):
+                 raise TypeError("--internal-waveform-extra-kwargs must be a dictionary")
+             if effective_gwsignal:
+                 my_extra_args['gwsignal_extra_kwargs'] = my_arg_dict
+                 # Also pass lmax_nyquist as the dedicated flag, as before: calibration
+                 # containers older than gwsignal_extra_kwargs read only that flag.
+                 # The dictionary value wins, as it does in ILE.
+                 if 'lmax_nyquist' in my_arg_dict:
+                     gwsignal_lmax_nyquist = my_arg_dict['lmax_nyquist']
+             else:
+                 my_extra_args.update(my_arg_dict)
+         if gwsignal_lmax_nyquist is not None and effective_gwsignal:
+             my_extra_string += ' --use-gwsignal-lmax-nyquist {} '.format(gwsignal_lmax_nyquist)
          if my_extra_args:
-            my_extra_string += ' --extra-waveform-kwargs "{}" '.format(my_extra_args)
+             my_extra_string += ' --extra-waveform-kwargs {} '.format(shlex.quote(repr(my_extra_args)))
 #         my_extra_string += ' ' + opts.manual_extra_ile_args + ' '
     if opts.use_ini:
         fref = unsafe_config_get(config,['engine','fref'])
@@ -2566,20 +3449,43 @@ if opts.calibration_reweighting:
         my_extra_string += ' --internal-waveform-fd-L-frame '
     if opts.calibration_reweighting_initial_extra_args:
         my_extra_string+= ' {} '.format(opts.calibration_reweighting_initial_extra_args) # make sure to add spaces/padding
-    cmd +=" --calibration-reweighting-initial-extra-args='  {}' ".format(my_extra_string)
+    cmd += " --calibration-reweighting-initial-extra-args={} ".format(
+        shlex.quote('  ' + my_extra_string))
+    # Match BasicIteration's shell-to-Condor conversion of the resolved policy.
+    calibration_effective_extra_args = dag_utils_generic.quote_arguments(
+        shlex.split(my_extra_string))
 #if opts.internal_mitigate_fd_J_frame =="L_frame" and opts.use_gwsignal and not(opts.manual_extra_ile_args):
 #    cmd +=" --calibration-reweighting-initial-extra-args='--internal-waveform-fd-L-frame --use-gwsignal' "
 if opts.condor_local_nonworker_igwn_prefix:
     cmd += " --condor-local-nonworker-igwn-prefix "
 
-# Make copy of local.cache for use in file transfer
-if opts.use_osg_file_transfer and opts.internal_truncate_files_for_osg_file_transfer and os.path.exists('local.cache'):
-    shutil.copyfile('local.cache', 'local_orig.cache')
-    # Move contents of ile_pre.sh here
-    os.system("cat local.cache > awk '{print $1, $2, $3, $4}' > local_stripped.cache")
-    os.system('for i in `ls frames_dir/*.gwf`; do echo frames_local/${i} ; done > base_paths.dat') # yes probably easier to do the ls myself
-    os.system("paste local_stripped.cache base_paths.dat > local_relative.cache ")
-    os.system("cp local_relative.cache local.cache")
+# An explicitly supplied PSD can live outside the new run directory on the
+# submit host.  OSG file-transfer workers see only sandbox basenames, so stage
+# the file now and make both current and legacy ILE argument records use that
+# execute-side name.  CVMFS and non-transfer paths retain their old behavior.
+if opts.use_osg_file_transfer and opts.use_online_psd_file:
+    hyperpipeline_io.stage_file_for_worker_arguments(
+        opts.use_online_psd_file,
+        os.getcwd(),
+        ["args_ile.txt", "helper_ile_args.txt"],
+    )
+
+# Stage frames before emitting jobs: a truncation failure must not leave a
+# seemingly launchable DAG or replace the cache with an empty file.
+# util_ForOSG_MakeTruncatedLocalFramesDir writes a cache of absolute
+# file://localhost URIs, so hyperpipeline_io.stage_prepared_frame_cache keeps
+# the low-level writer's worker-side cache regeneration (the PR #181
+# worker-relative rewrite, rewrite_cache_for_worker_transfer, is not applied
+# here: it would also overwrite the truncation step's local_orig.cache backup).
+if opts.use_osg_file_transfer and opts.internal_truncate_files_for_osg_file_transfer:
+    if opts.fake_data_cache:
+        shutil.copyfile(opts.fake_data_cache, "local.cache")
+    subprocess.run(["util_ForOSG_MakeTruncatedLocalFramesDir.sh", "."], check=True)
+    # Check only after the helper-produced or explicit cache has been staged.
+    if 'RIFT_TRUNCATE_CHECK' in os.environ:
+        fnames_gwf = [name for name in os.listdir('frames_dir') if name.endswith('.gwf')]
+        if len(fnames_gwf) < len(event_dict["IFOs"]):
+            raise RuntimeError("Pipeline build failure: Problem generating truncated frames for OSG")
 
 if not(ile_condor_commands is None):
     # create file
@@ -2613,29 +3519,607 @@ if opts.export_distance_slices and opts.export_distance_slices > 0:
     if opts.export_distance_slices_skip_threshold is not None:
         cmd += " --last-iteration-export-distance-slices-skip-threshold {} ".format(opts.export_distance_slices_skip_threshold)
 
-print(cmd)
-_rc = os.system(cmd)
-if _rc != 0:
-    # A failed builder used to leave pseudo_pipe reporting success with no DAG in
-    # the run directory -- the args_*.txt are all there, so it looks finished.
-    print(" pseudo_pipe: the pipeline builder FAILED (exit {}); no DAG was written. "
-          "See the output above.".format(_rc >> 8 if _rc > 255 else _rc))
-    sys.exit(1)
+if opts.pipeline_builder == "Hyperpipe":
+    transfer_files = []
+    if os.path.isfile("helper_transfer_files.txt"):
+        with open("helper_transfer_files.txt") as stream:
+            transfer_files = [line.strip() for line in stream if line.strip()]
+    # A data-free constant-likelihood MARG job must not retain detector-data
+    # inputs synthesized by helper_LDG_Events.  Besides being unnecessary,
+    # those paths can be absent by construction and would make Condor reject
+    # the job before ILE reaches its data-free early exit.  Preserve only
+    # files the caller explicitly requested for transfer.
+    if opts.ile_zero_likelihood_data_free:
+        transfer_files = [
+            item
+            for group in (opts.ile_additional_files_to_transfer or "").split(",")
+            for item in group.split()
+            if item
+        ]
+        if opts.use_osg:
+            transfer_files.append(os.path.abspath(os.path.join(
+                os.path.dirname(__file__), "..", "RIFT", "misc",
+                "hyperpipeline_io.py")))
+    elif opts.use_osg:
+        # Hyperpipe's indexed-grid protocol is newer than production
+        # containers that remain valid for the heavy likelihood stack. Stage
+        # the candidate ILE and its in-tree RIFT package while retaining the
+        # container for LAL, numpy, and site runtime dependencies.
+        transfer_files.append(os.path.abspath(os.path.join(
+            os.path.dirname(__file__), "..", "RIFT")))
+    ile_request_disk = opts.internal_ile_request_disk or "10M"
+    general_request_disk = opts.internal_general_request_disk or "10M"
+    frames_dir = None
+    cache_file = None
+    if opts.use_osg and not opts.ile_zero_likelihood_data_free:
+        if opts.use_osg_file_transfer:
+            frames_dir, cache_file, transfer_files = (
+                hyperpipeline_io.stage_prepared_frame_cache(
+                    "frames_dir", "local.cache", transfer_files))
+        else:
+            cache_file = os.path.abspath("local.cache")
+    # The MARG worker is whichever ILE the run selected; any executable that
+    # honours the indexed-grid contract can serve.
+    if opts.use_jax_ile:
+        hyperpipe_ile_exe = "integrate_likelihood_extrinsic_jax"
+    elif opts.ile_exe:
+        hyperpipe_ile_exe = opts.ile_exe
+    else:
+        hyperpipe_ile_exe = "integrate_likelihood_extrinsic_batchmode"
+    hyperpipe_ile_exe = shutil.which(hyperpipe_ile_exe) or hyperpipe_ile_exe
+    marg_spec = [{
+        "name": "ile",
+        "protocol": "indexed-grid-v1",
+        "exe": hyperpipe_ile_exe,
+        "args_file": os.path.abspath("args_ile.txt"),
+        "event_file": None,
+        "n_chunk": int(n_jobs_per_worker),
+        "execution": {
+            "request_memory": int(ile_mem),
+            "request_disk": ile_request_disk,
+            "request_gpu": not opts.ile_no_gpu,
+            "request_cross_platform": bool(opts.ile_xpu),
+            "copies": int(opts.ile_copies),
+            "retries": int(opts.ile_retries),
+            "max_runtime_minutes": opts.ile_runtime_max_minutes,
+            "use_osg": bool(opts.use_osg),
+            "use_singularity": bool(opts.use_osg),
+            "singularity_image": os.environ.get("SINGULARITY_RIFT_IMAGE"),
+            "use_simple_osg_requirements": bool(opts.use_osg_simple_requirements),
+            "use_cvmfs_frames": bool(opts.use_osg and not opts.use_osg_file_transfer),
+            "use_oauth_files": opts.internal_use_oauth_files or False,
+            "frames_dir": frames_dir,
+            "cache_file": cache_file,
+            "requires_data_inputs": not opts.ile_zero_likelihood_data_free,
+            "transfer_executable": bool(opts.use_osg),
+            "transfer_files": transfer_files,
+            "condor_commands": dict(ile_condor_commands or []),
+            "backend_commands": ({
+                "htcondor": {"+PreCmd": '"ile_pre.sh"'},
+            } if frames_dir is not None else {}),
+        },
+    }]
+    marg_spec_path = os.path.abspath("marg_job_specs.json")
+    with open(marg_spec_path, "w") as stream:
+        json.dump(marg_spec, stream, indent=2, sort_keys=True)
+        stream.write("\n")
+
+    terminal_stage_spec_path = None
+    terminal_stages = []
+    if opts.add_extrinsic:
+        # The maintained pseudo-pipe path uses ILE's time-resampled fairdraw
+        # mode. Express it as generic terminal indexed-grid fan-out followed
+        # by a command-stage collector; the low-level writer remains unaware
+        # of ILE/extrinsic executable names and postprocessing policy.  This
+        # also implements pseudo_pipe's production --batch-extrinsic +
+        # --add-extrinsic-time-resampling combination: BasicIteration gives
+        # the time-resampling all-in-one collector precedence over its other
+        # batched converter, so no distinct Hyperpipe topology is required.
+        with open("args_ile.txt") as stream:
+            extrinsic_ile_args = stream.read()
+        samples_per_point = int(
+            opts.internal_last_iteration_extrinsic_samples_per_ile or 5)
+        # One implementation, shared with BasicIteration.  This block used to
+        # re-derive the same transform with regular expressions over the args
+        # file pseudo_pipe had just written, and the two had already drifted on
+        # --n-eff: BasicIteration takes the LAST value in the string, this took
+        # the maximum over every value AND the --ile-n-eff option.  They agree
+        # only when the option and the string agree.
+        extrinsic_ile_args, extrinsic_neff = (
+            extrinsic_stage.derive_extrinsic_ile_args(
+                extrinsic_ile_args, samples_per_point,
+                export_marginal_distance_grid=opts.export_marginal_distance_grid,
+                export_distance_slices=(
+                    opts.export_distance_slices
+                    if (opts.export_distance_slices
+                        and opts.export_distance_slices > 0) else None),
+                distance_slice_options={
+                    "--distance-slice-all-fresh":
+                        opts.export_distance_slices_all_fresh,
+                    "--distance-slice-randomize":
+                        opts.export_distance_slices_randomize,
+                    "--distance-slice-wing-neff":
+                        opts.export_distance_slices_wing_neff,
+                    "--distance-slice-wing-nmax":
+                        opts.export_distance_slices_wing_nmax,
+                    # Truthiness upstream, so 0 is omitted -- see
+                    # extrinsic_stage.derive_extrinsic_ile_args.
+                    "--n-distance-slice-core":
+                        opts.export_distance_slices_n_core or None,
+                    "--n-distance-slice-wing":
+                        opts.export_distance_slices_n_wing or None,
+                    "--distance-slice-wing-delta-lnL":
+                        opts.export_distance_slices_wing_delta_lnL,
+                    "--distance-slice-skip-threshold":
+                        opts.export_distance_slices_skip_threshold,
+                },
+                time_resampling=True))
+
+        extrinsic_args_path = os.path.abspath("args_ile_extrinsic.txt")
+        with open(extrinsic_args_path, "w") as stream:
+            stream.write(extrinsic_ile_args.strip() + "\n")
+
+        join_extrinsic = shutil.which("util_JoinExtrXML.py") or "util_JoinExtrXML.py"
+        convert_extrinsic = (
+            shutil.which("convert_output_format_ile2inference")
+            or "convert_output_format_ile2inference")
+        convert_args_extrinsic = (
+            "--convention LI --export-cosmology --use-interpolated-cosmology")
+        if opts.assume_matter or opts.assume_eccentric:
+            with open("helper_convert_args.txt") as stream:
+                convert_args_extrinsic += " " + stream.read().strip()
+        shuffle_extrinsic = shutil.which("shuf")
+        shuffle_clause = " | cat"
+        if shuffle_extrinsic:
+            shuffle_clause = " | {}".format(shlex.quote(shuffle_extrinsic))
+        elif shutil.which("sort"):
+            shuffle_clause = " | {} -R".format(
+                shlex.quote(shutil.which("sort")))
+
+        terminal_extrinsic_dir = os.path.abspath("terminal_extrinsic")
+        terminal_collect_script = os.path.abspath(
+            "terminal_collect_extrinsic.sh")
+        with open(terminal_collect_script, "w") as stream:
+            stream.write("#!/bin/bash\nset -e\n")
+            # Shared with BasicIteration's allinone_convert.sh: two generators
+            # of the same four shell lines is how a stray space made the frame
+            # rotation inert for months.
+            for line in extrinsic_stage.extrinsic_collect_commands(
+                    shlex.quote(join_extrinsic), shlex.quote(convert_extrinsic),
+                    convert_args_extrinsic,
+                    "'{}/EXTR_out-*.xml_*_.xml.gz'".format(terminal_extrinsic_dir),
+                    "{}/tmp_extrinsic.xml.gz".format(os.getcwd()),
+                    "{}/tmp_extrinsic.dat".format(os.getcwd()),
+                    "{}/extrinsic_posterior_samples.dat".format(os.getcwd()),
+                    shuffle_clause):
+                stream.write(line + "\n")
+        os.chmod(terminal_collect_script, 0o755)
+
+        terminal_rotation_script = None
+        if opts.internal_mitigate_fd_J_frame == "rotate":
+            reference_frequencies = re.findall(
+                r"--(?:reference-freq|fref)(?:=|\s+)([0-9.eE+-]+)",
+                extrinsic_ile_args)
+            reference_frequency = (
+                reference_frequencies[-1] if reference_frequencies else "20")
+            rotate_extrinsic = (
+                shutil.which("convert_ascii_framechange_xphm.py")
+                or "convert_ascii_framechange_xphm.py")
+            terminal_rotation_script = os.path.abspath(
+                "terminal_rotate_extrinsic.sh")
+            with open(terminal_rotation_script, "w") as stream:
+                stream.write("#!/bin/bash\nset -e\n")
+                stream.write(
+                    "if [ ! -e {0}/extrinsic_posterior_samples_orig.dat ]; then\n"
+                    "  mv {0}/extrinsic_posterior_samples.dat "
+                    "{0}/extrinsic_posterior_samples_orig.dat\n"
+                    "  {1} --extrinsic-posterior-file "
+                    "{0}/extrinsic_posterior_samples_orig.dat "
+                    "--fname-out {0}/extrinsic_posterior_samples.dat "
+                    "--fref {2}\n"
+                    "fi\n".format(
+                        os.getcwd(), shlex.quote(rotate_extrinsic),
+                        reference_frequency))
+            os.chmod(terminal_rotation_script, 0o755)
+
+        terminal_worker_spec = dict(marg_spec[0])
+        terminal_worker_spec["args_file"] = extrinsic_args_path
+        terminal_worker_spec.pop("args", None)
+        terminal_worker_spec["execution"] = dict(
+            terminal_worker_spec.get("execution") or {})
+        terminal_worker_spec["execution"]["copies"] = 1
+        terminal_worker_spec["execution"]["request_memory"] = int(ile_mem) * 2
+        n_extrinsic_points = int(opts.n_output_samples_last)
+        # Same partition BasicIteration uses for its extrinsic fan-out; see
+        # RIFT.misc.cip_pipeline.worker_partition for why this must not be
+        # re-derived per builder.
+        extrinsic_batches = cip_pipeline.worker_partition(
+            n_extrinsic_points, int(n_jobs_per_worker), clamp_last=True)
+        n_extrinsic_jobs = max(1, len(extrinsic_batches))
+        extrinsic_group_sizes = [count for _start, count in extrinsic_batches]
+        terminal_command_common = {
+            "initial_dir": os.getcwd(),
+            "log_dir": terminal_extrinsic_dir + "/logs",
+            "universe": (
+                "local" if opts.condor_local_nonworker else "vanilla"),
+            "no_grid": bool(opts.condor_nogrid_nonworker),
+            "execution": {
+                "request_disk": general_request_disk,
+                "retries": int(opts.general_retries),
+            },
+        }
+        terminal_stages.extend([
+            {
+                "name": "extrinsic_samples",
+                "kind": "indexed-grid-fanout-v1",
+                "job": terminal_worker_spec,
+                "grid": os.path.abspath(
+                    "grid-$(macroiteration).dat"),
+                "output_file": "EXTR_out.xml",
+                "fanout": {
+                    "count": n_extrinsic_jobs,
+                    "group_size": int(n_jobs_per_worker),
+                    "group_sizes": extrinsic_group_sizes,
+                },
+                "initial_dir": terminal_extrinsic_dir,
+                "log_dir": terminal_extrinsic_dir + "/logs",
+            },
+            dict({
+                "name": "extrinsic_collect",
+                "kind": "command-v1",
+                "depends_on": ["extrinsic_samples"],
+                "exe": terminal_collect_script,
+            }, **terminal_command_common),
+        ])
+        if terminal_rotation_script:
+            terminal_stages.append(dict({
+                "name": "frame_rotation",
+                "kind": "command-v1",
+                "depends_on": ["extrinsic_collect"],
+                "exe": terminal_rotation_script,
+            }, **terminal_command_common))
+        terminal_extrinsic_product = (
+            "frame_rotation" if terminal_rotation_script
+            else "extrinsic_collect")
+        terminal_posterior_product = terminal_extrinsic_product
+        terminal_posterior_file = os.path.abspath(
+            "extrinsic_posterior_samples.dat")
+        if opts.calibration_reweighting:
+            calibration_dependency = terminal_extrinsic_product
+            calibration_pickle_file = opts.bilby_pickle_file
+            if not calibration_pickle_file:
+                os.makedirs(os.path.abspath("calmarg/data"), exist_ok=True)
+                os.makedirs(os.path.abspath("calmarg/logs"), exist_ok=True)
+                pickle_template, _ = dag_utils_generic.write_bilby_pickle_sub(
+                    tag="Bilby_pickle", log_dir=None,
+                    bilby_ini_file=os.path.abspath(opts.bilby_ini_file),
+                    exe=(shutil.which("bilby_pipe_generation")
+                         or "bilby_pipe_generation"),
+                    universe="local", no_grid=False,
+                    cache_file=(os.path.abspath("local.cache")
+                                if os.path.isfile("local.cache") else None),
+                    frames_dir=(os.path.abspath("frames_dir")
+                                if os.path.isdir("frames_dir") else None),
+                    ile_args=extrinsic_ile_args)
+                terminal_stages.append(dict({
+                    "name": "bilby_pickle",
+                    "kind": "command-v1",
+                    "depends_on": [terminal_extrinsic_product],
+                    "exe": pickle_template.executable,
+                    "args": _render_generic_job_arguments(pickle_template),
+                    "log_dir": os.path.abspath("calmarg/logs"),
+                }, **{
+                    key: value for key, value in terminal_command_common.items()
+                    if key != "log_dir"}))
+                calibration_dependency = "bilby_pickle"
+                calibration_pickle_file = os.path.abspath(
+                    "calmarg/data/calmarg_data_dump.pickle")
+
+            calibration_reweight = (
+                shutil.which("calibration_reweighting.py")
+                or "calibration_reweighting.py")
+            calibration_args = None
+            calibration_execution = dict(
+                terminal_command_common["execution"], request_memory=8192)
+            calibration_universe = terminal_command_common["universe"]
+            calibration_no_grid = terminal_command_common["no_grid"]
+            if opts.calibration_reweighting_osg:
+                calibration_transfer_files = [
+                    item for item in transfer_files if item.endswith(".h5")]
+                calibration_template, _ = (
+                    dag_utils_generic
+                    .write_calibration_uncertainty_reweighting_sub(
+                        tag="Calib_reweight", log_dir=None,
+                        posterior_file=terminal_posterior_file,
+                        exe=calibration_reweight,
+                        ile_args=extrinsic_ile_args,
+                        n_cal=(opts.calibration_reweighting_count
+                               if opts.calibration_reweighting_count is not None
+                               else 100),
+                        pickle_file=calibration_pickle_file,
+                        use_osg=True,
+                        use_oauth_files=(opts.internal_use_oauth_files or False),
+                        use_singularity=True,
+                        singularity_image=os.environ.get(
+                            "SINGULARITY_RIFT_IMAGE"),
+                        transfer_files=calibration_transfer_files))
+                calibration_reweight = calibration_template.executable
+                calibration_args = _render_generic_job_arguments(
+                    calibration_template)
+                calibration_execution["backend_commands"] = {
+                    "htcondor": _job_condor_commands(calibration_template)}
+                calibration_universe = "vanilla"
+                calibration_no_grid = False
+            else:
+                calibration_arg_list = [
+                    "--data_dump_file", str(calibration_pickle_file),
+                    "--posterior_sample_file", terminal_posterior_file,
+                    "--number_of_calibration_curves",
+                    str(opts.calibration_reweighting_count
+                        if opts.calibration_reweighting_count is not None
+                        else 100),
+                    "--reevaluate_likelihood", "True",
+                    "--use_rift_samples", "True",
+                ]
+                for option, pattern in [
+                        ("--fmin", r"--fmin-template(?:=|\s+)([^\s]+)"),
+                        ("--l-max", r"--l-max(?:=|\s+)([^\s]+)"),
+                        ("--waveform_approximant",
+                         r"--approx(?:=|\s+)([^\s]+)")]:
+                    values = re.findall(pattern, extrinsic_ile_args)
+                    if values:
+                        calibration_arg_list.extend([option, values[-1]])
+                calibration_args = " ".join(calibration_arg_list)
+            if calibration_effective_extra_args:
+                calibration_args += " " + calibration_effective_extra_args
+            calibration_stage = dict(terminal_command_common)
+            calibration_stage["execution"] = calibration_execution
+            calibration_stage.update({
+                "name": "calibration_reweight",
+                "kind": "command-v1",
+                "depends_on": [calibration_dependency],
+                "exe": calibration_reweight,
+                "args": calibration_args,
+                "universe": calibration_universe,
+                "no_grid": calibration_no_grid,
+            })
+            calibration_batchsize = opts.calibration_reweighting_batchsize
+            if calibration_batchsize:
+                calibration_stage["args"] += (
+                    " --start_index $(macrostartidx)"
+                    " --end_index $(macroendidx)")
+                calibration_stage["instances"] = [
+                    {"startidx": start,
+                     "endidx": start + int(calibration_batchsize)}
+                    for start in range(
+                        0, int(opts.n_output_samples_last),
+                        int(calibration_batchsize))
+                ]
+            terminal_stages.append(calibration_stage)
+            terminal_posterior_product = "calibration_reweight"
+            terminal_posterior_file = os.path.abspath(
+                "reweighted_posterior_samples.dat")
+            if calibration_batchsize:
+                combine_calibration = (
+                    shutil.which("combine_weights_and_rejection_sample.py")
+                    or "combine_weights_and_rejection_sample.py")
+                merge_args = "{} {}/weight_files/".format(
+                    os.path.abspath("extrinsic_posterior_samples.dat"),
+                    os.getcwd())
+                if opts.calibration_reweighting_extra_args:
+                    merge_args += (
+                        " " + opts.calibration_reweighting_extra_args.strip())
+                terminal_stages.append(dict({
+                    "name": "calibration_merge",
+                    "kind": "command-v1",
+                    "depends_on": ["calibration_reweight"],
+                    "exe": combine_calibration,
+                    "args": merge_args,
+                }, **terminal_command_common))
+                terminal_posterior_product = "calibration_merge"
+        if opts.distance_reweighting:
+            convert_ascii_to_h5 = (
+                shutil.which("convert_output_format_ascii2h5.py")
+                or "convert_output_format_ascii2h5.py")
+            comoving_distance_reweight = (
+                shutil.which("make_uni_comov_skymap.py")
+                or "make_uni_comov_skymap.py")
+            terminal_stages.extend([
+                dict({
+                    "name": "posterior_hdf5",
+                    "kind": "command-v1",
+                    "depends_on": [terminal_posterior_product],
+                    "exe": convert_ascii_to_h5,
+                    "args": (
+                        "--posterior-samples {0} "
+                        "--output-file {1}/posterior_samples.h5"
+                    ).format(terminal_posterior_file, os.getcwd()),
+                }, **terminal_command_common),
+                dict({
+                    "name": "comoving_distance_reweight",
+                    "kind": "command-v1",
+                    "depends_on": ["posterior_hdf5"],
+                    "exe": comoving_distance_reweight,
+                    "args": (
+                        "{0}/posterior_samples.h5 "
+                        "--resampled-file {0}/cosmo_reweight.h5"
+                    ).format(os.getcwd()),
+                }, **terminal_command_common),
+            ])
+        if opts.archive_pesummary_label:
+            with open("args_plot.txt") as stream:
+                pesummary_args = stream.read().strip()
+            # args_plot.txt already names every posterior to publish, including
+            # the calibration-reweighted one when that stage runs, so there is
+            # nothing to rewrite here.  The stage still depends on the final
+            # product, which is what makes those files exist.
+            terminal_stages.append(dict({
+                "name": "pesummary",
+                "kind": "command-v1",
+                "depends_on": [terminal_posterior_product],
+                "exe": shutil.which("summarypages") or "summarypages",
+                "args": pesummary_args,
+            }, **terminal_command_common))
+        consolidate_distance = (
+            shutil.which("util_ConsolidateDistanceGrids.py")
+            or "util_ConsolidateDistanceGrids.py")
+        for label, enabled, postfix, output in [
+                ("distance_grid", opts.export_marginal_distance_grid,
+                 "dgrid", "all_dgrid.dat"),
+                ("distance_slices", bool(opts.export_distance_slices),
+                 "dslice", "all_dslice.dat")]:
+            if enabled:
+                terminal_stages.append(dict({
+                    "name": label,
+                    "kind": "command-v1",
+                    "depends_on": ["extrinsic_samples"],
+                    "exe": consolidate_distance,
+                    "args": (
+                        "--input-glob {}/EXTR_out*.xml_*_.{}"
+                        " --output {}/{}".format(
+                            terminal_extrinsic_dir, postfix,
+                            os.getcwd(), output)),
+                }, **terminal_command_common))
+    # The user's stages come last and are never reordered among themselves, so
+    # a manifest read on its own runs in the order it is written.  They are
+    # merged outside the --add-extrinsic block on purpose: a stage that only
+    # post-processes the final posterior_samples-N.dat needs no extrinsic
+    # stage, and refusing to build one would be an arbitrary coupling.
+    if opts.terminal_stage_extra_file:
+        terminal_stages.extend(_load_extra_terminal_stages(
+            opts.terminal_stage_extra_file, terminal_stages))
+    if terminal_stages:
+        terminal_manifest = {"version": 1, "stages": terminal_stages}
+        terminal_stage_spec_path = os.path.abspath(
+            "terminal_stage_specs.json")
+        with open(terminal_stage_spec_path, "w") as stream:
+            json.dump(terminal_manifest, stream, indent=2, sort_keys=True)
+            stream.write("\n")
+
+    # The Hyperpipe route ALWAYS requests --terminal-evidence (and usually
+    # terminal stages), and its convergence nodes carry ABORT-DAG-ON.  A live
+    # test converging early would return whole-DAG success while skipping
+    # every terminal product, so the outer tests must never terminate the
+    # schedule -- the same reasoning BasicIteration applies under
+    # --add-extrinsic.  Give the Hyperpipe builder its own test-args file
+    # with --always-succeed guaranteed; args_test.txt (the legacy builders'
+    # file) is deliberately untouched.  The Z child strips --always-succeed
+    # again: it is the intended live-test user and requests no products.
+    hyperpipe_test_args_path = os.path.abspath("args_test_hyperpipe.txt")
+    with open("args_test.txt") as stream:
+        _test_line = stream.read().rstrip("\n")
+    if "--always-succeed" not in _test_line:
+        _test_line += " --always-succeed "
+    with open(hyperpipe_test_args_path, "w") as stream:
+        stream.write(_test_line + "\n")
+
+    hyperpipe_cmd = [
+        shutil.which("create_eos_posterior_pipeline") or "create_eos_posterior_pipeline",
+        "--marg-job-spec-file", marg_spec_path,
+        "--input-grid", os.path.abspath("proposed-grid.dat"),
+        "--eos-post-args-list", os.path.abspath("args_cip_list.txt"),
+        "--eos-post-exe", shutil.which("util_ConstructIntrinsicPosterior_GenericCoordinates.py") or "util_ConstructIntrinsicPosterior_GenericCoordinates.py",
+        "--puff-exe", shutil.which("util_ParameterPuffball.py") or "util_ParameterPuffball.py",
+        "--puff-args", os.path.abspath("args_puff.txt"),
+        "--puff-max-it", str(puff_max_it),
+        "--test-args", hyperpipe_test_args_path,
+        "--test-exe", shutil.which("convergence_test_samples.py") or "convergence_test_samples.py",
+        "--request-memory-marg", str(cip_mem),
+        "--general-request-disk", str(general_request_disk),
+        "--n-samples-per-job", str(npts_it),
+        "--n-iterations", str(n_iterations),
+        "--n-iterations-subdag-max",
+        str(opts.internal_n_iterations_subdag_max),
+        "--eos-post-explode-jobs", str(opts.cip_explode_jobs or 1),
+        "--eos-post-explode-jobs-last", str(opts.cip_explode_jobs_last or opts.cip_explode_jobs or 1),
+        "--general-retries", str(opts.general_retries),
+        "--terminal-evidence",
+        # Mirror BasicIteration's unconditional ABORT-DAG-ON wiring: a live
+        # convergence test exits 1 on success, and without the abort wiring
+        # DAGMan reads that as a plain node failure -- convergence and crash
+        # become indistinguishable.  With --add-extrinsic the test args carry
+        # --always-succeed and the abort wiring is inert, exactly as in
+        # BasicIteration.
+        "--test-convergence-abort",
+        "--working-directory", os.getcwd(),
+        "--use-full-submit-paths",
+    ]
+    if opts.hyperpipe_eos_post_condor_commands:
+        hyperpipe_cmd += [
+            "--eos-post-condor-commands",
+            os.path.abspath(opts.hyperpipe_eos_post_condor_commands)]
+    if opts.internal_cip_request_disk:
+        # The posterior workers play CIP's role, so they take CIP's disk request.
+        hyperpipe_cmd += [
+            "--eos-post-request-disk", str(opts.internal_cip_request_disk)]
+    if terminal_stage_spec_path:
+        hyperpipe_cmd += [
+            "--terminal-stage-spec-file", terminal_stage_spec_path]
+    if (os.path.isfile("helper_transfer_files.txt")
+            and not opts.ile_zero_likelihood_data_free):
+        hyperpipe_cmd += ["--transfer-file-list", os.path.abspath("helper_transfer_files.txt")]
+    if opts.use_osg:
+        hyperpipe_cmd += ["--use-osg", "--use-singularity"]
+    if opts.internal_use_oauth_files:
+        hyperpipe_cmd += [
+            "--use-oauth-files", opts.internal_use_oauth_files]
+    if opts.use_osg:
+        # The Hyperpipe posterior protocol consumes the same new .dat contract
+        # as its MARG workers.  Production images may predate that contract,
+        # regardless of whether ILE used real data or a constant likelihood.
+        hyperpipe_cmd += [
+            "--eos-post-transfer-executable",
+            "--eos-post-transfer-file",
+            os.path.abspath(os.path.join(
+                os.path.dirname(__file__), "..", "RIFT")),
+        ]
+    if opts.condor_local_nonworker:
+        hyperpipe_cmd.append("--condor-local-nonworker")
+    if opts.condor_local_nonworker_igwn_prefix:
+        hyperpipe_cmd.append("--condor-local-nonworker-igwn-prefix")
+    if opts.condor_nogrid_nonworker:
+        hyperpipe_cmd.append("--condor-nogrid-nonworker")
+    if _wt_requested:
+        # The loop closes only if every CIP iteration hands each lambda back to ILE (fit in
+        # one range, or pinned) and PUFF puffs it in that range or passes it through.  Check
+        # the FINAL argument files the posterior writer reads, whatever produced them.
+        with open("args_cip_list.txt") as stream:
+            _wt_cip_lines = stream.readlines()
+        with open("args_puff.txt") as stream:
+            _wt_puff_line = stream.read()
+        _wt_treat, _wt_bad = _wt_pipeline.check_posterior_stage(
+            _wt_cip_lines, _wt_puff_line if puff_max_it > 0 else None, _wt_names)
+        if not (hyperpipeline_io.is_active() and hyperpipeline_io.sniff("proposed-grid.dat")):
+            # Every stage must exchange self-describing grids: lambda has no legacy column.
+            _wt_bad.append("the workflow would not run in the Hyperpipe grid format "
+                           "(RIFT_HYPERPIPELINE_FORMAT unset or proposed-grid.dat not a Hyperpipe table)")
+        if not _wt_bad:
+            _wt_bad = _wt_pipeline.check_grid_treatments(
+                "proposed-grid.dat", _wt_treat, hyperpipeline_io, label="--manual-initial-grid")
+        if _wt_bad:
+            raise SystemExit("pseudo_pipe: {}-*: refusing to build the DAG: the posterior/puff "
+                             "stages would not carry the extra parameters {}: {}".format(
+                                 _wt_pipeline.PREFIX, _wt_names, "; ".join(_wt_bad)))
+        print(" Extra parameters through CIP/PUFF: {}".format(_wt_treat))
+    print(" ".join(shlex.quote(item) for item in hyperpipe_cmd))
+    subprocess.run(hyperpipe_cmd, check=True, env=os.environ.copy())
+else:
+    print(cmd)
+    # os.system() discards the child's exit status, so a builder that died with
+    # a traceback left pseudo_pipe reporting success and an empty run directory
+    # -- the failure only surfaced later as "there is no DAG".  The Hyperpipe
+    # branch above already uses check=True; the legacy branch must too.
+    _builder = subprocess.run(cmd, shell=True)
+    if _builder.returncode:
+        raise SystemExit(
+            "pseudo_pipe: pipeline builder failed with exit {}; see the output "
+            "above. The run directory is incomplete.".format(
+                _builder.returncode))
 
 if opts.internal_ile_check_good_enough:
     # Populate 'ile_check_good_enough' through all subdirectories
     cmd_enough = r"find . -name 'iter*ile' -type d -exec touch {}/ile_good_enough \; "
     os.system(cmd_enough)   # was os.system(cmd): re-ran the pipeline builder
-
-if opts.use_osg_file_transfer and opts.internal_truncate_files_for_osg_file_transfer:
-    if opts.fake_data_cache:
-        shutil.copyfile(opts.fake_data_cache, 'local.cache')
-    # build truncated frames.  Note this parses ILE arguments, so must be done last
-    if os.path.exists('local.cache'):
-        os.system("util_ForOSG_MakeTruncatedLocalFramesDir.sh .")
-
-
-    
 
 ## RUNMON
 try:

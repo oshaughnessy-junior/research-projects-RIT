@@ -13,6 +13,10 @@
 #   postprocess_1d_cumulative
 #   util_QuadraticMassPosterior.py
 #
+# Row mode (--n-events-to-analyze > 1) re-runs this file's post-fit statements per row.  Read
+# the source now, so a checkout that changes during the fit cannot change what the rows run.
+with open(__file__) as _f:
+    _OWN_SOURCE = _f.read()
 
 
 import RIFT.interpolators.BayesianLeastSquares as BayesianLeastSquares
@@ -20,6 +24,8 @@ from RIFT.precision import RiftFloat
 
 import argparse
 import sys
+import os
+import importlib.util
 import numpy as np
 import numpy.lib.recfunctions
 import scipy
@@ -34,6 +40,7 @@ import itertools
 
 from RIFT.misc.samples_utils import add_field
 from RIFT.misc.cip_pipeline import systematic_resample, unique_draw_bound
+from RIFT.misc.corner_range import pad_degenerate_intervals, unplottable_reason, overlay_or_warn
 
 import joblib  # http://scikit-learn.org/stable/modules/model_persistence.html
 
@@ -47,82 +54,17 @@ no_plots = True
 internal_dtype = np.float32  # only use 32 bit storage! Factor of 2 memory savings for GP code in high dimensions
 
 C_CGS=2.997925*10**10 # Argh, Monica!
- 
-try:
-    import matplotlib
-    matplotlib.use('agg')  # prevent requests for DISPLAY
-    import matplotlib.pyplot as plt
-    from mpl_toolkits.mplot3d import Axes3D
-    import matplotlib.lines as mlines
-    import corner
 
-    no_plots=False
-except ImportError:
-    print(" - no matplotlib - ")
-
-
-from sklearn.preprocessing import PolynomialFeatures
-if True:
-#try:
-    import RIFT.misc.ModifiedScikitFit as msf  # altenative polynomialFeatures
-else:
-#except:
-    print(" - Faiiled ModifiedScikitFit : No polynomial fits - ")
-from sklearn import linear_model
+# Plotting (matplotlib/corner), the optional fit backends (ModifiedScikitFit/sklearn linear_model,
+# senni, internal_GP, gpytorch_wrapper) and the optional samplers (GMM, GPU, AV, portfolio) are
+# imported after argument parsing, and only when the options select them: see "Optional modules"
+# below.  corner (via arviz) and senni (via torch) alone cost ~8 s per job at import.
 
 from igwn_ligolw import lsctables, utils, ligolw
 lsctables.use_in(ligolw.LIGOLWContentHandler)
 
 import RIFT.integrators.mcsampler as mcsampler
 from RIFT.misc.mc_error import relative_mc_error
-try:
-    import RIFT.integrators.mcsamplerEnsemble as mcsamplerEnsemble
-    mcsampler_gmm_ok = True
-except:
-    print(" No mcsamplerEnsemble ")
-    mcsampler_gmm_ok = False
-try:
-    import RIFT.integrators.mcsamplerGPU as mcsamplerGPU
-    mcsampler_gpu_ok = True
-    mcsamplerGPU.xpy_default =xpy_default  # force consistent, in case GPU present
-    mcsamplerGPU.identity_convert = identity_convert
-except:
-    print( " No mcsamplerGPU ")
-    mcsampler_gpu_ok = False
-try:
-    import RIFT.integrators.mcsamplerAdaptiveVolume as mcsamplerAdaptiveVolume
-    mcsampler_AV_ok = True
-except:
-    print(" No mcsamplerAV ")
-    mcsampler_AV_ok = False
-mcsampler_NF_ok=False
-mcsamplerNFlow = None
-mcsampler_Portfolio_ok=False
-try:
-    import RIFT.integrators.mcsamplerPortfolio as mcsamplerPortfolio
-    mcsampler_Portfolio_ok = True
-except:
-    print(" No mcsamplerPortfolio ")
-try:
-    import RIFT.interpolators.senni as senni
-    senni_ok = True
-except:
-    print( " No senni ")
-    senni_ok = False
-
-try:
-    import RIFT.interpolators.internal_GP
-    internalGP_ok = True
-except:
-    print( " - no internal_GP -  ")
-    internalGP_ok = False
-
-try:
-    import RIFT.interpolators.gpytorch_wrapper as gpytorch_wrapper
-    gpytorch_ok = True
-except:
-    print( " No gpytorch_wrapper ")
-    gpytorch_ok = False
 
 
 
@@ -238,7 +180,9 @@ parser.add_argument("--check-good-enough", action='store_true', help="If active,
 parser.add_argument("--fname",help="filename of *.dat file [standard ILE output]")
 parser.add_argument("--input-tides",action='store_true',help="Use input format with tidal fields included.")
 parser.add_argument("--input-eos-index",action='store_true',help="Use input format with eos index fields included")
-parser.add_argument("--n-events-to-analyze",default=1,type=int,help="Number of EOS realizations to analyze. Currently only supports 1")
+parser.add_argument("--n-events-to-analyze",default=1,type=int,help="Number of consecutive rows of the --using-eos file:<grid> to analyze, starting at --using-eos-index.  The fit is built once; each row is then integrated and written exactly as a separate job with --n-events-to-analyze 1 and --using-eos-index <row> would write it (output names: a trailing <index> in --fname-output-integral/--fname-output-samples is replaced by <row>).  Values above 1 require --using-eos file:<grid> and --using-eos-index, and disable plots.")
+parser.add_argument("--chunk-save",action='store_true',help="With --using-eos file:<grid>: write the integral results of all analyzed rows to ONE <fname-output-integral>+annotation.dat (one row per grid row, same columns as the per-row file; readable by util_HyperCombine.py) and one <fname-output-integral>.dat, instead of one pair of files per row.")
+parser.add_argument("--save-hyperfile-only",action='store_true',help="Write only the +annotation.dat integral result (the file the hyperpipeline consumes) for each row: no .dat, +annotation_ESS.dat, _withpriorchange*.dat, or posterior samples.")
 parser.add_argument("--input-distance",action='store_true',help="Use input format with distance fields (but not tidal fields?) enabled.")
 parser.add_argument("--fname-lalinference",help="filename of posterior_samples.dat file [standard LI output], to overlay on corner plots")
 parser.add_argument("--fname-output-samples",default="output-ILE-samples",help="output posterior samples (default output-ILE-samples -> output-ILE)")
@@ -335,15 +279,32 @@ parser.add_argument("--n-chunk",default=1e5,type=int)
 parser.add_argument("--contingency-unevolved-neff",default=None,help="Contingency planning for when n_eff produced by CIP is small, and user doesn't want to have hard failures.  Note --fail-unless-n-eff will prevent this from happening. Options: quadpuff, ...")
 parser.add_argument("--not-worker",action='store_true',help="Nonworker jobs, IF we have workers present, don't have the 'fail unless' statement active")
 parser.add_argument("--fail-unless-n-eff",default=None,type=float,help="If nonzero, places a minimum requirement on n_eff. Code will exit if not achieved, with no sample generation")
-parser.add_argument("--fit-method",default="rf",help="rf (default) : rf|gp|quadratic|polynomial|gp_hyper|gp_lazy|cov|kde|gp-jax-svgp|gp-jax-rff|gp-jax-exact.  Note 'polynomial' with --fit-order 0  will fit a constant. The gp-jax-* methods use the optional JAX interpolators (RIFT.interpolators.jax_gp) and support a differentiable export via --fit-save-jax.")
+parser.add_argument("--rf-transverse-spin-coordinates", choices=["physics3","geometric4","geometric4-phase-excess"], help="DEPRECATED alias: replaces the implied s1x,s1y,s2x,s2y with the geometric4 names (rf_total_perp, ...). Name those with --parameter-implied instead. physics3 is retired and refused")
+parser.add_argument("--fit-method",default="rf",help="rf (default) : rf|gp|gp-matern|gp-torch|quadratic|polynomial|gp_hyper|gp_lazy|cov|kde|gp-jax-svgp|gp-jax-rff|gp-jax-exact.  Note 'polynomial' with --fit-order 0  will fit a constant. The gp-jax-* methods use the optional JAX interpolators (RIFT.interpolators.jax_gp) and support a differentiable export via --fit-save-jax.")
+from RIFT.misc import eccentric_phase_models
+eccentric_phase_models.add_arguments(parser)
+parser.add_argument("--eccentric-phase-sampling", action="store_true", help="Sample one periodic sheared angle internally, preserving native physical priors and exports; implies --eccentric-phase-coordinates")
+parser.add_argument("--eccentric-phase-coordinates", action="store_true", help="Opt-in waveform-free effective eccentric phase sine/cosine fitting features; native sampling, priors and waveform reference frequencies unchanged")
+parser.add_argument("--eccentric-phase-reference-frequency", type=float, default=10., help="Reference frequency for the effective fitting/proposal coordinate only (Hz)")
+parser.add_argument("--eccentric-phase-target-frequency", type=float, default=20., help="Target frequency for the effective fitting/proposal coordinate only (Hz)")
 parser.add_argument("--fit-load-quadratic",default=None,help="Filename of hdf5 file to load quadratic fit from. ")
 parser.add_argument("--fit-load-quadratic-path",default="GW190814/annealing_mc_source_eta_chieff",help="Path in hdf5 file to specific covariance matrix to be used")
 parser.add_argument("--pool-size",default=3,type=int,help="Integer. Number of GPs to use (result is averaged)")
 parser.add_argument("--fit-load-gp",default=None,type=str,help="Filename of GP fit to load. Overrides fitting process, but user MUST correctly specify coordinate system to interpret the fit with.  Does not override loading and converting the data.")
-parser.add_argument("--fit-save-gp",default=None,type=str,help="Filename of GP fit to save. ")
+parser.add_argument("--fit-save-gp",default=None,type=str,help="Filename base of GP fit to save (.pkl for sklearn; .pt for gp-torch, preserving an existing .pt suffix).")
+parser.add_argument("--gp-predict-backend",default="sklearn",choices=["sklearn","cupy"],help="For loaded --fit-method gp or fresh/loaded gp-matern: opt into exact cached float64 CUDA means for a fitted StandardScaler/Matérn-5/2 sklearn model. Accelerates deterministic means after CPU training without changing the sampler; other kernels are rejected.")
+parser.add_argument("--gp-predict-batch-size",default=4096,type=int,help="Maximum queries per cached CuPy GP prediction block. Used only with --gp-predict-backend cupy.")
+parser.add_argument("--gp-matern-max-train-points",default=4800,type=int,help="Opt-in gp-matern: deterministic balanced training bound; rho1/lnL strata when available, otherwise lnL strata. Fresh exact float64 fit on CPU.")
+parser.add_argument("--gp-matern-optimizer-maxiter",default=25,type=int,help="gp-matern: bounded single L-BFGS-B start; numerical convergence is not interpolation validation.")
+parser.add_argument("--gp-matern-seed",default=25062842,type=int,help="gp-matern: deterministic row selection and sklearn seed, independent of sampler randomness.")
+parser.add_argument("--gp-torch-device",default="auto",help="gp-torch device: auto chooses CUDA when available, otherwise CPU; cpu or cuda[:index] selects explicitly.")
+parser.add_argument("--gp-torch-epochs",default=60,type=int,help="Number of exact gp-torch marginal-likelihood optimization steps.")
+parser.add_argument("--gp-torch-batch-size",default=1024,type=int,help="Maximum gp-torch prediction queries per kernel block; no query covariance is formed.")
+parser.add_argument("--gp-torch-max-train-points",default=8000,type=int,help="Explicit gp-torch training size limit; larger data raise an error. Use --cap-points for deliberate random subsampling or raise this bound after assessing exact-GP memory/compute cost.")
 parser.add_argument("--fit-save-jax",default=None,type=str,help="Base path for a self-contained, differentiable jax_gp export (writes <path>.npz + <path>.meta.json). Only used with --fit-method gp-jax-*. Reload with --fit-load-gp pointing at the same base path.")
 parser.add_argument("--fit-order",type=int,default=2,help="Fit order (polynomial case: degree)")
 parser.add_argument("--fit-gp-length-scale-max-factor",default=5.0,type=float,help="fit_gp: upper bound on each RBF length scale, as a multiple of that coordinate's standard deviation over the retained points. Default 5.0 reproduces the hardcoded value. Unlike the noise and amplitude bounds this ceiling is DERIVED FROM THE DATA, not hand-tuned, so raising it lets the GP become effectively linear across the grid; it exists to be measured against, not routinely changed.")
+parser.add_argument("--fit-gp-length-scale-min-factor",default=None,type=float,help="fit_gp: opt-in scale-aware lower bound on each RBF length scale, factor * coordinate standard deviation / sqrt(number of retained points). The default keeps the historical 1e-3 floor for non-mc coordinates and the 0.2 statistical floor for mc. Use when a measured coordinate width is below 1e-3, and inspect GP-KERNEL-RECORD after fitting.")
 parser.add_argument("--fit-gp-holdout-folds",default=0,type=int,help="fit_gp: if >0, also report a K-fold HELD-OUT predictive RMS alongside the in-sample residual, refitting the same kernel on each training split. In-sample residual cannot distinguish a flexible fit from an overfit one; this can. Costs K extra GP fits.")
 parser.add_argument("--fit-gp-noise-bounds",default="1e-2,1",type=str,help="fit_gp: comma-separated (lo,hi) bounds on the WhiteKernel noise_level, in nats^2. Default reproduces the hand-tuned LVK-scale value. Widen when lnL spans a dynamic range far larger than LVK's (third-generation networks): the default saturates and the fit under-reports structure.")
 parser.add_argument("--fit-gp-amplitude-bounds",default="1e-3,1e1",type=str,help="fit_gp: comma-separated (lo,hi) bounds on the ConstantKernel amplitude multiplying the RBF, in nats^2. Default reproduces the hand-tuned LVK-scale value, which caps the representable signal amplitude at sqrt(1e1)=3.2 nats.")
@@ -353,6 +314,11 @@ parser.add_argument("--tabular-eos-file",type=str,default=None,help="Tabular fil
 parser.add_argument("--tabular-eos-file-format",type=str,default=None,help="Format of tabular file of EOS to use.  The default prior will be UNIFORM in this table!")
 parser.add_argument("--tabular-eos-order-statistic",type=str,default=None,help="Order statistic to use.  Options will include R1p4, LambdaTildeQ1, and ...}")
 parser.add_argument("--using-eos", type=str, default=None, help="Name of EOS.  Fit parameter list should physically use lambda1, lambda2 information (but need not). If starts with 'file:', uses a filename with EOS parameters ")
+parser.add_argument("--using-eos-branch", type=int, default=None, help="Select one stable branch (LALSimulation family, or nmbseq with the branch API) while preserving the fixed-EOS lambda_from_m(m) interface. Required for an explicitly chosen twin-star branch. To include every branch instead, use --eos-affine-parameter central.")
+parser.add_argument("--eos-affine-parameter", default="mass", choices=["mass", "central"], help="Affine parameter along the fixed EOS's stellar sequence. 'mass' (default) is the historical one-branch M -> Lambda map. 'central' includes every stable branch (twin stars, third families) with a dM-per-branch prior: a mass on n stable branches counts n times. Adds two auxiliary sampled variates eos_branch_u1, eos_branch_u2 ~ U[0,1) that pick the branch; branch ids are written to <fname-output-samples>_eos_branch.dat. Requires an EOS providing branches_for_m and lambda_from_m(m, branch_id=...).")
+parser.add_argument("--eos-branch-prior", default="mass-per-branch", choices=["mass-per-branch", "uniform-at-mass"], help="With --eos-affine-parameter central: mass-per-branch sums dM over stable branches (default); uniform-at-mass assigns each available branch probability 1/n(m). Neither option renormalizes the mass prior over EOS-dependent stable support.")
+parser.add_argument("--using-eos-dirty-phase-transitions", action='store_true', help="With --using-eos lalsim_file:<path>, require the reviewed LALSimulation phase-transition reader (retained compatibility spelling; the reviewed API has no separate dirty-table boolean).")
+parser.add_argument("--using-eos-extended-family", action='store_true', help="With --using-eos lalsim_file:<path>, build the reviewed extended family instead of the PE-oriented minimal M/R/k2 family.")
 parser.add_argument("--using-eos-for-prior", action='store_true', default=None, help="Alternate (hacky) implementation, which overrides using-eos and using-eos-index, to handle loading in a hyperprior")
 parser.add_argument("--using-eos-index", type=int, default=None, help="Index of EOS parameters in file.")
 parser.add_argument("--no-use-lal-eos",action='store_true',help="Do not use LAL EOS interface. Used for spectral EOS. Do not use this.")
@@ -361,10 +327,14 @@ parser.add_argument("--no-matter2", action='store_true', help="Set the lambda pa
 parser.add_argument("--protect-coordinate-conversions", action='store_true', help="Adds an extra layer to coordinate conversions with range tests. Slows code down, but adds layer of safety for out-of-range EOS parameters for example")
 parser.add_argument("--source-redshift",default=0,type=float,help="Source redshift (used to convert from source-frame mass [integration limits] to arguments of fitting function.  Note that if nonzero, integration done in SOURCE FRAME MASSES, but the fit is calculated using DETECTOR FRAME")
 parser.add_argument("--eos-param", type=str, default=None, help="parameterization of equation of state")
+parser.add_argument("--eos-sequence-file", help="With --using-eos file:<grid> --eos-param nmbseq: NMB sequence HDF5 file. Each grid row selects an integer sequence_index; other columns are retained in evidence annotations.")
 parser.add_argument("--eos-param-values", default=None, help="Specific parameter list for EOS")
 parser.add_argument("--sampler-method",default="adaptive_cartesian",help="adaptive_cartesian|GMM|adaptive_cartesian_gpu|portfolio")
+parser.add_argument("--sampler-av-dilate-layers",type=int,default=0,help="AV only (--sampler-method AV): after each contraction, add this many layers of axis-neighbour bins to the occupied bins before the next draw.  The occupied bins come from the retained points, so on a thin or curved live region they miss parts that hold no point yet, and those parts are never drawn again; lnZ then comes out low.  Each layer keeps that rim drawable.  Costs several times more likelihood calls, so at a fixed --n-max a run may end with a lower n_eff.  A cycle draws at least one point per bin, so the per-cycle batch (and GPU memory) can grow to several times --n-chunk.  Default 0 (off).")
+parser.add_argument("--av-stop-metric", choices=["max-weight", "kish"], default="max-weight", help="AV stopping statistic; max-weight preserves the historical sum(w)/max(w), kish uses sum(w)^2/sum(w^2). Experimental; target is --n-eff. Kish stopping weights are lnL-only, while the --fail-unless-n-eff/--n-eff acceptance check uses the final weights including the prior ratio, so the two Kish values can differ.")
 parser.add_argument("--sampler-portfolio",default=None,action='append',type=str,help="comma-separated strings, matching sampler methods other than portfolio")
 parser.add_argument("--sampler-portfolio-args",default=None, action='append', type=str, help='eval-able dictionary to be passed to that sampler_')
+parser.add_argument("--sampler-portfolio-allow-stratified-density",action='store_true',help="Accept a portfolio whose members cannot form the balance-heuristic mixture density q_mix, i.e. run the legacy stratified per-member estimator even when a member reports its sampling density on a non-normalized scale.  THE EVIDENCE IS THEN BIASED (measured: 0.753772 on a constant integrand whose exact ln Z is 1.386294).  Without this the portfolio refuses at setup.  Exists so an unusual member combination is recoverable without editing RIFT; do not use it for production evidence.")
 parser.add_argument("--sampler-portfolio-breakpoints",default=None,  type=str, help='string representing list')
 parser.add_argument("--sampler-oracle",default=None, action='append', type=str, help='names of oracles to be used')
 parser.add_argument("--sampler-oracle-args",default=None, action='append', type=str, help='eval-able dictionary to be passed to that oracle')
@@ -396,8 +366,20 @@ parser.add_argument("--supplementary-likelihood-factor-code", default=None,type=
 parser.add_argument("--supplementary-likelihood-factor-function", default=None,type=str,help="With above option, specifies the specific function used as an external likelihood. EXPERTS ONLY")
 parser.add_argument("--supplementary-likelihood-factor-ini", default=None,type=str,help="With above option, specifies an ini file that is parsed (here) and passed to the preparation code, called when the module is first loaded, to configure the module. EXPERTS ONLY")
 parser.add_argument("--supplementary-prior-code",default=None,type=str,help="Import external priors, assumed in scope as extra_prior.prior_dict_pdf, extra_prior.prior_range.  Currentlyonly supports seperable external priors")
+# Named extra grid columns (Hyperpipe input only).  A column of a self-describing Hyperpipe grid
+# that is neither lnL/sigma_lnL, a fixed hyperpipeline column, nor in lalsimutils.valid_params
+# (the classification ILE's --supplementary-waveform-transform-parameter uses) is an EXTRA
+# parameter lambda.  CIP refuses to run while any extra column is unhandled: dropping it would
+# pool rows that differ only in lambda.  Each must be fit, pinned or ignored.
+parser.add_argument("--integration-parameter-range",action='append',default=None,help="Hyperpipe extra grid columns only: sampling range of an extra column used as a coordinate, NAME:[a,b] (repeatable; same syntax as util_ConstructEOSPosterior.py).  Required for every extra column given with --parameter.  The prior is uniform on [a,b]; override it with --import-prior-dictionary-file or a --supplementary-likelihood-factor-code plugin (which receives one array per sampling coordinate, extra columns included).  The column is written back into the output grid so ILE->CIP->ILE preserves it.")
+parser.add_argument("--extra-column-pin",action='append',default=None,help="Hyperpipe extra grid columns only: NAME:VALUE.  Keep only input rows whose NAME equals VALUE (to within 5e-6 + 1e-9*max(1,|VALUE|): consolidation rounds every column to 5 decimals by default), do not fit NAME, and write VALUE as a constant column in the output grid.")
+parser.add_argument("--extra-column-ignore",action='append',default=None,help="Hyperpipe extra grid columns only: NAME.  Drop the column and POOL rows that differ only in it (deliberately), and do not write it to the output grid.")
 
 opts=  parser.parse_args()
+if opts.sampler_av_dilate_layers < 0:
+    raise ValueError("--sampler-av-dilate-layers must be >= 0")
+if opts.sampler_av_dilate_layers and opts.sampler_method != 'AV':
+    raise ValueError("--sampler-av-dilate-layers acts only under --sampler-method AV, not {}".format(opts.sampler_method))
 
 force_hyperbolic_classes = [
     opts.force_scatter, opts.force_plunge, opts.force_zoomwhirl,
@@ -410,6 +392,20 @@ if any(force_hyperbolic_classes) and not opts.use_hyperbolic:
 if sum(bool(value) for value in force_hyperbolic_classes) > 1:
     parser.error("CANNOT use multiple hyperbolic --force-X options at once")
 
+# Several grid rows per job (--n-events-to-analyze > 1, as create_eos_posterior_pipeline requests
+# via --marg-event-nchunk-list-file) and --chunk-save are defined only for a row-indexed grid.
+if opts.n_events_to_analyze < 1:
+    parser.error("--n-events-to-analyze must be at least 1")
+_multi_row = opts.n_events_to_analyze > 1
+_row_mode = _multi_row or opts.chunk_save   # rows are integrated in a loop that outlives sys.exit()
+if _row_mode and not (opts.using_eos and opts.using_eos.startswith('file:') and opts.using_eos_index is not None):
+    parser.error("--n-events-to-analyze > 1 and --chunk-save analyze consecutive rows of a grid file, "
+                 "so they require --using-eos file:<grid> and --using-eos-index <first row>; "
+                 "without them every row would be the same integral")
+if _multi_row and not opts.no_plots:
+    print(" --n-events-to-analyze > 1: plots disabled (every row would overwrite the same plot files)")
+    opts.no_plots = True
+
 # good enough file: terminate always with success if present, don't try any more work
 if opts.check_good_enough:
   fname = 'cip_good_enough'
@@ -421,6 +417,96 @@ if opts.check_good_enough:
       sys.exit(0)
     else:
       print(" Good enough file ZERO LENGTH, continuing")
+
+###
+### Optional modules: import only what the selected options use
+###
+if not opts.no_plots:
+    try:
+        import matplotlib
+        matplotlib.use('agg')  # prevent requests for DISPLAY
+        import matplotlib.pyplot as plt
+        from mpl_toolkits.mplot3d import Axes3D
+        import matplotlib.lines as mlines
+        import corner
+
+        no_plots=False
+    except ImportError:
+        print(" - no matplotlib - ")
+
+if opts.fit_method == 'polynomial':
+    from sklearn.preprocessing import PolynomialFeatures
+    import RIFT.misc.ModifiedScikitFit as msf  # altenative polynomialFeatures
+    from sklearn import linear_model
+senni_ok = False
+if opts.fit_method in ('nn', 'nn_rfwrapper'):
+    try:
+        import RIFT.interpolators.senni as senni
+        senni_ok = True
+    except:
+        print( " No senni ")
+internalGP_ok = False
+if opts.fit_method == 'gp_sparse':
+    try:
+        import RIFT.interpolators.internal_GP
+        internalGP_ok = True
+    except:
+        print( " - no internal_GP -  ")
+gpytorch_ok = False
+if opts.fit_method == 'gp-torch':
+    try:
+        import RIFT.interpolators.gpytorch_wrapper as gpytorch_wrapper
+        gpytorch_ok = True
+    except:
+        print( " No gpytorch_wrapper ")
+
+# Samplers.  Any --sampler-method that is not one of the named built-ins is looked up in
+# mcsamplerPortfolio.known_pipelines (plugins), so that module is needed for those too,
+# including the default adaptive_cartesian.
+_sampler_modules = set()
+_sampler_member_modules = {'adaptive_cartesian_gpu': 'GPU', 'AC': 'GPU', 'GMM': 'GMM', 'AV': 'AV'}
+if opts.sampler_method in ('adaptive_cartesian_gpu', 'GMM', 'AV'):
+    _sampler_modules.add(_sampler_member_modules[opts.sampler_method])
+elif opts.sampler_method != 'NFlow':
+    _sampler_modules.add('Portfolio')
+    if opts.sampler_method == 'portfolio':
+        for name in (opts.sampler_portfolio or []):
+            if name in _sampler_member_modules:
+                _sampler_modules.add(_sampler_member_modules[name])
+mcsampler_gmm_ok = False
+if 'GMM' in _sampler_modules:
+    try:
+        import RIFT.integrators.mcsamplerEnsemble as mcsamplerEnsemble
+        mcsampler_gmm_ok = True
+    except:
+        print(" No mcsamplerEnsemble ")
+mcsampler_gpu_ok = False
+if 'GPU' in _sampler_modules:
+    try:
+        import RIFT.integrators.mcsamplerGPU as mcsamplerGPU
+        mcsampler_gpu_ok = True
+        mcsamplerGPU.xpy_default =xpy_default  # force consistent, in case GPU present
+        mcsamplerGPU.identity_convert = identity_convert
+    except:
+        print( " No mcsamplerGPU ")
+mcsampler_AV_ok = False
+if 'AV' in _sampler_modules:
+    try:
+        import RIFT.integrators.mcsamplerAdaptiveVolume as mcsamplerAdaptiveVolume
+        mcsampler_AV_ok = True
+    except:
+        print(" No mcsamplerAV ")
+mcsampler_NF_ok=False
+mcsamplerNFlow = None
+mcsampler_Portfolio_ok=False
+if 'Portfolio' in _sampler_modules:
+    try:
+        import RIFT.integrators.mcsamplerPortfolio as mcsamplerPortfolio
+        mcsampler_Portfolio_ok = True
+    except:
+        # Only a failure for --sampler-method portfolio; otherwise it just means no plugin pipelines.
+        if opts.sampler_method == 'portfolio' or opts.verbose:
+            print(" No mcsamplerPortfolio ")
 
 
 if not(opts.no_adapt_parameter):
@@ -448,6 +534,10 @@ if not(opts.force_no_adapt):
     opts.force_no_adapt=False  # force explicit boolean false
 
 ok_lnL_methods = ['GMM', 'adaptive_cartesian', 'adaptive_cartesian_gpu', 'AV', 'NFlow', 'portfolio']
+if opts.av_stop_metric != 'max-weight' and opts.sampler_method != 'AV':
+    parser.error('--av-stop-metric kish requires --sampler-method AV')
+if opts.gp_predict_backend != 'sklearn' and not (opts.fit_method == 'gp-matern' or (opts.fit_method == 'gp' and opts.fit_load_gp)):
+    parser.error('--gp-predict-backend cupy applies only to --fit-method gp-matern, or --fit-method gp with --fit-load-gp')
 bad_lnL_methods = ['default']
 if opts.internal_use_lnL and (opts.sampler_method  in bad_lnL_methods ):
   print(" OPTION MISMATCH : --internal-use-lnL not compatible with", opts.sampler_method, " can only use ", ok_lnL_methods)
@@ -464,11 +554,162 @@ if  not(opts.input_eos_index) and (opts.tabular_eos_file):
 # ensure using_eos_index valid for eos file length
 if opts.using_eos and opts.using_eos.startswith('file:') and not(opts.using_eos_index is None):
     fname = opts.using_eos.replace('file:', '')
-    try:
-        dat = np.loadtxt(fname)[opts.using_eos_index]
-    except Exception as e:
-        print(" Fail: EOS index out of range:\n   ",e)
+    grid = np.atleast_2d(np.loadtxt(fname))  # bad files remain configuration errors
+    if opts.using_eos_index < 0:
+        parser.error("--using-eos-index must be nonnegative")
+    if opts.using_eos_index >= len(grid):
+        print(" Fail: EOS index out of range:", opts.using_eos_index)
         sys.exit(0)
+from RIFT.physics.lalsim_eos_compat import (
+    mass_in_eos_support, validate_fixed_eos_branch_request)
+validate_fixed_eos_branch_request(
+    opts.using_eos_branch, opts.using_eos, opts.using_eos_for_prior
+)
+eos_affine_central = (opts.eos_affine_parameter == 'central')
+if opts.eos_branch_prior != "mass-per-branch" and not eos_affine_central:
+    parser.error("--eos-branch-prior uniform-at-mass requires --eos-affine-parameter central")
+if opts.eos_sequence_file and not (opts.using_eos and opts.using_eos.startswith("file:") and opts.eos_param == "nmbseq"):
+    parser.error("--eos-sequence-file requires --using-eos file:<grid> --eos-param nmbseq")
+_eos_sequence_grid = None
+if opts.eos_param == "nmbseq":
+    if opts.using_eos_for_prior:
+        parser.error("--eos-param nmbseq cannot be combined with --using-eos-for-prior")
+    from RIFT.physics.eos_sequence_grid import SequenceGrid
+    if not (opts.eos_sequence_file and opts.using_eos and opts.using_eos.startswith("file:") and opts.using_eos_index is not None):
+        parser.error("--eos-param nmbseq requires --eos-sequence-file and --using-eos file:<grid> --using-eos-index")
+    _eos_sequence_grid = SequenceGrid(opts.using_eos[5:], opts.eos_sequence_file)
+if eos_affine_central:
+    from RIFT.physics import eos_affine
+    eos_affine.validate_eos_affine_request(
+        opts.eos_affine_parameter, using_eos=opts.using_eos,
+        using_eos_branch=opts.using_eos_branch, tabular_eos_file=opts.tabular_eos_file,
+        oracle_reference_sample_file=opts.oracle_reference_sample_file,
+        sampler_oracle=opts.sampler_oracle,
+        eccentric_phase_coordinates=opts.eccentric_phase_coordinates,
+        eccentric_phase_sampling=opts.eccentric_phase_sampling,
+        using_eos_for_prior=opts.using_eos_for_prior,
+        fixed_parameters=opts.fixed_parameter)
+    # A BH primary has no EOS: Lambda1 = 0 and branch weight 1, in the integrand and the export.
+    eos_affine_no_matter1 = opts.no_matter1 or opts.assume_eos_but_primary_bh
+if (opts.using_eos_dirty_phase_transitions or opts.using_eos_extended_family) and (
+        opts.using_eos is None or not opts.using_eos.startswith('lalsim_file:')):
+    raise ValueError(
+        "--using-eos-dirty-phase-transitions and --using-eos-extended-family "
+        "require --using-eos lalsim_file:<path>"
+    )
+
+class _RejectedEOSProposal(Exception):
+    """One proposed EOS has no usable stellar family; other proposals can run."""
+
+
+def _construct_eos_proposal(factory, *args, **kwargs):
+    try:
+        eos = factory(*args, **kwargs)
+        if eos is None:
+            raise ValueError("EOS constructor returned no model")
+        limits = [getattr(eos, name, None) for name in ("mMinMsun", "mMaxMsun")]
+        for value in limits:
+            if value is not None and not np.isfinite(float(value)):
+                raise ValueError("EOS returned an invalid stellar mass limit")
+        if all(value is not None for value in limits) and limits[0] >= limits[1]:
+            raise ValueError("EOS stellar mass limits are not increasing")
+        return eos
+    except Exception as error:
+        raise _RejectedEOSProposal(str(error)) from error
+
+
+def _write_rejected_eos_proposal(error):
+    """Use the existing grid evidence schema, without inventing posterior draws."""
+    fname = opts.using_eos.replace('file:', '', 1)
+    params = np.atleast_2d(np.loadtxt(fname))[opts.using_eos_index][2:]
+    with open(fname) as stream:
+        header = stream.readline().lstrip("#").strip()
+    row = [-np.inf, 0.] + list(params)
+    print(" Rejecting proposed EOS row {}: {}".format(opts.using_eos_index, error))
+    if opts.chunk_save and '_chunk_rows' in globals():
+        global _chunk_header
+        _chunk_rows.append(row)
+        _chunk_dat.append(-np.inf)
+        _chunk_header = header
+    else:
+        np.savetxt(opts.fname_output_integral+"+annotation.dat", [row], header=header)
+        if not opts.save_hyperfile_only:
+            np.savetxt(opts.fname_output_integral+".dat", [-np.inf])
+
+
+def _exhausted_rejected_eos_proposal(error):
+    """Recognize only the base sampler's exhausted zero-contribution signal."""
+    counts = globals().get('_eos_sampling_status')
+    return (type(error) is Exception and
+            str(error) == "mcsampler: Too many iterations with no contribution to integral, hard fail" and
+            opts.sampler_method == 'adaptive_cartesian' and
+            opts.using_eos is not None and opts.using_eos.startswith('file:') and
+            opts.using_eos_index is not None and counts is not None and
+            counts['seen'] > 0 and counts['all_rejected'])
+
+
+def _eos_from_grid_row(eos_name, dat):
+    """EOS for one row of a --using-eos file:<grid> (columns: lnL, sigma_lnL, EOS parameters)."""
+    if opts.eos_param == "nmbseq":
+        return _construct_eos_proposal(_eos_sequence_grid.eos_for_row, dat)
+    spec_param_array = dat[2:]  # drop first two as lnL, sigma_lnL
+    if opts.eos_param not in ('spectral', 'cs_spectral', 'PP'):
+        raise ValueError("Unknown parametric EOS method: {}".format(opts.eos_param))
+    if (opts.eos_param == 'spectral' and len(spec_param_array) not in (2,) and len(spec_param_array) < 4) or (opts.eos_param != 'spectral' and len(spec_param_array) < 4):
+        raise ValueError("Wrong number of parameters for {} EOS grid".format(opts.eos_param))
+    required = {'spectral': 'SimNeutronStarEOS4ParameterSpectralDecomposition',
+                'cs_spectral': 'SimNeutronStarEOS4ParamCausalSpectralDecomposition',
+                'PP': 'SimNeutronStarEOS4ParameterPiecewisePolytrope'}[opts.eos_param]
+    if (opts.eos_param != 'spectral' or not opts.no_use_lal_eos) and not callable(getattr(lalsim, required, None)):
+        raise RuntimeError("LALSimulation lacks required EOS API: "+required)
+    # These known grid constructors all create a LAL family, including the
+    # table-generating spectral path selected by --no-use-lal-eos. Check only
+    # API availability here; native stellar-model failures stay sample-local.
+    from RIFT.physics.lalsim_eos_compat import LALSimNeutronStarFamilyAdapter
+    LALSimNeutronStarFamilyAdapter._family_api(lalsim, False)
+    if not np.isfinite(spec_param_array).all():
+        raise _RejectedEOSProposal("Nonfinite proposed EOS parameters")
+    if opts.eos_param == 'spectral':
+        spec_params ={}
+        spec_params['gamma1']=spec_param_array[0]
+        spec_params['gamma2']=spec_param_array[1]
+        if len(spec_param_array) <3:
+            spec_params['gamma3']=spec_params['gamma4']=0
+        else:
+            spec_params['gamma3']=spec_param_array[2]
+            spec_params['gamma4']=spec_param_array[3]
+        eos_base = _construct_eos_proposal(EOSManager.EOSLindblomSpectral, name=eos_name,spec_params=spec_params,use_lal_spec_eos=not opts.no_use_lal_eos)
+        my_eos=eos_base
+    elif opts.eos_param == 'cs_spectral' and len(spec_param_array) >= 4:
+        spec_params ={}
+        spec_params['gamma1']=spec_param_array[0]
+        spec_params['gamma2']=spec_param_array[1]
+        spec_params['gamma3']=spec_params['gamma4']=0
+        spec_params['gamma3']=spec_param_array[2]
+        spec_params['gamma4']=spec_param_array[3]
+        eos_base = _construct_eos_proposal(EOSManager.EOSLindblomSpectralSoundSpeedVersusPressure, name=eos_name,spec_params=spec_params,use_lal_spec_eos=not opts.no_use_lal_eos)
+        my_eos = eos_base
+    elif opts.eos_param == 'PP' and len(spec_param_array) >= 4:
+        spec_params ={}
+        spec_params['logP1'] = spec_param_array[0]
+        spec_params['gamma1'] = spec_param_array[1]
+        spec_params['gamma2'] = spec_param_array[2]
+        spec_params['gamma3'] = spec_param_array[3]
+        eos_base = _construct_eos_proposal(EOSManager.EOSPiecewisePolytrope, name=eos_name,param_dict=spec_params)
+        my_eos = eos_base
+    else:
+        raise Exception("Unknown method for parametric EOS data file {} : {} ".format(eos_name,opts.eos_param))
+    return eos_base
+
+def _apply_eos_branch(my_eos):
+    if not hasattr(my_eos, "for_branch"):
+        raise ValueError(
+            "--using-eos-branch requires an EOS with for_branch(): a "
+            "LALSimulation-backed EOS or an nmbseq sequence with the branch "
+            "API. To include every stable branch use "
+            "--eos-affine-parameter central."
+        )
+    return my_eos.for_branch(opts.using_eos_branch)
 
 my_eos=None
 #option to be used if gridded values not calculated assuming EOS
@@ -484,41 +725,17 @@ elif opts.using_eos!=None and not(opts.using_eos_for_prior):
         print(" Using EOS ", eos_name, opts.using_eos_index, opts.eos_param, opts.eos_param_values)
 
     if eos_name.startswith("file:") and not(opts.using_eos_index is None):
-        # Load in filename
-        fname = eos_name.replace('file:', '')
-        # Retrieve row with parameters
-        dat = np.loadtxt(fname)[opts.using_eos_index]
-        spec_param_array = dat[2:]  # drop first two as lnL, sigma_lnL
-        if opts.eos_param == 'spectral':
-            spec_params ={}
-            spec_params['gamma1']=spec_param_array[0]
-            spec_params['gamma2']=spec_param_array[1]
-            if len(spec_param_array) <3:
-                spec_params['gamma3']=spec_params['gamma4']=0
-            else:
-                spec_params['gamma3']=spec_param_array[2]
-                spec_params['gamma4']=spec_param_array[3]
-            eos_base = EOSManager.EOSLindblomSpectral(name=eos_name,spec_params=spec_params,use_lal_spec_eos=not opts.no_use_lal_eos)
-            my_eos=eos_base
-        elif opts.eos_param == 'cs_spectral' and len(spec_param_array >=4):
-            spec_params ={}
-            spec_params['gamma1']=spec_param_array[0]
-            spec_params['gamma2']=spec_param_array[1]
-            spec_params['gamma3']=spec_params['gamma4']=0
-            spec_params['gamma3']=spec_param_array[2]
-            spec_params['gamma4']=spec_param_array[3]
-            eos_base = EOSManager.EOSLindblomSpectralSoundSpeedVersusPressure(name=eos_name,spec_params=spec_params,use_lal_spec_eos=not opts.no_use_lal_eos)
-            my_eos = eos_base
-        elif opts.eos_param == 'PP' and len(spec_param_array >=4):
-            spec_params ={}
-            spec_params['logP1'] = spec_param_array[0]
-            spec_params['gamma1'] = spec_param_array[1]
-            spec_params['gamma2'] = spec_param_array[2]
-            spec_params['gamma3'] = spec_param_array[3]
-            eos_base = EOSManager.EOSPiecewisePolytrope(name=eos_name,params_dict=spec_params)
-            my_eos = eos_base
-        else:
-            raise Exception("Unknown method for parametric EOS data file {} : {} ".format(eos_name,opts.eos_param))
+        # With --n-events-to-analyze > 1 each row is built in the row loop below instead.
+        if not _multi_row:
+            # Load in filename
+            fname = eos_name.replace('file:', '')
+            # Retrieve row with parameters
+            dat = np.atleast_2d(np.loadtxt(fname))[opts.using_eos_index]
+            try:
+                my_eos = _eos_from_grid_row(eos_name, dat)
+            except _RejectedEOSProposal as error:
+                _write_rejected_eos_proposal(error)
+                sys.exit(0)
     elif opts.eos_param == 'spectral':
         # Will not work yet -- need to modify to parse command-line arguments
         spec_param_packed=eval(opts.eos_param_values) # two lists: first are 'fixed' and second are specific
@@ -565,6 +782,18 @@ elif opts.using_eos!=None and not(opts.using_eos_for_prior):
         _, seq_fname, seq_indx = eos_name.split(':')
         my_eos = EOSManager.EOSSequenceSingleIndex(fname=seq_fname,
                                                    index=int(seq_indx))
+    elif eos_name.startswith('lalsim_file:'):
+        my_eos = EOSManager.EOSLALSimulationFromFile(
+            fname=eos_name.split(':', 1)[1],
+            dirty_phase_transitions=opts.using_eos_dirty_phase_transitions,
+            minimal_family=not opts.using_eos_extended_family,
+            phase_transition_aware=(
+                opts.using_eos_branch is not None
+                or opts.using_eos_dirty_phase_transitions
+                or opts.using_eos_extended_family
+                or (eos_affine_central and eos_affine.wants_multipart_file_reader(lalsim))
+            ),
+        )
     elif 'lal_' in eos_name:
         eos_name = eos_name.replace('lal_','')
         my_eos = EOSManager.EOSLALSimulation(name=eos_name)
@@ -579,6 +808,29 @@ elif opts.using_eos!=None and not(opts.using_eos_for_prior):
         my_eos = EOSManager.EOSFromTabularData(name=eos_name,eos_data=my_eos_dat)
     else:
         my_eos = EOSManager.EOSFromDataFile(name=eos_name,fname =EOSManager.dirEOSTablesBase+"/" + eos_name+".dat")
+
+    if opts.using_eos_branch is not None and not _multi_row:
+        my_eos = _apply_eos_branch(my_eos)
+
+def _eos_affine_probe():
+    """Central EOS affine parameter: check the branch surface of my_eos before sampling."""
+    global eos_affine_m_max_all
+    # Configuration check, not a sample evaluation: fail before sampling.
+    # A proposed EOS (file: grid row) whose branch probe fails is a rejected
+    # proposal; a missing interface is always a configuration error.
+    try:
+        eos_affine_m_max_all = eos_affine.require_branch_surface(my_eos)
+    except eos_affine.BranchProbeFailure as error:
+        if not (opts.using_eos.startswith("file:") and opts.using_eos_index is not None):
+            raise
+        _write_rejected_eos_proposal(error)
+        sys.exit(0)   # in a row pass this ends only the row
+    print(" EOS affine parameter: central (all stable branches); all-branch max mass ", eos_affine_m_max_all)
+
+# --n-events-to-analyze > 1 or --chunk-save: each row is probed in its row pass, so a
+# rejected row is written as that row's result.
+if eos_affine_central and not _row_mode:
+    _eos_affine_probe()
 
 
 with open('args.txt','w') as fp:
@@ -716,9 +968,9 @@ if not('chi2' in downselect_dict):
 if opts.input_tides:
     # only insert these cuts if we are using a composite file with tides!
     # do not downselect if lambda1 is not in ! allows NSBH
-    if not('lambda1' in downselect_dict) and ('lambda1' in opts.parameter):
+    if not('lambda1' in downselect_dict) and ('lambda1' in opts.parameter) and not (opts.no_matter1 or opts.assume_eos_but_primary_bh):
         downselect_dict['lambda1'] = [lambda_min,lambda_max]
-    if not('lambda2' in downselect_dict):
+    if not('lambda2' in downselect_dict) and not opts.no_matter2:
         downselect_dict['lambda2'] = [lambda_min,lambda_small_max]
 for param in ['s1z', 's2z', 's1x','s2x', 's1y', 's2y']:
     downselect_dict[param] = [-chi_max,chi_max]
@@ -749,22 +1001,84 @@ if opts.parameter_nofit:
         low_level_coord_names = opts.parameter_nofit # Used for Monte Carlo
     else:
         low_level_coord_names = opts.parameter+opts.parameter_nofit # Used for Monte Carlo
+from RIFT.misc import rf_transverse_spin, eccentric_phase
+from RIFT.misc import eccentric_phase_sampling
+if opts.eccentric_phase_sampling:
+    opts.eccentric_phase_coordinates = True
+    eccentric_phase_sampling.validate_options(opts)
+if opts.rf_transverse_spin_coordinates in rf_transverse_spin.RETIRED_MODES:
+    raise ValueError(rf_transverse_spin.RETIRED_MESSAGE)
+if opts.rf_transverse_spin_coordinates:
+    if sorted(p for p in coord_names if p in rf_transverse_spin.TRANSVERSE) != sorted(rf_transverse_spin.TRANSVERSE):
+        raise ValueError('--rf-transverse-spin-coordinates needs s1x, s1y, s2x, s2y once each among the fit coordinates')
+    print(" DEPRECATED: --rf-transverse-spin-coordinates; use --parameter-implied with the geometric4 names")
+    coord_names = [p for p in coord_names if p not in rf_transverse_spin.TRANSVERSE] + list(rf_transverse_spin.geometric_names(opts.rf_transverse_spin_coordinates))
+rf_chart_names = set(rf_transverse_spin.GEOMETRIC4_NAMES + rf_transverse_spin.PHASE_EXCESS_NAMES)
+if rf_chart_names.intersection(coord_names) and opts.fit_method != 'rf':
+    print(" WARNING: rf_total_azimuth wraps at +/-pi; fit method {} may not fit across that seam (rf does)".format(opts.fit_method))
+if set(eccentric_phase.FEATURE_NAMES).intersection(coord_names + low_level_coord_names):
+    raise ValueError('Eccentric phase fitting features are enabled only through the opt-in flag')
+if opts.eccentric_phase_coordinates:
+    if opts.fit_method == 'quadratic' and not opts.integrate_prior:
+        raise ValueError('Effective phase quadratic fitting is unsupported on the constrained circle; use rf, gp or polynomial')
+    eccentric_phase.validate_frequencies(opts.eccentric_phase_reference_frequency, opts.eccentric_phase_target_frequency)
+    from RIFT.misc import eccentric_phase_models
+    eccentric_phase_models.freeze(opts,opts.eccentric_phase_reference_frequency,opts.eccentric_phase_target_frequency)
+    if (not opts.use_eccentricity or not opts.use_meanPerAno or opts.using_eos
+            or opts.input_tides or opts.input_eos_index or opts.tabular_eos_file
+            or rf_chart_names.intersection(coord_names) or opts.fit_load_gp or opts.fit_load_quadratic
+            or opts.contingency_unevolved_neff == 'quadpuff' or opts.report_best_point
+            or set(('lambda1', 'lambda2', 'LambdaTilde', 'DeltaLambdaTilde', 'eos_table_index')).intersection(coord_names + low_level_coord_names)):
+        raise ValueError('Eccentric phase fitting requires eccentricity/anomaly input columns and a fresh BBH fit; EOS/tides, stored fits, RF transverse coordinates, report-best-point and internal quadpuff are unsupported')
+    coord_names = eccentric_phase.fitting_names(coord_names, low_level_coord_names)
+if opts.eccentric_phase_coordinates:
+    def extract_fit_param(P, name):
+        return eccentric_phase.extract(P, name, opts.eccentric_phase_reference_frequency,
+                                       opts.eccentric_phase_target_frequency,**eccentric_phase_models.worker_options(opts))
+else:
+    def extract_fit_param(P, name):
+        return P.extract_param(name)
 # SANITY COMPATIBILITY CHECK
 if 'q' in low_level_coord_names and 'mc' in low_level_coord_names:
     print(" Coordinate compatibility error: mc,eta or mc,delta_mc or M,q are compatible coordinates for masses. Do not mix!")
     sys.exit(1)
-error_factor = len(coord_names)
+# Sine/cosine embed one physical angle; retain the native error calibration.
+physical_fit_dimension = len(coord_names) - int(opts.eccentric_phase_coordinates)
+error_factor = physical_fit_dimension
 if error_factor ==0 :
     raise Exception(" Coordinate list for fit empty; exiting ")
 if opts.fit_uses_reported_error:
-    error_factor=len(coord_names)*opts.fit_uses_reported_error_factor
+    error_factor=physical_fit_dimension*opts.fit_uses_reported_error_factor
 # TeX dictionary
-tex_dictionary = lalsimutils.tex_dictionary
+tex_dictionary = dict(lalsimutils.tex_dictionary)
+if opts.eccentric_phase_coordinates:
+    tex_dictionary.update(zip(eccentric_phase.FEATURE_NAMES, (r'$\sin\theta_{\rm eff}$', r'$\cos\theta_{\rm eff}$')))
+# The effective shear is invariant under component exchange, so both features
+# have the same exchange parity as the native anomaly.
+fit_symmetry_names = ['meanPerAno' if p in eccentric_phase.FEATURE_NAMES else p for p in coord_names]
+# Named extra columns of a Hyperpipe --fname (see the extra-column block after the data load).
+# Known this early so that bookkeeping which interrogates ChooseWaveformParams -- exchange
+# symmetry, tex labels -- skips them: P has no such attribute, and extract_param exits on it.
+_early_extra = ()
+try:
+    from RIFT.misc import hyperpipeline_io as _hpio_early
+    if opts.fname and os.path.isfile(opts.fname) and _hpio_early.sniff(opts.fname):
+        _early_extra = _hpio_early.extra_column_names(_hpio_early.read_header(opts.fname),
+                                                      known=lalsimutils.valid_params)
+except (ImportError, ValueError, OSError):
+    pass
+for _n in _early_extra:
+    tex_dictionary.setdefault(_n, _n)
+def _symmetry_sign_exchange(names):
+    """lalsimutils.symmetry_sign_exchange, with extra columns (exchange-invariant: +1) skipped."""
+    std = [n for n in names if n not in _early_extra]
+    sig = iter(lalsimutils.symmetry_sign_exchange(std) if std else [])
+    return [1 if n in _early_extra else next(sig) for n in names]
 print(" Coordinate names for fit :, ", coord_names)
 if not(opts.no_plots):
     print(" Rendering coordinate names : ",  render_coordinates(coord_names))  # map(lambda x: tex_dictionary[x], coord_names)
 if opts.fit_method =="polynomial" or opts.fit_method == 'quadratic':
-    print(" Symmetry for these fitting coordinates :", lalsimutils.symmetry_sign_exchange(coord_names))
+    print(" Symmetry for these fitting coordinates :", _symmetry_sign_exchange(fit_symmetry_names))
 print(" Coordinate names for Monte Carlo :, ", low_level_coord_names)
 if not(opts.no_plots):
     print(" Rendering coordinate names : ", list(map(lambda x: tex_dictionary[x], low_level_coord_names)))
@@ -797,10 +1111,9 @@ if opts.supplementary_likelihood_factor_code and opts.supplementary_likelihood_f
   name_offset = opts.supplementary_likelihood_factor_function+"_offset"
   if hasattr(external_likelihood_module,name_offset):
     supplemental_ln_likelihood_offset_fn=getattr(external_likelihood_module,name_offset)
-  if opts.using_eos_for_prior:
-          # Load in filename
-          fname = opts.using_eos.replace('file:', '')
-          dat = np.genfromtxt(fname,names=True)[opts.using_eos_index]   # Parse file for them, to reduce need for burden parsing, and avoid burden/confusion.
+  def _initialize_plugin_for_row(dat):
+          """Hand one named grid row to the plugin's initialize_me (and retrieve_eos, if present)."""
+          global args_init, fake_eos, my_eos
           param_names = dat.dtype.names
           dat_as_array = dat.view((float, len(param_names)))
           args_init = {'input_line' : dat_as_array, 'param_names':param_names, 'cip_param_names':coord_names}  # pass the recordarray broken into parts, for convenience
@@ -810,7 +1123,16 @@ if opts.supplementary_likelihood_factor_code and opts.supplementary_likelihood_f
           if hasattr(external_likelihood_module,'retrieve_eos'):
               fake_eos = False  # using EOS hyperparameter conversion! 
               supplemental_eos = getattr(external_likelihood_module, 'retrieve_eos')
-              my_eos = supplemental_eos(**args_init)
+              my_eos = _construct_eos_proposal(supplemental_eos, **args_init)
+  if opts.using_eos_for_prior and not _multi_row:   # several rows: initialized per row in the row loop
+          # Load in filename
+          fname = opts.using_eos.replace('file:', '')
+          dat = np.genfromtxt(fname,names=True)[opts.using_eos_index]   # Parse file for them, to reduce need for burden parsing, and avoid burden/confusion.
+          try:
+              _initialize_plugin_for_row(dat)
+          except _RejectedEOSProposal as error:
+              _write_rejected_eos_proposal(error)
+              sys.exit(0)
 
 
   if hasattr(external_likelihood_module,name_prep):
@@ -837,7 +1159,7 @@ if opts.supplementary_likelihood_factor_code and opts.supplementary_likelihood_f
 def M_prior(x):  # not normalized; see section II.C of https://arxiv.org/pdf/1701.01137.pdf
     return 2*x/(mc_max**2-mc_min**2)
 def q_prior(x,norm_factor=1.):
-    return norm_factor/(1+x)**2  # not normalized; see section II.C of https://arxiv.org/pdf/1701.01137.pdf
+    return 1./(1+x)**2/norm_factor  # normalized only by the norm_factor --eta-range supplies; see section II.C of https://arxiv.org/pdf/1701.01137.pdf
 def m1_prior(x):
     return 1./200
 def m2_prior(x):
@@ -865,17 +1187,23 @@ def eta_prior(x,norm_factor=1.44):
 def delta_mc_prior(x,norm_factor=1.44):
     """
     delta_mc = sqrt(1-4eta)  <-> eta = 1/4(1-delta^2)
-    Transform the prior above
+    Transform the prior above: |d eta/d delta| = delta/2, and the 1/sqrt(1-4eta) = 1/delta
+    of eta_prior cancels the delta, leaving eta^(-6/5)/(2 norm_factor)
     """
     eta_here = 0.25*(1 -x*x)
-    return 2./np.power(eta_here, 6./5.)/norm_factor
+    return 0.5/np.power(eta_here, 6./5.)/norm_factor
 
 def m_prior(x):
     return 1/(1e3-1.)  # uniform in mass, use a square.  Should always be used as m1,m2 in pairs. Note this does NOT restrict m1>m2.
 
 
 def triangle_prior(x,R=chi_max):
-    return (np.ones(x.shape)-np.abs(x/R))/R  # triangle from -R to R centered on zero
+    # A density is zero outside its support: without the clamp this returns a NEGATIVE
+    # number for |x|>R, and a negative prior weight is not a small error.  It reaches a
+    # fractional tempering exponent in mcsampler (nan, which poisons the adaptive
+    # histogram), np.log in mcsamplerAdaptiveVolume (nan, silently dropped), and the
+    # export reweight (ValueError: weights must be finite and nonnegative).
+    return np.maximum(np.ones(x.shape)-np.abs(x/R), 0.)/R  # triangle from -R to R centered on zero
 def xi_uniform_prior(x):
     return np.ones(x.shape)
 def s_component_uniform_prior(x,R=chi_max):  # If all three are used, a volumetric prior
@@ -897,19 +1225,39 @@ def s_component_gaussian_prior(x,R=chi_max/3.):
 def s_component_zprior(x,R=chi_max):
     # assume maximum spin =1. Should get from appropriate prior range
     # Integrate[-1/2 Log[Abs[x]], {x, -1, 1}] == 1
-    val = -1./(2*R) * np.log( (np.abs(x)/R+1e-7).astype(float))
-    return val
+    # The small number CLAMPS the log argument, it does not offset it: offsetting
+    # makes this density negative for |x| > R*(1-1e-7), and one spin-boundary
+    # sample then carries a negative importance weight.  The outer clamp gives the
+    # density its proper support, zero outside [-R,R].
+    val = -1./(2*R) * np.log( np.maximum(np.abs(x)/R, 1e-7).astype(float))
+    return np.maximum(val, 0.)
 def s_component_zprior_positive(x,R=chi_max):
     # assume maximum spin =1. Should get from appropriate prior range
     # Integrate[-1/2 Log[Abs[x]], {x, -1, 1}] == 1
-    val = -1./(2*R) * np.log( (np.abs(x)/R+1e-7).astype(float))
-    return val*2
+    # clamped, not offset -- see s_component_zprior above
+    val = -1./(2*R) * np.log( np.maximum(np.abs(x)/R, 1e-7).astype(float))
+    return np.maximum(val, 0.)*2
 
 
 def s_component_volumetricprior(x,R=1.):
     # assume maximum spin =1. Should get from appropriate prior range
     # for SPIN MAGNITUDE OF PRECESSING SPINS only
     return (1./3.* np.power(x/R,2))
+
+def divisible_sampling_density(prior_weight, n):
+    """Mask of samples whose sampling density can be divided out of a reweight.
+
+    A prior density is zero outside its support, so a sample sitting exactly on a
+    spin boundary has prior_weight == 0 and no finite importance weight.  Such a
+    sample carries no posterior mass: zero it rather than dividing by zero, which
+    would fail the export validator with inf.
+
+    NaN is deliberately NOT masked here.  nan != 0 is True, so a NaN sampling
+    density still reaches the validator and stops the run loudly, instead of being
+    silently turned into a dropped sample.
+    """
+    return np.logical_and(np.ones(n, dtype=bool), np.asarray(prior_weight) != 0)
+
 
 def s_component_aligned_volumetricprior(x,R=1.):
     # assume maximum spin =1. Should get from appropriate prior range
@@ -1002,11 +1350,32 @@ def unnormalized_uniform_prior(x):
 def unnormalized_log_prior(x):
     return 1./x
 
+# The chi{1,2}_perp_bar family.  Rbar = chi_perp/sqrt(1-s1z^2) is the cylindrical radius
+# divided by the radius of the UNIT sphere at that height (lalsimutils assign_param /
+# extract_param), so its support is [0,1] whatever --chi-max is, and every density on it
+# must be normalized there -- as prior_range_map['chi{1,2}_perp_bar'] = [0,1] says, with
+# no chi_small_max variant.  chi-max bounds this coordinate only through the
+# downselect_dict['chi1'] = [0,chi_max] cut on the exported samples.  Its partner
+# s{1,2}z_bar is different: that one IS s1z, carries chi-max directly, and its range is
+# set alongside its prior in the --aligned-prior block below.
+#
+# So the [-R,R] cartesian-component densities (triangle_prior, s_component_sqrt_prior)
+# cannot be reused here at their R=chi_max default: a --transverse-prior selection must
+# install the [0,1] counterpart below instead.
 def normalized_Rbar_prior(x):
     return 2*x
 p_Rbar = lalsimutils.p_R
 def normalized_Rbar_singular_prior(x):
     return np.power(x, p_Rbar-1.)*p_Rbar
+def normalized_Rbar_taper_prior(x):
+    # --transverse-prior taper-down, in Rbar: triangle_prior restricted to [0,1] and
+    # renormalized there (the triangle carries half its mass on x<0, which Rbar has not).
+    return 2*np.maximum(1.-x, 0.)
+def normalized_Rbar_sqrt_prior(x):
+    # --transverse-prior sqrt-prior, in Rbar: s_component_sqrt_prior at R=1 restricted to
+    # [0,1] and renormalized there.  Integrable singularity at Rbar=0, as in the cartesian
+    # version and in normalized_Rbar_singular_prior.
+    return 0.5/np.sqrt(np.abs(x).astype(float))
 def normalized_zbar_prior(z):
     return 3.*(1.-z**2)/4.
 
@@ -1073,7 +1442,7 @@ prior_range_map = {"mtot": [1, 300], "q":[0.01,1], "s1z":[-0.999*chi_max,0.999*c
   'E0':[E0_MIN,E0_MAX],
   'p_phi0':[PPHI0_MIN,PPHI0_MAX],
   'eccentricity':[ECC_MIN, ECC_MAX],
-  'eccentricity_ln':[np.log(ECC_MIN), np.log(ECC_MAX)],
+  'eccentricity_ln':[np.log(ECC_MIN) if ECC_MIN > 0 else -np.inf, np.log(ECC_MAX)],  # placeholder: replaced below whenever a log-e prior/coordinate is used; the guard only avoids log(0)'s RuntimeWarning at the default --ecc-min 0
   'eccentricity_squared':[ECC_MIN**2, ECC_MAX**2],
   'meanPerAno':[MEANPERANO_MIN, MEANPERANO_MAX],
   'chi_pavg':[0.0,2.0],  
@@ -1135,8 +1504,26 @@ if opts.aligned_prior == 'alignedspin-zprior':
     # prior on s1z constructed to produce the standard distribution
     prior_map["s1z"] = s_component_zprior
     prior_map["s2z"] = functools.partial(s_component_zprior,R=chi_small_max)
+    # s1z_bar IS s1z (lalsimutils extract_param), so R here is a maximum spin MAGNITUDE
+    # and chi-max is the right one -- unlike chi1_perp_bar, which is already divided by
+    # sqrt(1-s1z^2) and carries no chi-max scale.  What was missing is the matching
+    # RANGE: left at its [-1,1] default, the density is identically zero over the
+    # |s1z_bar| > chi_max shell -- 20% of the sampled range at --chi-max 0.8, 50% at 0.5.
+    #
+    # This was NOT only a wasted-draw problem.  Those draws have log(prior) = -inf, and
+    # integrate_log's former scalar-V normalization left them out of the denominator, so
+    # the evidence came out inflated by (1/chi_max)^2 -- one factor per z coordinate.
+    # Measured on a real composite, lnZ moved about 0.45 nats at --chi-max 0.8 and 1.4 at
+    # 0.5,
+    # and lnZ grew as chi-max SHRANK, which removing prior support cannot do.  Giving
+    # these two the same box as s1z/s2z removes the wasted draws.  integrate_log now
+    # counts every draw (log_retained_density), so a narrower prior no longer inflates lnZ.
+    # The posterior itself does not move: the density is the same function on the
+    # retained region, which downselect_dict['s1z'] already bounded.
     prior_map["s1z_bar"] = s_component_zprior
     prior_map["s2z_bar"] = functools.partial(s_component_zprior,R=chi_small_max)
+    prior_range_map['s1z_bar'] = [-0.999*chi_max,0.999*chi_max]
+    prior_range_map['s2z_bar'] = [-0.999*chi_small_max,0.999*chi_small_max]
     if  'chiz_plus' in low_level_coord_names:
         if opts.spin_prior_chizplusminus_alternate_sampling == 'alignedspin_zprior':
             # just a  trick to make reweighting more efficient.
@@ -1178,15 +1565,15 @@ elif opts.transverse_prior == 'sqrt-prior':
     prior_map["s1y"] = s_component_sqrt_prior
     prior_map["s2x"] = functools.partial(s_component_sqrt_prior,R=chi_small_max)
     prior_map["s2y"] = functools.partial(s_component_sqrt_prior,R=chi_small_max)
-    prior_map['chi1_perp_bar'] = s_component_sqrt_prior
-    prior_map['chi2_perp_bar'] = s_component_sqrt_prior
+    prior_map['chi1_perp_bar'] = normalized_Rbar_sqrt_prior
+    prior_map['chi2_perp_bar'] = normalized_Rbar_sqrt_prior
 elif opts.transverse_prior == 'taper-down':
     prior_map["s1x"] = triangle_prior
     prior_map["s1y"] = triangle_prior
     prior_map["s2x"] = functools.partial(triangle_prior,R=chi_small_max)
     prior_map["s2y"] = functools.partial(triangle_prior,R=chi_small_max)
-    prior_map['chi1_perp_bar'] = triangle_prior
-    prior_map['chi2_perp_bar'] = triangle_prior
+    prior_map['chi1_perp_bar'] = normalized_Rbar_taper_prior
+    prior_map['chi2_perp_bar'] = normalized_Rbar_taper_prior
 else:
     print(" UNKOWN OPTION  for --transverse-prior ", opts.transverse_prior)
 
@@ -1536,15 +1923,63 @@ def report_gp_kernel(gp, x, y, tol=1e-3, holdout_folds=0, kernel_proto=None,
     return rec
 
 
+def fit_gp_matern(x,y,y_errors=None,rho1=None):
+    """Fresh bounded Matérn recipe; preserve native target shift and stage coords."""
+    import json
+    from RIFT.interpolators.matern_gp import fit_matern_gp
+    if opts.fit_uncertainty_added and opts.gp_predict_backend == "cupy":
+        raise ValueError("Cached CuPy GP supports deterministic means, not --fit-uncertainty-added")
+    if opts.fit_uncertainty_added:
+        raise ValueError("gp-matern currently supports deterministic means only")
+    prediction_offset = 0.
+    if opts.fit_load_gp:
+        model = joblib.load(opts.fit_load_gp)
+        record = getattr(model,"rift_matern_provenance",None)
+        if record is None or "lnL_shift" not in record.get("provenance",{}):
+            raise ValueError("gp-matern reload requires saved native coordinate/lnL-shift provenance")
+        if record.get("feature_names") != list(coord_names):
+            raise ValueError("Saved gp-matern feature coordinates differ from this CIP stage")
+        prediction_offset = float(record["provenance"]["lnL_shift"]) - lnL_shift
+    else:
+        bound = opts.gp_matern_max_train_points
+        if opts.cap_points > 0:
+            bound = min(bound,opts.cap_points)
+        model,record = fit_matern_gp(x,y,y_errors,
+            max_train_points=bound,optimizer_maxiter=opts.gp_matern_optimizer_maxiter,
+            seed=opts.gp_matern_seed,rho1=rho1,feature_names=coord_names,
+            provenance={"lnL_shift":float(lnL_shift),"fit_method":"gp-matern"})
+        print("GP-MATERN-RECORD",json.dumps(record))
+        if opts.fit_save_gp:
+            joblib.dump(model,opts.fit_save_gp+".pkl")
+            with open(opts.fit_save_gp+".meta.json","w") as stream:
+                json.dump(record,stream,indent=2)
+    if opts.gp_predict_backend == "cupy":
+        from RIFT.interpolators.cached_matern_gp import from_sklearn
+        model = from_sklearn(model,backend="cupy",batch_size=opts.gp_predict_batch_size)
+        print("Fresh/loaded cached CUDA Matérn means: float64")
+    predictor = lambda values:model.predict(values)+prediction_offset
+    if opts.protect_coordinate_conversions:
+        return lalsimutils.RangeProtectReduce(predictor,-np.inf)
+    return predictor
+
 def fit_gp(x,y,x0=None,symmetry_list=None,y_errors=None,hypercube_rescale=False,fname_export="gp_fit"):
     """
     x = array so x[0] , x[1], x[2] are points.
     """
 
+    if opts.gp_predict_backend != "sklearn":
+        if opts.fit_method != "gp" or not opts.fit_load_gp:
+            raise ValueError("--gp-predict-backend cupy requires --fit-method gp and --fit-load-gp; it accelerates an existing Matérn model without refitting")
+        if opts.fit_uncertainty_added:
+            raise ValueError("Cached CuPy GP prediction supports deterministic means only, not --fit-uncertainty-added")
     # If we are loading a fit, override everything else
     if opts.fit_load_gp:
         print(" WARNING: Do not re-use fits across architectures or versions : pickling is not transferrable ")
         my_gp=joblib.load(opts.fit_load_gp)
+        if opts.gp_predict_backend == "cupy":
+            from RIFT.interpolators.cached_matern_gp import from_sklearn
+            my_gp = from_sklearn(my_gp, backend="cupy", batch_size=opts.gp_predict_batch_size)
+            print(" Cached CUDA Matérn GP means: float64, prediction batch ", opts.gp_predict_batch_size)
         if opts.protect_coordinate_conversions:
             return lalsimutils.RangeProtectReduce(lambda x: my_gp.predict(x), -np.inf)
         return lambda x:my_gp.predict(x)
@@ -1557,16 +1992,30 @@ def fit_gp(x,y,x0=None,symmetry_list=None,y_errors=None,hypercube_rescale=False,
     #   - they are rarely very long, but at high mass can be long
     #   - I need to allow for a RANGE
 
+    if opts.fit_gp_length_scale_min_factor is not None and (
+            not np.isfinite(opts.fit_gp_length_scale_min_factor)
+            or opts.fit_gp_length_scale_min_factor <= 0):
+        raise ValueError("--fit-gp-length-scale-min-factor must be positive and finite")
     length_scale_est = []
     length_scale_bounds_est = []
     for indx in np.arange(len(x[0])):
         # These length scales have been tuned by expereience
         length_scale_est.append( 2*np.nanstd(x[:,indx])  )  # auto-select range based on sampling retained
-        length_scale_min_here= np.max([1e-3,0.2*np.nanstd(x[:,indx]/np.sqrt(len(x)))])
-        if indx == mc_index:
-            length_scale_min_here= 0.2*np.nanstd(x[:,indx]/np.sqrt(len(x)))
-            print(" Setting mc range: retained point range is ", np.nanstd(x[:,indx]), " and target min is ", length_scale_min_here)
-        length_scale_bounds_est.append( (length_scale_min_here , opts.fit_gp_length_scale_max_factor*np.nanstd(x[:,indx])   ) )  # auto-select range based on sampling *RETAINED* (i.e., passing cut).  Note that for the coordinates I usually use, it would be nonsensical to make the range in coordinate too small, as can occasionally happens
+        statistical_floor = 0.2*np.nanstd(x[:,indx]/np.sqrt(len(x)))
+        if opts.fit_gp_length_scale_min_factor is None:
+            length_scale_min_here = (statistical_floor if indx == mc_index
+                                     else np.max([1e-3, statistical_floor]))
+        else:
+            length_scale_min_here = (opts.fit_gp_length_scale_min_factor
+                                     * np.nanstd(x[:,indx]/np.sqrt(len(x))))
+        print(" Setting", "mc" if indx == mc_index else "coordinate %d" % indx,
+              "range: retained point range is", np.nanstd(x[:,indx]),
+              "and target min is", length_scale_min_here)
+        length_scale_max_here = opts.fit_gp_length_scale_max_factor*np.nanstd(x[:,indx])
+        if not (np.isfinite(length_scale_min_here) and 0 < length_scale_min_here < length_scale_max_here):
+            raise ValueError("GP length-scale bounds are invalid for coordinate %d: (%r, %r)" %
+                             (indx, length_scale_min_here, length_scale_max_here))
+        length_scale_bounds_est.append((length_scale_min_here, length_scale_max_here))
 
     print(" GP: Input sample size ", len(x), len(y))
     print(" GP: Estimated length scales ")
@@ -1745,7 +2194,7 @@ def fit_xg(x,y,y_errors=None,fname_export='nn_fit',verbose=False):
 
     ### reject points with infinities : problems for inputs
     def fn_return(x_in,rf=rf):
-        f_out = -lnL_default_large_negative*np.ones(len(x_in))
+        f_out = lnL_default_large_negative*np.ones(len(x_in))
         # remove infinity or Nan
         indx_ok = np.all(np.isfinite(x_in),axis=-1)
         # rf internally uses float32, so we need to remove points > 10^37 or so !
@@ -1806,7 +2255,7 @@ def fit_rf(x,y,y_errors=None,fname_export='nn_fit',verbose=False):
 
     ### reject points with infinities : problems for inputs
     def fn_return(x_in,rf=rf):
-        f_out = -lnL_default_large_negative*np.ones(len(x_in))
+        f_out = lnL_default_large_negative*np.ones(len(x_in))
         # remove infinity or Nan
         indx_ok = np.all(np.isfinite(x_in),axis=-1)
         # rf internally uses float32, so we need to remove points > 10^37 or so ! 
@@ -1996,32 +2445,47 @@ def fit_nearest(x,y,y_errors=None):
 
 
 
-if not(gpytorch_ok):
-    def fit_gpytorch(x):
-        sys.exit(1)
-else:
-  def fit_gpytorch(x,y,y_errors=None,fname_export='nn_fit',adaptive=True):
-    y_packed = y[:,np.newaxis]
-    if not (y_errors is None):
-        errors_packed = y_errors[:,np.newaxis]
+def fit_gpytorch(x,y,y_errors=None,fname_export='gp_fit',adaptive=True):
+    """Native float64 Matérn GP with deterministic, bounded mean prediction."""
+    if not gpytorch_ok:
+        raise RuntimeError("--fit-method gp-torch requires torch and gpytorch")
+    if opts.fit_uncertainty_added:
+        raise ValueError("gp-torch returns the predictive mean; --fit-uncertainty-added is not supported")
+    if opts.fit_load_gp:
+        gp_interpolator = gpytorch_wrapper.Interpolator.load(
+            opts.fit_load_gp, device=opts.gp_torch_device,
+            prediction_batch_size=opts.gp_torch_batch_size,
+            max_train_points=opts.gp_torch_max_train_points,
+            expected_feature_names=coord_names)
+        if "lnL_shift" not in gp_interpolator.provenance:
+            raise ValueError("Native gp-torch checkpoint must record lnL_shift")
+        # Saved targets use the original run's shift. Return this run's shifted
+        # likelihood, so the downstream evidence correction remains consistent.
+        saved_shift = float(gp_interpolator.provenance["lnL_shift"])
+        if not np.isfinite(saved_shift):
+            raise ValueError("Saved gp-torch lnL_shift must be finite")
+        prediction_offset = saved_shift - lnL_shift
     else:
-        errors_packed = None
-    import os
-    working_dir = os.getcwd()
-    gp_interpolator = gpytorch_wrapper.Interpolator(x,y_packed,epochs=60) 
-    gp_interpolator.train()
+        gp_interpolator = gpytorch_wrapper.Interpolator(
+            x, y, y_errors=y_errors, epochs=opts.gp_torch_epochs,
+            device=opts.gp_torch_device,
+            prediction_batch_size=opts.gp_torch_batch_size,
+            max_train_points=opts.gp_torch_max_train_points,
+            feature_names=coord_names, provenance={"lnL_shift": float(lnL_shift)})
+        gp_interpolator.train()
+        prediction_offset = 0.0
     if opts.fit_save_gp:
-        print( " FAIL save gp fit - not yet implemented ")
-#        gp_interpolator.save(opts.fit_save_gp+".network")
+        path = opts.fit_save_gp if opts.fit_save_gp.endswith(".pt") else opts.fit_save_gp+".pt"
+        gp_interpolator.save(path)
+        print(" Saved gp-torch fit to ", path)
 
-    def fn_return(x):
-        x_in = np.copy(x)  # need to make a copy to avoid altering input/changing response
-        return gp_interpolator.evaluate(x_in)
+    def fn_return(x_in):
+        return gp_interpolator.evaluate(x_in) + prediction_offset
 
-    print( " Demonstrating gpytorch fit ")   # debugging
-    residuals2 = fn_return(x) - y
-    residuals = nn_interpolator.evaluate(x)-y
-    print( "    std ", np.std(residuals), np.std(residuals2), np.max(y), np.max(fn_return(x)))
+    print(" gp-torch fit: training rows ", len(gp_interpolator.target_train),
+          " device ", gp_interpolator.device, " dtype float64")
+    if opts.protect_coordinate_conversions:
+        return lalsimutils.RangeProtectReduce(fn_return, -np.inf)
     return fn_return
 
 
@@ -2098,7 +2562,36 @@ if opts.use_eccentricity:
 # downstream `for line in dat: line[col_lnL] ...` loop is unchanged.
 # Detection: env var RIFT_HYPERPIPELINE_FORMAT, else file-content sniff.
 # ----------------------------------------------------------------------
-from RIFT.misc import hyperpipeline_io as _hpio
+try:
+    from RIFT.misc import hyperpipeline_io as _hpio
+except ImportError:
+    _helper_path = os.path.join(os.getcwd(), "hyperpipeline_io.py")
+    if not os.path.isfile(_helper_path):
+        raise
+    _helper_spec = importlib.util.spec_from_file_location(
+        "rift_staged_hyperpipeline_io", _helper_path)
+    _hpio = importlib.util.module_from_spec(_helper_spec)
+    _helper_spec.loader.exec_module(_hpio)
+# ----------------------------------------------------------------------
+# Named extra grid columns (lambda; e.g. lensing parameters echoed by ILE's
+# --supplementary-waveform-transform-parameter).  Each must be FIT (--parameter, with
+# --integration-parameter-range), PINNED (--extra-column-pin) or IGNORED
+# (--extra-column-ignore); otherwise refuse, because dropping it would pool rows that
+# differ only in lambda.  lambda is carried positionally in `dat` (after sigma_lnL) and in
+# arrays alongside P, never stored on ChooseWaveformParams.
+# ----------------------------------------------------------------------
+def _set_extra_column_uniform_maps(names, ranges):
+    """Uniform, normalized prior on [a,b] for each fit extra column (a function, not an inline
+    block, so the prior-map sweep in test_cip_priors.py -- which execs every top-level `if`
+    that writes prior_map -- does not try to run the data-dependent extra-column block)."""
+    for name in names:
+        a, b = ranges[name]
+        prior_range_map[name] = [a, b]
+        prior_map[name] = (lambda x, w=b - a: np.ones(np.shape(x)) / w)
+
+_extra_fit_names = []   # fit AND sampled extra columns, header order
+_extra_pin = {}         # pinned extra column -> value
+_extra_col = {}         # kept extra column -> positional index in dat
 _use_hpip = _hpio.is_active() or _hpio.sniff(opts.fname)
 if _use_hpip:
     print(" Hyperpipeline ASCII input format detected for ", opts.fname)
@@ -2123,17 +2616,22 @@ if _use_hpip:
     # through (aliased to P.phi/P.theta), so the sky is fit/sampled like any
     # other coordinate.  No positional all.net hacking.
     _use_sky = _has("ecliptic_longitude")
+    # Named extra columns (lambda): kept, appended after sigma_lnL in the legacy layout.
+    _extra_all = _hpio.extra_column_names(_hdr, known=lalsimutils.valid_params)
+    _extra_kept = tuple(c for c in _extra_all if c not in (opts.extra_column_ignore or []))
     dat = _hpio.to_legacy_dat(_arr,
                               use_eccentricity=_use_ecc, use_meanPerAno=_use_mpa,
                               use_tides=_use_tides, use_eos_index=_use_eos,
                               use_distance=_use_dist,
                               use_eob_parameters=_use_eob,
-                              use_hyperbolic=_use_hyp, use_sky=_use_sky)
+                              use_hyperbolic=_use_hyp, use_sky=_use_sky,
+                              extra_columns=_extra_kept)
     _ix = _hpio.legacy_column_indices(
         use_eccentricity=_use_ecc, use_meanPerAno=_use_mpa,
         use_tides=_use_tides, use_eos_index=_use_eos,
         use_distance=_use_dist, use_eob_parameters=_use_eob,
-        use_hyperbolic=_use_hyp, use_sky=_use_sky)
+        use_hyperbolic=_use_hyp, use_sky=_use_sky,
+        extra_columns=_extra_kept)
     col_lnL = _ix["lnL"]
     col_distance = _ix["distance"]
     col_lambda1 = _ix["lambda1"]
@@ -2144,9 +2642,112 @@ if _use_hpip:
     col_meanPerAno = _ix["meanPerAno"]
     col_ecliptic_longitude = _ix["ecliptic_longitude"]
     col_ecliptic_latitude = _ix["ecliptic_latitude"]
+    for _name in _extra_kept:
+        _extra_col[_name] = _ix[_name]
+    _extra_ignore = list(opts.extra_column_ignore or [])
+    for _name in _extra_ignore:
+        if _name not in _extra_all:
+            parser.error("--extra-column-ignore {}: not an extra column of {} (extra columns: {})".format(
+                _name, opts.fname, list(_extra_all)))
+    for _spec in (opts.extra_column_pin or []):
+        _name, _, _val = _spec.partition(':')
+        if _name not in _extra_all:
+            parser.error("--extra-column-pin {}: {} is not an extra column of {} (extra columns: {})".format(
+                _spec, _name, opts.fname, list(_extra_all)))
+        try:
+            _extra_pin[_name] = float(_val)
+        except ValueError:
+            parser.error("--extra-column-pin {}: expected NAME:VALUE".format(_spec))
+        if not np.isfinite(_extra_pin[_name]):
+            parser.error("--extra-column-pin {}: VALUE must be finite".format(_spec))
+    _extra_ranges = {}
+    for _spec in (opts.integration_parameter_range or []):
+        _name, _, _rng = _spec.partition(':')
+        if _name not in _extra_all:
+            parser.error("--integration-parameter-range {}: {} is not an extra column of {} (extra columns: {}); "
+                         "ranges of standard coordinates use their own options (--mc-range, ...)".format(
+                             _spec, _name, opts.fname, list(_extra_all)))
+        try:
+            _r = [float(v) for v in eval(_rng)]
+        except Exception:
+            _r = None
+        if _r is None or len(_r) != 2 or not (np.isfinite(_r).all() and _r[0] < _r[1]):
+            parser.error("--integration-parameter-range {}: expected NAME:[a,b] with finite a<b".format(_spec))
+        _extra_ranges[_name] = _r
+    _extra_unhandled = []
+    for _name in _extra_all:
+        _in_fit, _in_samp = _name in coord_names, _name in low_level_coord_names
+        _modes = [m for m, on in (("--parameter", _in_fit or _in_samp), ("--extra-column-pin", _name in _extra_pin),
+                                  ("--extra-column-ignore", _name in _extra_ignore)) if on]
+        if len(_modes) > 1:
+            parser.error("extra column {}: conflicting treatments {}".format(_name, _modes))
+        if _in_fit or _in_samp:
+            if not (_in_fit and _in_samp):
+                parser.error("extra column {} must be both fit and sampled: pass --parameter {} "
+                             "(it cannot be derived from other coordinates, so --parameter-implied or "
+                             "--parameter-nofit alone is refused)".format(_name, _name))
+            if _name not in _extra_ranges:
+                parser.error("extra column {} is sampled: give its prior range with "
+                             "--integration-parameter-range {}:[a,b]".format(_name, _name))
+            _extra_fit_names.append(_name)
+        elif not _modes:
+            _extra_unhandled.append(_name)
+    if _extra_unhandled:
+        parser.error("{} has extra column(s) {} that this run neither fits nor pins nor ignores. Dropping them "
+                     "would silently pool rows that differ only in them. Use --parameter NAME with "
+                     "--integration-parameter-range NAME:[a,b], or --extra-column-pin NAME:VALUE, or "
+                     "--extra-column-ignore NAME.".format(opts.fname, _extra_unhandled))
+    _unused_ranges = [n for n in _extra_ranges if n not in _extra_fit_names]
+    if _unused_ranges:
+        parser.error("--integration-parameter-range given for {} which is not sampled (--parameter)".format(_unused_ranges))
+    if _extra_fit_names:
+        _bad = [flag for flag, on in (("--using-eos", opts.using_eos), ("--tabular-eos-file", opts.tabular_eos_file),
+                                      ("--eccentric-phase-coordinates", opts.eccentric_phase_coordinates),
+                                      ("--prior-in-integrand-correction", opts.prior_in_integrand_correction),
+                                      ("--report-best-point", opts.report_best_point)) if on]
+        if _bad:
+            parser.error("fitting extra column(s) {} is not supported with {}".format(_extra_fit_names, _bad))
+        _set_extra_column_uniform_maps(_extra_fit_names, _extra_ranges)
+        print(" Extra grid columns fit and sampled (uniform prior): ",
+              dict((n, _extra_ranges[n]) for n in _extra_fit_names))
+    if _extra_pin:
+        print(" Extra grid columns pinned (rows kept only at the pinned value): ", _extra_pin)
+    if _extra_ignore:
+        print(" WARNING: extra grid columns IGNORED; rows differing only in them are pooled: ", _extra_ignore)
 else:
     _use_sky = False
+    _extra_all = ()
+    _extra_kept = ()
+    if opts.integration_parameter_range or opts.extra_column_pin or opts.extra_column_ignore:
+        parser.error("--integration-parameter-range/--extra-column-pin/--extra-column-ignore apply only to "
+                     "named extra columns of a Hyperpipe (self-describing) --fname; {} is not one".format(opts.fname))
     dat = np.loadtxt(opts.fname)
+
+_extra_in_rows = []     # lambda (fit names) per P_list_in entry, for the quadpuff contingency
+
+def _extra_output_columns(rows):
+    """(name, values) pairs for write_grid_from_P_list: fit extra columns from *rows* (one list per
+    output P, ordered as _extra_fit_names), pinned ones as constants, in input-header order.
+    None when there are no extra columns, so ordinary output is unchanged."""
+    if not (_extra_fit_names or _extra_pin):
+        return None
+    rows = np.asarray(rows, dtype=float).reshape(len(rows), len(_extra_fit_names))
+    out = []
+    for _n in _extra_all:
+        if _n in _extra_fit_names:
+            out.append((_n, rows[:, _extra_fit_names.index(_n)]))
+        elif _n in _extra_pin:
+            out.append((_n, np.full(len(rows), _extra_pin[_n])))
+    return out
+
+if _extra_fit_names:
+    # P carries no lambda: an extra column read off a P (plot truth lines) is unknown.
+    _extract_fit_param_standard = extract_fit_param
+    def extract_fit_param(P, name):
+        if name in _extra_fit_names:
+            return np.nan
+        return _extract_fit_param_standard(P, name)
+
 dat_orig = dat
 dat_orig = dat[dat[:,col_lnL].argsort()] # sort  http://stackoverflow.com/questions/2828059/sorting-arrays-in-numpy-by-column
 if col_meanPerAno:
@@ -2184,7 +2785,7 @@ for item in extra_plot_coord_names:
 symmetry_list=None
 if not(opts.tabular_eos_file):
     if opts.fit_method == 'quadratic' or opts.fit_method == 'polynomial':
-        symmetry_list =lalsimutils.symmetry_sign_exchange(coord_names)  # identify symmetry due to exchange
+        symmetry_list =_symmetry_sign_exchange(fit_symmetry_names)  # identify symmetry due to exchange
 mc_min = 1e10
 mc_max = -1
 
@@ -2197,6 +2798,12 @@ if opts.mc_range:
     if opts.source_redshift>0:
         mc_cut_range =np.array(mc_cut_range)*(1+opts.source_redshift)  # prevent stupidity in grid selection
 print(" Stripping samples outside of ", mc_cut_range, " in mc")
+# --extra-column-pin tolerance.  CIP reads the CONSOLIDATED grid, and consolidation
+# (util_CleanILE_hyperpipeline.py, --intrinsic-digits 5 by default) rounds every column,
+# lambda included, to 5 decimals: a pin at pi/2 arrives as 1.5708.  A 1e-9 relative
+# tolerance rejected every row of such a run (only pins exact at 5 decimals survived).
+_EXTRA_PIN_ATOL = 0.5e-5
+_extra_pin_rejected = 0
 P= lalsimutils.ChooseWaveformParams()
 P_list_in = []
 for line in dat:
@@ -2208,6 +2815,9 @@ for line in dat:
       if opts.verbose:
           print(" Skipping ", line, " as too massive, with mass ", line[1]+line[2])
       continue
+  if _extra_pin and any(abs(line[_extra_col[_n]] - _v) > _EXTRA_PIN_ATOL + 1e-9*max(1.0, abs(_v)) for _n, _v in _extra_pin.items()):
+      _extra_pin_rejected += 1
+      continue  # --extra-column-pin: keep only rows at the pinned lambda
   if line[col_lnL+1] > opts.sigma_cut:
 #      if opts.verbose:
 #          print(" Skipping as large error ", line)
@@ -2260,6 +2870,7 @@ for line in dat:
     if opts.contingency_unevolved_neff == "quadpuff":
         P_copy = P.manual_copy()  # prevent duplication
         P_list_in.append(P_copy) # store  it, make sure distinct
+        _extra_in_rows.append([line[_extra_col[_n]] for _n in _extra_fit_names])
 
     # INPUT GRID: Evaluate binary parameters on fitting coordinates
     line_out = np.zeros(len(coord_names)+2)
@@ -2270,8 +2881,10 @@ for line in dat:
             line_out[x] = chi_pavg_out
         elif coord_names[x] =='ordering':
             continue
+        elif coord_names[x] in _extra_col:
+            line_out[x] = line[_extra_col[coord_names[x]]]
         else:
-            line_out[x] = P.extract_param(coord_names[x])
+            line_out[x] = extract_fit_param(P, coord_names[x])
  #        line_out[x] = getattr(P, coord_names[x])
     line_out[-2] = line[col_lnL]
     line_out[-1] = line[col_lnL+1]  # adjoin error estimate
@@ -2281,7 +2894,7 @@ for line in dat:
     for indx in np.arange(len(extra_plot_coord_names)):
         line_out = np.zeros(len(extra_plot_coord_names[indx]))
         for x in np.arange(len(line_out)):
-            line_out[x] = P.extract_param( extra_plot_coord_names[indx][x])
+            line_out[x] = extract_fit_param(P, extra_plot_coord_names[indx][x])
         dat_out_extra[indx].append(line_out)
 
     # results using sampling coordinates (low_level_coord_names) 
@@ -2294,6 +2907,8 @@ for line in dat:
             fac = lal.MSUN_SI
         if low_level_coord_names[x] == 'chi_pavg':
             line_out[x] = chi_pavg_out
+        elif low_level_coord_names[x] in _extra_col:
+            line_out[x] = line[_extra_col[low_level_coord_names[x]]]
         else:
             line_out[x] = P.extract_param(low_level_coord_names[x])/fac
         if low_level_coord_names[x] in ['mc']:
@@ -2315,7 +2930,10 @@ for line in dat:
         # INPUT GRID: Evaluate binary parameters on fitting coordinates
         line_out = np.zeros(len(coord_names)+2)
         for x in np.arange(len(coord_names)):
-            line_out[x] = P.extract_param(coord_names[x])
+            if coord_names[x] in _extra_col:
+                line_out[x] = line[_extra_col[coord_names[x]]]
+                continue
+            line_out[x] = extract_fit_param(P, coord_names[x])
         line_out[-2] = line[col_lnL]
         line_out[-1] = line[col_lnL+1]  # adjoin error estimate
         dat_out.append(line_out)
@@ -2324,7 +2942,7 @@ for line in dat:
         for indx in np.arange(len(extra_plot_coord_names)):
             line_out = np.zeros(len(extra_plot_coord_names[indx]))
             for x in np.arange(len(line_out)):
-                line_out[x] = P.extract_param( extra_plot_coord_names[indx][x])
+                line_out[x] = extract_fit_param(P, extra_plot_coord_names[indx][x])
             dat_out_extra[indx].append(line_out)
 
         # results using sampling coordinates (low_level_coord_names) 
@@ -2333,17 +2951,31 @@ for line in dat:
             fac = 1
             if low_level_coord_names[x] in ['mc','m1','m2','mtot']:
                 fac = lal.MSUN_SI
+            if low_level_coord_names[x] in _extra_col:
+                line_out[x] = line[_extra_col[low_level_coord_names[x]]]
+                continue
             line_out[x] = P.extract_param(low_level_coord_names[x])/fac
             if low_level_coord_names[x] in ['mc']:
                 mc_index = x
         dat_out_low_level_coord_names.append(line_out)
+        if opts.contingency_unevolved_neff == "quadpuff":
+            P_list_in.append(P.manual_copy())  # mirrored row: keep P_list_in aligned with dat_out
+            _extra_in_rows.append([line[_extra_col[_n]] for _n in _extra_fit_names])
 
 Pref_default = P.copy()  # keep this around to fix the masses, if we don't have an inj
 
 # Force 32 bit dype
 dat_out = np.array(dat_out,dtype=internal_dtype)
 print(" Stripped size  = ", dat_out.shape,  " with memory usage (bytes) ", sys.getsizeof(dat_out))
+if _extra_pin:
+    print(" --extra-column-pin: {} input rows off the pinned value(s) dropped".format(_extra_pin_rejected))
+    if len(dat_out) == 0 and _extra_pin_rejected:
+        sys.exit("CIP: --extra-column-pin {} left no input rows ({} dropped as off the pinned value); "
+                 "the grid's values of {} are e.g. {}".format(
+                     _extra_pin, _extra_pin_rejected, list(_extra_pin),
+                     [sorted(set(np.round(dat[:, _extra_col[_n]], 9)))[:3] for _n in _extra_pin]))
 dat_out_low_level_coord_names = np.array(dat_out_low_level_coord_names)
+indx_P_in = np.arange(len(dat_out_low_level_coord_names))  # input row of each retained row; cut in step with it
  # scale out mass units
 for p in ['mc', 'm1', 'm2', 'mtot']:
     if p in coord_names:
@@ -2432,6 +3064,7 @@ elif sum(indx_ok) < 5*len(X[0])**2: # and max_lnL > 30:
     Y_err = Y_err[indx_ok]
     X = X[indx_ok]
     dat_out_low_level_coord_names =     dat_out_low_level_coord_names[indx_ok]
+    indx_P_in = indx_P_in[indx_ok]
     # Reset indx_ok, so it operates correctly later
     indx_ok = np.ones(len(Y), dtype=bool)
 X_raw = X.copy()
@@ -2453,6 +3086,7 @@ elif opts.fit_method == "quadratic":
     Y=Y[indx_ok] - lnL_shift
     Y_err = Y_err[indx_ok]
     dat_out_low_level_coord_names =     dat_out_low_level_coord_names[indx_ok]
+    indx_P_in = indx_P_in[indx_ok]
     # Cap the total number of points retained, AFTER the threshold cut
     if opts.cap_points< len(Y) and opts.cap_points> 100:
         n_keep = opts.cap_points
@@ -2461,6 +3095,7 @@ elif opts.fit_method == "quadratic":
         X=X[indx]
         Y_err=Y_err[indx]
         dat_out_low_level_coord_names = dat_out_low_level_coord_names[indx]
+        indx_P_in = indx_P_in[indx]
     if opts.report_best_point:
         my_fit = fit_quadratic_alt(X,Y,y_err=Y_err,symmetry_list=symmetry_list,verbose=opts.verbose)
         pt_best_X = np.loadtxt("lnL_bestpt.dat")
@@ -2484,6 +3119,7 @@ elif opts.fit_method == "polynomial":
     Y=Y[indx_ok] - lnL_shift
     Y_err = Y_err[indx_ok]
     dat_out_low_level_coord_names =     dat_out_low_level_coord_names[indx_ok]
+    indx_P_in = indx_P_in[indx_ok]
     # Cap the total number of points retained, AFTER the threshold cut
     if opts.cap_points< len(Y) and opts.cap_points> 100:
         n_keep = opts.cap_points
@@ -2492,6 +3128,7 @@ elif opts.fit_method == "polynomial":
         X=X[indx]
         Y_err=Y_err[indx]
         dat_out_low_level_coord_names = dat_out_low_level_coord_names[indx]
+        indx_P_in = indx_P_in[indx]
     my_fit = fit_polynomial(X,Y,symmetry_list=symmetry_list,y_errors=Y_err)
 elif opts.fit_method == 'gp_hyper':
     print(" FIT METHOD ", opts.fit_method, " IS GP with hypercube rescaling")
@@ -2501,6 +3138,7 @@ elif opts.fit_method == 'gp_hyper':
     Y=Y[indx_ok] - lnL_shift
     Y_err = Y_err[indx_ok]
     dat_out_low_level_coord_names =     dat_out_low_level_coord_names[indx_ok]
+    indx_P_in = indx_P_in[indx_ok]
     # Cap the total number of points retained, AFTER the threshold cut
     if opts.cap_points< len(Y) and opts.cap_points> 100:
         n_keep = opts.cap_points
@@ -2509,7 +3147,19 @@ elif opts.fit_method == 'gp_hyper':
         X=X[indx]
         Y_err=Y_err[indx]
         dat_out_low_level_coord_names = dat_out_low_level_coord_names[indx]
+        indx_P_in = indx_P_in[indx]
     my_fit = fit_gp(X,Y,y_errors=Y_err,hypercube_rescale=True)
+elif opts.fit_method == 'gp-matern':
+    print(" FIT METHOD gp-matern: bounded standardized Matérn5/2")
+    X=X[indx_ok]
+    Y=Y[indx_ok] - lnL_shift
+    Y_err=Y_err[indx_ok]
+    dat_out_low_level_coord_names=dat_out_low_level_coord_names[indx_ok]
+    indx_P_in = indx_P_in[indx_ok]
+    from RIFT.interpolators.matern_gp import native_rho1
+    # Known actual native geometry, never assume final-stage feature order.
+    rho1=native_rho1(dat_out_low_level_coord_names,low_level_coord_names)
+    my_fit=fit_gp_matern(X,Y,y_errors=Y_err,rho1=rho1)
 elif opts.fit_method == 'gp':
     print(" FIT METHOD ", opts.fit_method, " IS GP")
     # some data truncation IS used for the GP, but beware
@@ -2518,6 +3168,7 @@ elif opts.fit_method == 'gp':
     Y=Y[indx_ok] - lnL_shift
     Y_err = Y_err[indx_ok]
     dat_out_low_level_coord_names =     dat_out_low_level_coord_names[indx_ok]
+    indx_P_in = indx_P_in[indx_ok]
     # Cap the total number of points retained, AFTER the threshold cut
     if opts.cap_points< len(Y) and opts.cap_points> 100:
         n_keep = opts.cap_points
@@ -2526,6 +3177,7 @@ elif opts.fit_method == 'gp':
         X=X[indx]
         Y_err=Y_err[indx]
         dat_out_low_level_coord_names = dat_out_low_level_coord_names[indx]
+        indx_P_in = indx_P_in[indx]
     my_fit = fit_gp(X,Y,y_errors=Y_err)
 elif opts.fit_method == 'gp-pool':
     print(" FIT METHOD ", opts.fit_method, " IS GP (pooled) with pool size ", opts.pool_size)
@@ -2535,6 +3187,7 @@ elif opts.fit_method == 'gp-pool':
     Y=Y[indx_ok] - lnL_shift
     Y_err = Y_err[indx_ok]
     dat_out_low_level_coord_names =     dat_out_low_level_coord_names[indx_ok]
+    indx_P_in = indx_P_in[indx_ok]
     # Cap the total number of points retained, AFTER the threshold cut
     if opts.cap_points< len(Y) and opts.cap_points> 100:
         n_keep = opts.cap_points
@@ -2543,24 +3196,27 @@ elif opts.fit_method == 'gp-pool':
         X=X[indx]
         Y_err=Y_err[indx]
         dat_out_low_level_coord_names = dat_out_low_level_coord_names[indx]
+        indx_P_in = indx_P_in[indx]
     if opts.pool_size == None:
         opts.pool_size = np.max([2,np.round(4000/len(X))])  # pick a pool size that has no more than 4000 members per pool
     my_fit = fit_gp_pool(X,Y,y_errors=Y_err,n_pool=opts.pool_size)
 elif opts.fit_method == 'gp-torch':
     print( " FIT METHOD ", opts.fit_method, " IS gpytorch ")
-    # NO data truncation for NN needed?  To be *consistent*, have the code function the same way as the others
+    # Exact GP: retain native cuts and require an explicit bounded training size.
     X=X[indx_ok]
     Y=Y[indx_ok] - lnL_shift
     Y_err = Y_err[indx_ok]
     dat_out_low_level_coord_names =     dat_out_low_level_coord_names[indx_ok]
+    indx_P_in = indx_P_in[indx_ok]
     # Cap the total number of points retained, AFTER the threshold cut
-    if opts.cap_points< len(Y) and opts.cap_points> 100:
+    if not opts.fit_load_gp and 0 < opts.cap_points < len(Y):
         n_keep = opts.cap_points
         indx = np.random.choice(np.arange(len(Y)),size=n_keep,replace=False)
         Y=Y[indx]
         X=X[indx]
         Y_err=Y_err[indx]
         dat_out_low_level_coord_names = dat_out_low_level_coord_names[indx]
+        indx_P_in = indx_P_in[indx]
     my_fit = fit_gpytorch(X,Y,y_errors=Y_err)
 elif opts.fit_method == 'gp-xgboost':
     print( " FIT METHOD ", opts.fit_method, " IS xgboost ")
@@ -2569,6 +3225,7 @@ elif opts.fit_method == 'gp-xgboost':
     Y=Y[indx_ok] - lnL_shift
     Y_err = Y_err[indx_ok]
     dat_out_low_level_coord_names =     dat_out_low_level_coord_names[indx_ok]
+    indx_P_in = indx_P_in[indx_ok]
     # Cap the total number of points retained, AFTER the threshold cut
     if opts.cap_points< len(Y) and opts.cap_points> 100:
         n_keep = opts.cap_points
@@ -2577,6 +3234,7 @@ elif opts.fit_method == 'gp-xgboost':
         X=X[indx]
         Y_err=Y_err[indx]
         dat_out_low_level_coord_names = dat_out_low_level_coord_names[indx]
+        indx_P_in = indx_P_in[indx]
     my_fit = fit_xg(X,Y,y_errors=Y_err)
 elif opts.fit_method == 'gp_lazy':
     print(" FIT METHOD ", opts.fit_method, " IS lazy GP")
@@ -2586,6 +3244,7 @@ elif opts.fit_method == 'gp_lazy':
     Y=Y[indx_ok] - lnL_shift
     Y_err = Y_err[indx_ok]
     dat_out_low_level_coord_names =     dat_out_low_level_coord_names[indx_ok]
+    indx_P_in = indx_P_in[indx_ok]
     # Cap the total number of points retained, AFTER the threshold cut
     if opts.cap_points< len(Y) and opts.cap_points> 100:
         n_keep = opts.cap_points
@@ -2594,6 +3253,7 @@ elif opts.fit_method == 'gp_lazy':
         X=X[indx]
         Y_err=Y_err[indx]
         dat_out_low_level_coord_names = dat_out_low_level_coord_names[indx]
+        indx_P_in = indx_P_in[indx]
     my_fit = fit_gp_lazy(X,Y,y_errors=Y_err)
 elif opts.fit_method == 'cov':
     print(" FIT METHOD ", opts.fit_method, " IS cov (a placement-only approximation!). No errors used")
@@ -2604,6 +3264,7 @@ elif opts.fit_method == 'cov':
     Y=Y[indx_ok] - lnL_shift
     Y_err = Y_err[indx_ok]
     dat_out_low_level_coord_names =     dat_out_low_level_coord_names[indx_ok]
+    indx_P_in = indx_P_in[indx_ok]
     my_fit = fit_cov(X,Y)
 elif opts.fit_method == 'nn':
     print( " FIT METHOD ", opts.fit_method, " IS NN ")
@@ -2612,6 +3273,7 @@ elif opts.fit_method == 'nn':
     Y=Y[indx_ok] - lnL_shift
     Y_err = Y_err[indx_ok]
     dat_out_low_level_coord_names =     dat_out_low_level_coord_names[indx_ok]
+    indx_P_in = indx_P_in[indx_ok]
     # Cap the total number of points retained, AFTER the threshold cut
     if opts.cap_points< len(Y) and opts.cap_points> 100:
         n_keep = opts.cap_points
@@ -2620,6 +3282,7 @@ elif opts.fit_method == 'nn':
         X=X[indx]
         Y_err=Y_err[indx]
         dat_out_low_level_coord_names = dat_out_low_level_coord_names[indx]
+        indx_P_in = indx_P_in[indx]
     my_fit = fit_nn(X,Y,y_errors=Y_err)
 elif opts.fit_method == 'rf':
     print( " FIT METHOD ", opts.fit_method, " IS RF ")
@@ -2628,6 +3291,7 @@ elif opts.fit_method == 'rf':
     Y=Y[indx_ok] - lnL_shift
     Y_err = Y_err[indx_ok]
     dat_out_low_level_coord_names =     dat_out_low_level_coord_names[indx_ok]
+    indx_P_in = indx_P_in[indx_ok]
     # Cap the total number of points retained, AFTER the threshold cut
     if opts.cap_points< len(Y) and opts.cap_points> 100:
         n_keep = opts.cap_points
@@ -2636,6 +3300,7 @@ elif opts.fit_method == 'rf':
         X=X[indx]
         Y_err=Y_err[indx]
         dat_out_low_level_coord_names = dat_out_low_level_coord_names[indx]
+        indx_P_in = indx_P_in[indx]
     my_fit = fit_rf(X,Y,y_errors=Y_err)
 elif opts.fit_method == 'rf_pca':
     print( " FIT METHOD ", opts.fit_method, " IS RF-pca ")
@@ -2643,6 +3308,7 @@ elif opts.fit_method == 'rf_pca':
     Y=Y[indx_ok] - lnL_shift
     Y_err = Y_err[indx_ok]
     dat_out_low_level_coord_names = dat_out_low_level_coord_names[indx_ok]
+    indx_P_in = indx_P_in[indx_ok]
     if opts.cap_points< len(Y) and opts.cap_points> 100:
         n_keep = opts.cap_points
         indx = np.random.choice(np.arange(len(Y)),size=n_keep,replace=False)
@@ -2650,6 +3316,7 @@ elif opts.fit_method == 'rf_pca':
         X=X[indx]
         Y_err=Y_err[indx]
         dat_out_low_level_coord_names = dat_out_low_level_coord_names[indx]
+        indx_P_in = indx_P_in[indx]
     my_fit = fit_rf_pca(X,Y,y_errors=Y_err)
 elif opts.fit_method == 'rbf':
     print( " FIT METHOD ", opts.fit_method, " IS RBF; **errors not used! **")
@@ -2657,6 +3324,7 @@ elif opts.fit_method == 'rbf':
     Y=Y[indx_ok] - lnL_shift
     Y_err = Y_err[indx_ok]
     dat_out_low_level_coord_names = dat_out_low_level_coord_names[indx_ok]
+    indx_P_in = indx_P_in[indx_ok]
     if opts.cap_points< len(Y) and opts.cap_points> 100:
         n_keep = opts.cap_points
         indx = np.random.choice(np.arange(len(Y)),size=n_keep,replace=False)
@@ -2664,6 +3332,7 @@ elif opts.fit_method == 'rbf':
         X=X[indx]
         Y_err=Y_err[indx]
         dat_out_low_level_coord_names = dat_out_low_level_coord_names[indx]
+        indx_P_in = indx_P_in[indx]
     my_fit = fit_rbf(X,Y,y_errors=Y_err)
 elif opts.fit_method == 'nn_rfwrapper':
     print( " FIT METHOD ", opts.fit_method, " IS NN with RF wrapper ")
@@ -2672,6 +3341,7 @@ elif opts.fit_method == 'nn_rfwrapper':
     Y=Y[indx_ok] - lnL_shift
     Y_err = Y_err[indx_ok]
     dat_out_low_level_coord_names =     dat_out_low_level_coord_names[indx_ok]
+    indx_P_in = indx_P_in[indx_ok]
     # Cap the total number of points retained, AFTER the threshold cut
     if opts.cap_points< len(Y) and opts.cap_points> 100:
         n_keep = opts.cap_points
@@ -2680,6 +3350,7 @@ elif opts.fit_method == 'nn_rfwrapper':
         X=X[indx]
         Y_err=Y_err[indx]
         dat_out_low_level_coord_names = dat_out_low_level_coord_names[indx]
+        indx_P_in = indx_P_in[indx]
     my_fit = fit_nn_rfwrapper(X,Y,y_errors=Y_err)
 elif opts.fit_method == 'kde':
     print( " FIT METHOD ", opts.fit_method, " IS KDE ")
@@ -2689,6 +3360,7 @@ elif opts.fit_method == 'kde':
     Y=Y[indx_ok] - lnL_shift
     Y_err = Y_err[indx_ok]
     dat_out_low_level_coord_names =     dat_out_low_level_coord_names[indx_ok]
+    indx_P_in = indx_P_in[indx_ok]
     # Cap the total number of points retained, AFTER the threshold cut
     if opts.cap_points< len(Y) and opts.cap_points> 100:
         n_keep = opts.cap_points
@@ -2697,6 +3369,7 @@ elif opts.fit_method == 'kde':
         X=X[indx]
         Y_err=Y_err[indx]
         dat_out_low_level_coord_names = dat_out_low_level_coord_names[indx]
+        indx_P_in = indx_P_in[indx]
     my_fit = fit_kde(X,Y)
 elif opts.fit_method == 'gp_sparse':
     print( " FIT METHOD ", opts.fit_method, " IS gp_sparse ")
@@ -2708,6 +3381,7 @@ elif opts.fit_method == 'gp_sparse':
     Y=Y[indx_ok] - lnL_shift
     Y_err = Y_err[indx_ok]
     dat_out_low_level_coord_names =     dat_out_low_level_coord_names[indx_ok]
+    indx_P_in = indx_P_in[indx_ok]
     # Cap the total number of points retained, AFTER the threshold cut
     if opts.cap_points< len(Y) and opts.cap_points> 100:
         n_keep = opts.cap_points
@@ -2716,6 +3390,7 @@ elif opts.fit_method == 'gp_sparse':
         X=X[indx]
         Y_err=Y_err[indx]
         dat_out_low_level_coord_names = dat_out_low_level_coord_names[indx]
+        indx_P_in = indx_P_in[indx]
     my_fit = fit_gp_sparse(X,Y,y_errors=Y_err)
 elif opts.fit_method == 'weighted_nearest':
     print( " FIT METHOD ", opts.fit_method, " IS weighted_nearest ")
@@ -2724,6 +3399,7 @@ elif opts.fit_method == 'weighted_nearest':
     Y=Y[indx_ok] - lnL_shift
     Y_err = Y_err[indx_ok]
     dat_out_low_level_coord_names =     dat_out_low_level_coord_names[indx_ok]
+    indx_P_in = indx_P_in[indx_ok]
     # Cap the total number of points retained, AFTER the threshold cut
     if opts.cap_points< len(Y) and opts.cap_points> 100:
         n_keep = opts.cap_points
@@ -2732,6 +3408,7 @@ elif opts.fit_method == 'weighted_nearest':
         X=X[indx]
         Y_err=Y_err[indx]
         dat_out_low_level_coord_names = dat_out_low_level_coord_names[indx]
+        indx_P_in = indx_P_in[indx]
     my_fit = fit_nearest(X,Y,y_errors=Y_err)
 elif opts.fit_method.startswith('gp-jax'):
     # RFF is the chosen default jax method (fast, accurate, cheapest to export);
@@ -2742,6 +3419,7 @@ elif opts.fit_method.startswith('gp-jax'):
     Y=Y[indx_ok] - lnL_shift
     Y_err = Y_err[indx_ok]
     dat_out_low_level_coord_names =     dat_out_low_level_coord_names[indx_ok]
+    indx_P_in = indx_P_in[indx_ok]
     # Cap the total number of points retained, AFTER the threshold cut
     if opts.cap_points< len(Y) and opts.cap_points> 100:
         n_keep = opts.cap_points
@@ -2750,6 +3428,7 @@ elif opts.fit_method.startswith('gp-jax'):
         X=X[indx]
         Y_err=Y_err[indx]
         dat_out_low_level_coord_names = dat_out_low_level_coord_names[indx]
+        indx_P_in = indx_P_in[indx]
     my_fit = fit_jax(X,Y,y_errors=Y_err,method=jax_method,coord_names=coord_names)
 else:
     print(" NO KNOWN FIT METHOD ")
@@ -2762,6 +3441,7 @@ indx = Y.argsort()#[::-1]
 X=X[indx]
 Y=Y[indx]
 dat_out_low_level_coord_names =dat_out_low_level_coord_names[indx]
+indx_P_in = indx_P_in[indx]
 
 # Make grid plots for all pairs of points, to facilitate direct validation of where posterior support lies
 if not no_plots:
@@ -2780,13 +3460,220 @@ if not no_plots:
 ###
 ### Coordinate conversion tool
 ###
+def protect_fit_against_out_of_support(fn, val=-np.inf):
+    """Wrap a fit so rows with a nonfinite coordinate get ``val`` instead of being fit.
+
+    A fixed EOS has bounded support: no stable star exists above ``mMaxMsun``,
+    and none below ``mMinMsun`` on a selected branch either.  Such draws are
+    routine in every integration batch, so they must be assigned zero
+    probability here rather than aborting the batch that carried them: the
+    usual fitting backends (sklearn in particular) raise on nonfinite input.
+    Rows that are in support are still fit together, in one call, so batched
+    backends are unaffected.
+
+    This wrapper only sees the FIT coordinates.  It cannot itself decide
+    support, because the EOS flag rides in lambda and the fit basis need not
+    carry lambda -- see ``eos_mass_support_mask``, which stamps the row before
+    it gets here.
+    """
+    def my_protected_fit(x_in):
+        x_in = np.atleast_2d(x_in)
+        indx_ok = np.all(np.isfinite(x_in), axis=1)
+        val_out = np.full(len(x_in), val, dtype=float)
+        if np.any(indx_ok):
+            val_out[indx_ok] = np.reshape(fn(x_in[indx_ok]), -1)
+        return val_out
+    return my_protected_fit
+
+###
+### Several grid rows per job (--n-events-to-analyze N > 1, or --chunk-save)
+###
+# A row PASS is every top-level statement after the `_row_pass_begins` marker below, down to the
+# final sys.exit().  An ordinary job falls through the marker and runs that pass once, exactly as
+# before.  In row mode, _run_row_passes() compiles those same statements from this file and runs
+# them once per grid row in this module's globals, reusing the fit above.  Each pass first builds
+# that row's EOS or plugin state and output names, so it writes exactly the files (names included)
+# a separate N=1 job for that row writes.  A pass ends in sys.exit() as a single job does; here that
+# exit, or an exception, ends only the row.  After the last row the job exits with the first failed
+# row's status (0 if none failed): a failed row is reported to the DAG as its own N=1 job would
+# report it, without losing the other rows.  (The pass is re-run from source rather than indented
+# into a loop so that it stays top-level code: other branches and the AST-based tests address it.)
+def _row_output_name(prefix, row):
+    """Output name for grid row `row`: the trailing --using-eos-index in `prefix` replaced by `row`."""
+    first = str(_opts_row_template.using_eos_index)
+    if prefix.endswith(first) and (len(prefix) == len(first) or not prefix[-len(first)-1].isdigit()):
+        return prefix[:len(prefix)-len(first)] + str(row)
+    print(" WARNING: output name {} does not end in --using-eos-index {}; using {}-<row>".format(prefix, first, prefix))
+    return prefix + "-" + str(row)
+
+def _run_row_passes():
+    global opts, my_fit, my_eos
+    import ast, copy, traceback
+    tree = ast.parse(_OWN_SOURCE, filename=__file__)
+    begin = [i for i, node in enumerate(tree.body)
+             if isinstance(node, ast.Assign) and getattr(node.targets[0], 'id', None) == '_row_pass_begins']
+    assert len(begin) == 1, "row-pass marker _row_pass_begins not found exactly once"
+    row_pass = compile(ast.Module(body=tree.body[begin[0]+1:], type_ignores=[]), __file__, 'exec')
+
+    first = _opts_row_template.using_eos_index
+    n_rows = 1
+    if _multi_row:
+        grid_fname = _opts_row_template.using_eos.replace('file:', '')
+        grid_numeric = np.atleast_2d(np.loadtxt(grid_fname))
+        n_rows = max(0, min(_opts_row_template.n_events_to_analyze, len(grid_numeric) - first))
+        if n_rows < _opts_row_template.n_events_to_analyze:
+            print(" Rows {} and above are past the end of {} ({} rows); like N=1 jobs at those indices, they write nothing".format(first+n_rows, grid_fname, len(grid_numeric)))
+        plugin_rows = bool(opts.using_eos_for_prior and opts.supplementary_likelihood_factor_code
+                           and opts.supplementary_likelihood_factor_function)
+        if plugin_rows:
+            grid_named = np.genfromtxt(grid_fname, names=True)
+    failures = []   # (row, exit status)
+    for k in range(n_rows):
+        row = first + k
+        try:
+            if _multi_row:
+                opts = copy.deepcopy(_opts_row_template)   # a pass edits opts (e.g. evals --sampler-portfolio-args)
+                opts.using_eos_index = row
+                opts.fname_output_integral = _row_output_name(_opts_row_template.fname_output_integral, row)
+                opts.fname_output_samples = _row_output_name(_opts_row_template.fname_output_samples, row)
+                my_fit = _my_fit_unprotected   # the pass wraps it for EOS support
+                print("\n ======== GRID ROW {} ({} of {}) -> {} ======== ".format(row, k+1, n_rows, opts.fname_output_integral))
+                if plugin_rows:
+                    _initialize_plugin_for_row(grid_named[row])
+                elif opts.using_eos and not opts.using_eos_for_prior:
+                    my_eos = _eos_from_grid_row(opts.using_eos, grid_numeric[row])
+                    if opts.using_eos_branch is not None:
+                        my_eos = _apply_eos_branch(my_eos)
+            exec(row_pass, globals())
+        except _RejectedEOSProposal as error:
+            _write_rejected_eos_proposal(error)
+        except SystemExit as row_exit:
+            status = row_exit.code
+            if status not in (None, 0):
+                print(" GRID ROW {}: ended with exit status {}".format(row, status))
+                failures.append((row, status if isinstance(status, int) else 1))
+        except Exception:
+            traceback.print_exc()
+            print(" GRID ROW {}: failed (traceback above)".format(row))
+            failures.append((row, 1))
+
+    if opts.chunk_save:
+        fname_chunk = _opts_row_template.fname_output_integral
+        if _chunk_rows:
+            np.savetxt(fname_chunk+"+annotation.dat", np.array(_chunk_rows), header=_chunk_header.rstrip('\n'))
+            if not opts.save_hyperfile_only:
+                np.savetxt(fname_chunk+".dat", np.array(_chunk_dat))
+            print(" --chunk-save: wrote {} rows to {}+annotation.dat".format(len(_chunk_rows), fname_chunk))
+        else:
+            print(" --chunk-save: no row produced an integral; nothing written")
+    if failures:
+        print(" {} of {} grid rows failed: {}".format(len(failures), n_rows, failures))
+        sys.exit(failures[0][1])
+    sys.exit(0)
+
+_chunk_rows = []     # --chunk-save: per-row +annotation.dat lines, filled by each pass
+_chunk_dat = []      # --chunk-save: per-row .dat values
+_chunk_header = None
+if _row_mode:
+    import copy
+    _my_fit_unprotected = my_fit
+    _opts_row_template = copy.deepcopy(opts)
+    _run_row_passes()   # does not return
+
+_row_pass_begins = True   # marker: first statement of a row pass (see above)
+if eos_affine_central and _row_mode:
+    _eos_affine_probe()
 if not opts.using_eos or (fake_eos):
  def convert_coords(x_in):
-    return lalsimutils.convert_waveform_coordinates(x_in, coord_names=coord_names,low_level_coord_names=low_level_coord_names,source_redshift=source_redshift,enforce_kerr=opts.downselect_enforce_kerr)
+    if opts.eccentric_phase_coordinates:
+        return eccentric_phase.convert(x_in, coord_names, low_level_coord_names,
+            lalsimutils.convert_waveform_coordinates,
+            reference_frequency=opts.eccentric_phase_reference_frequency,
+            target_frequency=opts.eccentric_phase_target_frequency,
+            **eccentric_phase_models.worker_options(opts),
+            source_redshift=source_redshift, enforce_kerr=opts.downselect_enforce_kerr)
+    return lalsimutils.convert_waveform_coordinates(x_in, coord_names=coord_names,low_level_coord_names=low_level_coord_names,source_redshift=source_redshift,enforce_kerr=opts.downselect_enforce_kerr,fref=opts.fref)
 else:
+ _eos_sampling_status = None
+ def eos_mass_support_mask(x_in):
+    """Per-row test: does every matter object in this draw have a stable star?
+
+    ``convert_waveform_coordinates_with_eos`` returns only ``coord_names``.
+    When the fit basis carries no tidal coordinate -- ``mc,eta`` is the common
+    case -- the EOS's out-of-support flag is created in lambda and then
+    DISCARDED by the conversion, so the row arrives at the fit fully finite.
+    Fitting it assigns posterior support to a mass at which this EOS (or the
+    branch selected with --using-eos-branch) has no star at all.
+
+    The support test therefore has to be made against the SAMPLED masses,
+    which is what this does.  ``no_matter1``/``no_matter2`` mark an object as a
+    black hole, and a black hole is under no EOS constraint, so those objects
+    are exempt.  Bounds the EOS does not publish are read as unbounded, which
+    is the historical behaviour for EOS classes that expose neither.
+    """
+    x_in = np.atleast_2d(x_in)
+    # Source-frame component masses in Msun: the same quantity the converter
+    # itself feeds the EOS, before any source_redshift is applied.
+    m_source = lalsimutils.convert_waveform_coordinates(
+        x_in, coord_names=['m1','m2'], low_level_coord_names=low_level_coord_names)
+    return mass_in_eos_support(
+        my_eos, m_source[:, 0], m_source[:, 1],
+        bh1=opts.no_matter1, bh2=opts.no_matter2)
+
  def convert_coords(x_in):
     x_out = lalsimutils.convert_waveform_coordinates_with_eos(x_in, coord_names=coord_names,low_level_coord_names=low_level_coord_names,eos_class=my_eos,no_matter1=opts.no_matter1, no_matter2=opts.no_matter2,source_redshift=source_redshift,enforce_kerr=opts.downselect_enforce_kerr)
+    # Stamp out-of-support rows here, from the masses, rather than relying on a
+    # nonfinite lambda surviving the conversion -- it need not, and on the
+    # vectorized converter path an above-mMaxMsun mass comes back as lambda=0,
+    # which reads as a black hole rather than as "no such star".  -inf across
+    # the row is the same flag the Kerr-bound check uses.
+    indx_bad = np.logical_not(eos_mass_support_mask(x_in))
+    if np.any(indx_bad):
+        x_out = np.array(x_out, dtype=float, copy=True)
+        x_out[indx_bad] = -np.inf
+    if _eos_sampling_status is not None:
+        rows = np.atleast_2d(x_out)
+        _eos_sampling_status['seen'] += len(rows)
+        _eos_sampling_status['all_rejected'] &= bool(np.isneginf(rows).all())
     return x_out
+
+ # --protect-coordinate-conversions offers the same guard for the general case,
+ # but out-of-support draws are not exceptional with a fixed EOS, so the guard
+ # is not optional on this path.
+ my_fit = protect_fit_against_out_of_support(my_fit)
+
+if _extra_fit_names:
+    # Extra columns (lambda) are identity coordinates: in both the fit and the sampling basis.
+    # Convert the standard coordinates without them (lalsimutils' per-row fallback would try
+    # P.assign_param(lambda) and exit), then copy lambda across by name.  The EOS and
+    # eccentric-phase converters are refused with extra columns above, so the standard
+    # converter here is the plain one.
+    _ll_std = [n for n in low_level_coord_names if n not in _extra_fit_names]
+    _cn_std = [n for n in coord_names if n not in _extra_fit_names]
+    _ll_std_idx = [low_level_coord_names.index(n) for n in _ll_std]
+    _cn_std_idx = [coord_names.index(n) for n in _cn_std]
+    def convert_coords(x_in):
+        x_in = np.atleast_2d(x_in)
+        x_out = np.zeros((len(x_in), len(coord_names)))
+        if _cn_std:
+            x_out[:, _cn_std_idx] = lalsimutils.convert_waveform_coordinates(
+                x_in[:, _ll_std_idx], coord_names=_cn_std, low_level_coord_names=_ll_std,
+                source_redshift=source_redshift, enforce_kerr=opts.downselect_enforce_kerr, fref=opts.fref)
+        for _n in _extra_fit_names:
+            x_out[:, coord_names.index(_n)] = x_in[:, low_level_coord_names.index(_n)]
+        if _cn_std:
+            # keep the converter's whole-row -inf flag (Kerr violation) whole
+            x_out[np.all(np.isneginf(x_out[:, _cn_std_idx]), axis=1)] = -np.inf
+        return x_out
+
+if eos_affine_central:
+ def convert_coords_central(x_in, u_in):
+    x_out, log_weight, _ = eos_affine.convert_waveform_coordinates_with_eos_central(x_in, u_in, coord_names=coord_names,low_level_coord_names=low_level_coord_names,eos_class=my_eos,m_max_all=eos_affine_m_max_all,no_matter1=eos_affine_no_matter1, no_matter2=opts.no_matter2,source_redshift=source_redshift,enforce_kerr=opts.downselect_enforce_kerr,fref=opts.fref,branch_prior=opts.eos_branch_prior)
+    if _eos_sampling_status is not None:
+        rows = np.atleast_2d(x_out)
+        _eos_sampling_status['seen'] += len(rows)
+        _eos_sampling_status['all_rejected'] &= bool(np.isneginf(rows).all())
+    return x_out, log_weight
 
 
 ###
@@ -2810,6 +3697,12 @@ if opts.sampler_method == 'portfolio' and not(opts.sampler_oracle is None):
         oracle_realizations.append(my_oracle)
     
 
+# The phase adapter and fit predictors operate on host arrays, even on GPU hosts.
+if opts.eccentric_phase_sampling and (opts.sampler_method == 'AV' or
+        (opts.sampler_method == 'portfolio' and 'AV' in opts.sampler_portfolio)):
+    from RIFT.misc.av_backend import configure_host_av
+    configure_host_av(mcsamplerAdaptiveVolume)
+
 # Sampler
 sampler = mcsampler.MCSampler()
 use_portfolio=False
@@ -2826,6 +3719,9 @@ if opts.sampler_method == "adaptive_cartesian_gpu":
 elif opts.sampler_method == "GMM":
     sampler = mcsamplerEnsemble.MCSampler()
 elif opts.sampler_method == "AV":
+    from RIFT.misc.av_backend import needs_host_av, configure_host_av
+    if needs_host_av(opts.fit_method, opts.gp_predict_backend, opts.gp_torch_device):
+        configure_host_av(mcsamplerAdaptiveVolume)
     sampler = mcsamplerAdaptiveVolume.MCSampler()
     opts.internal_use_lnL= True  # required!
 elif opts.sampler_method == "NFlow":
@@ -2845,6 +3741,13 @@ elif opts.sampler_method == "portfolio":
     sampler_list = []
     sampler_types = opts.sampler_portfolio
     for name in sampler_types:
+        # Clear the carry-over BEFORE dispatching on the name.  Without this, the
+        # "if sampler is None: continue" below cannot do what its comment says: after one
+        # recognized name, `sampler` stays bound to that member, so every LATER unrecognized name
+        # appends THE SAME OBJECT again.  That is not merely a duplicate -- setup() then runs
+        # twice on one sampler and the run dies in mcsamplerAdaptiveVolume.sample_from_bins with
+        # "ValueError: operands could not be broadcast together with shapes (4,) (1,2)".
+        sampler = None
         if name =='AV':
             sampler = mcsamplerAdaptiveVolume.MCSampler()
         if name =='GMM':
@@ -2866,12 +3769,14 @@ elif opts.sampler_method == "portfolio":
             sampler.xpy = xpy_default
             sampler.identity_convert=identity_convert
         if sampler is None:
-            # Don't add unknown type
+            # Don't add unknown type.  Say so: a single mistyped name among several good ones
+            # otherwise shrinks the portfolio with no message at all.
+            print(" PORTFOLIO : WARNING, ignoring unrecognized --sampler-portfolio {!r} (known: AV, GMM, NFlow, AC, adaptive_cartesian_gpu)".format(name))
             continue
         print('PORTFOLIO: adding {} '.format(name))
         sampler_list.append(sampler)
     sampler = mcsamplerPortfolio.MCSampler(portfolio=sampler_list)
-elif opts.sampler_method in mcsamplerPortfolio.known_pipelines: # access from plugins
+elif mcsampler_Portfolio_ok and opts.sampler_method in mcsamplerPortfolio.known_pipelines: # access from plugins
   sampler = mcsamplerPortfolio.known_pipelines[opts.sampler_method]()
 
 
@@ -2893,6 +3798,20 @@ elif opts.sampler_method in mcsamplerPortfolio.known_pipelines: # access from pl
 # wrong coordinates without any error.
 if supplemental_ln_likelihood_prep:
     supplemental_ln_likelihood_prep(config=supplemental_ln_likelihood_parsed_ini,coords=low_level_coord_names)
+
+# Keep native coordinate declarations for callbacks and exports.
+# Only the sampler's angular slot is renamed.
+phase_sampling_chart = None
+sampling_coord_names = list(low_level_coord_names)
+if opts.eccentric_phase_sampling:
+    phase_sampling_chart = eccentric_phase_sampling.SamplingChart(
+        low_level_coord_names, lalsimutils.convert_waveform_coordinates,
+        prior_map['meanPerAno'], prior_range_map['meanPerAno'],
+        opts.eccentric_phase_reference_frequency, opts.eccentric_phase_target_frequency,
+        **eccentric_phase_models.worker_options(opts),
+        source_redshift=source_redshift, enforce_kerr=opts.downselect_enforce_kerr)
+    sampling_coord_names = phase_sampling_chart.names
+    print(" Internal sheared sampling coordinates: ", sampling_coord_names)
 
 ##
 ## Loop over param names
@@ -2926,7 +3845,18 @@ for p in low_level_coord_names:
         adapt_me=False
     # sampling prior initial normalization: normally not used, provided for sanity's sake just in case it is
     fac = (range_here[1] - range_here[0])
-    sampler.add_parameter(p, pdf=np.vectorize(lambda x,z=fac:1./z), prior_pdf=prior_here,left_limit=range_here[0],right_limit=range_here[1],adaptive_sampling=adapt_me)
+    sampling_name = p
+    if phase_sampling_chart is not None and p == 'meanPerAno':
+        sampling_name = eccentric_phase_sampling.ANGLE
+        range_here = [0., 2*np.pi]
+        fac = 2*np.pi
+        prior_here = lambda x: np.ones_like(x, dtype=float)/(2*np.pi)
+    sampler.add_parameter(sampling_name, pdf=np.vectorize(lambda x,z=fac:1./z), prior_pdf=prior_here,left_limit=range_here[0],right_limit=range_here[1],adaptive_sampling=adapt_me)
+if eos_affine_central:
+    # Branch variates: sampled, never fit coordinates; appended after the native coordinates.
+    for p in eos_affine.CENTRAL_AUX_NAMES:
+        sampler.add_parameter(p, pdf=np.vectorize(lambda x:1.), prior_pdf=eos_affine.unit_uniform_prior,left_limit=0.,right_limit=1.,adaptive_sampling=not (p in opts.no_adapt_parameter))
+    sampling_coord_names = list(sampling_coord_names) + list(eos_affine.CENTRAL_AUX_NAMES)
 
 
 ###
@@ -3132,6 +4062,22 @@ if len(low_level_coord_names) ==10:
         else:
             return my_fit(convert_coords(np.c_[x,y,z,a,b,c,d,e,f,g]))+ my_log_prior_scale(np.c_[x,y,z,a,b,c,d,e,f,g])
 
+# Native scalar shortcuts above bypass coordinate conversion. An effective fit
+# has one extra feature, so scalar and vector calls must use the same projection.
+if opts.eccentric_phase_coordinates or (opts.using_eos and not fake_eos):
+    def log_likelihood_function(*args):
+        x_native = np.column_stack([np.atleast_1d(x) for x in args])
+        result = my_fit(convert_coords(x_native)) + my_log_prior_scale(x_native)
+        if (opts.using_eos and not fake_eos) and all(np.ndim(x) == 0 for x in args):
+            return np.asarray(result).reshape(-1)[0]
+        return result
+    def likelihood_function(*args):
+        return np.exp(log_likelihood_function(*args))
+if eos_affine_central:
+    # Integrand = fit(Lambda on the selected branches) * n1 n2 * existing prior scale.
+    log_likelihood_function, likelihood_function = eos_affine.make_central_log_likelihood(
+        my_fit, convert_coords_central, lambda x: my_log_prior_scale(x), len(low_level_coord_names))
+
 ###
 ### Prior reweight functions
 ###
@@ -3193,6 +4139,8 @@ print(" Weight exponent ", my_exp, " and peak contrast (exp)*lnL = ", my_exp*np.
 
 
 extra_args={}
+if opts.sampler_method == 'AV':
+    extra_args['av_stop_metric'] = opts.av_stop_metric
 if opts.sampler_method == "GMM" or (opts.sampler_method == 'portfolio' and 'GMM' in opts.sampler_portfolio):
     n_max_blocks = ((1.0*int(opts.n_max))/n_step) 
     n_comp = opts.internal_n_comp # default
@@ -3226,6 +4174,10 @@ if opts.sampler_method == "GMM" or (opts.sampler_method == 'portfolio' and 'GMM'
     else:
         param_indexes = range(len(low_level_coord_names))
         gmm_dict  = {(k,):None for k in param_indexes} # no correlations
+    if eos_affine_central:
+        # Branch variates follow the native coordinates; each gets its own 1d mixture.
+        for k in range(len(low_level_coord_names), len(low_level_coord_names)+len(eos_affine.CENTRAL_AUX_NAMES)):
+            gmm_dict[(k,)] = None
     if opts.internal_gmm_memory_chisquared_factor:
         lnL_offset_saving = len(low_level_coord_names)*opts.internal_gmm_memory_chisquared_factor  # based on chisquared distribution, we should not be keeping more than this for output.  This is PURELY FOR MEMORY MANAGEMENT
     else:
@@ -3240,10 +4192,16 @@ extra_args.update({
 })
 if opts.sampler_method == 'NFlow':
     extra_args['n_adapt'] = 10  # reduce this?
+if opts.sampler_av_dilate_layers:
+    extra_args['dilate_layers'] = int(opts.sampler_av_dilate_layers)
 tempering_adapt=True
 if opts.force_no_adapt:   
     tempering_adapt=False
 # Result shifted by lnL_shift
+if eos_affine_central and supplemental_ln_likelihood:
+    # The supplementary factor sees the native sampling coordinates only, as in mass mode.
+    _supplemental_native = supplemental_ln_likelihood
+    supplemental_ln_likelihood = lambda *x: _supplemental_native(*x[:len(low_level_coord_names)])
 fn_passed = likelihood_function
 if supplemental_ln_likelihood and not opts.integrate_prior:
     fn_passed =  lambda *x: likelihood_function(*x)*np.exp(supplemental_ln_likelihood(*x))
@@ -3254,6 +4212,8 @@ if opts.internal_use_lnL:
     extra_args.update({"use_lnL":True,"return_lnI":True})
 if opts.internal_temper_log:
     extra_args.update({'temper_log':True})
+if phase_sampling_chart is not None:
+    fn_passed = phase_sampling_chart.wrap(fn_passed, log_space=opts.internal_use_lnL)
 if hasattr(sampler, 'setup'):
     extra_args_here = {}
     extra_args_here.update(extra_args)
@@ -3270,12 +4230,21 @@ if hasattr(sampler, 'setup'):
           print(" PRE_EVAL", opts.sampler_portfolio_args)
           #opts.sampler_portfolio_args = list(map(lambda x: eval(' "{}" '.format(x)), opts.sampler_portfolio_args))
           opts.sampler_portfolio_args = list(map(eval, opts.sampler_portfolio_args))
-          # confirm all are dict
+          # confirm all are dict.  This used to only PRINT, which was survivable while the
+          # misspelt kwarg below meant setup() discarded every entry anyway.  Now that the args
+          # are actually delivered, a non-dict reaches
+          # `args_here.update(portfolio_extra_args[indx])` in mcsamplerPortfolio.setup() and
+          # kills the run with "TypeError: cannot convert dictionary update sequence element #0
+          # to a sequence" -- naming neither this option nor this driver.  Refuse here instead.
           for indx in range(len(opts.sampler_portfolio_args)):
             if not(isinstance(opts.sampler_portfolio_args[indx], dict)):
-                print(indx,opts.sampler_portfolio_args[indx]) 
+                print(" OPTION MISMATCH : --sampler-portfolio-args entry {} is not a dict: {}".format(indx, opts.sampler_portfolio_args[indx]))
+                sys.exit(99)
           print(" ARGS ", opts.sampler_portfolio_args)
-        sampler.setup(portolio_args=opts.sampler_portfolio_args,portfolio_breakpoints=our_breakpoints,**extra_args_here)
+        # NOTE the spelling: setup() reads kwargs['portfolio_args'].  It takes **kwargs, so the
+        # long-standing 'portolio_args' here was accepted and silently ignored, and every
+        # --sampler-portfolio-args on this driver was dropped without a message.
+        sampler.setup(portfolio_args=opts.sampler_portfolio_args,portfolio_breakpoints=our_breakpoints,portfolio_allow_stratified_density=opts.sampler_portfolio_allow_stratified_density,**extra_args_here)
 
 # Call oracle if provided, to initialize sampler 
 if sampler_oracle:  # NON-PORTFOLIO SCENARIO TARGET 
@@ -3292,7 +4261,15 @@ if sampler_oracle:  # NON-PORTFOLIO SCENARIO TARGET
 
     
 
-res, var, neff, dict_return = sampler.integrate(fn_passed, *low_level_coord_names,  verbose=True,nmax=int(opts.n_max),n=n_step,neff=opts.n_eff, save_intg=True,tempering_adapt=tempering_adapt, floor_level=1e-3,igrand_threshold_p=1e-3,convergence_tests=test_converged,tempering_exp=my_exp,no_protect_names=True, **extra_args)  # weight ecponent needs better choice. We are using arbitrary-name functions
+# Count only the actual sampling attempt, not training/oracle conversions.
+_eos_sampling_status = dict(seen=0, all_rejected=True) if (opts.using_eos and not fake_eos) else None
+try:
+    res, var, neff, dict_return = sampler.integrate(fn_passed, *sampling_coord_names,  verbose=True,nmax=int(opts.n_max),n=n_step,neff=opts.n_eff, save_intg=True,tempering_adapt=tempering_adapt, floor_level=1e-3,igrand_threshold_p=1e-3,convergence_tests=test_converged,tempering_exp=my_exp,no_protect_names=True, **extra_args)  # weight ecponent needs better choice. We are using arbitrary-name functions
+except Exception as error:
+    if not _exhausted_rejected_eos_proposal(error):
+        raise
+    _write_rejected_eos_proposal(error)
+    sys.exit(0)
 # result value:  be careful, if return lnL, then must not take log twice!
 ln_integrand_value =  None
 if opts.internal_use_lnL:  # eg, AV integrator, etc
@@ -3313,44 +4290,88 @@ if supplemental_ln_likelihood_offset_fn and not opts.integrate_prior:
 ln_integrand_value_absolute = ln_integrand_value + supplemental_ln_likelihood_offset
 sigma_integral = relative_mc_error(res, var, log_space=opts.internal_use_lnL)
 
+# Opt-in Kish acceptance uses the selected integration statistic.  The native
+# third return and evidence annotations retain their historical max-weight value.
+cip_acceptance_neff = neff
+if opts.av_stop_metric == 'kish':
+    cip_acceptance_neff = float(dict_return['av_stopping_statistics']['selected'])
+    print(" CIP acceptance Kish ESS / native max-weight statistic ", cip_acceptance_neff, neff)
+
 # Test n_eff threshold
 if not (opts.fail_unless_n_eff is None):
-    if neff < opts.fail_unless_n_eff   and not(opts.not_worker):     # if we need the output to continue:
+    if cip_acceptance_neff < opts.fail_unless_n_eff   and not(opts.not_worker):     # if we need the output to continue:
         print(" FAILURE: n_eff too small")
         sys.exit(1)
-if neff < opts.n_eff:
+def _assignable(name):
+    """True if P.assign_param(name, ...) works (it exits on names it cannot set)."""
+    if name in _extra_fit_names:
+        return True   # extra columns are carried beside P, not assigned to it
+    import contextlib, io
+    P = lalsimutils.ChooseWaveformParams(fref=opts.fref)
+    try:
+        with contextlib.redirect_stdout(io.StringIO()):
+            P.assign_param(name, P.extract_param(name))
+        return True
+    except (Exception, SystemExit):
+        return False
+if cip_acceptance_neff < opts.n_eff:
     print(" ==> neff (={}) is low <==".format(neff))
-    if opts.contingency_unevolved_neff == 'quadpuff'  and neff < np.min([500,opts.n_eff]): # we can usually get by with about 500 points
+    if opts.contingency_unevolved_neff == 'quadpuff'  and cip_acceptance_neff < np.min([500,opts.n_eff]): # we can usually get by with about 500 points
         # Add errors
         # Note we only want to add errors to RETAINED points
         print(" Contingency: quadpuff: take covariance of points, draw from it again, add to existing points as offsets (i.e. a puffball) ")
         n_output_size = np.min([len(P_list_in),opts.n_output_samples])
         print(" Preparing to write ", n_output_size , " samples ")
 
-        my_cov = np.cov(X.T)  # covariance of data points
-        rv = scipy.stats.multivariate_normal(mean=np.zeros(len(X[0])), cov=my_cov,allow_singular=True)  # they are just complaining about dynamic range
-        delta_X = rv.rvs(size=len(X))
-        X_new = X+delta_X
+        puff_names = coord_names
+        X_puff = X
+        puff_sampled = not all(_assignable(p) for p in coord_names)
+        if puff_sampled:
+            # Some fit coordinates (chiMinus, chi_p, rf_*, ...) cannot be assigned: puff the sampling coordinates.
+            # Retained rows only: dat_out_low_level_coord_names is cut in step with X.
+            keep = [i for i,p in enumerate(low_level_coord_names) if p != 'chi_pavg']
+            puff_names = [low_level_coord_names[i] for i in keep]
+            X_puff = np.asarray(dat_out_low_level_coord_names, dtype=float)[:,keep]
+        my_cov = np.cov(X_puff.T)  # covariance of data points
+        rv = scipy.stats.multivariate_normal(mean=np.zeros(len(X_puff[0])), cov=my_cov,allow_singular=True)  # they are just complaining about dynamic range
+        delta_X = rv.rvs(size=len(X_puff))
+        X_new = X_puff+delta_X
         P_out_list = []
+        _extra_puff_out = []   # lambda per P_out_list entry (extra columns ride beside P)
         # Loop over points 
-        # Jitter using the parameters we use to fit with
-        for indx_P in np.arange(np.min([len(P_list_in),len(X)])):   # make sure no past-limits errors
+        # Jitter using the parameters we use to fit with (physical components in RF modes)
+        # Retained rows are sorted by lnL: visit them in random order, so a truncated output
+        # does not keep only the lowest-lnL rows.  indx_P_in maps each back to its input P.
+        for indx_P in np.random.permutation(len(X_puff)):
             include_item=True
-            P = P_list_in[indx_P]
-            for indx in np.arange(len(coord_names)):
-                param  = coord_names[indx]
+            P = P_list_in[indx_P_in[indx_P]].manual_copy()   # copy: P_list_in is reused by later rows of a --n-events-to-analyze job
+            _lam = dict(zip(_extra_fit_names, _extra_in_rows[indx_P_in[indx_P]])) if _extra_fit_names else {}
+            for indx in np.arange(len(puff_names)):
+                param  = puff_names[indx]
+                if param in _lam:
+                    _lam[param] = X_new[indx_P,indx]
+                    continue
                 fac = 1
-                if coord_names[indx] in ['mc', 'mtot', 'm1', 'm2']:
+                if puff_names[indx] in ['mc', 'mtot', 'm1', 'm2']:
                     fac = lal.MSUN_SI
                 P.assign_param(param, (X_new[indx_P,indx]*fac))
+            if puff_sampled and not (P.m1 > 0 and P.m2 > 0
+                    and P.s1x**2+P.s1y**2+P.s1z**2 <= 1 and P.s2x**2+P.s2y**2+P.s2z**2 <= 1):
+                continue
             for p in downselect_dict.keys():
                 val = P.extract_param(p) 
                 if p in ['mc','m1','m2','mtot']:
                     val = val/lal.MSUN_SI
                 if val < downselect_dict[p][0] or val > downselect_dict[p][1]:
                     include_item = False
+            for _n, _v in _lam.items():   # a puffed lambda stays inside its prior range
+                if not (prior_range_map[_n][0] <= _v <= prior_range_map[_n][1]):
+                    include_item = False
             if include_item:
                 P_out_list.append(P)
+                _extra_puff_out.append([_lam[_n] for _n in _extra_fit_names])
+                if len(P_out_list) >= n_output_size:
+                    break
 
         # Save output
         # Hyperpipeline ASCII grid writer (opt-in via env var).  Emits the
@@ -3359,7 +4380,7 @@ if neff < opts.n_eff:
         # filled with 0 because these are posterior draws, not measurements;
         # ILE's --sim-grid reader ignores them via the lalsimutils.valid_params
         # intersection.
-        if _hpio.is_active():
+        if _use_hpip:
             _cols_out = _hpio.build_column_list(
                 use_eccentricity=opts.use_eccentricity, use_meanPerAno=opts.use_meanPerAno,
                 use_tides=opts.input_tides, use_eos_index=opts.input_eos_index,
@@ -3368,7 +4389,8 @@ if neff < opts.n_eff:
                                          P_out_list[:n_output_size],
                                          _cols_out,
                                          lal_module=lal,
-                                         lalsimutils_module=lalsimutils)
+                                         lalsimutils_module=lalsimutils,
+                                         extra_columns=_extra_output_columns(_extra_puff_out[:n_output_size]))
         else:
             lalsimutils.ChooseWaveformParams_array_to_xml(P_out_list[:n_output_size],fname=opts.fname_output_samples,fref=P.fref)
         sys.exit(0)
@@ -3376,7 +4398,10 @@ if neff < opts.n_eff:
 
 # Save result -- needed for odds ratios, etc.
 #   Warning: integral_result.dat uses *original* prior, before any reweighting
-np.savetxt(opts.fname_output_integral+".dat", [ln_integrand_value_absolute+lnL_shift])
+if opts.chunk_save:
+    _chunk_dat.append(ln_integrand_value_absolute+lnL_shift)   # written once, after the row loop
+elif not opts.save_hyperfile_only:
+    np.savetxt(opts.fname_output_integral+".dat", [ln_integrand_value_absolute+lnL_shift])
 
 
 
@@ -3394,13 +4419,18 @@ if opts.using_eos and not(opts.using_eos.startswith('file:')):
         annotation_header += "gamma1 gamma2 gamma3 gamma4 p0 epsilon0 xmax"
 elif opts.using_eos and opts.using_eos.startswith('file:'):
     fname = opts.using_eos.replace('file:','')
-    params_here = np.loadtxt(fname)[opts.using_eos_index][2:]
+    params_here = np.atleast_2d(np.loadtxt(fname))[opts.using_eos_index][2:]
     linefirst =''
     with open(fname) as f:
         linefirst = f.readline()
-    linefirst = linefirst[2:]
+    linefirst = linefirst.lstrip("#").strip() + "\n"
     annotation_header = linefirst # this will/must be lnL sigma_lnL and then parameter names, which we want to preserve
-with open(opts.fname_output_integral+"+annotation.dat", 'w') as file_out:
+if opts.chunk_save:
+  # --chunk-save requires --using-eos file:, so this is the per-row line of the branch below
+  _chunk_rows.append([ln_integrand_value_absolute, sigma_integral] + list(params_here))
+  _chunk_header = annotation_header
+else:
+ with open(opts.fname_output_integral+"+annotation.dat", 'w') as file_out:
   if not(opts.using_eos) or not(opts.using_eos.startswith('file:')):
     str_out =list( map(str,[ln_integrand_value_absolute, sigma_integral, neff]))
     file_out.write("# " + annotation_header + "\n")
@@ -3418,7 +4448,7 @@ with open(opts.fname_output_integral+"+annotation.dat", 'w') as file_out:
 #np.savetxt(opts.fname_output_integral+"+annotation.dat", np.array([[np.log(res), np.sqrt(var)/res, neff]]), header=eos_extra)
 
 
-if opts.no_save_samples:
+if opts.no_save_samples or opts.save_hyperfile_only:
     sys.exit(0)
 
 if neff < len(low_level_coord_names):
@@ -3427,14 +4457,28 @@ if neff < len(low_level_coord_names):
 
 
 samples = sampler._rvs
+if phase_sampling_chart is not None:
+    phase_sampling_chart.restore_samples(samples, log_space=opts.internal_use_lnL)
 samples_type_names = list(samples.keys())
 print(samples_type_names)
 n_params = len(coord_names)
 dat_mass = np.zeros((len(samples[low_level_coord_names[0]]),n_params+3))
 dat_logL = np.zeros(len(samples[low_level_coord_names[0]]))
+# THE one place the sampler's lnL field and its log/linear convention are resolved.  What an
+# integrator guarantees is AT LEAST ONE of these keys, never a particular one:
+#
+#   mcsamplerGPU.integrate_log  (adaptive_cartesian_gpu --internal-use-lnL)  log_integrand only
+#   AV / NFlow / portfolio, log mode                        log_integrand + an integrand alias
+#   mcsampler, mcsamplerGPU.integrate, mcsamplerEnsemble    integrand only (linear L)
+#
+# So read dat_logL downstream, never the raw key.  A second site that re-read
+# samples["integrand"] is how the posterior export died with KeyError on
+# adaptive_cartesian_gpu while the AV arm, one flag away, worked.  log_integrand is checked
+# first for the reason the ILE export block gives: logging an already-log field writes
+# log(lnL), and nan for every row with lnL < 0.
 if not(opts.internal_use_lnL):
     if 'log_integrand' in samples_type_names:
-        dat_logL = np.log(samples["log_integrand"])
+        dat_logL = samples["log_integrand"]
     elif 'integrand' in samples_type_names:
         dat_logL = np.log(samples["integrand"])
     else:
@@ -3442,8 +4486,10 @@ if not(opts.internal_use_lnL):
 else:
     if 'log_integrand' in samples_type_names:
         dat_logL = samples['log_integrand']
-    else:
+    elif 'integrand' in samples_type_names:
         dat_logL = samples["integrand"]
+    else:
+        raise Exception("Failure : cannot identify lnL field")
 lnLmax = np.max(dat_logL[np.isfinite(dat_logL)])
 print(" Max lnL ", np.max(dat_logL))
 
@@ -3471,6 +4517,9 @@ if opts.integrate_prior:
     indx_ok = samples["joint_s_prior"] > 0
 for p in low_level_coord_names:
     samples[p] = samples[p][indx_ok]
+if eos_affine_central:
+    for p in eos_affine.CENTRAL_AUX_NAMES:
+        samples[p] = samples[p][indx_ok]
 dat_logL  = dat_logL[indx_ok]
 samples["joint_prior"] =samples["joint_prior"][indx_ok]
 samples["joint_s_prior"] =samples["joint_s_prior"][indx_ok]
@@ -3495,32 +4544,44 @@ if opts.pseudo_uniform_magnitude_prior and 's1x' in samples.keys() and 's1z' in 
     prior_weight = np.prod([prior_map[x](samples[x]) for x in ['s1x','s1y','s1z'] ],axis=0)
     val = np.array(samples["s1z"]**2+samples["s1y"]**2 + samples["s1x"]**2,dtype=internal_dtype)
     chi1 = np.sqrt(val)  # weird typecasting problem
-    weights *= 3.*chi_max*chi_max/(chi1*chi1*prior_weight)   # prior_weight accounts for the density, in cartesian coordinates
+    indx_pw = divisible_sampling_density(prior_weight, len(weights))
+    weights[ np.logical_not(indx_pw)] = 0
+    weights[indx_pw] *= 3.*chi_max*chi_max/(chi1[indx_pw]*chi1[indx_pw]*prior_weight[indx_pw])   # prior_weight accounts for the density, in cartesian coordinates
     weights[ chi1>chi_max] =0
     if 's2z' in samples.keys():
         prior_weight = np.prod([prior_map[x](samples[x]) for x in ['s2x','s2y','s2z'] ],axis=0)
         val = np.array(samples["s2z"]**2+samples["s2y"]**2 + samples["s2x"]**2,dtype=internal_dtype)
         chi2= np.sqrt(val)
         weights[ chi2>chi_small_max] =0
-        weights *= 3.*chi_small_max*chi_small_max/(chi2*chi2*prior_weight)
+        indx_pw = divisible_sampling_density(prior_weight, len(weights))
+        weights[ np.logical_not(indx_pw)] = 0
+        weights[indx_pw] *= 3.*chi_small_max*chi_small_max/(chi2[indx_pw]*chi2[indx_pw]*prior_weight[indx_pw])
 elif opts.pseudo_uniform_magnitude_prior and  'chiz_plus' in samples.keys() and not opts.pseudo_uniform_magnitude_prior_alternate_sampling:
     # Uniform sampling: simple volumetric reweight
     s1z  = samples['chiz_plus'] + samples['chiz_minus']
     s2z  = samples['chiz_plus'] - samples['chiz_minus']
     val1 = np.array(s1z**2+samples["s1y"]**2 + samples["s1x"]**2,dtype=internal_dtype); chi1 = np.sqrt(val1)
     val2 = np.array(s2z**2+samples["s2y"]**2 + samples["s2x"]**2,dtype=internal_dtype); chi2= np.sqrt(val2)
-    indx_ok = np.logical_and(chi1<=chi_max , chi2<=chi_small_max)
-    weights[ np.logical_not(indx_ok)] = 0  # Zero out failing samples. Has effect of fixing prior range!
-    weights[indx_ok] *= 9.*(chi_max**2 * chi_small_max**2)/(chi1*chi1*chi2*chi2)[indx_ok]
+    indx_in_range = np.logical_and(chi1<=chi_max , chi2<=chi_small_max)
+    weights[ np.logical_not(indx_in_range)] = 0  # Zero out failing samples. Has effect of fixing prior range!
+    weights[indx_in_range] *= 9.*(chi_max**2 * chi_small_max**2)/(chi1*chi1*chi2*chi2)[indx_in_range]
+# DEAD BRANCH, KEPT DEAD ON PURPOSE.  This guard repeats the one above, so this body never
+# runs.  It is the alternate-sampling twin -- it divides prior_weight out, the branch above
+# does not -- so the `not` looks like a copy-paste slip.  Do NOT drop it: the body reads
+# samples["s1x"]/["s1y"], which an aligned-spin chiz_plus coordinate set does not have, so
+# dropping it crashes a CLI combination that completes today.  Reviving this needs the body
+# fixed and a physics decision, not a guard edit.  Measured in junior PR #357.
 elif opts.pseudo_uniform_magnitude_prior and  'chiz_plus' in samples.keys() and not opts.pseudo_uniform_magnitude_prior_alternate_sampling:
     s1z  = samples['chiz_plus'] + samples['chiz_minus']
     s2z  = samples['chiz_plus'] - samples['chiz_minus']
     val1 = np.array(s1z**2+samples["s1y"]**2 + samples["s1x"]**2,dtype=internal_dtype); chi1 = np.sqrt(val1)
     val2 = np.array(s2z**2+samples["s2y"]**2 + samples["s2x"]**2,dtype=internal_dtype); chi2= np.sqrt(val2)
-    indx_ok = np.logical_and(chi1<=chi_max , chi2<=chi_small_max)
-    weights[ np.logical_not(indx_ok)] = 0  # Zero out failing samples. Has effect of fixing prior range!
+    indx_in_range = np.logical_and(chi1<=chi_max , chi2<=chi_small_max)
+    weights[ np.logical_not(indx_in_range)] = 0  # Zero out failing samples. Has effect of fixing prior range!
     prior_weight = np.prod([prior_map[x](samples[x]) for x in ['s1x','s1y', 's2x', 's2y','chiz_plus','chiz_minus'] ],axis=0)
-    weights[indx_ok] *= 9.*(chi_max**2  * chi_small_max**2)/(chi1*chi1*chi2*chi2)[indx_ok]/prior_weight[indx_ok]  # undo chizplus, chizminus prior
+    indx_in_range = np.logical_and(indx_in_range, divisible_sampling_density(prior_weight, len(weights)))
+    weights[ np.logical_not(indx_in_range)] = 0
+    weights[indx_in_range] *= 9.*(chi_max**2  * chi_small_max**2)/(chi1*chi1*chi2*chi2)[indx_in_range]/prior_weight[indx_in_range]  # undo chizplus, chizminus prior
     
 
 # If we are using alignedspin-zprior AND chiz+, chiz-, then we need to reweight .. that prior cannot be evaluated internally
@@ -3530,9 +4591,10 @@ if opts.aligned_prior =="alignedspin-zprior" and 'chiz_plus' in samples.keys()  
     prior_weight = np.prod([prior_map[x](samples[x]) for x in ['chiz_plus','chiz_minus'] ],axis=0)
     s1z  = samples['chiz_plus'] + samples['chiz_minus']
     s2z  =samples['chiz_plus'] - samples['chiz_minus']
-    indx_ok = np.logical_and(np.abs(s1z)<=chi_max , np.abs(s2z)<=chi_max)
-    weights[ np.logical_not(indx_ok)] = 0  # Zero out failing samples. Has effect of fixing prior range!
-    weights[indx_ok] *= s_component_zprior( s1z[indx_ok])*s_component_zprior(s2z[indx_ok])/(prior_weight[indx_ok])  # correct for uniform
+    indx_in_range = np.logical_and(np.abs(s1z)<=chi_max , np.abs(s2z)<=chi_max)
+    indx_in_range = np.logical_and(indx_in_range, divisible_sampling_density(prior_weight, len(weights)))
+    weights[ np.logical_not(indx_in_range)] = 0  # Zero out failing samples. Has effect of fixing prior range!
+    weights[indx_in_range] *= s_component_zprior( s1z[indx_in_range])*s_component_zprior(s2z[indx_in_range])/(prior_weight[indx_in_range])  # correct for uniform
 
 if opts.pseudo_gaussian_mass_prior:
     # mass normalization (assuming mc, eta limits are bounds - as is invariably the case)
@@ -3544,6 +4606,8 @@ if opts.pseudo_gaussian_mass_prior:
         P=lalsimutils.ChooseWaveformParams()
         for indx_name in np.arange(len(low_level_coord_names)):
             p = low_level_coord_names[indx_name]
+            if p in _extra_fit_names:
+                continue
             # Do not bother to scale by solar masses, only to undo it later
             P.assign_param(p, samples[p][indx])
         m1[indx] = P.extract_param('m1')
@@ -3576,7 +4640,7 @@ if opts.pseudo_gaussian_mass_prior:
 
 # Integral result v2: using modified prior. 
 # Note also downselects NOT applied: no range cuts, unless applied as part of aligned_prior, etc.  
-#   - use for Bayes factors with GREAT CARE for this reason; should correct for with indx_ok
+#   - use for Bayes factors with GREAT CARE for this reason; should correct for with the indx_in_range cuts above
 # Same absolute-scale restoration as for the integral above: lnLmax here is a maximum of the
 # CENTRED integrand, and this file is documented to agree with integral_result.dat -- so leaving the
 # plugin's constant out of one and not the other turns a check into a spurious disagreement.
@@ -3635,7 +4699,7 @@ if not no_plots:
         plt.plot(dat_out_LI[:,0],dat_out_LI[:,1],label="LI:"+opts.desc_lalinference,color='r')
    
     # Add vertical line
-    here_val = Pref.extract_param(p)
+    here_val = extract_fit_param(Pref, p)
     fac = 1
     if p in ['mc','m1','m2','mtot']:
         fac = lal.MSUN_SI
@@ -3701,6 +4765,9 @@ for indx in np.arange(len(low_level_coord_names)):
         fac = lal.MSUN_SI
     if low_level_coord_names[indx] == 'ordering':
         continue
+    if low_level_coord_names[indx] in _extra_fit_names:
+        truth_here.append(np.nan)   # P carries no lambda
+        continue
     truth_here.append(Pref.extract_param(low_level_coord_names[indx])/fac)
 
 
@@ -3710,7 +4777,11 @@ range_here = []
 if not no_plots:
   for p in low_level_coord_names:
 #    print p, prior_range_map[p]
-    range_here.append(prior_range_map[p])
+    # COPY.  The lines below widen range_here[-1] IN PLACE, and prior_range_map[p] is a
+    # list: appending the object itself rewrote the prior map, so Corner 3's clamp
+    # against prior_range_map read a bound this plot had just moved.  Measured on the CI
+    # grid: prior_range_map['mc'] went from [0.9, 250] to [-10.1, 268.8].
+    range_here.append(list(prior_range_map[p]))
     if (range_here[-1][1] < np.mean(samples[p])+2*np.std(samples[p])  ):
          range_here[-1][1] = np.mean(samples[p])+2*np.std(samples[p])
     if (range_here[-1][0] > np.mean(samples[p])-2*np.std(samples[p])  ):
@@ -3745,24 +4816,29 @@ if not no_plots:
 
 if not no_plots:
     labels_tex = list(map(lambda x: tex_dictionary[x], low_level_coord_names))
+    # A coordinate held at one value across the grid gives a zero-width interval, which
+    # collapses every bin edge; that is a degenerate RANGE, not an unplottable sample, so
+    # widen it rather than dropping the panel.
+    range_here, padded_here = pad_degenerate_intervals(range_here)
+    for z in padded_here:
+        print(' Range ', low_level_coord_names[z], ' was zero width; widened to ', range_here[z])
     fig_base = corner.corner(dat_mass[:,:len(low_level_coord_names)], weights=(weights/np.sum(weights)).astype(np.float64),labels=labels_tex, quantiles=quantiles_1d,plot_datapoints=False,plot_density=False,no_fill_contours=True,fill_contours=False,levels=CIs,truths=truth_here,range=range_here)
     my_cmap_values = 'g' # default color
     if True:
     #try:
 # Plot simulation points (X array): MAY NOT BE POSSIBLE if dimensionality is inconsistent
-        cm = plt.cm.get_cmap('RdYlBu_r')
-        y_span = Y.max() - Y.min()
-        y_min = Y.min()
-    #    print y_span, y_min
-        my_cmap_values = map(tuple,cm( (Y-y_min)/y_span) )
-        my_cmap_values ='g'
+        # Single colour, not a per-point lnL colormap: corner draws datapoints with
+        # ax.plot(), which takes one colour for the whole series.
+        my_cmap_values = 'g'
 
-        fig_base = corner.corner(dat_out_low_level_coord_names,weights=np.ones(len(X))/len(X), plot_datapoints=True,plot_density=False,plot_contours=False,quantiles=None,fig=fig_base, data_kwargs={'c':my_cmap_values},hist_kwargs={'color':'g', 'linestyle':'dashed'},range=range_here)
+        # range_here is set by the POSTERIOR above; these two overlays are the input
+        # grid, which had no say in it.  See overlay_or_warn.
+        fig_base = overlay_or_warn(dat_out_low_level_coord_names, range_here, low_level_coord_names, "input grid", weights=np.ones(len(X))/len(X), plot_datapoints=True,plot_density=False,plot_contours=False,quantiles=None,fig=fig_base, data_kwargs={'color':my_cmap_values},hist_kwargs={'color':'g', 'linestyle':'dashed'})
 
         # TRUNCATED data set used here
-        indx_ok = Y > Y.max() - scipy.stats.chi2.isf(0.1,len(low_level_coord_names))/2  # approximate threshold for significant points,from inverse cdf 90%
-        n_ok = np.sum(indx_ok)
-        fig_base  = corner.corner(dat_out_low_level_coord_names[indx_ok],weights=np.ones(n_ok)*1.0/n_ok, plot_datapoints=True,plot_density=False,plot_contours=False,quantiles=None,fig=fig_base, data_kwargs={'c':'b'},hist_kwargs={'color':'b', 'linestyle':'dashed'},range=range_here)
+        indx_significant = Y > Y.max() - scipy.stats.chi2.isf(0.1,len(low_level_coord_names))/2  # approximate threshold for significant points,from inverse cdf 90%
+        n_ok = np.sum(indx_significant)
+        fig_base  = overlay_or_warn(dat_out_low_level_coord_names[indx_significant], range_here, low_level_coord_names, "significant grid points", weights=np.ones(n_ok)*1.0/n_ok, plot_datapoints=True,plot_density=False,plot_contours=False,quantiles=None,fig=fig_base, data_kwargs={'color':'b'},hist_kwargs={'color':'b', 'linestyle':'dashed'})
 
     #except:
     else:
@@ -3793,14 +4869,25 @@ if opts.verbose:
 indx_list = systematic_resample(weights, p_threshold_size)
 if opts.verbose:
     print(" output size: selected random indices N=", len(indx_list), " distinct=", len(np.unique(indx_list)))
-if opts.internal_bound_factor_if_n_eff_small and neff <opts.n_output_samples  and opts.internal_bound_factor_if_n_eff_small* neff < opts.n_output_samples:
-    my_size_out = int(neff*opts.internal_bound_factor_if_n_eff_small)+1  # make sure at least one sample
+if opts.internal_bound_factor_if_n_eff_small and cip_acceptance_neff <opts.n_output_samples  and opts.internal_bound_factor_if_n_eff_small* cip_acceptance_neff < opts.n_output_samples:
+    my_size_out = int(cip_acceptance_neff*opts.internal_bound_factor_if_n_eff_small)+1  # make sure at least one sample
     indx_list = np.random.choice(indx_list, my_size_out, replace=False)
 if opts.verbose:
     print(" output size: truncating based on n_eff to N=", len(indx_list))
+# lnL for the export comes from dat_logL: the convention is already resolved, and dat_logL has
+# been masked by indx_ok, so indx_list indexes it in the same post-mask space as samples[p] and
+# weights.  The raw key is NOT masked.  Re-reading it here paired each exported P with another
+# draw's lnL as soon as indx_ok dropped anything: with ONE row dropped, 143 of 250 exported lnL
+# values moved, by up to 1.97 nats.  No CLI configuration was found that makes indx_ok drop a
+# row -- AV, GMM and adaptive_cartesian kept 100% at --lnL-offset inf, 15, 3, 1.5 and 0.5, and
+# at a 629-nat input dynamic range, because every integrator thins or cuts its own retained set
+# first.  So this was reachable and silent, but not shown to have fired in production.
 lnL_list = []
 P_list =[]
 kept_indx_list = []   # cache index behind each P_list entry, for the export supply annotation
+_extra_out = []       # lambda (fit names) per P_list entry: extra columns ride beside P
+
+eos_branch_list = []  # central EOS affine parameter only: [b1, b2, n1, n2] per P_list entry
 P = lalsimutils.ChooseWaveformParams()
 P.approx = lalsim.GetApproximantFromString(opts.approx_output)
 #P.approx = lalsim.SEOBNRv2  # DEFAULT
@@ -3826,17 +4913,48 @@ for indx_here in indx_list:
                 continue # skipping chi_pavg
             if coord_to_assign == 'ordering':
                 continue
+            if coord_to_assign in _extra_fit_names:
+                continue  # carried in _extra_out, not on P
             Pgrid.assign_param(coord_to_assign, line[indx]*fac)
 #            print indx_here, coord_to_assign, line[indx]
         # Test for downselect
         # Perform tabular EOS calculations: compute reference index, lambda1, lambda2
-        if my_eos:
-            # only define lambda1, lambda2 as parameters if they are used in sampling! Otherwise may cause problems (e.g.,we are assuming it is zero for a BH)
-            if not(opts.assume_eos_but_primary_bh):
-                Pgrid.lambda1 = my_eos.lambda_from_m(Pgrid.m1/lal.MSUN_SI)
+        if my_eos and eos_affine_central:
+            # Same branch the integrand used: recompute from the stored branch variates.
+            branch_row = [eos_affine.NO_BRANCH, eos_affine.NO_BRANCH, 1, 1]
+            for comp, (no_matter, m_here) in enumerate(((eos_affine_no_matter1, Pgrid.m1), (opts.no_matter2, Pgrid.m2))):
+                lam = 0.
+                if not no_matter:
+                    lam, branch_row[comp], branch_row[comp+2] = eos_affine.select_branch(my_eos, m_here/lal.MSUN_SI, float(samples[eos_affine.CENTRAL_AUX_NAMES[comp]][indx_here]), eos_affine_m_max_all)
+                if comp == 0:
+                    Pgrid.lambda1 = lam
+                else:
+                    Pgrid.lambda2 = lam
+            if not (np.isfinite(Pgrid.lambda1) and np.isfinite(Pgrid.lambda2)):
+                include_item = False
+        elif my_eos:
+            # A selected EOS branch is bounded below as well as above, so a mass
+            # can have no star on it at all.  Apply the SAME support test the
+            # likelihood fit applied (mass_in_eos_support), so a draw the fit
+            # gave zero weight cannot be exported with a tidal parameter, and so
+            # an out-of-support mass is never handed to the EOS at all -- some
+            # EOS backends raise there, and others return a small finite lambda
+            # that would read as a real star.
+            if not mass_in_eos_support(
+                    my_eos, Pgrid.m1/lal.MSUN_SI, Pgrid.m2/lal.MSUN_SI,
+                    bh1=(opts.assume_eos_but_primary_bh or opts.no_matter1),
+                    bh2=opts.no_matter2):
+                include_item = False
             else:
-                Pgrid.lambda1 = 0 # BH
-            Pgrid.lambda2 = my_eos.lambda_from_m(Pgrid.m2/lal.MSUN_SI)
+                # only define lambda1, lambda2 as parameters if they are used in sampling! Otherwise may cause problems (e.g.,we are assuming it is zero for a BH)
+                from RIFT.physics.lalsim_eos_compat import evaluate_eos_lambda
+                Pgrid.lambda1 = (0. if (opts.assume_eos_but_primary_bh or opts.no_matter1) else
+                                evaluate_eos_lambda(my_eos, Pgrid.m1, use_vector=False))
+                Pgrid.lambda2 = (0. if opts.no_matter2 else
+                                evaluate_eos_lambda(my_eos, Pgrid.m2, use_vector=False))
+                # Backstop: an EOS may still flag an interior failure this way.
+                if not (np.isfinite(Pgrid.lambda1) and np.isfinite(Pgrid.lambda2)):
+                    include_item = False
         elif opts.tabular_eos_file:
             # save the index of the SORTED SIMULATION (because that's how I'll be accessing it!)
             eos_indx_here = my_eos_sequence.lookup_closest(samples['ordering'][indx_here])
@@ -3914,18 +5032,17 @@ for indx_here in indx_list:
          if Pgrid.m2 <= Pgrid.m1:  # do not add grid elements with m2> m1, to avoid possible code pathologies !
             P_list.append(Pgrid)
             kept_indx_list.append(indx_here)
-            if not(opts.internal_use_lnL):
-                lnL_list.append(np.log(samples["integrand"][indx_here]))
-            else:
-                lnL_list.append(samples["integrand"][indx_here])
+            if eos_affine_central:
+                eos_branch_list.append(branch_row)
+            lnL_list.append(dat_logL[indx_here])
          else:
             Pgrid.swap_components()  # IMPORTANT.  This should NOT change the physical functionality FOR THE PURPOSES OF OVERLAP (but will for PE - beware phiref, etc!)
             P_list.append(Pgrid)
             kept_indx_list.append(indx_here)
-            if not(opts.internal_use_lnL):
-                lnL_list.append(np.log(samples["integrand"][indx_here]))
-            else:
-                lnL_list.append(samples["integrand"][indx_here])
+            if eos_affine_central:
+                eos_branch_list.append([branch_row[1], branch_row[0], branch_row[3], branch_row[2]])
+            lnL_list.append(dat_logL[indx_here])
+         _extra_out.append([samples[_n][indx_here] for _n in _extra_fit_names])
         else:
             True
 
@@ -3948,9 +5065,12 @@ np.savetxt(opts.fname_output_samples+"+annotation_export.dat", [[opts.n_output_s
 # are all read as absolute lnL by the next stage, so a plugin's internal centring must not reach
 # them.  Adds 0.0 unless a supplementary-likelihood plugin reported an offset.
 lnL_list = np.array(lnL_list,dtype=internal_dtype) + supplemental_ln_likelihood_offset
+if eos_affine_central and opts.eos_branch_prior == "mass-per-branch":
+    # Branch multiplicity is a prior measure; exported lnL is the physical event likelihood.
+    lnL_list -= np.log(np.prod(np.asarray(eos_branch_list, dtype=float)[:, 2:], axis=1))
 # Hyperpipeline ASCII grid writer (opt-in via env var).  See note above the
 # earlier identical writer site -- same rationale.
-if _hpio.is_active():
+if _use_hpip:
     _cols_out = _hpio.build_column_list(
         use_eccentricity=opts.use_eccentricity, use_meanPerAno=opts.use_meanPerAno,
         use_tides=opts.input_tides, use_eos_index=opts.input_eos_index,
@@ -3960,10 +5080,14 @@ if _hpio.is_active():
                                  _cols_out,
                                  lal_module=lal,
                                  lalsimutils_module=lalsimutils,
-                                 lnL_values=lnL_list[:n_output_size])
+                                 lnL_values=lnL_list[:n_output_size],
+                                 extra_columns=_extra_output_columns(_extra_out[:n_output_size]))
 else:
     lalsimutils.ChooseWaveformParams_array_to_xml(P_list[:n_output_size],fname=opts.fname_output_samples,fref=P.fref)
 np.savetxt(opts.fname_output_samples+"_lnL.dat", lnL_list)
+if eos_affine_central:
+    # sim_inspiral XML has no branch column: sidecar aligned row-for-row with the XML export.
+    np.savetxt(opts.fname_output_samples+"_eos_branch.dat", np.array(eos_branch_list[:n_output_size],dtype=int).reshape(-1,4), fmt='%d', header="b1 b2 n1 n2")
 
 
 if not opts.no_plots:
@@ -4000,10 +5124,13 @@ np.savetxt("best_point_by_lnL_value.dat", np.array([lnL_best]));
 dat_mass_post = np.zeros( (len(P_list),len(coord_names)),dtype=np.float64)
 for indx_line  in np.arange(len(P_list)):
     for indx in np.arange(len(coord_names)):
+        if coord_names[indx] in _extra_fit_names:
+            dat_mass_post[indx_line,indx] = _extra_out[indx_line][_extra_fit_names.index(coord_names[indx])]
+            continue
         fac=1
         if coord_names[indx] in ['mc', 'mtot', 'm1', 'm2']:
                 fac = lal.MSUN_SI
-        dat_mass_post[indx_line,indx] = P_list[indx_line].extract_param(coord_names[indx])/fac
+        dat_mass_post[indx_line,indx] = extract_fit_param(P_list[indx_line], coord_names[indx])/fac
 
 
 dat_extra_post = []
@@ -4015,7 +5142,7 @@ for x in np.arange(len(extra_plot_coord_names)):
             fac=1
             if coord_names_here[indx] in ['mc', 'mtot', 'm1', 'm2']:
                 fac = lal.MSUN_SI
-            feature_here[indx_line,indx] = P_list[indx_line].extract_param(coord_names_here[indx])/fac
+            feature_here[indx_line,indx] = extract_fit_param(P_list[indx_line], coord_names_here[indx])/fac
     dat_extra_post.append(feature_here)
 
 
@@ -4085,7 +5212,7 @@ for indx in np.arange(len(coord_names)):
         except:
             print("  - plot failure - ")
     # Add vertical line
-    here_val = Pref.extract_param(p)
+    here_val = extract_fit_param(Pref, p)
     fac = 1
     if p in ['mc','m1','m2','mtot']:
         fac = lal.MSUN_SI
@@ -4113,7 +5240,7 @@ for indx in np.arange(len(coord_names)):
     fac = 1
     if coord_names[indx] in ['mc','m1','m2','mtot']:
         fac = lal.MSUN_SI
-    truth_here.append(Pref.extract_param(coord_names[indx])/fac)
+    truth_here.append(extract_fit_param(Pref, coord_names[indx])/fac)
 
 
 try:
@@ -4125,11 +5252,11 @@ try:
     fig_base=corner.corner( dat_mass_LI,color='r',labels=labels_tex,weights=np.ones(len(dat_mass_LI))*1.0/len(dat_mass_LI),fig=fig_base,quantiles=quantiles_1d,no_fill_contours=True,plot_datapoints=False,plot_density=False,fill_contours=False,levels=CIs,range=range_here)
 
  # BEFORE truncation, note, to highlight region explored. ONLY for this plot
- fig_base = corner.corner(X_orig, weights=np.ones(len(X_orig))/len(X_orig),plot_datapoints=True,plot_density=False,plot_contours=False,quantiles=None,fig=fig_base, data_kwargs={'c':'g'},hist_kwargs={'color':'g', 'linestyle':'dashed'},range=range_here)
+ fig_base = corner.corner(X_orig, weights=np.ones(len(X_orig))/len(X_orig),plot_datapoints=True,plot_density=False,plot_contours=False,quantiles=None,fig=fig_base, data_kwargs={'color':'g'},hist_kwargs={'color':'g', 'linestyle':'dashed'},range=range_here)
  # A subset of the truncated data set
- indx_ok = Y > Y.max() - scipy.stats.chi2.isf(0.1,len(low_level_coord_names))/2  # approximate threshold for significant points,from inverse cdf 90%
- n_ok = np.sum(indx_ok)
- fig_base  = corner.corner(X[indx_ok],weights=np.ones(n_ok)*1.0/n_ok, plot_datapoints=True,plot_density=False,plot_contours=False,quantiles=None,fig=fig_base, data_kwargs={'c':'r'},hist_kwargs={'color':'b', 'linestyle':'dashed'},range=range_here)
+ indx_significant = Y > Y.max() - scipy.stats.chi2.isf(0.1,len(low_level_coord_names))/2  # approximate threshold for significant points,from inverse cdf 90%
+ n_ok = np.sum(indx_significant)
+ fig_base  = corner.corner(X[indx_significant],weights=np.ones(n_ok)*1.0/n_ok, plot_datapoints=True,plot_density=False,plot_contours=False,quantiles=None,fig=fig_base, data_kwargs={'color':'r'},hist_kwargs={'color':'b', 'linestyle':'dashed'},range=range_here)
 
 
  plt.legend(handles=line_handles, bbox_to_anchor=corner_legend_location, prop=corner_legend_prop,loc=4)
@@ -4197,24 +5324,41 @@ for indx in np.arange(len(extra_plot_coord_names)):
         fac=1
         if coord_names_here[z] in ['mc','m1','m2','mtot']:
             fac = lal.MSUN_SI
-        truth_here.append(Pref.extract_param(coord_names_here[z])/fac)
+        truth_here.append(extract_fit_param(Pref, coord_names_here[z])/fac)
 
     print(" Truth here for ", coord_names_here, truth_here)
+
+    # Zero-width intervals are widened; see the same step in Corner 1.
+    range_here, padded_here = pad_degenerate_intervals(range_here)
+    for z in padded_here:
+        print('   - Range ', coord_names_here[z], ' was zero width; widened to ', range_here[z])
+
+    # Unlike Corner 1, range_here here comes from the input GRID, and the first and
+    # largest data set drawn against it is the POSTERIOR.  Nothing ties the two
+    # together: this is the panel that killed CI runs intermittently, with the
+    # posterior entirely outside the m1-m2 box the grid defines.  With no figure to
+    # draw on there is nothing to salvage, so give up on this coordinate group and
+    # keep the others.  Nothing is caught -- any other corner failure still ends the
+    # run.
+    reason_here = unplottable_reason(dat_here, range_here, labels=coord_names_here)
+    if reason_here:
+        print(" WARNING: skipping corner for ", str_name, " -- posterior: ", reason_here)
+        continue
 
     print(" Generating figure for ", extra_plot_coord_names[indx], " using ", len(dat_here), " from the posterior and ",  len(dat_points_here) , len(Y_orig), " from the original data set ")
     fig_base = corner.corner(dat_here, weights=np.ones(len(dat_here))*1.0/len(dat_here), labels=labels_tex, quantiles=quantiles_1d,plot_datapoints=False,plot_density=False,no_fill_contours=True,fill_contours=False,levels=CIs,range=range_here,truths=truth_here)
                 
     if can_render_LI:
-        corner.corner( dat_mass_LI, weights=np.ones(len(dat_mass_LI))*1.0/len(dat_mass_LI), color='r',labels=labels_tex,fig=fig_base,quantiles=quantiles_1d,no_fill_contours=True,plot_datapoints=False,plot_density=False,fill_contours=False,levels=CIs,range=range_here)
+        overlay_or_warn( dat_mass_LI, range_here, coord_names_here, "lalinference", weights=np.ones(len(dat_mass_LI))*1.0/len(dat_mass_LI), color='r',labels=labels_tex,fig=fig_base,quantiles=quantiles_1d,no_fill_contours=True,plot_datapoints=False,plot_density=False,fill_contours=False,levels=CIs)
 
 
     print(" Rendering past samples for ",  extra_plot_coord_names[indx], " based on ", len(dat_points_here))
-    fig_base = corner.corner(dat_points_here,weights=np.ones(len(dat_points_here))*1.0/len(dat_points_here), plot_datapoints=True,plot_density=False,plot_contours=False,quantiles=None,fig=fig_base, data_kwargs={'color':'g'},hist_kwargs={'color':'g', 'linestyle':'dashed'},range=range_here)
+    fig_base = overlay_or_warn(dat_points_here, range_here, coord_names_here, "input grid", weights=np.ones(len(dat_points_here))*1.0/len(dat_points_here), plot_datapoints=True,plot_density=False,plot_contours=False,quantiles=None,fig=fig_base, data_kwargs={'color':'g'},hist_kwargs={'color':'g', 'linestyle':'dashed'})
     # Render points available. Note we use the ORIGINAL data set, and truncate it
-    indx_ok = Y_orig > Y_orig.max() - scipy.stats.chi2.isf(0.1,len(low_level_coord_names))/2  # approximate threshold for significant points,from inverse cdf 90%
-    n_ok = np.sum(indx_ok)
+    indx_significant = Y_orig > Y_orig.max() - scipy.stats.chi2.isf(0.1,len(low_level_coord_names))/2  # approximate threshold for significant points,from inverse cdf 90%
+    n_ok = np.sum(indx_significant)
     print(" Adding points for figure ", n_ok, extra_plot_coord_names[indx], " drawn from original  ")
-    fig_base  = corner.corner(dat_points_here[indx_ok],weights=np.ones(n_ok)*1.0/n_ok, plot_datapoints=True,plot_density=False,plot_contours=False,quantiles=None,fig=fig_base, data_kwargs={'c':'b'},hist_kwargs={'color':'b', 'linestyle':'dashed'},range=range_here)
+    fig_base  = overlay_or_warn(dat_points_here[indx_significant], range_here, coord_names_here, "significant grid points", weights=np.ones(n_ok)*1.0/n_ok, plot_datapoints=True,plot_density=False,plot_contours=False,quantiles=None,fig=fig_base, data_kwargs={'color':'b'},hist_kwargs={'color':'b', 'linestyle':'dashed'})
 
 
     plt.legend(handles=line_handles, bbox_to_anchor=corner_legend_location, prop=corner_legend_prop,loc=4)

@@ -2,9 +2,13 @@
 
 import configparser
 import glob
+import json
 import os
 import re
+import stat
 import subprocess
+import shutil
+import tempfile
 from pathlib import Path
 
 from ligo.gracedb.rest import HTTPError
@@ -46,6 +50,8 @@ class Rift(Pipeline):
 
     name = "RIFT"
     STATUS = {"wait", "stuck", "stopped", "running", "finished"}
+    log_patterns = ["*.out", "*.err", "*.log"]
+    _MAX_LEGACY_LOG_BYTES = 1_000_000
 
     def __init__(self, production, category=None):
         super(Rift, self).__init__(production, category)
@@ -92,7 +98,7 @@ class Rift(Pipeline):
                     section_data[section_arg] = {}
 
     def _get_psds(self, format="ascii"):
-        """Return PSD assets across the ASIMOV 0.5, 0.6, and 0.7 APIs."""
+        """Return PSD assets across the ASIMOV 0.5, 0.6, 0.7, and 0.8 APIs."""
         legacy_getter = getattr(self.production, "get_psds", None)
         if callable(legacy_getter):
             assets = legacy_getter(format)
@@ -266,7 +272,7 @@ class Rift(Pipeline):
 
     def _dataset_label(self, posterior_file):
         """
-        The PESummary analysis label to read out of ``posterior_file``.
+        The PESummary label, or None for a raw Bilby JSON/HDF5 result.
 
         An explicit ``dataset:`` is returned as-is without opening the file,
         preserving the previous ``if "dataset" not in self.production.meta``
@@ -282,36 +288,56 @@ class Rift(Pipeline):
         if requested:
             return requested
 
-        import h5py
+        from RIFT.misc.bootstrap import posterior_label
+        try:
+            return posterior_label(posterior_file)
+        except (ValueError, OSError) as exc:
+            raise PipelineException("RIFT bootstrap: {}".format(exc),
+                                    production=self.production.name) from exc
 
-        with h5py.File(posterior_file, 'r') as handle:
-            keys = list(handle.keys())
-            # A PESummary analysis label is a group holding the samples; other
-            # root-level entries (metadata, and the raw-bilby layout below) are
-            # not candidates.
-            labels = [k for k in keys
-                      if k not in self._PESUMMARY_RESERVED
-                      and hasattr(handle[k], 'keys')
-                      and ('posterior_samples' in handle[k] or 'posterior' in handle[k])]
-            root_is_samples = 'posterior' in keys and not labels
-
-        if root_is_samples:
-            # A raw bilby result file: samples live at the root rather than
-            # under an analysis label, so the PESummary reader cannot consume
-            # it.  Say so, instead of raising 'Unknown key in file'.
-            raise PipelineException(
-                "RIFT bootstrap: {} looks like a raw bilby result file, not a "
-                "PESummary metafile. Point 'bootstrap file' at the PESummary "
-                "output (.../pesummary/samples/posterior_samples.h5).".format(
-                    posterior_file),
-                production=self.production.name)
-
-        if len(labels) != 1:
-            raise PipelineException(
-                "RIFT bootstrap: {} has {} analysis labels ({}); set 'dataset:' "
-                "to choose one".format(posterior_file, len(labels), labels),
-                production=self.production.name)
-        return labels[0]
+    def _convert_bootstrap_grid(self, posterior_file, bootstrap_file, ascii_file):
+        """Convert a posterior to a grid, and propagate conversion failures."""
+        from RIFT.misc.bootstrap import dump_samples
+        try:
+            Path(bootstrap_file).parent.mkdir(parents=True, exist_ok=True)
+            samples = dump_samples(posterior_file, self.production.meta.get('dataset'), ascii_file)
+            reference = self.production.meta.get('waveform', {}).get(
+                'reference frequency', self.production.meta.get('likelihood', {}).get('start frequency'))
+            if (reference is not None and 'eccentricity' in samples.dtype.names
+                    and np.any(samples['eccentricity'] > 0) and 'f_ref' in samples.dtype.names
+                    and not np.allclose(samples['f_ref'], float(reference), rtol=0, atol=1e-8)):
+                raise ValueError('Eccentric bootstrap reference frequency differs from the target; '
+                                 'transport the posterior to the target reference frequency first')
+            executable = shutil.which('convert_output_format_inference2ile')
+            if executable is None:
+                raise ValueError('convert_output_format_inference2ile is not on PATH')
+            command = [executable, '--posterior-samples', str(ascii_file),
+                       '--output-xml', str(bootstrap_file)]
+            assumptions = self.production.meta.get('likelihood', {}).get('assume', [])
+            sampler = dict(self.production.meta.get('sampler', {}))
+            sampler.update(sampler.get('extra eccentric arguments', {}) or {})
+            if 'eccentric' in assumptions:
+                command.append('--add-eccentricity-params')
+                for edge in ('min', 'max'):
+                    if 'force-ecc-' + edge in sampler:
+                        command += ['--ecc-' + edge, str(sampler['force-ecc-' + edge])]
+            if ('no spin' in assumptions
+                    or self.production.meta.get('waveform', {}).get('non-spin', False)):
+                command.append('--use-no-spin')
+            elif 'nonprecessing' in assumptions:
+                command.append('--use-aligned-spin')
+            scheduler = self.production.meta.get('scheduler', {})
+            if 'bootstrap size' in scheduler:
+                command += ['--target-size', str(int(scheduler['bootstrap size']))]
+            if reference is not None:
+                command += ['--fref', str(reference)]
+            subprocess.run(command, check=True, capture_output=True, text=True)
+            if not os.path.isfile(bootstrap_file):
+                raise ValueError('Converter did not produce {}'.format(bootstrap_file))
+        except (ValueError, KeyError, OSError, ImportError, subprocess.CalledProcessError) as exc:
+            detail = getattr(exc, 'stderr', None) or str(exc)
+            raise PipelineException('RIFT bootstrap conversion failed: {}'.format(detail),
+                                    production=self.production.name) from exc
 
     def _find_posterior(self):
         """
@@ -339,7 +365,7 @@ class Rift(Pipeline):
                             if len(posterior_file) != 1:
                                 raise PipelineException(
                                     "RIFT bootstrap: {} publishes {} sample files; "
-                                    "need exactly one PESummary metafile".format(
+                                    "need exactly one posterior file".format(
                                         previous_job, len(posterior_file)),
                                     production=self.production.name)
                             posterior_file = posterior_file[0]
@@ -375,7 +401,90 @@ class Rift(Pipeline):
             "source provenance validation".format(bootstrap_file))
         return True
 
+    def _uses_hyperpipe(self):
+        """Return whether this production selected the opt-in Hyperpipe builder."""
+        scheduler = self.production.meta.get('scheduler') or {}
+        pipeline_options = scheduler.get('pipeline') or {}
+        builder = pipeline_options.get('pipeline-builder', '')
+        return str(builder).strip().lower() == 'hyperpipe'
+
+    def _dag_filename(self):
+        """Return the DAG filename emitted by the selected pipeline builder."""
+        if self._uses_hyperpipe():
+            return "marginalize_hyperparameters.dag"
+        return "marginalize_intrinsic_parameters_BasicIterationWorkflow.dag"
+
+    def _bootstrap_grid_path(self):
+        """Return the builder-native initial-grid path for this production."""
+        suffix = ".dat" if self._uses_hyperpipe() else ".xml.gz"
+        if self.production.event.repository:
+            return os.path.join(
+                self.production.event.repository.directory,
+                "C01_offline",
+                "{}_bootstrap{}".format(self.production.name, suffix),
+            )
+        return "{}_bootstrap{}".format(self.production.name, suffix)
+
+    def _manual_grid_arguments(self, bootstrap_file):
+        """Return builder-compatible pseudo-pipe initial-grid arguments."""
+        arguments = ["--manual-initial-grid", bootstrap_file]
+        # The legacy supplement merger invokes ligolw_add and is XML-only.
+        # Hyperpipe bootstrap conversion already emits one complete named grid.
+        if not self._uses_hyperpipe():
+            arguments.append("--manual-initial-grid-supplements")
+        return arguments
+
+    def _write_hyperpipe_bootstrap(self, xml_file, grid_file):
+        """Convert a legacy bootstrap XML into Hyperpipe's named ASCII grid.
+
+        The established posterior converter remains the single place which
+        interprets PESummary columns.  This final, lossless adapter only
+        changes the pipeline interchange format and preserves optional
+        eccentricity/tidal columns when they are populated.
+        """
+        import lal
+        import RIFT.lalsimutils as lalsimutils
+        from RIFT.misc import hyperpipeline_io
+
+        points = lalsimutils.xml_to_ChooseWaveformParams_array(xml_file)
+        if not points:
+            raise PipelineException(
+                "RIFT bootstrap: converter produced no points in {}".format(
+                    xml_file))
+
+        waveform = self.production.meta.get("waveform", {})
+        likelihood = self.production.meta.get("likelihood", {})
+        approximant = waveform.get("approximant")
+        fmin = likelihood.get("start frequency")
+        fref = waveform.get("reference frequency", fmin)
+        amp_order = waveform.get("pn amplitude order", -1)
+        for point in points:
+            if fmin is not None:
+                point.fmin = float(fmin)
+            if fref is not None:
+                point.fref = float(fref)
+            point.ampO = int(amp_order)
+
+        def any_nonzero(attribute):
+            return any(abs(float(getattr(point, attribute, 0.0))) > 0
+                       for point in points)
+
+        use_eccentricity = any_nonzero("eccentricity")
+        use_tides = any_nonzero("lambda1") or any_nonzero("lambda2")
+        use_eos_index = use_tides and any_nonzero("eos_table_index")
+        columns = hyperpipeline_io.build_column_list(
+            use_eccentricity=use_eccentricity,
+            use_meanPerAno=(use_eccentricity and any_nonzero("meanPerAno")),
+            use_tides=use_tides,
+            use_eos_index=use_eos_index,
+        )
+        hyperpipeline_io.write_grid_from_P_list(
+            grid_file, points, columns, lal_module=lal,
+            lalsimutils_module=lalsimutils,
+            metadata_overrides={"approx": approximant})
+
     def after_completion(self):
+        self._harvest_resource_observations()
         if PESummaryPipeline is None:
             self.logger.info(
                 "Job has completed. PESummary is managed by a separate "
@@ -411,15 +520,475 @@ class Rift(Pipeline):
 
         pass
 
+    # Fit methods CIP dispatches on (util_ConstructIntrinsicPosterior_GenericCoordinates.py).
+    _CIP_FIT_METHODS = (
+        "rf", "rf_pca", "gp", "gp_hyper", "gp_lazy", "gp_sparse", "gp-pool", "gp-torch", "gp-matern",
+        "gp-xgboost", "gp-jax-svgp", "gp-jax-rff", "gp-jax-exact", "quadratic", "polynomial",
+        "cov", "kde", "rbf", "nn", "nn_rfwrapper", "weighted_nearest")
+
+    def _validate_cip_fit_method(self):
+        """Reject a sampler.cip.fitting method CIP does not dispatch on."""
+        cip = (self.production.meta.get("sampler") or {}).get("cip") or {}
+        if "fitting method" in cip and cip["fitting method"] not in self._CIP_FIT_METHODS:
+            raise ValueError(
+                "sampler.cip.fitting method must be one of {}; got {!r}".format(
+                    ", ".join(self._CIP_FIT_METHODS), cip["fitting method"]))
+
+    def _validate_transverse_spin_coordinates(self):
+        """Reject CIP ledger values the template cannot pass to pseudo_pipe.
+
+        YAML on/yes/true load as True, which selects geometric4 at any mass.
+        physics3 is retired: it gives CIP 11 fit coordinates for 8 degrees of freedom.
+        """
+        cip = (self.production.meta.get("sampler") or {}).get("cip") or {}
+        if "transverse spin coordinates" not in cip:
+            return
+        value = cip["transverse spin coordinates"]
+        if isinstance(value, bool) or (isinstance(value, str) and value in ("off", "auto", "geometric4", "geometric4-phase-excess")):
+            return
+        raise ValueError(
+            "sampler.cip.transverse spin coordinates must be off, auto, "
+            "geometric4, geometric4-phase-excess or a YAML boolean (physics3 is retired); got {!r}".format(value))
+
+    def _require_fresh_rundir(self, dryrun=False):
+        """Reject occupied paths before any adapter writes; mkdir remains atomic.
+
+        No directory, even an empty/provenance-only one, is adopted. lexists
+        also rejects dangling symlinks. No ownership marker grants permission.
+        A refusal marks the production stuck: Asimov leaves a production ready
+        after a transient submit failure, and would otherwise retry forever.
+        """
+        rundir = self.production.rundir or os.path.join(
+            os.path.expanduser("~"), self.production.event.name, self.production.name
+        )
+        rundir = os.path.abspath(os.path.expanduser(rundir))
+        if not dryrun:
+            self.production.rundir = rundir
+        if os.path.lexists(rundir):
+            if not dryrun:
+                self.production.status = "stuck"
+            raise PipelineException(
+                f"RIFT run directory already exists: {rundir}. Choose a fresh "
+                "run directory; existing runs are never overwritten.",
+                production=self.production.name,
+            )
+
+    def _bootstrap_source_requested(self):
+        """A nonempty file wins; false/missing upstream and empty files are disabled."""
+        scheduler = self.production.meta.get("scheduler", {})
+        return (bool(scheduler.get("bootstrap file"))
+                or bool(scheduler.get("bootstrap upstream", False)))
+
+    def _bootstrap_coinc_requested(self):
+        scheduler = self.production.meta.get("scheduler", {})
+        requested = scheduler.get("bootstrap coinc", False)
+        if type(requested) is not bool:
+            raise PipelineException(
+                "scheduler.bootstrap coinc must be a YAML boolean",
+                production=self.production.name,
+            )
+        if requested and not self._bootstrap_source_requested():
+            raise PipelineException(
+                "bootstrap coinc requires a configured bootstrap source",
+                production=self.production.name,
+            )
+        return requested
+
+    def _convert_bootstrap_coinc(self, bootstrap_file, environment):
+        """Select a private validated coincidence input for this invocation.
+
+        Concurrent productions must never replace each other's selected input.
+        Retain a unique directory on success; remove only our new directory on
+        conversion failure. Canonical event coincidence inputs remain untouched.
+        """
+        parent = Path(os.path.abspath(os.path.join(
+            self.production.event.repository.directory, "C01_offline")))
+        directory = None
+        try:
+            parent.mkdir(parents=True, exist_ok=True)
+            directory = Path(tempfile.mkdtemp(prefix=".rift-bootstrap-coinc-", dir=parent))
+            output = directory / "coinc.xml"
+            command = [os.path.join(environment, "bin", "util_SimInspiralToCoinc.py"),
+                       "--sim-xml", os.path.abspath(bootstrap_file), "--output", str(output)]
+            result = subprocess.run(command, stdout=subprocess.PIPE,
+                                    stderr=subprocess.STDOUT, text=True, check=False)
+            if result.returncode != 0 or not output.is_file() or output.stat().st_size == 0:
+                raise ValueError(str(result.stdout)[-4000:])
+            from igwn_ligolw import lsctables, utils
+            from RIFT import lalsimutils
+            rows = lsctables.SnglInspiralTable.get_table(utils.load_filename(
+                str(output), contenthandler=lalsimutils.cthdler))
+            if not rows or any(not np.isfinite(row.mass1) or not np.isfinite(row.mass2)
+                               or row.mass1 <= 0 or row.mass2 <= 0 for row in rows):
+                raise ValueError("bootstrap coincidence has no valid positive-mass detector rows")
+        except Exception as error:
+            if directory is not None:
+                shutil.rmtree(directory)
+            raise PipelineException(
+                "Native bootstrap coincidence conversion failed; prior input retained: " + str(error),
+                production=self.production.name,
+            ) from error
+        return str(output)
+
+    def _reserve_environment_stage(self):
+        """Reserve Asimov's project-local capture directory for this build."""
+        event = getattr(self.production.event, "name", None) or "project-analyses"
+        analysis = self.production.name
+        for name in (event, analysis):
+            if not name or name in (".", "..") or Path(name).name != name:
+                raise ValueError("Invalid event or analysis name for environment staging")
+
+        root = Path(config.get("project", "root"))
+        relative = Path(".asimov", "environments", event, analysis)
+        directory = root / relative
+        if Path(self._environment_dir()) != directory:
+            raise ValueError("Unexpected Asimov environment staging directory")
+
+        # The configured project root is the anchor. Check each existing
+        # directory below it before descending to the next component.
+        parent = root
+        for name in relative.parts[:-1]:
+            parent /= name
+            parent.mkdir(exist_ok=True)
+            if not stat.S_ISDIR(parent.lstat().st_mode):
+                raise ValueError("Unsafe Asimov environment staging directory")
+
+        # Asimov opens its output files in write mode. Reserve the whole
+        # analysis directory atomically before handing it to the base hook.
+        directory.mkdir(mode=0o700)
+        return directory
+
+    def _capture_build_environment(self):
+        """Require fresh build provenance from the Asimov capture hook."""
+        capture_hook = super().before_config
+        if not callable(getattr(Pipeline, "_capture_environment", None)):
+            capture_hook(dryrun=False)
+            return
+
+        filenames = {"metadata": "environment.json", "pip": "environment-pip.txt",
+                     "conda": "environment-conda.txt"}
+        rundir = Path(self.production.rundir)
+        for name in filenames.values():
+            if os.path.lexists(rundir / name):
+                raise PipelineException(
+                    f"Refusing to replace build provenance: {name}",
+                    production=self.production.name,
+                )
+
+        environment = None
+        staged = callable(getattr(Pipeline, "_environment_dir", None))
+        try:
+            run_identity = rundir.lstat()
+            if not stat.S_ISDIR(run_identity.st_mode):
+                raise ValueError("Unsafe analysis run directory")
+            directory = self._reserve_environment_stage() if staged else rundir
+            identity = directory.lstat() if staged else run_identity
+            if not stat.S_ISDIR(identity.st_mode):
+                raise ValueError("Unsafe Asimov environment staging directory")
+
+            # Preserve any prior receipt until this build owns its destination.
+            environment = self.production.meta.setdefault("environment", {})
+            environment.pop("files", None)
+            environment.pop("captured_at", None)
+
+            # Asimov caches even a timed-out pip freeze. Allow a later build
+            # to retry it without discarding successful cached captures.
+            from asimov import environment as asimov_environment
+            cache = getattr(asimov_environment, "_PACKAGE_CACHE", {})
+            for key, packages in list(cache.items()):
+                if packages.get("pip_packages") is None:
+                    cache.pop(key, None)
+
+            capture_hook(dryrun=False)
+            receipt = self.production.meta.get("environment", {})
+            files = receipt.get("files", {})
+            current_directory = directory.lstat()
+            if not (receipt.get("captured_at") is True
+                    and isinstance(files, dict)
+                    and "metadata" in files
+                    and files.keys() & {"pip", "conda"}
+                    and files.keys() <= filenames.keys()
+                    and stat.S_ISDIR(current_directory.st_mode)
+                    and os.path.samestat(identity, current_directory)):
+                raise ValueError("Missing or invalid Asimov environment receipt")
+            for key, name in filenames.items():
+                path = directory / name
+                if key not in files:
+                    if os.path.lexists(path):
+                        raise ValueError("Unreported Asimov environment file")
+                    continue
+                if not isinstance(files[key], str) or files[key] != str(path):
+                    raise ValueError("Unexpected Asimov environment file path")
+                recorded = path.lstat()
+                if not (stat.S_ISREG(recorded.st_mode)
+                        and recorded.st_nlink == 1 and recorded.st_size > 0):
+                    raise ValueError("Invalid Asimov environment file")
+            if staged:
+                receipt["files"] = {key: os.path.abspath(filename) for key, filename in files.items()}
+        except (OSError, ValueError, configparser.Error, ImportError) as error:
+            self.production.status = "stuck"
+            if environment is not None:
+                receipt = self.production.meta.get("environment", {})
+                receipt.pop("files", None)
+                receipt.pop("captured_at", None)
+            retry = ("a fresh run directory and unused Asimov environment stage"
+                     if staged else "a fresh run directory")
+            raise PipelineException(
+                "RIFT workflow was generated but environment capture failed. "
+                f"Retaining partial output; retry with {retry}.",
+                production=self.production.name,
+            ) from error
+
+    def _validate_builder_paths(self, ini):
+        """Keep the native builder and deferred provenance on the same path."""
+        options = self.production.meta.get("scheduler", {}).get("pipeline", {})
+        scheduler = self.production.meta.get("scheduler", {})
+        bootstrap_paths = ("use-coinc",) if scheduler.get("bootstrap coinc") is True else ()
+        if self.bootstrap == "manual" or self._bootstrap_source_requested():
+            bootstrap_paths += ("manual-initial-grid",)
+        for key in options:
+            if any(option.startswith(key.partition("=")[0].replace("_", "-"))
+                   for option in ("use-rundir", "use-ini", "help") + bootstrap_paths):
+                raise PipelineException(
+                    f"scheduler.pipeline.{key} is owned by Asimov and cannot be overridden",
+                    production=self.production.name,
+                )
+        # Parse as the builder does (case-sensitive keys), so a valid INI is
+        # never rejected and a parse failure is a PipelineException.
+        settings = configparser.ConfigParser(interpolation=None)
+        settings.optionxform = str
+        try:
+            settings.read(ini)
+        except configparser.Error as error:
+            raise PipelineException(
+                f"Unable to read INI {ini}: {error}",
+                production=self.production.name,
+            ) from error
+        if settings.has_section("rift-pseudo-pipe"):
+            for key in settings["rift-pseudo-pipe"]:
+                if key.replace("_", "-") in ("use-rundir", "use-ini") + bootstrap_paths:
+                    raise PipelineException(
+                        f"INI {key} is owned by Asimov and cannot be overridden",
+                        production=self.production.name,
+                    )
+
+    _RESOURCE_PROFILE_KEYS = ("path", "workload label", "n chunk", "draws per point", "policy", "harvest")
+
+    def _resource_profile_settings(self):
+        """scheduler.resource profile as a dict, or None when not requested."""
+        value = (self.production.meta.get("scheduler") or {}).get("resource profile")
+        if value in (None, False, ""):
+            return None
+        if isinstance(value, str):
+            value = {"path": value}
+        if not isinstance(value, dict) or not value.get("path"):
+            raise PipelineException("scheduler.resource profile needs a path",
+                                    production=self.production.name)
+        unknown = set(value) - set(self._RESOURCE_PROFILE_KEYS)
+        if unknown:
+            raise PipelineException(
+                "scheduler.resource profile: unknown keys {}".format(sorted(unknown)),
+                production=self.production.name)
+        return value
+
+    def _resource_workload(self, settings):
+        """The footprint-relevant ILE settings of this production."""
+        meta = self.production.meta
+        ile = (meta.get("sampler") or {}).get("ile") or {}
+        pipeline = (meta.get("scheduler") or {}).get("pipeline") or {}
+        waveform = meta.get("waveform") or {}
+        extra = ile.get("manual extra args") or []
+        extra = (extra if isinstance(extra, str) else " ".join(str(a) for a in extra)).split()
+        found = [extra[i + 1] for i, arg in enumerate(extra[:-1]) if arg == "--n-chunk"]
+        found += [arg.split("=", 1)[1] for arg in extra if arg.startswith("--n-chunk=")]
+        found += [v for v in (pipeline.get("internal-ile-n-chunk"), settings.get("n chunk")) if v is not None]
+        try:
+            chunks = {int(v) for v in found}
+        except (TypeError, ValueError):
+            raise PipelineException("ILE n chunk must be an integer; found {}".format(found),
+                                    production=self.production.name)
+        if len(chunks) != 1:
+            raise PipelineException(
+                "scheduler.resource profile needs one pinned ILE n chunk "
+                "(sampler.ile.manual extra args, internal-ile-n-chunk or resource profile.n chunk); "
+                "found {}".format(sorted(chunks) or "none"),
+                production=self.production.name)
+        return {
+            "label": settings.get("workload label"),
+            "n chunk": chunks.pop(),
+            "n eff": ile.get("n eff", 10),
+            "sample rate": (meta.get("likelihood") or {}).get("sample rate"),
+            "q pregrid factor": ile.get("q time pregrid factor", 1),
+            "ifos": len(meta.get("interferometers") or []),
+            "approximant": waveform.get("approximant"),
+            "lmax": waveform.get("maximum mode", 4),
+            "time resampling": pipeline.get("internal-ile-srate-time-resampling"),
+        }
+
+    def _ini_pseudo_pipe_setting(self, ini, key):
+        """A [rift-pseudo-pipe] setting of ``ini``, or None.
+
+        pseudo_pipe exports several of these into its own environment when the
+        inherited environment has no value, so the planner has to read the ini
+        to see what the builder will actually use.  ``key`` must be the only
+        spelling pseudo_pipe reads.
+        """
+        if not ini or not os.path.isfile(ini):
+            return None
+        settings = configparser.ConfigParser()     # interpolates, as pseudo_pipe does
+        settings.optionxform = str
+        try:
+            settings.read(ini)
+            if not settings.has_section("rift-pseudo-pipe"):
+                return None
+            return settings["rift-pseudo-pipe"].get(key)
+        except configparser.Error as error:
+            raise PipelineException("Cannot read {}: {}".format(ini, error),
+                                    production=self.production.name) from error
+
+    def _family_image(self, ini):
+        """The image setting pseudo_pipe will use: the environment, else ``ini``."""
+        image = os.environ.get("SINGULARITY_RIFT_IMAGE")
+        return self._ini_pseudo_pipe_setting(ini, "singularity_rift_image") if image is None else image
+
+    def _apply_resource_profile(self, ini, dryrun=False):
+        """Plan ILE matching from the resource profile; return (ini to build from, plan).
+
+        Sets RIFT_REQUIRE_GPUS to the planned expression ANDed with any
+        user requirement, and writes the planned points per worker and host
+        memory into a private copy of the ini (pseudo_pipe lets the ini
+        override its command line).  See RIFT/misc/DESIGN_resource_profile.md.
+        """
+        settings = self._resource_profile_settings()
+        if settings is None:
+            return ini, None
+        from RIFT.misc import resource_profile
+        from RIFT.misc import container_manifest
+        ile = (self.production.meta.get("sampler") or {}).get("ile") or {}
+        if settings.get("harvest") and not os.path.isdir(os.path.expanduser(settings["path"])):
+            raise PipelineException("scheduler.resource profile: harvest needs a directory profile",
+                                    production=self.production.name)
+        # Refuse settings that would replace the planned values in the submit files.
+        # check_built_run tests the result; this says why before any build.
+        overrides = [key for key in (ile.get("condor commands") or {})
+                     if re.sub(r"^(\+|my\.)|_", "", str(key).strip().lower()) in ("requestmemory", "requiregpus")]
+        image = self._family_image(ini)
+        if container_manifest.is_container_manifest(image):
+            # pseudo_pipe resolves a relative manifest from the run directory, which
+            # does not exist yet, so resolve the path before testing it.
+            rundir = self.production.rundir or os.path.join(
+                os.path.expanduser("~"), self.production.event.name, self.production.name)
+            image = os.path.realpath(os.path.join(os.path.expanduser(rundir), image))
+        if container_manifest.is_container_manifest(image) and os.path.isfile(image):
+            try:
+                if container_manifest.has_ile_profiles(container_manifest.load_container_manifest(image)):
+                    overrides.append("container manifest ile_exe/request_memory")
+            except (container_manifest.ContainerManifestError, UnicodeDecodeError):
+                pass
+        if overrides:
+            raise PipelineException(
+                "scheduler.resource profile conflicts with {}, which would override the plan".format(overrides),
+                production=self.production.name)
+        try:
+            profile = resource_profile.load_resource_profile(settings["path"], settings.get("policy"))
+            plan = resource_profile.plan_resources(
+                profile, self._resource_workload(settings),
+                draws_per_point=settings.get("draws per point"),
+                jobs_per_worker_cap=ile.get("jobs per worker"))
+        except resource_profile.ResourceProfileError as error:
+            raise PipelineException("Resource profile: {}".format(error),
+                                    production=self.production.name) from error
+        user = os.environ.get("RIFT_REQUIRE_GPUS")
+        if user is None:
+            # pseudo_pipe reads the ini requirement only when the environment has none.
+            user = self._ini_pseudo_pipe_setting(ini, "ile_require_gpus")
+        plan["require gpus composed"] = (
+            plan["require gpus"] if not user else "({}) && {}".format(user, plan["require gpus"]))
+        self.logger.info("Resource plan: {} points per worker on {}; require_gpus {}".format(
+            plan["jobs per worker"], ", ".join(plan["admitted"]), plan["require gpus composed"]))
+        if dryrun:
+            print(json.dumps(plan, indent=1, default=str))
+            return ini, plan
+        if not os.path.isfile(ini):
+            raise PipelineException("Resource profile needs the rendered INI; missing " + ini,
+                                    production=self.production.name)
+        directory = tempfile.mkdtemp(prefix=".rift-resource-plan-", dir=os.path.dirname(ini))
+        planned_ini = os.path.join(directory, os.path.basename(ini))
+        resource_profile.apply_plan_to_ini(ini, planned_ini, plan)
+        plan["ini"] = planned_ini
+        with open(os.path.join(directory, "resource-plan.json"), "w") as f:
+            json.dump(plan, f, indent=1, default=str)
+        return planned_ini, plan
+
+    def _check_resource_plan(self, rundir, plan):
+        """Refuse a built run whose ILE.sub does not carry the plan."""
+        from RIFT.misc import container_manifest, resource_profile, resource_profile_build
+        try:
+            image = self._family_image(plan.get("ini"))
+            manifest = None
+            if container_manifest.is_container_manifest(image) and any(
+                    row.get("build") for row in plan.get("classes", ()) if row["label"] in plan["admitted"]):
+                # pseudo_pipe resolves a relative manifest from the run directory.
+                manifest = container_manifest.load_container_manifest(os.path.join(rundir, image))
+            differences = resource_profile_build.check_built_run(rundir, plan, manifest)
+        except (resource_profile.ResourceProfileError, container_manifest.ContainerManifestError) as error:
+            differences = [str(error)]
+        if differences:
+            self.production.status = "stuck"
+            raise PipelineException("Resource plan does not match the built run: {}".format(differences),
+                                    production=self.production.name)
+
+    def _harvest_resource_observations(self):
+        """Append this run's ILE observations to a directory resource profile, if asked."""
+        try:
+            settings = self._resource_profile_settings()
+            if not settings or not settings.get("harvest"):
+                return
+            rundir = self.production.rundir
+            from RIFT.misc import resource_profile, resource_profile_build
+            import yaml
+            with open(os.path.join(rundir, "resource-plan.json")) as f:
+                plan = json.load(f)
+            if not os.path.isdir(os.path.expanduser(settings["path"])):
+                raise ValueError("harvest needs a directory profile")
+            profile = resource_profile.load_resource_profile(settings["path"], settings.get("policy"))
+            observations, skipped = resource_profile.harvest_rundir(
+                rundir, profile, plan["workload"], builds=resource_profile_build.run_builds(rundir))
+            target = os.path.join(os.path.expanduser(settings["path"]), "observations")
+            os.makedirs(target, exist_ok=True)
+            name = "{}-{}-{}.yaml".format(self.production.event.name, self.production.name,
+                                          os.path.basename(os.path.normpath(rundir)))
+            path = os.path.join(target, name)
+            if os.path.lexists(path):
+                raise ValueError("refusing to replace " + path)
+            if not observations:
+                self.logger.info("Resource profile: no observations; skipped {}".format(skipped))
+                return
+            # A partial file would stop every later build that loads this profile.
+            with open(path + ".partial", "w") as f:
+                yaml.safe_dump({"observations": observations}, f, sort_keys=False)
+            os.replace(path + ".partial", path)
+            self.logger.info("Resource profile: wrote {} observations to {}; skipped {}".format(
+                len(observations), path, skipped))
+        except Exception as error:   # never block completion on bookkeeping
+            self.logger.warning("Resource profile harvest failed: {}".format(error))
+
     def before_config(self, dryrun=False):
         """
         - Convert the text-based PSD to an XML psd if the xml doesn't exist already.
         - Find bilby ini file (needed for calmarg)
         - Find all-event priors and copy to production, overwriting
         """
+        # Defer provenance until the native builder succeeds. Asimov 0.8.0
+        # also creates rundir during capture, which the builder must own.
+        self._require_fresh_rundir(dryrun=dryrun)
+        self._validate_cip_fit_method()
+        self._validate_transverse_spin_coordinates()
+
         event = self.production.event
         category = config.get("general", "calibration_directory")
-        self._prepare_frame_caches()
+        if not dryrun:
+            self._prepare_frame_caches()
         # XML PSDs
         self.logger.info("Checking for XML format PSDs")
         if len(self._get_psds("xml")) == 0 and "psds" in self.production.meta:
@@ -530,6 +1099,10 @@ class Rift(Pipeline):
 
 
         """
+        self._validate_cip_fit_method()
+        self._validate_transverse_spin_coordinates()
+        self._require_fresh_rundir(dryrun=dryrun)
+        bootstrap_coinc = self._bootstrap_coinc_requested()
         self.before_build()
         cwd = os.getcwd()
         if self.production.event.repository:
@@ -568,6 +1141,8 @@ class Rift(Pipeline):
         else:
             ini = "INI MISSING"
             coinc_file = os.path.join(cwd, "coinc.xml")
+
+        self._validate_builder_paths(ini)
 
         if self.production.get_meta("user"):
             user = self.production.get_meta("user")
@@ -615,6 +1190,8 @@ class Rift(Pipeline):
             print(" rift.py :adding environment variables before starting pipeline ", dict_like,type(dict_like))
             for key in dict_like:
                 os.environ[key] = '{}'.format(dict_like[key])
+
+        ini, resource_plan = self._apply_resource_profile(ini, dryrun=dryrun)
                         
         try:
             calibration = config.get("general", "calibration")
@@ -653,19 +1230,24 @@ class Rift(Pipeline):
                 "util_RIFT_pseudo_pipe.py",
             ),
         ]
-        if coinc_file:
-            command += ["--use-coinc", coinc_file]
-
         if "non-spin" in self.production.meta["waveform"]:
             if self.production.meta["waveform"]["non-spin"]:
                 command += ["--assume-nospin"]
 
+        # Legacy bootstrap=manual selects a supplied read-only grid. Native
+        # posterior conversion below replaces this binding with private input.
+        # Hyperpipe expects the named ASCII grid (.dat); BasicIteration the XML.
+        bootstrap_file = os.path.abspath(self._bootstrap_grid_path())
         # Generate initial samples, based on previous PE results (or an
         # explicitly-specified posterior, via scheduler: bootstrap file:)
-        if ('bootstrap upstream' in self.production.meta['scheduler']
-                or 'bootstrap file' in self.production.meta['scheduler']):
+        if self._bootstrap_source_requested():
             # get posterior file
             posterior_file = self._find_posterior()
+            if not posterior_file:
+                raise PipelineException(
+                    "Native generation requires a resolved bootstrap source",
+                    production=self.production.name,
+                )
             self.logger.info("  Bootstrap requested, attempting with file {}".format(posterior_file) )                        
             if posterior_file:
                 # convert posterior samples to temp location
@@ -674,41 +1256,49 @@ class Rift(Pipeline):
                         "C01_offline",
                         f"{self.production.name}_bootstrap.xml.gz",
                     )
+                if dryrun:
+                    bootstrap_file = os.path.abspath(os.path.join(
+                        self.production.event.repository.directory, "C01_offline",
+                        "<new-private-bootstrap-grid>", "grid.xml.gz"))
+                if not dryrun:
+                    # Converter outputs are private from the start: competing
+                    # builds cannot truncate or replace each other's inputs.
+                    parent = Path(bootstrap_file).resolve().parent
+                    parent.mkdir(parents=True, exist_ok=True)
+                    directory = tempfile.mkdtemp(prefix=".rift-bootstrap-grid-", dir=parent)
+                    bootstrap_file = str(Path(directory) / "grid.xml.gz")
                 bootstrap_file_ascii = str(bootstrap_file) + "_ascii"
-                # test if bootstrap file already exists
-                if not self._reuse_existing_bootstrap(
-                        bootstrap_file, posterior_file):
-                       import RIFT.misc.samples_utils
-                       RIFT.misc.samples_utils.dump_pesummary_samples_to_file_as_rift(posterior_file, self.production.meta['dataset'], bootstrap_file_ascii)
-                       extra_args =''
-                       # bootstrap eccentricity from samples
-                       if 'eccentric' in self.production.meta['likelihood']['assume']:
-                           extra_args += ' --add-eccentricity-params  '
-                           if 'force-ecc-max' in self.production.meta['sampler']:
-                               extra_args+= ' --ecc-max {} '.format(self.production.meta['sampler']['force-ecc-max'])
-                       # zero out transverse spin if needed
-                       if 'nonprecessing' in self.production.meta['likelihood']['assume']:
-                           extra_args += " --use-aligned-spin "
-                       if 'bootstrap size' in self.production.meta['scheduler']:
-                               bootstrap_size = int(self.production.meta['scheduler']['bootstrap size'])
-                               extra_args += " --target-size {} ".format(bootstrap_size)
-                       os.system("convert_output_format_inference2ile --posterior-samples {} --output {} {} ".format(bootstrap_file_ascii, bootstrap_file, extra_args) )
+                if not dryrun:
+                    self._convert_bootstrap_grid(posterior_file, bootstrap_file, bootstrap_file_ascii)
+                # The coincidence converter reads the XML grid.  Hyperpipe
+                # consumes a named ASCII grid, written beside it in the same
+                # private directory.
+                bootstrap_xml_file = bootstrap_file
+                if self._uses_hyperpipe():
+                    bootstrap_file = str(Path(bootstrap_xml_file).with_name("grid.dat"))
+                    if not dryrun:
+                        self._write_hyperpipe_bootstrap(bootstrap_xml_file, bootstrap_file)
                 self.bootstrap="manual"
                 # as needed, parse bootstrap file for signal
-                if 'bootstrap amplitude' in self.production.meta['scheduler']:
+                if not dryrun and 'bootstrap amplitude' in self.production.meta['scheduler']:
                            dat = np.genfromtxt(bootstrap_file_ascii,names=True)
                            if 'lnL' in dat.dtype.names: # remember, cast to RIFT format ! name change !
                                if np.max(dat['lnL']) >   500:   # threshold,
                                    command +=[ "--internal-ile-force-adapt-all"]   # force 
 
-                # bootstrap coinc file !  note the intention will be to OVERWRITE the existing coinc (or to deal with the absence of one for this event)
-                if  'bootstrap coinc' in self.production.meta['scheduler']:
-                    coinc_file = os.path.join(
-                        self.production.event.repository.directory,
-                        "C01_offline",
-                        'coinc.xml')
-                    os.system("util_SimInspiralToCoinc.py --sim-xml {} --output {} ".format(bootstrap_file, coinc_file) )
-                    
+                if bootstrap_coinc:
+                    if dryrun:
+                        coinc_file = os.path.abspath(os.path.join(
+                            self.production.event.repository.directory, "C01_offline",
+                            "<new-private-bootstrap-input>", "coinc.xml"))
+                        self.logger.info("Dry run: generate private bootstrap grid and coincidence input")
+                    else:
+                        coinc_file = self._convert_bootstrap_coinc(bootstrap_xml_file, my_env)
+
+        # Bind only after native bootstrap has selected its final input. The
+        # builder runs from event.work_dir, so the chosen path must be absolute.
+        if coinc_file:
+            command += ["--use-coinc", os.path.abspath(coinc_file)]
         command += [
             "--calibration",
             f"{calibration}",
@@ -740,16 +1330,13 @@ class Rift(Pipeline):
 
         if self.bootstrap:
             if self.bootstrap == "manual":
-                if self.production.event.repository:
-                    bootstrap_file = os.path.join(
-                        self.production.event.repository.directory,
-                        "C01_offline",
-                        f"{self.production.name}_bootstrap.xml.gz",
+                # Use the exact invocation-private grid selected above.
+                bootstrap_file = os.path.abspath(bootstrap_file)
+                if not dryrun and not os.path.isfile(bootstrap_file):
+                    raise PipelineException(
+                        "Manual bootstrap grid is missing: " + bootstrap_file,
+                        production=self.production.name,
                     )
-                    if bootstrap_file[0] != '/': # need absolute path!
-                        bootstrap_file = os.getcwd() + "/" + bootstrap_file
-                else:
-                    bootstrap_file = "{self.production.name}_bootstrap.xml.gz"
             else:
                 raise PipelineException(
                     f"Unable to find the bootstrapping production for {self.production.name}.",
@@ -757,7 +1344,7 @@ class Rift(Pipeline):
                     production=self.production.name,
                 )
 
-            command += ["--manual-initial-grid", bootstrap_file, "--manual-initial-grid-supplements"]
+            command += self._manual_grid_arguments(bootstrap_file)
 
         if "scheduler" in self.production.meta:
             if "osg" in self.production.meta["scheduler"]:
@@ -771,14 +1358,19 @@ class Rift(Pipeline):
         else:
             self.logger.info(" ".join(command))
 
+            project_cwd = os.getcwd()
             with set_directory(self.production.event.work_dir):
+                builder = {}
+                if resource_plan is not None:
+                    # Builder only: one asimov process builds many productions.
+                    builder["env"] = dict(os.environ, RIFT_REQUIRE_GPUS=resource_plan["require gpus composed"])
                 pipe = subprocess.Popen(
-                    command, stdout=subprocess.PIPE, stderr=subprocess.STDOUT
+                    command, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, **builder
                 )
                 out, err = pipe.communicate()
                 # very large amount of information for asimov log !
                 self.logger.info(out)
-                if err:
+                if pipe.returncode != 0:
                     self.production.status = "stuck"
                     if hasattr(self.production.event, "issue_object"):
                         self.logger.info(out) #, production=self.production)
@@ -796,19 +1388,27 @@ class Rift(Pipeline):
                             production=self.production.name,
                         )
                 else:
-                    dagfile = os.path.join(rundir,'marginalize_intrinsic_parameters_BasicIterationWorkflow.dag')
-                    if not(os.path.exists(dagfile)):
+                    dagfile = os.path.join(rundir, self._dag_filename())
+                    if not (os.path.isfile(dagfile) and not os.path.islink(dagfile)
+                            and os.path.getsize(dagfile) > 0):
                         self.production.status = "stuck"
                         self.logger.info(out) #, production=self.production)
                         self.logger.error(err) # , production=self.production)
                         raise PipelineException(f"DAG file could not be created.\n{command}\n{out}\n\n{err}",
                             production=self.production.name,
                         )
+                    if resource_plan is not None:
+                        self._check_resource_plan(rundir, resource_plan)
+                    # Capture only after a successful build. Asimov can resolve
+                    # a relative project root from the caller's working directory.
+                    with set_directory(project_cwd):
+                        self._capture_build_environment()
+                    if resource_plan is not None:
+                        shutil.copy(os.path.join(os.path.dirname(resource_plan["ini"]), "resource-plan.json"),
+                                    os.path.join(rundir, "resource-plan.json"))
                     if self.production.event.repository:
                         # with set_directory(os.path.abspath(self.production.rundir)):
-                        for psdfile in self._get_psds("xml"):
-                            ifo = self._detector_for_psd(psdfile)
-                            os.system(f"cp {psdfile} {ifo}-psd.xml.gz")
+                        self._stage_xml_psds(rundir=rundir)
 
                         # os.system("cat *_local.cache > local.cache")
 
@@ -822,6 +1422,19 @@ class Rift(Pipeline):
                             return PipelineLogger(
                                 message=out, production=self.production.name
                             )
+
+    def _stage_xml_psds(self, dryrun=False, rundir=None):
+        """Stage exact XML PSD bytes where the generated workers expect them."""
+        rundir = Path(rundir if rundir is not None else self.production.rundir).resolve()
+        for psdfile in self._get_psds("xml"):
+            source = Path(psdfile).resolve()
+            ifo = self._detector_for_psd(psdfile)
+            # Retain the repository basename alias used by existing consumers.
+            for target in dict.fromkeys([rundir / f"{ifo}-psd.xml.gz", rundir / source.name]):
+                if dryrun:
+                    print(f"cp {source} {target}")
+                elif source != target:
+                    shutil.copy2(source, target)
 
     def submit_dag(self, dryrun=False):
         """
@@ -849,26 +1462,24 @@ class Rift(Pipeline):
            This will be raised if the pipeline fails to submit the job.
         """
         self.before_submit()
-        for psdfile in self._get_psds("xml"):
-            ifo = self._detector_for_psd(psdfile)
-            os.system(f"cp {psdfile} {ifo}-psd.xml.gz")
 
         command = [
             "condor_submit_dag",
             "-batch-name",
             f"rift/{self.production.event.name}/{self.production.name}",
-            "marginalize_intrinsic_parameters_BasicIterationWorkflow.dag",
+            self._dag_filename(),
         ]
+        priority = (self.production.meta.get("scheduler") or {}).get("priority")
+        if priority is not None:
+            if isinstance(priority, bool) or not re.fullmatch(r"-?\d+", str(priority)):
+                raise ValueError("scheduler.priority must be an integer")
+            command[1:1] = ["-priority", str(int(priority))]
         if dryrun:
-            for psdfile in self._get_psds("xml"):
-                print(f"cp {psdfile} {self.production.rundir}/{psdfile.split('/')[-1]}")
+            self._stage_xml_psds(dryrun=True)
             print("")
             print(" ".join(command))
         else:
-            for psdfile in self._get_psds("xml"):
-                os.system(
-                    f"cp {psdfile} {self.production.rundir}/{psdfile.split('/')[-1]}"
-                )
+            self._stage_xml_psds()
 
             try:
                 with set_directory(self.production.rundir):
@@ -927,20 +1538,20 @@ class Rift(Pipeline):
             glob.glob(
                 os.path.join(
                     self.production.rundir,
-                    "marginalize_intrinsic_parameters_BasicIterationWorkflow.dag.rescue*",
+                    self._dag_filename() + ".rescue*",
                 )
             )
         )
         # check if dagman.out  newer than rescue - job has not really died? Prevent superfluous restarts!
         time_mod_out = os.path.getmtime(                os.path.join(
                     self.production.rundir,
-                    "marginalize_intrinsic_parameters_BasicIterationWorkflow.dag.dagman.out",
+                    self._dag_filename() + ".dagman.out",
                 ))
         if count > 0:
             last_rescue =        glob.glob(
                 os.path.join(
                     self.production.rundir,
-                    "marginalize_intrinsic_parameters_BasicIterationWorkflow.dag.rescue*",
+                    self._dag_filename() + ".rescue*",
                 )
                 )
             last_rescue.sort()
@@ -958,7 +1569,7 @@ class Rift(Pipeline):
                 glob.glob(
                     os.path.join(
                         self.production.rundir,
-                        "marginalize_intrinsic_parameters_BasicIterationWorkflow.dag.rescue*",
+                        self._dag_filename() + ".rescue*",
                     )
                 )
             )
@@ -983,15 +1594,29 @@ class Rift(Pipeline):
         Collect all of the log files which have been produced by this production and
         return their contents as a dictionary.
         """
-        logs = glob.glob(
-            f"{self.production.rundir}/*.err"
-        )  # + glob.glob(f"{self.production.rundir}/*/logs/*")
-        logs += glob.glob(f"{self.production.rundir}/*.out")
+        # ASIMOV 0.8 provides bounded tail collection and honours
+        # ``log_patterns``. Delegate to it when available. The fallback
+        # retains compatibility with the 0.5/0.7 series without allowing a
+        # large scheduler log to exhaust the monitor process.
+        if hasattr(Pipeline, "log_patterns"):
+            return super().collect_logs()
+
+        logs = []
+        for pattern in self.log_patterns:
+            logs.extend(glob.glob(os.path.join(self.production.rundir, pattern)))
         messages = {}
         for log in logs:
-            with open(log, "r") as log_f:
-                message = log_f.read()
-                messages[log.split("/")[-1]] = message
+            if not os.path.isfile(log):
+                continue
+            try:
+                with open(log, "rb") as log_f:
+                    log_f.seek(0, os.SEEK_END)
+                    size = log_f.tell()
+                    log_f.seek(max(0, size - self._MAX_LEGACY_LOG_BYTES))
+                    message = log_f.read().decode("utf-8", errors="replace")
+            except OSError as e:
+                message = f"[Could not read log file: {e}]"
+            messages[os.path.basename(log)] = message
         return messages
 
     def detect_completion(self):

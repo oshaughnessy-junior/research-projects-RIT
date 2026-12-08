@@ -24,10 +24,16 @@ import numpy as np
 
 import benchmark_integrators as B
 from RIFT.integrators import mcsamplerAdaptiveVolume as AV
+from RIFT.integrators.seeding import seed_everything
 
 
 def _run(target, warm=None, nmax=200000, neff=1500, n_chunk=10000, seed=1234):
-    np.random.seed(seed)
+    # The samplers draw through their array backend, which is cupy on a GPU
+    # host; numpy.random.seed does not reach cupy's generator, so seeding only
+    # numpy would leave this run drawing from uncontrolled device state.  Seed
+    # every backend before the sampler is built, so a seed means the same thing
+    # on CPU and on GPU.
+    seed_everything(seed, verbose=False)
     s = AV.MCSampler(n_chunk=n_chunk)
     for i, p in enumerate(target.params):
         w = target.rlim[i] - target.llim[i]
@@ -47,11 +53,7 @@ def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--as-test", action="store_true")
     ap.add_argument("--cover-frac", type=float, default=0.5,
-                    help="Coverage floor to exercise.  Default 0.5 = the production default: "
-                         "measured-safe across 20 calibration seeds (max |bias| 0.164, max "
-                         "degradation vs cold 0.113).  0.1 is under-covered (1.1-1.7 log bias "
-                         "across seeds), and raising nmax does NOT rescue it because the runs "
-                         "terminate on n_eff=1500 first.")
+                    help="Coverage floor to exercise.  Default 0.5 = the production default.")
     args = ap.parse_args()
 
     target = B.CorrelatedGaussian(ndim=3)   # cold AV converges here (unbiased control)

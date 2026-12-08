@@ -18,6 +18,8 @@ Rapid inference via Iterative FiTting: this algorithm provides a framework for e
    getting-data
    data_formats
    using-pipeline
+   posterior_compression
+   raw_distance_likelihood
    examples-ini
    examples-noini
    osg
@@ -25,10 +27,12 @@ Rapid inference via Iterative FiTting: this algorithm provides a framework for e
    injections
    plotting
    demos
+   nr_best_effort
    hyperpipe
    troubleshooting
    api_samples_utils
    gp_likelihood_export
+   cip-distance-slices
    executables/index
    physics/index
 
@@ -37,7 +41,6 @@ Rapid inference via Iterative FiTting: this algorithm provides a framework for e
    :caption: RIFT API Reference:
 
    api_reference/index
-
 
 
 

@@ -1,4 +1,5 @@
 name: CI
+run-name: ${{ github.workflow }} / ${{ inputs.canary_id || github.event_name }} / ${{ inputs.runner || 'ubuntu-26.04' }}
 
 on:
   push:
@@ -6,18 +7,27 @@ on:
   pull_request:
     branches: [rift_O4d, rift_O4d_junior, rift_O4d_gmm_gpu]
   workflow_dispatch:
-  schedule:
-    # Weekly canary so a fresh UPSTREAM release (e.g. swig>=4.4.0 -- see #136)
-    # is caught even when there is no RIFT commit. Mondays 06:00 UTC.
-    - cron: '0 6 * * 1'
+    inputs:
+      runner:
+        description: Ubuntu runner (latest is the upstream migration canary)
+        type: choice
+        default: ubuntu-26.04
+        options:
+          - ubuntu-26.04
+          - ubuntu-latest
+      canary_id:
+        description: Correlation ID supplied by the default-branch scheduler
+        type: string
+        default: ''
 
 concurrency:
-  group: ${{ github.workflow }}-${{ github.ref }}
+  group: ${{ github.workflow }}-${{ github.ref }}-${{ inputs.canary_id || github.event_name }}
   cancel-in-progress: true
 
 jobs:
   install:
-    runs-on: ubuntu-latest
+    # Python 3.9 has no setup-python build for Ubuntu 26.04.
+    runs-on: ${{ matrix.python-version == '3.9' && 'ubuntu-24.04' || inputs.runner || 'ubuntu-26.04' }}
     strategy:
       fail-fast: false
       matrix:
@@ -45,7 +55,7 @@ jobs:
 
   help-check:
     needs: install
-    runs-on: ubuntu-latest
+    runs-on: ${{ inputs.runner || 'ubuntu-26.04' }}
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-python@v5
@@ -59,14 +69,15 @@ jobs:
         run: |
           python -m pip install --upgrade pip --break-system-packages
           python -m pip install -r requirements.txt --break-system-packages
-          python -m pip install coverage pytest --break-system-packages
+          python -m pip install coverage pytest htcondor --break-system-packages
           python -m pip install --editable . --break-system-packages
       - name: Run help check
         run: .travis/test-all-bin.sh
 
   import-check:
     needs: install
-    runs-on: ubuntu-latest
+    # Python 3.9 has no setup-python build for Ubuntu 26.04.
+    runs-on: ${{ matrix.python-version == '3.9' && 'ubuntu-24.04' || inputs.runner || 'ubuntu-26.04' }}
     # Verify every declared module imports cleanly under both the pinned
     # legacy lane (py3.9 + numpy 1.24.4) and the modern lane (py3.12 +
     # numpy 2.x). Catches platform-portability regressions like the
@@ -109,7 +120,8 @@ jobs:
 
   dependency-compat-check:
     needs: install
-    runs-on: ubuntu-latest
+    # Python 3.9 has no setup-python build for Ubuntu 26.04.
+    runs-on: ${{ matrix.python-version == '3.9' && 'ubuntu-24.04' || inputs.runner || 'ubuntu-26.04' }}
     # Focused upstream-library smoke test for scipy/h5py/numba/matplotlib plus
     # RIFT's portable precision dtype. This complements the broader import and
     # test-run jobs with a compact version matrix and small functional probes.
@@ -143,10 +155,47 @@ jobs:
           python -m pip install --editable . --break-system-packages
       - name: Run dependency compatibility check
         run: python .travis/test-dependency-compat.py
+      - name: Verify the public TD PCG interface
+        if: matrix.lane == 'modern'
+        env:
+          GW_SURROGATE: ''
+          OMP_NUM_THREADS: '1'
+          OPENBLAS_NUM_THREADS: '1'
+        run: |
+          python -m pip install pytest --break-system-packages
+          # This backend uses NumPy/SciPy; the full Bilby inference stack is not used here.
+          python -m pip install --no-deps 'tdanalysis>=1.0.0,<2' --break-system-packages
+          # Refuse a broken import; the ordinary suite permits the optional test to skip.
+          python -c "from tdanalysis.forms.pcg import PCGQuadraticForm"
+          python -m pytest MonteCarloMarginalizeCode/Code/test/test_td_inner_product.py::test_dense_vs_iterative -q -rs
+      - name: Run the time-domain likelihood tests
+        if: matrix.lane == 'modern'
+        env:
+          GW_SURROGATE: ''
+          OMP_NUM_THREADS: '1'
+          OPENBLAS_NUM_THREADS: '1'
+        run: |
+          python -m pip install pytest --break-system-packages
+          # The td-gs code path needs tdanalysis >= 1.1.  --no-deps keeps pip away from the
+          # lalsuite, bilby and pycbc this job already has; termcolor is imported by waveformtools.
+          python -m pip install --no-deps 'tdanalysis>=1.1,<2' waveformtools spectools termcolor --break-system-packages
+          # Refuse a broken import: the td-gs test files skip without tdanalysis >= 1.1.
+          python -c "from tdanalysis.forms.sliding import sliding_self_terms; from tdanalysis.covariance.psd import PSDToAutocorr"
+          python -m pytest \
+            MonteCarloMarginalizeCode/Code/test/test_td_inner_product.py \
+            MonteCarloMarginalizeCode/Code/test/test_simpson_weights.py \
+            MonteCarloMarginalizeCode/Code/test/test_td_time_indexed_U.py \
+            MonteCarloMarginalizeCode/Code/test/test_td_gs_route.py \
+            MonteCarloMarginalizeCode/Code/test/test_td_u_svd.py \
+            MonteCarloMarginalizeCode/Code/test/test_td_calibration.py \
+            MonteCarloMarginalizeCode/Code/test/test_td_gs_calibration.py \
+            MonteCarloMarginalizeCode/Code/test/test_td_subsample.py \
+            MonteCarloMarginalizeCode/Code/test/test_td_upstream_guards.py \
+            -q -rs
 
   sim-manager-check:
     needs: install
-    runs-on: ubuntu-latest
+    runs-on: ${{ inputs.runner || 'ubuntu-26.04' }}
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-python@v5
@@ -173,7 +222,7 @@ jobs:
 
   integrator-gate-accounting-check:
     needs: install
-    runs-on: ubuntu-latest
+    runs-on: ${{ inputs.runner || 'ubuntu-26.04' }}
     # The shape-recovery gate and its opt-in flag probe are far too expensive for CI and stay out
     # of it. The ACCOUNTING that decides whether one of their rows BLOCKS a merge is neither: it is
     # pure logic, runs in seconds (no sampler is ever built -- the gate seams are stubbed), and a
@@ -217,6 +266,7 @@ jobs:
             MonteCarloMarginalizeCode/Code/test/expensive_before_merging/integrators/test_rift_provenance_guard.py \
             MonteCarloMarginalizeCode/Code/test/expensive_before_merging/integrators/test_seq_gmm_check.py \
             MonteCarloMarginalizeCode/Code/test/test_cip_priors.py \
+            MonteCarloMarginalizeCode/Code/test/test_eccentric_prior_schedule.py \
             MonteCarloMarginalizeCode/Code/test/test_cip_gp_kernel_bounds.py \
             MonteCarloMarginalizeCode/Code/test/test_cosmology_single_source.py \
             MonteCarloMarginalizeCode/Code/test/test_multiapprox_marginalization.py \
@@ -224,7 +274,7 @@ jobs:
 
   q-window-stencil-check:
     needs: install
-    runs-on: ubuntu-latest
+    runs-on: ${{ inputs.runner || 'ubuntu-26.04' }}
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-python@v5
@@ -278,7 +328,7 @@ jobs:
         run: bash .travis/test-q-window-stencil.sh
 
   ci-roster-check:
-    runs-on: ubuntu-latest
+    runs-on: ${{ inputs.runner || 'ubuntu-26.04' }}
     # Census, one level above every other gate in this file.  CI membership here is per-file and
     # hand-listed -- ci.yml and .gitlab-ci.yml name individual files, .travis/*.sh name individual
     # files, and three directories are handed to pytest whole.  Two mechanisms already defend a
@@ -303,7 +353,7 @@ jobs:
 
   roster-verify-check:
     needs: install
-    runs-on: ubuntu-latest
+    runs-on: ${{ inputs.runner || 'ubuntu-26.04' }}
     # Companion to ci-roster-check, and the answer to a gap that job cannot close: it enforces
     # that every ungated test file carries a REASON, but not that the reason is TRUE.  That was
     # not hypothetical -- the roster asserted "skips cleanly without them" for two jax_gp files
@@ -344,7 +394,7 @@ jobs:
 
   core-unit-check:
     needs: install
-    runs-on: ubuntu-latest
+    runs-on: ${{ inputs.runner || 'ubuntu-26.04' }}
     # The tests the census found unrun and that SHOULD run: ordinary pytest suites, numpy /
     # scipy / lal / sklearn only, that collect and pass in ~50 s, spanning calmarg, likelihood
     # dispatch, integrator seeding and allocation, CIP evidence, distance export, hyperpipe, and
@@ -362,11 +412,17 @@ jobs:
     # would have nothing to scope over.  The census job above is what keeps this set honest.
     #
     # Python 3.10 to match the sibling numpy jobs.  timeout-minutes is a runaway backstop,
-    # not a budget -- but the margin is no longer large: the gate measures 350 s on CIT
-    # (was 49 s when this comment first claimed 'an order of magnitude'), because the
-    # per-file collection loop spawns one RIFT-importing interpreter per manifest entry and
-    # grows with the manifest.  20 min is ~3.4x that, not 20x.  Re-measure before adding
-    # many more files, and see .travis/test-core-units.sh for the breakdown.
+    # not a budget.  Hosted serial timings (ubuntu-24.04, 1161 cases): pytest 737 s on
+    # rift_O4d d7799a5a5 and 1023 s on PR #477's run 39789349284, the same cases on a slower
+    # runner, so 18 min of a 20 min job.  The run therefore uses the runner's 4 vCPUs through
+    # pytest-xdist (RIFT_COREUNIT_WORKERS below; see .travis/test-core-units.sh).  The floor is
+    # the slowest file: test_dslice_amplitude_model.py alone took 200-330 s serial.
+    # Hosted with 4 workers (PR #480 run 39964516925, 8176cc00c): pytest 287 s, job 5m46s;
+    # 1161 collected, 1141 passed, 19 skipped, 1 xfailed, 3 subtests (junit 1164/1144/20),
+    # the same counts as serial.  One test there took 201 s, so it sets the floor.
+    # NOTE FOR ANYONE ADDING A SUBPROCESS TEST: keep its subprocess `timeout=` BELOW this cap.
+    # A timeout above 1200 s can never fire -- the job is cancelled first, and you get no test
+    # diagnostic at all.
     timeout-minutes: 20
     steps:
       - uses: actions/checkout@v4
@@ -381,16 +437,23 @@ jobs:
         run: |
           python -m pip install --upgrade pip --break-system-packages
           python -m pip install -r requirements.txt --break-system-packages
-          python -m pip install coverage pytest --break-system-packages
+          python -m pip install coverage pytest pytest-xdist --break-system-packages
           python -m pip install --editable . --break-system-packages
+      # The manifest includes test_gwsignal_seob_conditioning.py: shared linear
+      # SEOB filtering, common trimming and epoch/selection invariants (no backend).
+      # The manifest includes test_phenom_lframe_conventions.py: generic-spin
+      # controls and fixed-phase aligned Phenom boundary regressions.
+      - name: Test core collection accounting
+        run: python -m pytest -q -p no:cacheprovider .travis/test_core_unit_collection.py
       - name: Run core unit gate
         env:
           OMP_NUM_THREADS: 1
+          RIFT_COREUNIT_WORKERS: 4
         run: bash .travis/test-core-units.sh
 
   slowrot-check:
     needs: install
-    runs-on: ubuntu-latest
+    runs-on: ${{ inputs.runner || 'ubuntu-26.04' }}
     # RIFT/likelihood/test_slowrot_*.py was run by NOTHING in this workflow until this
     # job landed: `grep -rn slowrot .github/workflows/ci.yml` returned a single hit and
     # it was a comment (issue #169).  That gap is worse than an ordinary one, because
@@ -437,7 +500,16 @@ jobs:
 
   jax-ile-check:
     needs: install
-    runs-on: ubuntu-latest
+    runs-on: ${{ inputs.runner || 'ubuntu-26.04' }}
+    # Sharded 2026-09-08: the suite outgrew the 60-minute cap below.  Only the
+    # execute step splits; the FILES manifest, the collection floor against
+    # EXPECTED_TESTS and the deselect-resolution check run in full in every
+    # shard, so a shard cannot go green on a partial view.  Raise `shard` to
+    # add capacity; the split is round-robin by index in test-jax.sh.
+    strategy:
+      fail-fast: false
+      matrix:
+        shard: [1, 2, 3]
     # test/jax/ was run by NOTHING in this workflow until this job landed (the file had
     # zero matches for "jax"), and two real defects survived a month each behind that
     # gap. See .travis/test-jax.sh for why the gate counts tests instead of just
@@ -501,11 +573,56 @@ jobs:
           python -m pip install --upgrade pip --break-system-packages
           python -m pip install -r requirements.txt coverage pytest "jax[cpu]" numpyro --break-system-packages
           python -m pip install --editable . --break-system-packages
+      # WHY THIS EXISTS.  jax is installed UNPINNED above, so this job's stack is
+      # whatever pip resolved the day it ran, and no developer environment
+      # necessarily has that version.  Without a record, a red gate six weeks old
+      # cannot be reproduced -- you cannot even tell which jax produced it.  Two
+      # failures during the #214 landing were chased locally before a
+      # pristine-base control showed they were the environment, not the branch
+      # (issue #292).  The gate prints jax and numpyro; this captures the rest,
+      # jaxlib and lal included.
+      - name: Record the resolved jax stack
+        run: |
+          python -m pip freeze > pip-freeze-jax-ile.txt
+          echo "== resolved stack (full list in the jax-ile-resolved-stack artifact) =="
+          # importlib.metadata, not a grep of pip freeze: freeze reports a URL
+          # rather than a version for anything not installed from PyPI, so the
+          # grep prints a wheel path in exactly the environments someone is most
+          # likely to be comparing against.
+          python -c "
+          import importlib.metadata as md
+          for n in ('jax', 'jaxlib', 'numpyro', 'numpy', 'scipy', 'numba', 'lal'):
+              try:
+                  print('%-10s %s' % (n, md.version(n)))
+              except Exception:
+                  print('%-10s (absent)' % n)
+          "
+      - name: Run GPU precompute CPU regression gate
+        if: matrix.shard == 1
+        run: bash .travis/test-gpu-precompute.sh
+      - name: Run optional waveform conditioning CPU tests
+        if: matrix.shard == 1
+        env:
+          JAX_ENABLE_X64: "1"
+          JAX_PLATFORM_NAME: cpu
+          JAX_PLATFORMS: cpu
+        run: python -m pytest -q MonteCarloMarginalizeCode/Code/test/waveforms/test_gpu_waveform.py
       - name: Run jax_ile CPU regression gate
         env:
           JAX_PLATFORMS: cpu
           OMP_NUM_THREADS: 1
+          JAX_GATE_SHARDS: 3
+          JAX_GATE_SHARD: ${{ matrix.shard }}
         run: bash .travis/test-jax.sh
+      # always(): a FAILING gate is the case the record is for, so it must upload
+      # after a red run too, not only after a green one.
+      - name: Upload the resolved jax stack
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: jax-ile-resolved-stack
+          path: pip-freeze-jax-ile.txt
+          if-no-files-found: warn
 
   # CPU ONLY.  GitHub runners have no GPU and no cupy, so this lane cannot
   # exercise the cupy branch of RIFT/likelihood/SphericalHarmonics_gpu.py -- the
@@ -518,7 +635,7 @@ jobs:
   # job in .gitlab-ci.yml.
   lisa-check:
     needs: install
-    runs-on: ubuntu-latest
+    runs-on: ${{ inputs.runner || 'ubuntu-26.04' }}
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-python@v5
@@ -539,7 +656,7 @@ jobs:
 
   calmarg-check:
     needs: install
-    runs-on: ubuntu-latest
+    runs-on: ${{ inputs.runner || 'ubuntu-26.04' }}
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-python@v5
@@ -549,18 +666,25 @@ jobs:
           cache-dependency-path: requirements.txt
       - name: Enable symlink
         run: sudo ln -sf $(which python3) /usr/bin/python
+      - name: Install waveform build dependencies
+        run: sudo apt-get update && sudo apt-get install -y libgsl-dev swig
       - name: Install dependencies
         run: |
           python -m pip install --upgrade pip --break-system-packages
           python -m pip install -r requirements.txt --break-system-packages
-          python -m pip install coverage pytest --break-system-packages
+          python -m pip install coverage pytest bilby --break-system-packages
+          # pygsl_lite wrappers retain the Python2 integer name. Scope its
+          # Python3 alias to this dependency build.
+          CFLAGS="${CFLAGS:+$CFLAGS }-DPyInt_FromLong=PyLong_FromLong" python -m pip install --build-constraint .travis/pyseobnr-build-constraints.txt pyseobnr --break-system-packages
           python -m pip install --editable . --break-system-packages
+          # the Asimov-template leg of the GWSignal option-transport tests renders rift.ini
+          python -m pip install liquidpy --break-system-packages
       - name: Run calibration-marginalization regression gate
         run: bash .travis/test-calmarg.sh
 
   integration-check:
     needs: install
-    runs-on: ubuntu-latest
+    runs-on: ${{ inputs.runner || 'ubuntu-26.04' }}
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-python@v5
@@ -581,7 +705,7 @@ jobs:
 
   asimov-integration:
     needs: install
-    runs-on: ubuntu-latest
+    runs-on: ${{ inputs.runner || 'ubuntu-26.04' }}
     strategy:
       fail-fast: false
       matrix:
@@ -590,6 +714,10 @@ jobs:
             asimov-spec: 'asimov>=0.5,<0.6'
           - asimov-series: '0.7'
             asimov-spec: 'asimov>=0.7,<0.8'
+          - asimov-series: '0.8'
+            asimov-spec: 'asimov==0.8.0'
+          - asimov-series: '0.8.1'
+            asimov-spec: 'asimov==0.8.1'
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-python@v5
@@ -609,16 +737,19 @@ jobs:
           python -m pip install --editable . --break-system-packages
           python -m pip install htcondor --only-binary=:all: --break-system-packages
       - name: Install Asimov
-        run: python -m pip install '${{ matrix.asimov-spec }}' 'asimov-gwdata>=0.4,<0.5' --break-system-packages
-      - name: Install Asimov 0.7 pipeline plugins
-        if: matrix.asimov-series == '0.7'
+        run: python -m pip install '${{ matrix.asimov-spec }}' 'asimov-gwdata>=0.4,<0.5' bilby --break-system-packages
+      - name: Install external Asimov pipeline plugins
+        if: matrix.asimov-series != '0.5'
         run: python -m pip install 'asimov-bayeswave>=0.2,<0.3' 'pe-configurator>=1,<2' --break-system-packages
       - name: Run Asimov integration test
         run: bash .travis/test-asimov.sh
 
   rimsky-integration:
     needs: install
-    runs-on: ubuntu-latest
+    runs-on: ${{ inputs.runner || 'ubuntu-26.04' }}
+    env:
+      # Job-wide: later --upgrade installs must retain the qualified SGN API.
+      PIP_CONSTRAINT: ${{ github.workspace }}/.travis/rimsky-constraints.txt
     strategy:
       fail-fast: false
       matrix:
@@ -626,9 +757,19 @@ jobs:
           - rimsky-series: '0.1.0rc1'
             rimsky-spec: 'rimsky==0.1.0rc1'
             python-version: '3.12'
+            asimov-spec: 'asimov>=0.7,<0.8'
+          - rimsky-series: '0.1.0rc1-asimov-0.8'
+            rimsky-spec: 'rimsky==0.1.0rc1'
+            python-version: '3.12'
+            asimov-spec: 'asimov==0.8.0a1'
+          - rimsky-series: '0.1.0rc1-asimov-0.8-stable'
+            rimsky-spec: 'rimsky==0.1.0rc1'
+            python-version: '3.12'
+            asimov-spec: 'asimov==0.8.0'
           - rimsky-series: 'main-2621d15'
             rimsky-spec: 'git+https://git.ligo.org/colm.talbot/rimsky.git@2621d15cf9a39ce01145ac5b81c92e1173a1d2d0'
             python-version: '3.14'
+            asimov-spec: 'asimov>=0.7,<0.8'
     name: rimsky-integration (${{ matrix.rimsky-series }})
     steps:
       - uses: actions/checkout@v4
@@ -636,7 +777,9 @@ jobs:
         with:
           python-version: ${{ matrix.python-version }}
           cache: 'pip'
-          cache-dependency-path: requirements.txt
+          cache-dependency-path: |
+            requirements.txt
+            .travis/rimsky-constraints.txt
       - name: Enable symlink
         run: sudo ln -sf $(which python3) /usr/bin/python
       - name: Install system dependencies
@@ -656,15 +799,25 @@ jobs:
           }
           python -m pip install --upgrade pip --break-system-packages
           retry_pip_install '${{ matrix.rimsky-spec }}'
-          retry_pip_install --upgrade 'asimov>=0.7,<0.8' 'bilby_pipe @ git+https://git.ligo.org/lscsoft/bilby_pipe.git@be6c77021db809690c781a7744f40564e62dd72f'
+          retry_pip_install --upgrade '${{ matrix.asimov-spec }}' 'bilby_pipe @ git+https://git.ligo.org/lscsoft/bilby_pipe.git@be6c77021db809690c781a7744f40564e62dd72f'
           python -m pip install pytest packaging --break-system-packages
           python -m pip install --editable . --no-deps --break-system-packages
+      - name: Verify Rimsky runtime imports
+        run: |
+          python - <<'PYTHON'
+          from importlib.metadata import version
+          for package in ("rimsky", "sgn-ligo", "sgn-ts", "asimov"):
+              print(f"{package}=={version(package)}")
+          from rimsky.settings import PipelineSettings
+          from rimsky.sinks.gdb_samples import start_asimov
+          PYTHON
       - name: Run Rimsky to RIFT end-to-end test
         run: python -m pytest -q MonteCarloMarginalizeCode/Code/test/test_rimsky_end_to_end.py
 
   test-run:
     needs: install
-    runs-on: ubuntu-latest
+    # Python 3.9 has no setup-python build for Ubuntu 26.04.
+    runs-on: ${{ matrix.python-version == '3.9' && 'ubuntu-24.04' || inputs.runner || 'ubuntu-26.04' }}
     # Integrator + posterior gate. We run this in two CI lanes:
     #   - legacy : py3.9 + numpy 1.24.4 -- the historically known-good
     #              configuration on Linux x86_64 where np.float128 is real.
@@ -699,7 +852,9 @@ jobs:
           # Pin numpy AFTER requirements.txt so it overrides the unpinned
           # 'numpy' line in requirements.txt without changing the file.
           python -m pip install '${{ matrix.numpy-pin }}' --break-system-packages
-          python -m pip install coverage pytest pytest-cov --break-system-packages
+          # setuptools: setup.py's find_packages, which test_rf_transverse_spin checks.
+          # Python 3.12 venvs no longer ship it.
+          python -m pip install coverage pytest pytest-cov setuptools --break-system-packages
           python -m pip install --editable . --break-system-packages
       - name: Show resolved versions
         run: |
@@ -730,11 +885,18 @@ jobs:
         run: |
           python -m pytest -q \
             MonteCarloMarginalizeCode/Code/test/test_av_empty_live_volume.py \
+            MonteCarloMarginalizeCode/Code/test/test_av_selfish_host_integrand.py \
             MonteCarloMarginalizeCode/Code/test/test_l0_rescue_seed.py \
             MonteCarloMarginalizeCode/Code/test/test_seq_warmstart_seed.py \
             MonteCarloMarginalizeCode/Code/test/test_fairdraw_double_weighting.py \
             MonteCarloMarginalizeCode/Code/test/test_portfolio_fairdraw_backend.py \
-            MonteCarloMarginalizeCode/Code/test/test_rvs_record.py
+            MonteCarloMarginalizeCode/Code/test/test_gmm_truncated_score.py \
+            MonteCarloMarginalizeCode/Code/test/test_gmm_backend_dispatch.py \
+            MonteCarloMarginalizeCode/Code/test/test_rvs_record.py \
+            MonteCarloMarginalizeCode/Code/test/test_ile_lnL_backend_defects.py \
+            MonteCarloMarginalizeCode/Code/test/integrators/test_mcsamplerGPU_default_adapt.py
+      - name: Check NR evidence-weighted posterior bootstrap
+        run: python MonteCarloMarginalizeCode/Code/test/test_nr_best_effort.py
       - name: Audit _rvs consumers against the fair-draw rebind
         # sampler._rvs is rebound to an EXPORT resample at the end of integrate_log, and five
         # separate defects have come from a consumer reading it afterwards as though it were
@@ -753,6 +915,44 @@ jobs:
         # developer meets a diff instead of a landmine.
         run: |
           python MonteCarloMarginalizeCode/Code/test/expensive_before_merging/integrators/audit_backend_contracts.py --check
+      - name: Run transverse-spin RF coordinate and helper contracts
+        run: |
+          python -m pip install liquidpy --break-system-packages
+          python -m pytest -q \
+            MonteCarloMarginalizeCode/Code/test/test_geometric4.py \
+            MonteCarloMarginalizeCode/Code/test/test_puffball_transverse_reflect.py \
+            MonteCarloMarginalizeCode/Code/test/test_assign_param_chieff_aligned.py \
+            MonteCarloMarginalizeCode/Code/test/test_mu_puffball.py \
+            MonteCarloMarginalizeCode/Code/test/test_mu_puffball_pipeline.py \
+            MonteCarloMarginalizeCode/Code/test/test_eccentric_phase.py \
+            MonteCarloMarginalizeCode/Code/test/test_eccentric_phase_sampling.py \
+            MonteCarloMarginalizeCode/Code/test/test_eccentric_phase_puff.py \
+            MonteCarloMarginalizeCode/Code/test/test_eccentric_phase_policy.py \
+            MonteCarloMarginalizeCode/Code/test/test_eccentric_phase_models.py \
+            MonteCarloMarginalizeCode/Code/test/test_eccentric_phase_auto.py \
+            MonteCarloMarginalizeCode/Code/test/test_rf_transverse_spin.py \
+            MonteCarloMarginalizeCode/Code/test/test_rf_transverse_asimov_render.py \
+            MonteCarloMarginalizeCode/Code/test/test_rf_transverse_helper_generation.py \
+            MonteCarloMarginalizeCode/Code/test/test_rf_transverse_pipeline_build.py \
+            MonteCarloMarginalizeCode/Code/test/test_pseudo_pipe_extra_args_helper.py
+          python MonteCarloMarginalizeCode/Code/test/rf_transverse_cli_smoke.py
+          python MonteCarloMarginalizeCode/Code/test/rf_transverse_cli_smoke.py geometric4
+          python MonteCarloMarginalizeCode/Code/test/rf_transverse_cli_smoke.py geometric4 redshift
+          python MonteCarloMarginalizeCode/Code/test/rf_transverse_cli_smoke.py geometric4 extra
+          python MonteCarloMarginalizeCode/Code/test/rf_transverse_cli_smoke.py geometric4 flag
+          python MonteCarloMarginalizeCode/Code/test/rf_transverse_cli_smoke.py geometric4-phase-excess
+          python MonteCarloMarginalizeCode/Code/test/rf_transverse_cli_smoke.py geometric4-phase-excess redshift
+          python MonteCarloMarginalizeCode/Code/test/rf_transverse_cli_smoke.py geometric4-phase-excess extra
+          python MonteCarloMarginalizeCode/Code/test/rf_transverse_cli_smoke.py geometric4-phase-excess flag redshift
+      - name: Run corner-plot range guard tests
+        # .travis/test-posterior.sh below is the only job that exercises the CIP driver's
+        # plotting block, and it died intermittently there: corner RAISES on a 2-D panel
+        # whose histogram is empty, and the range those panels are drawn in comes from the
+        # input GRID while the largest data set drawn in it is the POSTERIOR.  These pin the
+        # predicate that now declines such a panel -- in BOTH directions, against the real
+        # corner, since one that is too strict silently stops drawing plots that were fine.
+        run: |
+          python -m pytest -q MonteCarloMarginalizeCode/Code/test/test_corner_range_guard.py
       - name: Run test scripts
         run: |
           . .travis/test-coord.sh
@@ -760,6 +960,22 @@ jobs:
           bash .travis/test-run.sh
           bash .travis/test-run-alts.sh
           bash .travis/test-build.sh
+      - name: Run ILE executable selection tests (--use-jax-ile / --ile-exe)
+        # Full subprocess DAG builds against the same reference ini/coinc as
+        # test-build.sh, so the pseudo_pipe CLI wiring is what is exercised:
+        # --use-jax-ile and --ile-exe land in ILE.sub/ILE_puff.sub/ILE_extr.sub,
+        # and --use-jax-ile is refused at DAG-build time with --calmarg-envelope-directory.
+        run: |
+          python -m pytest -q \
+            MonteCarloMarginalizeCode/Code/test/test_jax_ile_selectable.py \
+            MonteCarloMarginalizeCode/Code/test/test_jax_fairdraw_postprocess.py
+      - name: Run q-time-pregrid DAG-build test (--internal-ile-q-time-pregrid-factor)
+        # Full subprocess DAG build against the same reference ini/coinc, same reason as
+        # the step above (PR #281 follow-up review, MAJOR #1): asserts
+        # --internal-ile-q-time-pregrid-factor 8 lands in ILE.sub, ILE_extr.sub, and
+        # ILE_puff.sub, not only in helper_ile_args.txt / args_ile.txt.
+        run: |
+          python -m pytest -q MonteCarloMarginalizeCode/Code/test/test_q_time_pregrid_dag.py
       - name: Upload test logs on failure
         if: failure()
         uses: actions/upload-artifact@v4
@@ -776,14 +992,14 @@ jobs:
     # RIFT and only surface when a container rebuild fails (e.g. swig>=4.4.0,
     # issue #136). This job installs that same unpinned set + exercises the pixi
     # swig-post44 deployment lane and runs the import check, so we get an early
-    # warning. Runs on push/PR AND weekly (see on.schedule).
+    # warning. Runs on push/PR and via the default-branch weekly dispatcher.
     #
     # Non-blocking: it tracks UPSTREAM changes outside any PR author's control,
-    # so a red run should alert maintainers, not block unrelated PRs.
+    # so failures do not block unrelated PRs. Weekly ubuntu-latest runs fail loudly.
     runs-on: ubuntu-latest
-    continue-on-error: true
+    continue-on-error: ${{ inputs.runner != 'ubuntu-latest' }}
     env:
-      # pygsl_lite 0.1.8 uses the pre-84 distutils.spawn calling convention.
+      # pygsl_lite 0.1.8 needs setuptools<84 and swig<4.5 to build; see the file.
       # This affects only PEP 517 build backends, not the unpinned runtime solve.
       PIP_BUILD_CONSTRAINT: ${{ github.workspace }}/containers/constraints-container-build.txt
     steps:
@@ -816,9 +1032,9 @@ jobs:
     # Companion to container-dep-canary: exercise the pixi swig-post44 lane,
     # which is the direct issue-#136 detector (swig>=4.4.0 breaking RIFT's
     # generated bindings). Kept as its own job so a swig failure is distinct
-    # from a general dependency-resolution failure. Also non-blocking.
+    # from a general dependency-resolution failure. Blocking in weekly canary runs.
     runs-on: ubuntu-latest
-    continue-on-error: true
+    continue-on-error: ${{ inputs.runner != 'ubuntu-latest' }}
     steps:
       - uses: actions/checkout@v4
       - name: Install system dependencies
@@ -834,7 +1050,7 @@ jobs:
         run: pixi run -e swig-post44 import-check
 
   docs:
-    runs-on: ubuntu-latest
+    runs-on: ${{ inputs.runner || 'ubuntu-26.04' }}
     permissions:
       contents: write
     steps:

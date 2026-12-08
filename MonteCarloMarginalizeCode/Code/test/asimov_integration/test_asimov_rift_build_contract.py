@@ -9,7 +9,7 @@ import pytest
 
 ROOT = pathlib.Path(__file__).resolve().parents[4]
 TRAVIS_INPUTS = ROOT / ".travis" / "ref_ini"
-SUPPORTED_SERIES = {"0.5", "0.7"}
+SUPPORTED_SERIES = {"0.5", "0.7", "0.8"}
 FUTURE_SERIES = {"0.6"}
 
 
@@ -31,11 +31,11 @@ def _require_supported_asimov():
     if series in FUTURE_SERIES:
         pytest.skip(
             "RIFT Asimov CI is wired for this series, but the integration "
-            "is currently validated against Asimov 0.5 and 0.7"
+            "is currently validated against Asimov 0.5, 0.7, and 0.8"
         )
     if series not in SUPPORTED_SERIES:
         pytest.skip(
-            "RIFT Asimov CI is currently validated against Asimov 0.5 and 0.7 "
+            "RIFT Asimov CI is currently validated against Asimov 0.5, 0.7, and 0.8 "
             f"(found {version})"
         )
     return version
@@ -156,6 +156,7 @@ def test_rift_build_dag_uses_frozen_inputs(monkeypatch, tmp_path):
             raise configparser.NoSectionError(section)
         values = {
             ("condor", "user"): "rift-ci",
+            ("project", "root"): str(tmp_path),
             ("general", "calibration"): "C01",
             ("general", "calibration_directory"): "C01_offline",
             ("pipelines", "environment"): str(tmp_path / "env"),
@@ -166,8 +167,17 @@ def test_rift_build_dag_uses_frozen_inputs(monkeypatch, tmp_path):
     monkeypatch.setattr(rift_module.config, "get", fake_config_get)
 
     calls = []
+    real_popen = rift_module.subprocess.Popen
 
     class FakePopen:
+        returncode = 0
+        def __new__(cls, command, *args, **kwargs):
+            # Only the builder is faked; Asimov's provenance capture (pip
+            # freeze) shares this subprocess module and must stay real.
+            if not str(command[0]).endswith("util_RIFT_pseudo_pipe.py"):
+                return real_popen(command, *args, **kwargs)
+            return super().__new__(cls)
+
         def __init__(self, command, stdout=None, stderr=None):
             self.command = command
             calls.append(command)
