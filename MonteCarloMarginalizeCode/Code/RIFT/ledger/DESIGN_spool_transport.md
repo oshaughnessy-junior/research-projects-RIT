@@ -1,0 +1,109 @@
+# Design: the spool transport (`RIFT/ledger/spool.py`)
+
+Scope: how pilots on a shared filesystem divide one ledger run, as implemented at RIFT `bacbf4ad`. The run itself is in `DESIGN_ledger_run.md`.
+
+`rift-run --transport spool` makes the process one pilot. A run is N such commands, one
+per scheduler job, on one run directory that all their hosts share. There is no
+controller process. `spool.run` loops; each pass:
+
+1. If `HEAD.json` says the run is over, stop the engines and exit with the run's status.
+2. While a slot is free, `Spool.claim` an open ticket and start an engine on it.
+3. If a slot is still free, `Spool.tick`: take the tick lock, close dead leases, settle
+   new records, run `controller.tick`, write tickets, release the lock.
+4. If nothing happened, sleep `--poll`.
+
+The first start is serialized by `start.lock` (`spool.start_lock`), so N pilots that
+start together create the run once.
+
+## Layout, under the run directory
+
+| Path | Written by | Content |
+|---|---|---|
+| `spool/open/<lease>.json` | ticker | the lease dict plus `base`, by `write_atomic` |
+| `spool/claimed/<lease>.<pilot>.json` | claiming pilot | the same ticket, by rename |
+| `spool/done/<lease>.json` | pilot, or ticker for a lost pilot | `lease_record`: status, rows, rows missing, key in flight, stopped, NoLoop-off lines |
+| `spool/pilots/<pilot>.json` | pilot | card: host, slots, pid, held leases, `beat` counter |
+| `ctl/tick.lock`, `start.lock` | exclusive create | the holder's pilot id |
+| `<lock>.gate` | exclusive create | held while a lock is broken or released |
+| `ctl/pilots/<pilot>.jsonl` | pilot | start, claim, engine ended, lock broken, exit |
+| `ctl/supervisor_state.json` | ticker | strikes, settled leases, `lost_on` |
+
+The lease, shard, in-flight and log files are as in the one-host transport.
+
+## Claim, rows and records
+
+`Spool.claim` renames a ticket from `open/` to `claimed/<lease>.<pilot>.json`. One
+rename wins. On an error it checks whether the new name exists, which only this
+pilot could have made. The engine appends one JSON line per row to its shard and calls
+`fsync` after each (`engine.Engine.write`); the in-flight file is synced the same way.
+Every other file is written by `controller.write_atomic` (temporary name, `fsync`,
+rename) or `spool.create_exclusive` (temporary name, `fsync`, hard link, remove the
+temporary), so a name never shows without its content. A directory is never synced.
+The tick creates a lease file with `O_EXCL`.
+
+## Lost pilots
+
+A pilot writes its card again every `stale_after`/6 seconds (`Spool.beat`) with a
+higher counter, naming the leases its engines hold. `Spool.idle` gives, for each claimed
+lease with no record, how long this pilot's own monotonic clock has seen the claimer's
+counter stand still. No file time and no other host's clock is read. Past `--stale-after`
+the ticker writes a `done/` record for the lease with `stale=True` and `stopped=True`
+(`Spool.tick`). A pilot starts with nothing watched, so it closes nothing in its first
+`--stale-after` seconds. The rows already in the shard stay.
+
+A closed lease is evidence of nothing. It carries the key in flight and the host. The key
+goes last in its next lease, earns no strike, and `lost_on` in the state file names the
+host. A pilot whose lease another pilot closed sees the record and kills its own engine
+(`finish(slot, True)`). A late record is ignored by `create_exclusive`. A SIGTERM to a
+pilot, or to its engine, is recorded as stopped. Engines run under `LEASH`, which kills
+the engine's process group when the pilot's end of a pipe closes. `--engine-idle` kills an
+engine whose shard, in-flight file and log stand still, and judges it as an engine death.
+A pilot with `BARREN_LIMIT` (3) barren leases in a row exits 6.
+
+## The lock
+
+`Lock` is an exclusive create; there is no `flock`. `Lock.age` compares the times of
+creation, by the reader's clock, of a probe file and the lock. A lock older than
+`LOCK_STALE` (120 s, fixed) is broken, under `<lock>.gate`, after measuring its age
+again there. `Lock.held` is checked before a tick writes leases; a tick whose lock was
+broken writes none. The tick settles each record once and counts NoLoop-off lines over all
+records before it writes anything else (`_stop_off_noloop`). `HEAD.json` and the state
+file are found by listing the directory (`listed_json`); a file that is listed and
+unreadable ends the pass.
+
+## Run directory requirements
+
+The run directory must be on a filesystem that all pilot hosts see and that supports
+hard links. `create_exclusive` exits with a message on EPERM, ENOSYS, ENOTSUP or
+EOPNOTSUPP. It must agree on absolute paths, since the run records them (`cwd` in
+`engine.json`). The directory listing must be current across hosts; a lookup of a new
+name need not be.
+
+## `rift-run` options
+
+| Option | Default | Meaning |
+|---|---|---|
+| `--transport spool` | `inproc` | this process is one pilot |
+| `--fleet N` | 1 | engine slots expected over all pilots; a version is cut into at least N leases |
+| `--stale-after S` | 180 | seconds a card's counter may stand still before its lease is closed |
+| `--min-lease-rows` | 32 | no lease is smaller |
+| `--poll S` | 2 | idle sleep |
+| `--engines`, `--engine-gpus` | 1 | slots per pilot; `CUDA_VISIBLE_DEVICES` per slot |
+| `--budget S` | none | stop this pilot's engines 30 s before the end; exit 3 |
+| `--engine-idle S` | 3600 | hung-engine limit, 0 for none |
+| `--chaos` | | refused with spool |
+
+Exit statuses are those of the one-host transport. Every pilot exits with the run's status.
+
+## Known limits
+
+- Lease count follows `max(fleet, live slots minus running leases, 1)`. Pilots that join
+  after a version is cut wait for the next tick's tickets.
+- The fleet is fixed at submit time; nothing starts pilots.
+- A pilot stalled for `--stale-after` seconds, without dying, loses its lease. Its late
+  rows repeat keys; the first row of a key wins.
+- Directories are not synced, so a host crash can lose a rename or a link. The tick finds
+  the loss as a lease with no record.
+- Each lease starts one ILE process, about 18 s on a quiet node.
+- A pilot that cannot read its run directory for 10 passes in a row exits with the error.
+- No site that lacks a shared filesystem.
