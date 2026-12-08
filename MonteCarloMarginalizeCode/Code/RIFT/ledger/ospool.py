@@ -1038,8 +1038,14 @@ def write_submit(run_dir, fleet, image, event_bundle=None, ship_code=False, budg
     lines = [
         "# RIFT ledger run %s: OSPool pilots (RIFT/ledger/ospool.py).  Submit from this directory's" % run_dir,
         "# parent with condor_submit; the station must run beside the run directory (station.cron).",
+    ] + ([
+        # vanilla: the pool's default image.  Several GPU sites advertise no HasSandboxImage, which a
+        # container-universe job with a CVMFS image path requires (ap41, 2026-12-08).
+        "universe                = vanilla",
+    ] if image == "vanilla" else [
         "universe                = container",
         "container_image         = %s" % image,
+    ]) + [
         "executable              = %s" % sh,
         "arguments               = %s %s %d %d %g %s" % (os.path.basename(bundle), os.path.basename(code) if code else "-",
                                                          int(budget), int(engines), poll, python),
