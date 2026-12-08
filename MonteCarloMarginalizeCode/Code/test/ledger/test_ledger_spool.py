@@ -661,6 +661,39 @@ def test_a_tick_settles_a_record_once_and_leases_no_row_of_an_open_ticket(tmp_pa
     assert set(out) == (set(keys[5:]) | set(tuple(k) for k in json.load(open(other["keys"]))["keys"]))
 
 
+@pytest.mark.parametrize("case", ["read", "unread", "ran"])
+def test_a_ticket_claimed_during_a_tick_is_not_leased_again(tmp_path, monkeypatch, case):
+    """Protects: a ticket that another pilot claims after the tick listed it as open, and
+    before the tick read it, is read under its new name: its rows get no second lease, and
+    its lease holds the version open until its record is read, also when its rows are in.
+    If this host cannot read it there either, the tick ends.  Oracle: analytic (the tick
+    waits, or ends, and writes no lease and no version)."""
+    run_dir, a, b = _two_leases(tmp_path)
+    ta, _ = a.claim()
+    a.beat([ta["base"]])
+    _engine_here(run_dir, ta)
+    _record(a, run_dir, ta)
+    a.beat([])
+    state_file = os.path.join(run_dir, "ctl", "supervisor_state.json")
+    listing = a.outstanding
+
+    def b_claims_after_the_listing():                       # the listing the tick reads the busy rows from
+        got = listing()
+        if ta["base"] in json.load(open(state_file))["settled"] and b.names("open"):
+            tb, _ = b.claim()
+            if case == "ran":                               # its engine wrote every row; no record yet
+                _engine_here(run_dir, tb)
+            if case == "unread":                            # a claimed ticket this host cannot read yet
+                read = spool.read_json
+                monkeypatch.setattr(spool, "read_json", lambda path: None if "claimed" + os.sep in path else read(path))
+        return got
+    monkeypatch.setattr(a, "outstanding", b_claims_after_the_listing)
+    leases = sorted(os.listdir(os.path.join(run_dir, "leases")))
+    assert a.tick(2, 32) == (None if case == "unread" else "wait")
+    assert sorted(os.listdir(os.path.join(run_dir, "leases"))) == leases and not a.names("open")
+    assert len(os.listdir(os.path.join(run_dir, "artifacts"))) == 1
+
+
 def test_head_is_looked_for_in_a_listing_and_never_taken_as_absent(tmp_path, monkeypatch):
     """Protects: a host that is told HEAD.json does not exist, as an NFS client is for most of
     a minute when it asked for the name before another host wrote the file, neither writes

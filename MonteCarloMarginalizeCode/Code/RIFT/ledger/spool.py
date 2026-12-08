@@ -38,7 +38,8 @@ its name never shows without its content.  A launch that ended on SIGTERM was st
 whether the signal reached the pilot first or its engine.
 A pilot whose leases end three times
 in a row with rows missing and no evidence against one point leaves with status 6, so a
-node with a bad device takes three leases at most.
+node with a bad device takes three leases at most.  A tick reads a ticket claimed since its listing
+under the new name, so the ticket's rows get no second lease.
 
 An engine ends with its lease.  A pilot kills an engine that shows no sign of work for
 `engine_idle` seconds, and records that as the engine's own death (inproc.settle).  It kills
@@ -424,6 +425,14 @@ class Spool:
             busy, running = [], 0
             for base, (path, pilot) in out.items():
                 ticket = read_json(path)
+                if ticket is None and pilot is None:
+                    # claimed since the listing: a claim is a rename, so the ticket is under claimed/
+                    for n in self.names("claimed"):
+                        if n[:-5].rsplit(".", 1)[0] == base:
+                            path, pilot = self.p("claimed", n), n[:-5].rsplit(".", 1)[1]
+                            ticket = read_json(path)
+                    if ticket is None:
+                        return None                       # its rows may be coming; the next tick reads it
                 meta = read_json(ticket["keys"]) if ticket else None
                 if meta is None:
                     continue
