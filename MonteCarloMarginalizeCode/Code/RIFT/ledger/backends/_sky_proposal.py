@@ -773,24 +773,45 @@ def target_reference(run_dir: str, version: int) -> float | None:
     return best
 
 
-def verify_target_refs(rows: dict) -> dict[str, Any]:
+def floor_ntotal(min_draws: int, tile: int) -> int:
+    """Draws at the first tile end at or past ``min_draws``: where a row with no depth
+    reference stops under target_unreferenced "floor" (n_max_samples caps it)."""
+    return -(-int(min_draws) // int(tile)) * int(tile)
+
+
+def verify_target_refs(rows: dict, floor_range: tuple[int, int] | None = None) -> dict[str, Any]:
     """Check the reference each row of a depth rule records (field ``target_ref``) against the
-    ledger: it must be the largest ln L of the OK rows of earlier versions."""
+    ledger: it must be the largest ln L of the OK rows of earlier versions.
+
+    ``floor_range`` (target_unreferenced "floor"): every OK row must record its reference, a
+    missing one read as none, and an OK row with none must have drawn within the range, ends
+    included: the floor, and floor_ntotal."""
     best: dict[int, float] = {}
     for (v, _s, _i), r in rows.items():
         lnl = r.get("lnL")
         if r.get("status") == "OK" and lnl is not None and math.isfinite(float(lnl)):
             best[int(v)] = max(best.get(int(v), -math.inf), float(lnl))
-    bad, named = {}, 0
+    bad, named, at_floor, floor_wrong = {}, 0, 0, {}
     for (v, _s, _i), r in rows.items():
+        earlier = [x for w, x in best.items() if w < int(v)]
+        want = max(earlier) if earlier else None
+        if floor_range is not None and r.get("status") == "OK":
+            if want is None:
+                at_floor += 1
+                nt = r.get("ntotal")
+                if nt is None or not floor_range[0] <= int(nt) <= floor_range[1]:
+                    floor_wrong.setdefault(str(v), nt)
+            if r.get("target_ref") != want:
+                bad.setdefault(str(v), dict(recorded=r.get("target_ref"), want=want))
         if "target_ref" not in r:
             continue
         named += 1
-        earlier = [x for w, x in best.items() if w < int(v)]
-        want = max(earlier) if earlier else None
         if r["target_ref"] != want:
             bad.setdefault(str(v), dict(recorded=r["target_ref"], want=want))
-    return dict(rows_named=named, versions_wrong=bad, ok=not bad)
+    out = dict(rows_named=named, versions_wrong=bad, ok=not bad and not floor_wrong)
+    if floor_range is not None:
+        out.update(rows_unreferenced=at_floor, floor_draws=list(floor_range), versions_off_floor=floor_wrong)
+    return out
 
 
 def write_json_if_absent(path: str, payload: dict[str, Any]) -> None:

@@ -118,6 +118,9 @@ def parse():
                     help="CuPy backend, first start, with --resident-target-sigma: a row whose ln L reads more "
                          "than this many nats below the largest ln L of earlier versions stops at the draw floor "
                          "(default 20)")
+    ap.add_argument("--resident-target-unreferenced", choices=["floor", "target"],
+                    help="CuPy backend, first start, with the depth rule: rows with no earlier version to compare "
+                         "with (the first version) stop at the draw floor, or keep the plain target (default floor)")
     ap.add_argument("--replay-keys", type=int, default=64)
     return ap.parse_args()
 
@@ -131,6 +134,7 @@ _SETTING_OPTION = {
     "sky_components": "--resident-sky-components", "cupy_tile": "--resident-cupy-tile",
     "sky_refit": "--resident-sky-refit", "target_sigma": "--resident-target-sigma",
     "target_min_draws": "--resident-target-min-draws", "target_depth": "--resident-target-depth",
+    "target_unreferenced": "--resident-target-unreferenced",
 }
 
 
@@ -315,7 +319,12 @@ def main():
             from RIFT.ledger.backends._sky_proposal import verify_sky_records, verify_target_refs
             led_rows = run.ledger()[0]
             out["sky_proposals"] = verify_sky_records(run.path, led_rows, engine)
-            out["target_refs"] = verify_target_refs(led_rows)
+            floor = None
+            if engine.get("target_unreferenced") == "floor":
+                from RIFT.ledger.backends._sky_proposal import floor_ntotal
+                floor = (int(engine["target_min_draws"]),
+                         floor_ntotal(engine["target_min_draws"], engine["cupy_tile"]))
+            out["target_refs"] = verify_target_refs(led_rows, floor)
             status = status if out["sky_proposals"]["ok"] and out["target_refs"]["ok"] else 1
         print(json.dumps(out, indent=1))
         return status

@@ -1511,10 +1511,13 @@ def test_target_depth_stops_rows_far_below_earlier_versions_at_the_floor():
     largest ln L of the earlier versions' OK rows stops at the draw floor, and is then the fixed
     row of the floor's draws, bit for bit; a row of the first version, or one within D, is the
     row without the depth rule; the reference is in the row's ln L units (after the ILE offset)
-    and recorded in the row; verify_target_refs fails a wrong reference.
+    and recorded in the row; verify_target_refs fails a wrong reference.  Under
+    target_unreferenced "floor" a first-version row is the fixed row of the first tile end at
+    or past the floor, bit for bit, while rows with a reference keep the depth rule; verify
+    fails a first-version row off the floor and a row that does not record its reference.
     Oracle: rows built by hand in the run's shards (a FAILED row and a torn line excluded);
     the same backend with the depth rule off; the fixed row at the floor."""
-    from RIFT.ledger.backends._sky_proposal import target_reference, verify_target_refs
+    from RIFT.ledger.backends._sky_proposal import floor_ntotal, target_reference, verify_target_refs
 
     R = build_network_frame(_LOC_H1, _LOC_L1)
     rng = np.random.default_rng(2027)
@@ -1533,9 +1536,9 @@ def test_target_depth_stops_rows_far_below_earlier_versions_at_the_floor():
         assert target_reference(run_dir, 1) is None
         assert target_reference(run_dir, 2) == 16.0 and target_reference(run_dir, 3) == 40.0
 
-        def backend(depth):
-            be = _toy_row_backend(prop, 2.0, tile, target=0.1, min_draws=floor)
-            be._target_depth, be._run_dir = depth, run_dir
+        def backend(depth, min_draws=floor, unref_floor=False):
+            be = _toy_row_backend(prop, 2.0, tile, target=0.1, min_draws=min_draws)
+            be._target_depth, be._run_dir, be._target_unref_floor = depth, run_dir, unref_floor
             be._pool, be._event_cfg = object(), {"manual_logarithm_offset": offset}
             be._fetch_packed = lambda _row: ({}, 0.0)
             be._select_sky_version = lambda _v: None
@@ -1562,6 +1565,25 @@ def test_target_depth_stops_rows_far_below_earlier_versions_at_the_floor():
             assert r3["target_ref"] == 40.0 and (r3["lnL"], r3["ntotal"]) == (r0["lnL"], r0["ntotal"])
         assert n_deep >= 10, n_deep
 
+        # target_unreferenced "floor", with a floor inside a tile: first-version rows end at the
+        # tile end past it; rows with a reference are those of the plain depth rule.
+        mid = floor - 200
+        assert floor_ntotal(mid, tile) == floor and floor_ntotal(floor, tile) == floor
+        unref, plain = backend(20.0, mid, True), backend(20.0, mid)
+        for seed in range(6):
+            r1, ref = unref.integrate_point([0.0] * 8, (1, 0, seed), seed, n_max), fixed._integrate_2d_sky_tiled(None, seed, floor)
+            assert r1["target_ref"] is None and r1["ntotal"] == floor, (seed, r1)
+            assert (r1["lnL"], r1["sigma"]) == (ref[0] - offset, ref[1]), seed
+            r2, r0 = unref.integrate_point([0.0] * 8, (2, 0, seed), seed, n_max), plain.integrate_point([0.0] * 8, (2, 0, seed), seed, n_max)
+            assert r2["target_ref"] == 16.0 and (r2["lnL"], r2["ntotal"]) == (r0["lnL"], r0["ntotal"])
+            # A reference within the depth keeps the plain target (one tight enough to pass the floor).
+            wide, nodepth = backend(50.0, mid, True), backend(None, mid)
+            wide._target_sigma = nodepth._target_sigma = 0.01
+            r3, r0 = wide.integrate_point([0.0] * 8, (3, 0, seed), seed, n_max), nodepth.integrate_point([0.0] * 8, (3, 0, seed), seed, n_max)
+            assert r3["target_ref"] == 40.0 and (r3["lnL"], r3["ntotal"]) == (r0["lnL"], r0["ntotal"]) and r0["ntotal"] > floor
+        # The cap still wins over the floor.
+        assert unref.integrate_point([0.0] * 8, (1, 0, 0), 0, 1024)["ntotal"] == 1024
+
         rows = {(1, 0, 0): dict(status="OK", lnL=16.0), (1, 0, 1): dict(status="FAILED", lnL=None),
                 (2, 0, 0): dict(status="OK", lnL=20.0, target_ref=16.0),
                 (3, 0, 0): dict(status="OK", lnL=1.0, target_ref=20.0)}
@@ -1569,6 +1591,18 @@ def test_target_depth_stops_rows_far_below_earlier_versions_at_the_floor():
         assert good["ok"] and good["rows_named"] == 2
         bad = verify_target_refs({**rows, (3, 0, 0): dict(status="OK", lnL=1.0, target_ref=16.0)})
         assert not bad["ok"] and bad["versions_wrong"] == {"3": {"recorded": 16.0, "want": 20.0}}
+        span = (mid, floor)
+        frows = {**rows, (1, 0, 0): dict(status="OK", lnL=16.0, ntotal=floor),
+                 (1, 0, 2): dict(status="OK", lnL=2.0, ntotal=mid + 1)}
+        good = verify_target_refs(frows, span)
+        assert good["ok"] and good["rows_unreferenced"] == 2 and good["versions_off_floor"] == {}, good
+        off = verify_target_refs({**frows, (1, 0, 2): dict(status="OK", lnL=2.0, ntotal=n_max)}, span)
+        assert not off["ok"] and off["versions_off_floor"] == {"1": n_max}
+        assert verify_target_refs({**frows, (1, 0, 2): dict(status="OK", lnL=2.0, ntotal=mid - 1)}, span)["ok"] is False
+        unnamed = verify_target_refs({**frows, (3, 0, 0): dict(status="OK", lnL=1.0)}, span)
+        assert not unnamed["ok"] and unnamed["versions_wrong"] == {"3": {"recorded": None, "want": 20.0}}
+        # Without the floor setting, a row that names no reference is not checked (tsig2's records).
+        assert verify_target_refs({**frows, (3, 0, 0): dict(status="OK", lnL=1.0)})["ok"]
 
 
 # ---------------------------------------------------------------------------

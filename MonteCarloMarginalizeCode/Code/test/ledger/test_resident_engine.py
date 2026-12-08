@@ -836,7 +836,7 @@ def test_resident_settings_recorded_at_first_start_and_read_from_the_record(tmp_
     and options that do not apply to the backend all fail closed.
     Oracle: the option values given (65536 draws, 2 stages) and the documented defaults
     (_sky_proposal.PILOT_DEFAULTS, cupy_tile 4096, no target sigma, target_min_draws 65536 and
-    target_depth 20 with one, xla_gpu_autotune_level 0 or the level XLA_FLAGS sets); the run's config.json seed; a
+    target_depth 20 and target_unreferenced "floor" with one, xla_gpu_autotune_level 0 or the level XLA_FLAGS sets); the run's config.json seed; a
     record made before the target settings existed reads as no target; SystemExit /
     RuntimeError / ValueError."""
     from RIFT.ledger import resident
@@ -861,7 +861,7 @@ def test_resident_settings_recorded_at_first_start_and_read_from_the_record(tmp_
     eng = json.loads((run_dir / "engine.json").read_text(encoding="utf-8"))
     want = {"pilot_draws": 65536, "pilot_points": 8, "pilot_stages": 2, "pilot_resample": 25000,
             "sky_components": 8, "cupy_tile": 4096, "sky_refit": "once", "target_sigma": None,
-            "target_min_draws": None, "target_depth": None}
+            "target_min_draws": None, "target_depth": None, "target_unreferenced": None}
     assert {k: eng.get(k) for k in want} == want
     assert sorted(want) == engine_setting_keys("cupy-noloop-2dsky")
     assert not any(k.startswith("dist_") or k.startswith("xla") for k in eng)
@@ -896,13 +896,20 @@ def test_resident_settings_recorded_at_first_start_and_read_from_the_record(tmp_
     cli.first_start(_parse_rift_run(cli, ["--run-dir", tgt_dir, "--resident-backend", "cupy-noloop-2dsky",
                                           "--resident-target-sigma", "0.1"] + common))
     eng_t = json.loads((tgt_dir / "engine.json").read_text(encoding="utf-8"))
-    assert (eng_t["target_sigma"], eng_t["target_min_draws"], eng_t["target_depth"]) == (0.1, 65536, 20.0)
+    assert ((eng_t["target_sigma"], eng_t["target_min_draws"], eng_t["target_depth"], eng_t["target_unreferenced"])
+            == (0.1, 65536, 20.0, "floor"))
+    # A depth-rule run recorded before target_unreferenced existed (tsig2) keeps the plain target.
+    (tgt_dir / "engine.json").write_text(json.dumps({k: v for k, v in eng_t.items() if k != "target_unreferenced"}))
+    _args, meta_t = resident._load_meta_and_args(str(tgt_dir), [], "cupy-noloop-2dsky", "network-2d")
+    assert cupy_settings(meta_t)["target_depth"] == 20.0 and cupy_settings(meta_t)["target_unreferenced"] is None
     # A target run recorded before the depth rule existed (tsig1) reads as no depth rule.
-    (tgt_dir / "engine.json").write_text(json.dumps({k: v for k, v in eng_t.items() if k != "target_depth"}))
+    (tgt_dir / "engine.json").write_text(json.dumps({k: v for k, v in eng_t.items()
+                                                     if k not in ("target_depth", "target_unreferenced")}))
     _args, meta_t = resident._load_meta_and_args(str(tgt_dir), [], "cupy-noloop-2dsky", "network-2d")
     assert cupy_settings(meta_t)["target_depth"] is None and cupy_settings(meta_t)["target_sigma"] == 0.1
     for bad in ({"target_min_draws": 4096}, {"target_sigma": 0.0}, {"target_sigma": 0.1, "target_min_draws": 0},
-                {"target_depth": 20.0}, {"target_sigma": 0.1, "target_depth": -1.0}):
+                {"target_depth": 20.0}, {"target_sigma": 0.1, "target_depth": -1.0},
+                {"target_unreferenced": "floor"}, {"target_sigma": 0.1, "target_unreferenced": "cap"}):
         try:
             engine_settings("cupy-noloop-2dsky", bad)
         except ValueError as exc:
