@@ -197,3 +197,29 @@ def test_mu_random_transverse_build_with_anisotropic_quantile_puff(tmp_path):
     assert '--puff-coordinate-system mu-random-transverse' in puff[0]
     assert '--puff-factor-parameter' not in puff[0] and '--force-away-quantile' not in puff[0]
     assert all('--puff-factor-parameter' in x and '--force-away-quantile 0.3' in x for x in puff[1:])
+
+
+def test_scale_narrows_a_nearly_singular_mass_direction(tmp_path):
+    # Chirp mass fixed up to float32 storage (std ~5e-7 Msun): the covariance is regularized.
+    # Scaling before the regularization pushed mc below the pinv cutoff, and the fallback
+    # variance (1e6) then made the "narrowed" puff 1000 Msun wide.
+    rng = np.random.default_rng(2)
+    P_list = []
+    for _ in range(200):
+        P = lalsimutils.ChooseWaveformParams()
+        m1, m2 = lalsimutils.m1m2(28.0, rng.uniform(0.2, 0.245))
+        P.m1, P.m2 = m1 * lal.MSUN_SI, m2 * lal.MSUN_SI
+        P.s1z, P.s2z = rng.uniform(-0.9, 0.9), rng.uniform(-0.9, 0.9)
+        P.fmin = P.fref = 20.
+        P_list.append(P)
+    lalsimutils.ChooseWaveformParams_array_to_xml(P_list, fname=str(tmp_path / 'in'))
+    width = {}
+    for scale in ('1', '0.03125'):
+        proc = _run(tmp_path, ['--parameter', 'mc', '--parameter', 'eta', '--parameter', 's1z', '--parameter', 's2z',
+                               '--puff-factor-parameter', 'mc:' + scale], out='s' + scale, puff_factor='1')
+        assert proc.returncode == 0, proc.stdout[-2000:]
+        assert 'SINGULAR' in proc.stdout
+        out = lalsimutils.xml_to_ChooseWaveformParams_array(str(tmp_path / ('s' + scale + '.xml.gz')))
+        width[scale] = np.std([P.extract_param('mc') / lal.MSUN_SI for P in out])
+    assert width['1'] < 1e-5, width
+    assert width['0.03125'] <= width['1'], width

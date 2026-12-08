@@ -424,10 +424,9 @@ if len(coord_names) >1:
     # while the constrained ones are pulled in.  Scaling the covariance this way preserves the
     # CORRELATION structure and stays positive semi-definite by construction, which the downstream
     # icov/force-away logic relies on.
-    if opts.puff_factor_parameter:
-        D = np.diag(puff_scale)
-        cov = D @ cov @ D
-        print(" ANISOTROPIC puff: per-parameter scales ", dict(zip(coord_names, puff_scale)))
+    # The scaling is applied AFTER the singular-matrix regularization below: scaling first can push
+    # a nearly singular direction under the pinv cutoff, and the regularization then gives it the
+    # fallback variance (1e6), widening the direction the option was asked to narrow.
 
     # Check for singularities
     if np.min(np.linalg.eig(cov)[0])<1e-10 and not ((opts.eccentric_phase_coordinates or unwrap_dict) and opts.puff_factor==0):
@@ -439,6 +438,11 @@ if len(coord_names) >1:
         # 
         icov_proposed = icov_pseudo+np.diag(diag_terms)
         cov= np.linalg.inv(icov_proposed)
+
+    if opts.puff_factor_parameter:
+        D = np.diag(puff_scale)
+        cov = D @ cov @ D
+        print(" ANISOTROPIC puff: per-parameter scales ", dict(zip(coord_names, puff_scale)))
 
     cov_orig = np.array(cov)  # force copy
     # FORCE-AWAY METRIC.
