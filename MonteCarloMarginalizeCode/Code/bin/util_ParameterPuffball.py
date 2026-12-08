@@ -283,6 +283,10 @@ for spec in (opts.puff_factor_parameter or []):
         puff_scale[coord_names.index(nm)] = float(val)
     except ValueError:
         parser.error("--puff-factor-parameter needs NAME:VALUE with a numeric VALUE: " + spec)
+    if not (np.isfinite(puff_scale[coord_names.index(nm)]) and puff_scale[coord_names.index(nm)] > 0):
+        # A zero scale makes the covariance singular, and the regularization below then
+        # replaces it with a 1e6 variance: the opposite of pinning the coordinate.
+        parser.error("--puff-factor-parameter needs a finite positive scale: " + spec)
 if opts.force_away_quantile is not None:
     if not (0.0 < opts.force_away_quantile < 1.0):
         parser.error("--force-away-quantile must be in (0,1)")
@@ -481,7 +485,9 @@ if len(coord_names) >1:
 else:
     sigma = np.std(X) * (opts.puff_factor if unwrap_dict else 1.)
     if opts.puff_factor_parameter:
-        sigma *= puff_scale[0]
+        # The legacy one-coordinate puff ignores --puff-factor (unless unwrapped).  With the new
+        # option, the coordinate scale multiplies the global factor, as in the multi-coordinate branch.
+        sigma = np.std(X) * opts.puff_factor * puff_scale[0]
         print(" ANISOTROPIC puff: per-parameter scales ", dict(zip(coord_names, puff_scale)))
     cov = sigma*sigma
     cov_orig = np.atleast_2d(cov)
@@ -679,11 +685,21 @@ if opts.force_away > 0 or opts.force_away_quantile is not None:
     if opts.force_away_quantile is not None and len(Y) == 0:
         print(" force-away QUANTILE mode: no proposals survive the range downselect")
     elif opts.force_away_quantile is not None:
-        _fa_thresh = float(np.quantile(Y, opts.force_away_quantile))
-        print(" force-away QUANTILE mode: target rejection {:.0%} -> threshold {:.4f} grid-sigma"
+        # Reject exactly floor(q N) proposals, the closest first.  A threshold with a strict '>'
+        # rejects every proposal tied at the cutoff, including a sole survivor.  A stable sort
+        # breaks ties by row order.
+        _n_reject = int(np.floor(opts.force_away_quantile * len(Y)))
+        _order = np.argsort(Y, kind='stable')
+        _fa_thresh = float(Y[_order[_n_reject - 1]]) if _n_reject else 0.
+        print(" force-away QUANTILE mode: target rejection {:.0%} -> rejecting {} of {}, cutoff {:.4f} grid-sigma"
               " (d={}, N_grid={}, puffed-to-grid NN median {:.3f})".format(
-                  opts.force_away_quantile, _fa_thresh, len(coord_names), len(X), float(np.median(Y))))
-    Y_id = Y > _fa_thresh
+                  opts.force_away_quantile, _n_reject, len(Y), _fa_thresh, len(coord_names), len(X), float(np.median(Y))))
+    if opts.force_away_quantile is not None:
+        Y_id = np.ones(len(Y), dtype=bool)
+        if len(Y):
+            Y_id[_order[:_n_reject]] = False
+    else:
+        Y_id = Y > _fa_thresh
     if opts.force_away_unpuffed:
         # report where the rejections land, so it is visible whether the filter is doing the job it
         # exists for (killing core duplicates) or just thinning everything uniformly

@@ -15,10 +15,10 @@ CODE = Path(__file__).resolve().parents[1]
 from RIFT import lalsimutils  # noqa: E402
 
 
-def _grid(path, n=200, seed=5, tidal=False):
+def _grid(path, n=200, seed=5, tidal=False, outlier=False):
     rng = np.random.default_rng(seed)
     P_list = []
-    for _ in range(n):
+    for i in range(n):
         P = lalsimutils.ChooseWaveformParams()
         if tidal:
             P.m1, P.m2 = rng.uniform(1.4, 1.5) * lal.MSUN_SI, rng.uniform(1.25, 1.35) * lal.MSUN_SI
@@ -29,15 +29,17 @@ def _grid(path, n=200, seed=5, tidal=False):
                 a, cz, ph = rng.uniform(0.1, 0.8), rng.uniform(-0.9, 0.9), rng.uniform(0, 2 * np.pi)
                 sp = a * np.sqrt(1 - cz ** 2)
                 setattr(P, 's%dx' % k, sp * np.cos(ph)); setattr(P, 's%dy' % k, sp * np.sin(ph)); setattr(P, 's%dz' % k, a * cz)
+        if outlier and i == n - 1:
+            P.m1 = P.m2 = 69 * lal.MSUN_SI   # mc ~ 60, far from the rest (mc ~ 29)
         P.fmin = P.fref = 20.
         P_list.append(P)
     lalsimutils.ChooseWaveformParams_array_to_xml(P_list, fname=str(path))
     return P_list
 
 
-def _run(tmp_path, args, out='out', tidal=False, puff_factor='0.5'):
+def _run(tmp_path, args, out='out', tidal=False, puff_factor='0.5', outlier=False):
     if not (tmp_path / 'in.xml.gz').exists():
-        _grid(tmp_path / 'in', tidal=tidal)
+        _grid(tmp_path / 'in', tidal=tidal, outlier=outlier)
     env = dict(os.environ, PYTHONPATH=str(CODE) + os.pathsep + os.environ.get('PYTHONPATH', ''), OMP_NUM_THREADS='1')
     cmd = [sys.executable, str(CODE / 'bin/util_ParameterPuffball.py'), '--inj-file', str(tmp_path / 'in.xml.gz'),
            '--inj-file-out', str(tmp_path / out), '--puff-factor', puff_factor, '--fref', '20', '--fmin', '20',
@@ -88,6 +90,18 @@ def test_quantile_force_away_measures_tidal_distances_in_log_chart(tmp_path):
     # A puff of 0.5 grid-sigma in 4 dimensions lands about one grid-sigma from its nearest parent.
     # Mixing log(lambda) with lambda puts it hundreds of grid-sigma away.
     assert 0.05 < median < 5, median
+    kept, total = map(int, re.search(r'Puffball distance rejection size change\s+(\d+)\s+(\d+)', proc.stdout).groups())
+    assert kept == total - int(np.floor(0.5 * total)), (kept, total)
+
+
+def test_quantile_keeps_a_sole_survivor(tmp_path):
+    # Only the outlier's proposal passes the mc cut.  Rejecting 30% of one point rejects none.
+    proc = _run(tmp_path, ['--parameter', 'mc', '--parameter', 'eta', '--downselect-parameter', 'mc',
+                           '--downselect-parameter-range', '[50,80]', '--force-away-quantile', '0.3',
+                           '--force-away-unpuffed', '--fail-if-empty'], outlier=True)
+    assert 'Range downselect :  1 200' in proc.stdout, [l for l in proc.stdout.splitlines() if 'downselect' in l]
+    assert proc.returncode == 0, proc.stdout[-2000:]
+    assert len(lalsimutils.xml_to_ChooseWaveformParams_array(str(tmp_path / 'out.xml.gz'))) == 1
 
 
 @pytest.mark.parametrize('flags', [[], ['--force-away-quantile', '0.3', '--force-away-unpuffed']])
@@ -106,19 +120,45 @@ def test_one_coordinate_quantile_force_away_runs(tmp_path):
     assert 'force-away QUANTILE mode' in proc.stdout
 
 
-def test_one_coordinate_puff_factor_parameter_scales_the_shift(tmp_path):
-    P_in = _grid(tmp_path / 'in')
-    mc_in = np.array([P.extract_param('mc') for P in P_in]) / lal.MSUN_SI
+def _one_coordinate_shifts(tmp_path, cases):
+    _grid(tmp_path / 'in')
+    P_in = lalsimutils.xml_to_ChooseWaveformParams_array(str(tmp_path / 'in.xml.gz'))   # as stored
+    # Spins are untouched by an mc-only puff: they identify each output row's parent.  The
+    # legacy one-coordinate path can drop a row at the eta=1/4 edge, so match rather than zip.
+    key = lambda P: (P.s1x, P.s1y, P.s1z, P.s2x, P.s2y, P.s2z)
+    mc_in = {key(P): P.extract_param('mc') / lal.MSUN_SI for P in P_in}
     shifts = []
-    for name, extra in [('control', []), ('narrow', ['--puff-factor-parameter', 'mc:0.03125'])]:
-        proc = _run(tmp_path, ['--parameter', 'mc'] + extra, out=name)
+    for k, (puff_factor, extra) in enumerate(cases):
+        name = 'case%d' % k
+        proc = _run(tmp_path, ['--parameter', 'mc'] + extra, out=name, puff_factor=puff_factor)
         assert proc.returncode == 0, proc.stdout[-2000:]
         out = lalsimutils.xml_to_ChooseWaveformParams_array(str(tmp_path / (name + '.xml.gz')))
-        assert len(out) == len(P_in)
-        shifts.append(np.array([P.extract_param('mc') for P in out]) / lal.MSUN_SI - mc_in)
+        assert len(out) >= 0.95 * len(P_in)
+        shifts.append({key(P): P.extract_param('mc') / lal.MSUN_SI - mc_in[key(P)] for P in out})
+    common = sorted(set.intersection(*(set(s) for s in shifts)))
+    shifts = [np.array([s[k] for k in common]) for s in shifts]
     assert np.abs(shifts[0]).max() > 0
+    return shifts
+
+
+def test_one_coordinate_puff_factor_parameter_scales_the_shift(tmp_path):
+    # The legacy one-coordinate puff ignores --puff-factor; at factor 1 the option scales it by s.
+    control, narrow = _one_coordinate_shifts(tmp_path, [('1', []), ('1', ['--puff-factor-parameter', 'mc:0.03125'])])
     # masses round-trip through the XML at ~1e-6 Msun
-    np.testing.assert_allclose(shifts[1], 0.03125 * shifts[0], rtol=1e-3, atol=1e-5)
+    np.testing.assert_allclose(narrow, 0.03125 * control, rtol=1e-3, atol=1e-5)
+
+
+def test_one_coordinate_scale_multiplies_global_puff_factor(tmp_path):
+    small, large = _one_coordinate_shifts(tmp_path, [('0.2', ['--puff-factor-parameter', 'mc:0.5']),
+                                                     ('2.0', ['--puff-factor-parameter', 'mc:0.5'])])
+    np.testing.assert_allclose(large, 10 * small, rtol=1e-3, atol=1e-5)
+
+
+@pytest.mark.parametrize('spec', ['mc:0', 'mc:-0.5', 'mc:nan', 'mc:inf'])
+def test_puff_factor_parameter_requires_finite_positive_scale(tmp_path, spec):
+    proc = _run(tmp_path, ['--parameter', 'mc', '--parameter', 'eta', '--puff-factor-parameter', spec])
+    assert proc.returncode != 0
+    assert 'finite positive' in proc.stdout, proc.stdout[-1000:]
 
 
 def test_puff_factor_parameter_must_name_a_parameter(tmp_path):
@@ -132,3 +172,28 @@ def test_quantile_refused_with_two_periodic_coordinates(tmp_path):
                            '--unwrap-parameter', 'phi1', '--unwrap-parameter', 'phi2', '--force-away-quantile', '0.3'])
     assert proc.returncode != 0
     assert '--force-away-quantile' in proc.stdout and 'periodic' in proc.stdout
+
+
+NEW_PUFF_FLAGS = ' --puff-factor-parameter mc:0.03125 --force-away-quantile 0.3 --force-away-unpuffed'
+
+
+def test_mu_discovery_stage_drops_covariance_flags_and_refinement_keeps_them():
+    from RIFT.misc import mu_puffball_pipeline as policy
+    legacy = ('--parameter mc --parameter delta_mc --parameter s1z_bar --parameter s2z_bar '
+              '--puff-factor 2 --force-away 0.05 --fref 20' + NEW_PUFF_FLAGS)
+    first, refine = policy.stage_arguments(['3 --parameter mc', 'G2 --parameter mu1'], legacy)
+    for flag in ('--puff-factor-parameter', '--force-away-quantile', '--force-away-unpuffed'):
+        assert flag not in first and flag in refine
+
+
+def test_mu_random_transverse_build_with_anisotropic_quantile_puff(tmp_path):
+    from test_q_time_pregrid_dag import _build
+    result, run = _build(tmp_path, 'scheduled', [
+        '--internal-puff-mu-random-transverse', '--internal-n-iterations-subdag-max', '2',
+        '--rf-transverse-spin-coordinates', 'geometric4', '--internal-force-puff-iterations', '20',
+        '--internal-puff-transverse', '--internal-puff-anisotropic', '--internal-puff-force-away-quantile', '0.3'])
+    assert result.returncode == 0, result.stdout[-6000:]
+    puff = (run / 'args_puff_list.txt').read_text().splitlines()
+    assert '--puff-coordinate-system mu-random-transverse' in puff[0]
+    assert '--puff-factor-parameter' not in puff[0] and '--force-away-quantile' not in puff[0]
+    assert all('--puff-factor-parameter' in x and '--force-away-quantile 0.3' in x for x in puff[1:])
