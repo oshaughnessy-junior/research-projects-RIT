@@ -588,6 +588,26 @@ def test_crash_on_key_strikes_and_barren_limit(tmp_path):
     state_b = json.load(open(run_b / "ctl" / "supervisor_state.json", encoding="utf-8"))
     assert state_b["strikes"] == {}
 
+    # Part C. Protects: under spool, a barren pilot takes no more leases; beside a live pilot it
+    # waits and exits with the run's status, so its DAG node does not fail a run another pilot
+    # carries; alone it exits 6.  Oracle: analytic (the run ends 4, no freeze by version 1).
+    run_c = tmp_path / "spool_barren"
+    cmd_c = _base_cmd(run_c, ["--set", "learn_per_stream=5", "--set", "max_learn_versions=1", "--transport", "spool",
+                              "--fleet", "2", "--min-lease-rows", "5", "--poll", "0.05"])
+    good = subprocess.Popen(cmd_c, env=_env({"LEDGER_FAKE_SLEEP": "0.5"}), stdout=subprocess.DEVNULL,
+                            stderr=subprocess.DEVNULL)
+    t_end = time.time() + 120
+    while not glob.glob(str(run_c / "spool" / "pilots" / "*.json")) and time.time() < t_end:
+        time.sleep(0.1)                                   # the bad pilot starts beside a live one
+    bad = subprocess.Popen(cmd_c, env=_env({"LEDGER_FAKE_CRASH_KEY": "all"}), stdout=subprocess.DEVNULL,
+                           stderr=subprocess.DEVNULL)
+    assert (bad.wait(timeout=240), good.wait(timeout=240)) == (4, 4)
+    assert len(controller.Run(str(run_c)).ledger()[0]) == 20
+    run_d = tmp_path / "spool_barren_alone"
+    cmd_d = _base_cmd(run_d, ["--set", "learn_per_stream=5", "--set", "max_learn_versions=1", "--transport", "spool",
+                              "--poll", "0.05"])
+    assert _run_bounded(cmd_d, env=_env({"LEDGER_FAKE_CRASH_KEY": "all"})).returncode == 6
+
 
 def test_redline_off_noloop_returns_exit_5(tmp_path):
     """(8) OFF_NOLOOP line in lease log returns EXIT_REDLINE (5) and keeps run FAILED."""

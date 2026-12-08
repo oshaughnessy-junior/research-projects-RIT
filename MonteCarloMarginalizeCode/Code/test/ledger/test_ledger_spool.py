@@ -230,17 +230,28 @@ def test_a_pilot_told_to_stop_says_so_and_any_pilot_resumes(clean_run, tmp_path)
 
 
 def test_a_pilot_whose_engine_cannot_start_leaves_and_the_other_finishes(clean_run, tmp_path):
-    """Protects: a pilot on a node where the engine cannot start takes three leases at most and
-    leaves with status 6; it marks no point failed, its leases are given out again, and the
-    other pilot finishes the run.  A stale tick lock and a stale start lock left by dead
-    pilots do not stop a run.  Oracle: metamorphic, and analytic for the lease count."""
+    """Protects: a pilot on a node where the engine cannot start takes three leases at most; it
+    marks no point failed, its leases are given out again, and the other pilot finishes the
+    run.  While another pilot is live it waits and leaves with the run's status, so that its
+    scheduler node does not fail a run that certifies; alone it leaves at once with status 6.
+    A stale tick lock and a stale start lock left by dead pilots do not stop a run.
+    Oracle: metamorphic, and analytic for the lease count."""
     run_dir = str(tmp_path / "bad")
     os.makedirs(os.path.join(run_dir, "ctl"))
     for lock in (os.path.join(run_dir, "ctl", "tick.lock"), os.path.join(run_dir, "start.lock")):
         open(lock, "w").write("a-dead-pilot")
         os.utime(lock, (time.time() - 3600, time.time() - 3600))
-    bad, good = _pilots(run_dir, 2, env_each=[dict(LEDGER_FAKE_BROKEN="1"), dict(LEDGER_FAKE_SLEEP="0.003")])
-    assert bad.wait(timeout=400) == 6 and good.wait(timeout=400) == 0
+    cmd, env = _command(run_dir, ["--transport", "spool", "--fleet", "2", "--poll", "0.2"])
+    good = subprocess.Popen(cmd, env=dict(env, LEDGER_FAKE_SLEEP="0.003"), stdout=subprocess.DEVNULL,
+                            stderr=subprocess.DEVNULL)
+    t_end = time.time() + 120
+    while not glob.glob(os.path.join(run_dir, "spool", "pilots", "*.json")) and time.time() < t_end:
+        time.sleep(0.1)                                     # the bad pilot starts beside a live one
+    bad = subprocess.Popen(cmd, env=dict(env, LEDGER_FAKE_BROKEN="1"), stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    assert bad.wait(timeout=400) == 0 and good.wait(timeout=400) == 0
+    alone_dir = str(tmp_path / "alone")
+    (alone,) = _pilots(alone_dir, 1, env_each=[dict(LEDGER_FAKE_BROKEN="1")])
+    assert alone.wait(timeout=120) == 6 and len(_records(alone_dir)) == inproc.BARREN_LIMIT
     a, b = (json.load(open(os.path.join(d, "certificate.json"))) for d in (clean_run, run_dir))
     assert a["estimate"] == b["estimate"] and b["failed_rows"] == 0
     recs = _records(run_dir)
@@ -659,6 +670,39 @@ def test_a_tick_settles_a_record_once_and_leases_no_row_of_an_open_ticket(tmp_pa
     out = [tuple(k) for n in a.names("open") for k in json.load(open(spool.read_json(a.p("open", n))["keys"]))["keys"]]
     assert len(out) == len(set(out))
     assert set(out) == (set(keys[5:]) | set(tuple(k) for k in json.load(open(other["keys"]))["keys"]))
+
+
+@pytest.mark.parametrize("case", ["read", "unread", "ran"])
+def test_a_ticket_claimed_during_a_tick_is_not_leased_again(tmp_path, monkeypatch, case):
+    """Protects: a ticket that another pilot claims after the tick listed it as open, and
+    before the tick read it, is read under its new name: its rows get no second lease, and
+    its lease holds the version open until its record is read, also when its rows are in.
+    If this host cannot read it there either, the tick ends.  Oracle: analytic (the tick
+    waits, or ends, and writes no lease and no version)."""
+    run_dir, a, b = _two_leases(tmp_path)
+    ta, _ = a.claim()
+    a.beat([ta["base"]])
+    _engine_here(run_dir, ta)
+    _record(a, run_dir, ta)
+    a.beat([])
+    state_file = os.path.join(run_dir, "ctl", "supervisor_state.json")
+    listing = a.outstanding
+
+    def b_claims_after_the_listing():                       # the listing the tick reads the busy rows from
+        got = listing()
+        if ta["base"] in json.load(open(state_file))["settled"] and b.names("open"):
+            tb, _ = b.claim()
+            if case == "ran":                               # its engine wrote every row; no record yet
+                _engine_here(run_dir, tb)
+            if case == "unread":                            # a claimed ticket this host cannot read yet
+                read = spool.read_json
+                monkeypatch.setattr(spool, "read_json", lambda path: None if "claimed" + os.sep in path else read(path))
+        return got
+    monkeypatch.setattr(a, "outstanding", b_claims_after_the_listing)
+    leases = sorted(os.listdir(os.path.join(run_dir, "leases")))
+    assert a.tick(2, 32) == (None if case == "unread" else "wait")
+    assert sorted(os.listdir(os.path.join(run_dir, "leases"))) == leases and not a.names("open")
+    assert len(os.listdir(os.path.join(run_dir, "artifacts"))) == 1
 
 
 def test_head_is_looked_for_in_a_listing_and_never_taken_as_absent(tmp_path, monkeypatch):

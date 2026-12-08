@@ -37,8 +37,11 @@ first read the record.  A record, like a lock, is written under another name and
 its name never shows without its content.  A launch that ended on SIGTERM was stopped,
 whether the signal reached the pilot first or its engine.
 A pilot whose leases end three times
-in a row with rows missing and no evidence against one point leaves with status 6, so a
-node with a bad device takes three leases at most.
+in a row with rows missing and no evidence against one point takes no more leases, so a
+node with a bad device takes three leases at most.  While another pilot is live it waits
+and leaves with the run's status, so that the scheduler node it runs in does not fail a run
+that certifies; alone it leaves with status 6.  A tick reads a ticket claimed since its
+listing under the new name, so the ticket's rows get no second lease.
 
 An engine ends with its lease.  A pilot kills an engine that shows no sign of work for
 `engine_idle` seconds, and records that as the engine's own death (inproc.settle).  It kills
@@ -436,6 +439,14 @@ class Spool:
             busy, running = [], 0
             for base, (path, pilot) in out.items():
                 ticket = read_json(path)
+                if ticket is None and pilot is None:
+                    # claimed since the listing: a claim is a rename, so the ticket is under claimed/
+                    for n in self.names("claimed"):
+                        if n[:-5].rsplit(".", 1)[0] == base:
+                            path, pilot = self.p("claimed", n), n[:-5].rsplit(".", 1)[1]
+                            ticket = read_json(path)
+                    if ticket is None:
+                        return None                       # its rows may be coming; the next tick reads it
                 meta = read_json(ticket["keys"]) if ticket else None
                 if meta is None:
                     continue
@@ -631,11 +642,16 @@ def _run_resident(run_dir, resident_command, cwd=None, engines=1, gpus=None, bud
                     return leave(EXIT_BUDGET)
 
                 if barren >= BARREN_LIMIT:
-                    if not slots:
+                    if not slots and sp.about["slots"]:
                         _shutdown_resident_workers(workers, resident_cancel_grace)
                         print("ledger run: %d leases in a row ended on this pilot with rows missing and no evidence "
-                              "against one point; its engine is not working, see %s.  It marked no point failed." % (
-                                  barren, os.path.join(run_dir, "logs")), flush=True)
+                              "against one point; its engine is not working, see %s.  It marked no point failed, "
+                              "and takes no more leases." % (barren, os.path.join(run_dir, "logs")), flush=True)
+                        sp.about["slots"] = 0             # the card offers the others no slot of this pilot
+                        sp.beat()
+                        sp.event("no more leases", barren=barren)
+                    # As in run(): beside a live pilot wait and leave with the run's status; alone leave.
+                    if not slots and not sp.live_slots():
                         return leave(EXIT_ENGINE)
                     time.sleep(poll)
                     continue
@@ -819,10 +835,16 @@ def run(run_dir, engine_command, cwd=None, engines=1, gpus=None, budget=float("i
                           "with any pilot", flush=True)
                     return leave(EXIT_BUDGET)
                 if barren >= BARREN_LIMIT:
-                    if not slots:
+                    if not slots and sp.about["slots"]:
                         print("ledger run: %d leases in a row ended on this pilot with rows missing and no evidence "
-                              "against one point; its engine is not working, see %s.  It marked no point failed." % (
-                                  barren, os.path.join(run_dir, "logs")), flush=True)
+                              "against one point; its engine is not working, see %s.  It marked no point failed, "
+                              "and takes no more leases." % (barren, os.path.join(run_dir, "logs")), flush=True)
+                        sp.about["slots"] = 0             # the card offers the others no slot of this pilot
+                        sp.beat()
+                        sp.event("no more leases", barren=barren)
+                    # While another pilot is live this one waits and leaves with the run's status, which is
+                    # what a scheduler that runs each pilot as a node of one stage reads.  Alone it leaves.
+                    if not slots and not sp.live_slots():
                         return leave(EXIT_ENGINE)
                     time.sleep(poll)
                     continue
