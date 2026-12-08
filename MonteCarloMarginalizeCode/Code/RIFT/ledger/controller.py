@@ -380,6 +380,8 @@ def tick(run, engines=1, defer=(), busy=(), min_lease_rows=1, hold=False):
     hist = load_history(run, arts, rows, head)
     cur = hist[-1]
     missing = cur["plan"]["ok"] & np.isnan(cur["lnl"])
+    if cfg.get("extrinsic_required") and cur["kind"] == "frozen":
+        missing |= lacks_extrinsic(run, v, cur["plan"], cur["lnl"])
     if missing.any():
         coming = set((int(s), int(i)) for ver, s, i in busy if ver == v)
         todo = missing & np.array([(int(s), int(i)) not in coming
@@ -431,6 +433,78 @@ def tick(run, engines=1, defer=(), busy=(), min_lease_rows=1, hold=False):
     run.set_head(**dict(head, per_stream=per))
     return dict(action="again", note="frozen round extended to %d per stream" % per, n_eff=res["estimate"]["n_eff"],
                 checks=res["checks"], efficiency=res["efficiency"])
+
+
+def lacks_extrinsic(run, version, pl, lnl):
+    """Rows of a frozen version with a finite ln L and no sidecar line (extrinsic.py): under the
+    configuration key `extrinsic_required` (a final stage) the tick leases them again.  A row is
+    the same when evaluated again, so its first row stands and the new run adds the draws."""
+    side = extrinsic.read_sidecars(run.p("ledger"), version)
+    return pl["ok"] & np.isfinite(lnl) & np.array(
+        [(version, int(s), int(i)) not in side for s, i in zip(pl["stream"], pl["index"])], dtype=bool)
+
+
+# Directories a final stage copies from its certified run; the rest it starts empty.
+FINAL_COPIED = ("artifacts", "plans", "leases", "ledger")
+
+
+def make_final(parent, child, target_n_eff, overrides=None, engine_update=None):
+    """Start a final stage of the certified run `parent` in the new directory `child`.
+
+    The child is a copy of the parent's proposals, plans, leases and rows, at the parent's
+    frozen version, with a larger target (`target_n_eff`), `extrinsic_required` set, and
+    `final_of` naming the parent and the hash of its certificate.  Its HEAD is the parent's,
+    set back to FROZEN, so the next tick leases the extrinsic draws the parent's frozen rows lack
+    and then extends the same frozen round until the stop rule holds at the new target.  The
+    parent is not changed, so its certificate stays verifiable.  `max_frozen_per_stream` is
+    raised to twice the draws the parent's efficiency forecasts, unless `overrides` sets it.
+    `engine_update` is merged into the copied engine.json, whose run-directory paths are
+    rewritten to the child's.  Returns the child's configuration."""
+    parent, child = os.path.abspath(parent), os.path.abspath(child)
+    prun = Run(parent)
+    head = prun.head() or {}
+    cert_path = prun.p("certificate.json")
+    if head.get("state") != "DONE" or not os.path.exists(cert_path):
+        raise SystemExit("rift-run final: %s is not a finished run with a certificate (state %s)"
+                         % (parent, head.get("state")))
+    cert = json.load(open(cert_path))
+    if not cert.get("certified"):
+        raise SystemExit("rift-run final: the certificate of %s is not certified" % parent)
+    if os.path.exists(os.path.join(child, "config.json")):
+        raise FileExistsError("config.json exists in %s" % child)
+    cfg = dict(prun.cfg)
+    n_eff, per = float(cert["estimate"]["n_eff"]), int(cert["per_stream"])
+    if target_n_eff <= n_eff:
+        raise SystemExit("rift-run final: target n_eff %g is not above the certified %g" % (target_n_eff, n_eff))
+    cfg.update(target_n_eff=float(target_n_eff),
+               max_frozen_per_stream=max(int(cfg["max_frozen_per_stream"]),
+                                         int(np.ceil(2.0 * per * target_n_eff / max(n_eff, 1.0)))))
+    for k, v in (overrides or {}).items():
+        if k not in DEFAULTS:
+            raise ValueError("unknown configuration key: %s" % k)
+        cfg[k] = type(DEFAULTS[k])(v)
+    cfg.update(extrinsic_required=True,
+               final_of=dict(run=parent, certificate_sha256=sha256_file(cert_path), version=int(cert["version"]),
+                             per_stream=per, n_eff=n_eff))
+    import shutil
+    os.makedirs(child, exist_ok=True)
+    for d in FINAL_COPIED:
+        if os.path.isdir(prun.p(d)):
+            shutil.copytree(prun.p(d), os.path.join(child, d), dirs_exist_ok=False)
+    engine = json.load(open(prun.p("engine.json")))
+    for k in ("command", "resident_command", "cleanup"):
+        if isinstance(engine.get(k), str):
+            engine[k] = engine[k].replace(parent, child)
+    engine.update(engine_update or {})
+    write_atomic(os.path.join(child, "engine.json"), json.dumps(engine, indent=1, sort_keys=True))
+    if engine.get("cleanup"):
+        os.makedirs(os.path.dirname(engine["cleanup"]), exist_ok=True)
+    write_atomic(os.path.join(child, "HEAD.json"),
+                 canonical(dict({k: v for k, v in head.items() if k != "reason"}, state="FROZEN")))
+    # config.json last: it marks the directory as a started run
+    write_atomic(os.path.join(child, "config.json"), json.dumps(cfg, indent=1, sort_keys=True))
+    write_atomic(os.path.join(child, "config.sha256"), sha256_file(os.path.join(child, "config.json")) + "\n")
+    return cfg
 
 
 def certificate(run, hist, rows, stat):

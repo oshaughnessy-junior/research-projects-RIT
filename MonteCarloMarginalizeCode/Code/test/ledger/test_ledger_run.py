@@ -912,6 +912,45 @@ def test_extrinsic_samples_are_the_frozen_rows_joined_with_their_own_draws(tmp_p
     assert "extrinsic_posterior_samples.dat" not in tables
 
 
+def test_a_final_stage_extends_the_frozen_round_with_extrinsic_draws_and_leaves_the_run(tmp_path):
+    """Protects: `rift-run final` copies a certified run made without extrinsic draws, leases the
+    frozen rows again for their draws (the same rows), extends the same frozen round to the larger
+    target, and certifies it with extrinsic_posterior_samples.dat; the first run's files and its
+    `verify` do not change.
+    Oracle: analytic, as in the test above (E[mc] = MU_mc; distance - 100 mc has sd 30); and
+    differential: the final round's first rows are the first run's, bit for bit."""
+    parent, child = str(tmp_path / "run"), str(tmp_path / "final")
+    cmd, env = _command(parent)
+    assert run_bounded(cmd, env=env).returncode == 0
+    before = {f: controller.sha256_file(os.path.join(parent, f))
+              for f in ("certificate.json", "posterior_samples.dat", "HEAD.json", "config.json")}
+    first = json.load(open(os.path.join(parent, "certificate.json")))
+    env = dict(env, LEDGER_FAKE_EXTRINSIC="3")
+    final = [sys.executable, "-B", RIFT_RUN, "final", "--run-dir", parent, "--final-dir", child, "--target-n-eff", "1500"]
+    assert run_bounded(final, env=env).returncode == 0
+    assert before == {f: controller.sha256_file(os.path.join(parent, f)) for f in before}
+    assert not any(f.startswith("extr-") for f in os.listdir(os.path.join(parent, "ledger")))
+    assert verify_as(parent, "cli")[0] == 0
+
+    cert = json.load(open(os.path.join(child, "certificate.json")))
+    assert cert["certified"] and cert["estimate"]["n_eff"] >= 1500 and cert["version"] == first["version"]
+    assert cert["per_stream"] > first["per_stream"]
+    assert cert["config"]["final_of"]["certificate_sha256"] == before["certificate.json"]
+    info = cert["products"]["extrinsic"]
+    assert not (info["missing"] or info["lnL_mismatch"] or info["failed"]), info
+    rows_p, rows_c = controller.Run(parent).ledger()[0], controller.Run(child).ledger()[0]
+    assert all(rows_c[k]["lnL"] == r["lnL"] for k, r in rows_p.items())
+    dat = np.genfromtxt(os.path.join(child, "extrinsic_posterior_samples.dat"), names=True)
+    n_eff = cert["estimate"]["n_eff"]
+    resid = dat["distance"] - fake_engine.EXTR_SLOPE * dat["mc"]
+    assert abs(dat["mc"].mean() - fake_engine.MU[0]) < 4 * fake_engine.SD[0] / np.sqrt(n_eff)
+    assert abs(resid.std() / fake_engine.EXTR_SD - 1) < 0.1, resid.std()
+    status, out = verify_as(child, "cli")
+    assert status == 0, out["certificate"]
+    refused = run_bounded(final + ["--set", "seed=3"], env=env, stderr=subprocess.PIPE, text=True)
+    assert refused.returncode != 0 and "fixed" in refused.stderr
+
+
 def test_reported_parameters_and_the_prior_density():
     """Protects: chi_eff, chi_p, q and mc are the standard definitions, and the prior density is
     normalised on its stated support, including an eta range that ends below 0.25.
