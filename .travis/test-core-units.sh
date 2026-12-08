@@ -101,6 +101,7 @@ FILES=(
   # -- pseudo_pipe: CIP --n-eff overrides (internal, internal-last, lower bound)
   "$C/test/test_pseudo_pipe_cip_neff_overrides.py"
   "$C/test/test_pseudo_pipe_explode_jobs_last.py"
+  "$C/test/test_cip_n_eff_last_reaches_workers.py"
   "$C/test/test_auxiliary_grid_transfers.py"
   # The Bilby-convention noise evidence: its normalization is checked against the
   # 4/T sum |d|^2/S formula through the real ComplexIP, so a factor of two regresses
@@ -661,7 +662,9 @@ done
 # functions, no skips; 10 passed locally) -> PROVISIONAL 1800.
 # test_pseudo_pipe_explode_jobs_last.py adds 4 tests (one three-case parametrize plus one
 # function, no skips; 4 passed locally) -> PROVISIONAL 1804.
-EXPECTED_TESTS=1804
+# test_cip_n_eff_last_reaches_workers.py adds 13 tests (a 2x5 builder parametrize, needs lal,
+# plus a three-case parametrize; no skips; 13 passed locally) -> PROVISIONAL 1817.
+EXPECTED_TESTS=1817
 # Outcomes, not just exit status: a collection floor cannot see a test that collects, runs and
 # asserts nothing, and a pytest.skip can quietly absorb a lost gate.  The 13 skips are
 # environment legs -- cupy in test_seeding_reproducibility, device legs in
@@ -715,7 +718,8 @@ EXPECTED_TESTS=1804
 # test_fd_roll_epoch.py (#559): +7 passes -> PROVISIONAL 1757.
 # test_pseudo_pipe_cip_neff_overrides.py: +10 passes -> PROVISIONAL 1767.
 # test_pseudo_pipe_explode_jobs_last.py: +4 passes -> PROVISIONAL 1771.
-EXPECTED_PASSED=1771
+# test_cip_n_eff_last_reaches_workers.py: +13 passes -> PROVISIONAL 1784.
+EXPECTED_PASSED=1784
 # PR #382: +1 skip, the CuPy leg of test_cached_matern_gp.py (no GPU on the CI runner).
 # The six solver="gs" tests in test_td_inner_product.py need tdanalysis >= 1.1, which this
 # job does not install, so they skip here; ci.yml's time-domain likelihood step runs them
