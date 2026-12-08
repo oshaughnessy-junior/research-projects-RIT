@@ -642,11 +642,16 @@ def _run_resident(run_dir, resident_command, cwd=None, engines=1, gpus=None, bud
                     return leave(EXIT_BUDGET)
 
                 if barren >= BARREN_LIMIT:
-                    if not slots:
+                    if not slots and sp.about["slots"]:
                         _shutdown_resident_workers(workers, resident_cancel_grace)
                         print("ledger run: %d leases in a row ended on this pilot with rows missing and no evidence "
-                              "against one point; its engine is not working, see %s.  It marked no point failed." % (
-                                  barren, os.path.join(run_dir, "logs")), flush=True)
+                              "against one point; its engine is not working, see %s.  It marked no point failed, "
+                              "and takes no more leases." % (barren, os.path.join(run_dir, "logs")), flush=True)
+                        sp.about["slots"] = 0             # the card offers the others no slot of this pilot
+                        sp.beat()
+                        sp.event("no more leases", barren=barren)
+                    # As in run(): beside a live pilot wait and leave with the run's status; alone leave.
+                    if not slots and not sp.live_slots():
                         return leave(EXIT_ENGINE)
                     time.sleep(poll)
                     continue
