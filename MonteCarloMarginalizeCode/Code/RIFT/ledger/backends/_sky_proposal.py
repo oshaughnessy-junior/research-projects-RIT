@@ -745,6 +745,54 @@ def verify_sky_records(run_dir: str, rows: dict, engine: dict[str, Any]) -> dict
                 ok=not unknown and not two)
 
 
+def _shard_rows(run_dir: str) -> list[dict[str, Any]]:
+    """Every whole row of the run's shards (a torn last line is skipped)."""
+    out = []
+    for f in sorted(glob.glob(os.path.join(run_dir, "ledger", "shard-*.jsonl"))):
+        with open(f, "r", encoding="utf-8", errors="replace") as fh:
+            for line in fh:
+                try:
+                    out.append(json.loads(line))
+                except ValueError:
+                    continue
+    return out
+
+
+def target_reference(run_dir: str, version: int) -> float | None:
+    """The reference of a target-sigma depth rule for rows of ``version``: the largest ln L of
+    the OK rows of earlier versions.  Those versions are complete before ``version`` has a
+    lease, so every worker, and every restart, reads the same number.  None for the first."""
+    best = None
+    for r in _shard_rows(run_dir):
+        try:
+            v, lnl = int(r["v"]), r.get("lnL")
+        except (KeyError, TypeError, ValueError):
+            continue
+        if v < int(version) and r.get("status") == "OK" and lnl is not None and math.isfinite(float(lnl)):
+            best = float(lnl) if best is None else max(best, float(lnl))
+    return best
+
+
+def verify_target_refs(rows: dict) -> dict[str, Any]:
+    """Check the reference each row of a depth rule records (field ``target_ref``) against the
+    ledger: it must be the largest ln L of the OK rows of earlier versions."""
+    best: dict[int, float] = {}
+    for (v, _s, _i), r in rows.items():
+        lnl = r.get("lnL")
+        if r.get("status") == "OK" and lnl is not None and math.isfinite(float(lnl)):
+            best[int(v)] = max(best.get(int(v), -math.inf), float(lnl))
+    bad, named = {}, 0
+    for (v, _s, _i), r in rows.items():
+        if "target_ref" not in r:
+            continue
+        named += 1
+        earlier = [x for w, x in best.items() if w < int(v)]
+        want = max(earlier) if earlier else None
+        if r["target_ref"] != want:
+            bad.setdefault(str(v), dict(recorded=r["target_ref"], want=want))
+    return dict(rows_named=named, versions_wrong=bad, ok=not bad)
+
+
 def write_json_if_absent(path: str, payload: dict[str, Any]) -> None:
     """Create ``path`` holding ``payload`` unless it exists.  The text is written and synced
     under a name of this host and process, then linked, as spool.create_exclusive does: the

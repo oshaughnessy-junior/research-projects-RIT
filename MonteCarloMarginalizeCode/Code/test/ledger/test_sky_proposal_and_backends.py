@@ -1498,6 +1498,79 @@ def test_target_sigma_row_is_the_fixed_row_cut_at_its_first_tile_within_target()
 _TS_TILE, _TS_NMAX, _TS_FLOOR, _TS_ROWS = 512, 8192, 2048, 150
 
 
+def _write_shard(path, rows, torn=False):
+    with open(path, "w", encoding="utf-8") as fh:
+        for r in rows:
+            fh.write(json.dumps(r) + "\n")
+        if torn:
+            fh.write('{"v": 1, "s": 9, "i": 9, "status": "OK", "lnL": 99')
+
+
+def test_target_depth_stops_rows_far_below_earlier_versions_at_the_floor():
+    """Protects: with a target sigma and a depth D, a row whose ln L reads more than D below the
+    largest ln L of the earlier versions' OK rows stops at the draw floor, and is then the fixed
+    row of the floor's draws, bit for bit; a row of the first version, or one within D, is the
+    row without the depth rule; the reference is in the row's ln L units (after the ILE offset)
+    and recorded in the row; verify_target_refs fails a wrong reference.
+    Oracle: rows built by hand in the run's shards (a FAILED row and a torn line excluded);
+    the same backend with the depth rule off; the fixed row at the floor."""
+    from RIFT.ledger.backends._sky_proposal import target_reference, verify_target_refs
+
+    R = build_network_frame(_LOC_H1, _LOC_L1)
+    rng = np.random.default_rng(2027)
+    ct = rng.uniform(-1.0, 1.0, 50000)
+    ph = rng.uniform(0.0, 2.0 * np.pi, 50000)
+    prop = Defensive2DNetworkSkyProposal(R=R, gmst=_TEST_GMST).fit(ct, ph, _toy_sphere_logL(ct, ph - 0.5 * np.pi), seed=19)
+    tile, n_max, floor, offset = 512, 8192, 2048, 5.0
+
+    with tempfile.TemporaryDirectory() as run_dir:
+        os.makedirs(os.path.join(run_dir, "ledger"))
+        _write_shard(os.path.join(run_dir, "ledger", "shard-v01-n0000.jsonl"),
+                     [dict(v=1, s=0, i=0, status="OK", lnL=16.0), dict(v=1, s=0, i=1, status="OK", lnL=3.0),
+                      dict(v=1, s=0, i=2, status="FAILED", lnL=30.0)], torn=True)
+        _write_shard(os.path.join(run_dir, "ledger", "shard-v02-n0001.jsonl"),
+                     [dict(v=2, s=0, i=0, status="OK", lnL=40.0)])
+        assert target_reference(run_dir, 1) is None
+        assert target_reference(run_dir, 2) == 16.0 and target_reference(run_dir, 3) == 40.0
+
+        def backend(depth):
+            be = _toy_row_backend(prop, 2.0, tile, target=0.1, min_draws=floor)
+            be._target_depth, be._run_dir = depth, run_dir
+            be._pool, be._event_cfg = object(), {"manual_logarithm_offset": offset}
+            be._fetch_packed = lambda _row: ({}, 0.0)
+            be._select_sky_version = lambda _v: None
+            be._require_2d_sky = lambda _where: None
+            return be
+
+        deep, off = backend(20.0), backend(None)
+        fixed = _toy_row_backend(prop, 2.0, tile)
+        n_deep = 0
+        for seed in range(12):
+            # Version 2: reference 16.  The toy's rows read about -5.5 here, 21.5 below it.
+            row = deep.integrate_point([0.0] * 8, (2, 0, seed), seed, n_max)
+            ref = fixed._integrate_2d_sky_tiled(None, seed, floor)
+            assert row["target_ref"] == 16.0
+            if 16.0 - (ref[0] - offset) > 20.0:
+                n_deep += 1
+                assert row["ntotal"] == floor and row["lnL"] == ref[0] - offset and row["sigma"] == ref[1], (seed, row)
+            # Version 1 has no reference: the row is the row without the depth rule.
+            r1, r0 = deep.integrate_point([0.0] * 8, (1, 0, seed), seed, n_max), off.integrate_point([0.0] * 8, (1, 0, seed), seed, n_max)
+            assert r1["target_ref"] is None and (r1["lnL"], r1["ntotal"]) == (r0["lnL"], r0["ntotal"])
+            # Version 3: reference 40, but a depth of 50 keeps every row.
+            wide = backend(50.0)
+            r3, r0 = wide.integrate_point([0.0] * 8, (3, 0, seed), seed, n_max), off.integrate_point([0.0] * 8, (3, 0, seed), seed, n_max)
+            assert r3["target_ref"] == 40.0 and (r3["lnL"], r3["ntotal"]) == (r0["lnL"], r0["ntotal"])
+        assert n_deep >= 10, n_deep
+
+        rows = {(1, 0, 0): dict(status="OK", lnL=16.0), (1, 0, 1): dict(status="FAILED", lnL=None),
+                (2, 0, 0): dict(status="OK", lnL=20.0, target_ref=16.0),
+                (3, 0, 0): dict(status="OK", lnL=1.0, target_ref=20.0)}
+        good = verify_target_refs(rows)
+        assert good["ok"] and good["rows_named"] == 2
+        bad = verify_target_refs({**rows, (3, 0, 0): dict(status="OK", lnL=1.0, target_ref=16.0)})
+        assert not bad["ok"] and bad["versions_wrong"] == {"3": {"recorded": 16.0, "want": 20.0}}
+
+
 # ---------------------------------------------------------------------------
 # Pilot stages, run settings, and the experimental JAX backend
 # ---------------------------------------------------------------------------

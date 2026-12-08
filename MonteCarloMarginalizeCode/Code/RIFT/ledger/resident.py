@@ -230,6 +230,8 @@ def execute_lease(
             )
             if res.get("sky") is not None:
                 row["sky"] = str(res["sky"])      # the sky proposal the row divided by (its file's sha256, 16 digits)
+            if "target_ref" in res and res.get("target_ref") is not None:
+                row["target_ref"] = float(res["target_ref"])   # the depth rule's reference ln L
             try:
                 finite = lnl is not None and bool(np.isfinite(float(lnl)))
             except (TypeError, ValueError):

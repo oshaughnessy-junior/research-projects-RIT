@@ -25,6 +25,7 @@ from RIFT.ledger.backends._sky_proposal import (
     pilot_version,
     plan_pilot_rows,
     sky_dict_sha16,
+    target_reference,
     write_json_if_absent,
 )
 from RIFT.ledger.backends.base import ResidentBackend, block_gpu_stacks, lease_rows_from_meta
@@ -34,7 +35,8 @@ _LOG_4PI = float(math.log(4.0 * math.pi))
 
 # Tile size of the CuPy integrator: the draws of a row are made tile by tile from one stream,
 # so the tile size changes the rows.  An engine.json key (bin/rift-run --resident-cupy-tile).
-CUPY_DEFAULTS = {"cupy_tile": 4096, "sky_refit": "once", "target_sigma": None, "target_min_draws": None}
+CUPY_DEFAULTS = {"cupy_tile": 4096, "sky_refit": "once", "target_sigma": None, "target_min_draws": None,
+                 "target_depth": None}
 SKY_REFIT_CHOICES = ("once", "version")
 # A row stopped at a target sigma also needs this Kish n_eff: below it the delta-method sigma
 # under-reports the error several times (RIFT_roboto_paper RESULTS_resident_ref1_20261206.md).
@@ -46,6 +48,10 @@ TARGET_MIN_NEFF = 10.0
 # lower than a fixed row of the floor's draws (RIFT_roboto_paper DESIGN_resident_target_sigma_20261208.md).
 # 65536 is the fixed draw count of certified runs cert1-cert7, so the default never does worse.
 TARGET_MIN_DRAWS_DEFAULT = 65536
+# With a target sigma, a row whose ln L reads more than this many nats below the run's reference
+# (the largest ln L of the earlier versions' rows) stops at the floor.  RO, 2026-12-08: "use 20
+# nats"; in run tsig1 the rows below 20 nat were 27% of the rows and about 30% of the draws.
+TARGET_DEPTH_DEFAULT = 20.0
 
 
 def target_sigma_met(sw: float, sw2: float, n: int, target: float | None) -> tuple[bool, float, float]:
@@ -58,7 +64,7 @@ def target_sigma_met(sw: float, sw2: float, n: int, target: float | None) -> tup
     return bool(met), sigma, neff
 
 
-def cupy_settings(meta: dict[str, Any] | None) -> dict[str, Any]:
+def cupy_settings(meta: dict[str, Any] | None, first_start: bool = False) -> dict[str, Any]:
     """The CuPy backend's engine settings from run metadata, defaults filled in, validated.
 
     sky_refit: "once" fits one sky proposal, on the pilot of the run's first lease.  "version"
@@ -69,7 +75,12 @@ def cupy_settings(meta: dict[str, Any] | None) -> dict[str, Any]:
     the first tile, after at least target_min_draws draws, where its sigma is at or below the
     target and its n_eff at least TARGET_MIN_NEFF; n_max_samples stays the cap, and the row's
     ntotal is the draws made.  target_min_draws defaults to TARGET_MIN_DRAWS_DEFAULT and is
-    None without a target."""
+    None without a target.
+
+    target_depth: with a target, a row that reads more than this many nats below the reference
+    (rows of earlier versions; see target_reference) stops at the floor.  A first start
+    (``first_start``, bin/rift-run) fills TARGET_DEPTH_DEFAULT; a record without it predates the
+    setting and means no depth rule."""
     meta = meta or {}
     val = meta.get("cupy_tile") if meta.get("cupy_tile") is not None else CUPY_DEFAULTS["cupy_tile"]
     if isinstance(val, bool) or float(val) != int(float(val)) or int(float(val)) <= 0:
@@ -88,8 +99,16 @@ def cupy_settings(meta: dict[str, Any] | None) -> dict[str, Any]:
         if isinstance(mind, bool) or float(mind) != int(float(mind)) or int(float(mind)) <= 0:
             raise ValueError(f"target_min_draws must be a positive integer, got {mind!r} (fail-closed)")
         mind = int(float(mind))
+    depth = meta.get("target_depth")
+    if tgt is None and depth is not None:
+        raise ValueError("target_depth needs target_sigma (fail-closed)")
+    if tgt is not None and depth is None and first_start:
+        depth = TARGET_DEPTH_DEFAULT
+    if depth is not None and (isinstance(depth, bool) or not math.isfinite(float(depth)) or float(depth) <= 0.0):
+        raise ValueError(f"target_depth must be a positive number, got {depth!r} (fail-closed)")
     return {"cupy_tile": int(float(val)), "sky_refit": str(refit),
-            "target_sigma": None if tgt is None else float(tgt), "target_min_draws": mind}
+            "target_sigma": None if tgt is None else float(tgt), "target_min_draws": mind,
+            "target_depth": None if depth is None else float(depth)}
 
 
 class _PVec:
@@ -291,6 +310,9 @@ class CupyNoLoop2DSkyBackend(ResidentBackend):
         self._sky_refit: str = "once"
         self._target_sigma: float | None = None
         self._target_min_draws: int = 0
+        self._target_depth: float | None = None
+        self._target_refs: dict[int, float | None] = {}     # version -> reference ln L (target_reference)
+        self._row_ref_raw: float | None = None               # the row's reference, before the ln L offset
         self._sky_version: int | None = None                  # sky_refit "version": whose proposal is in use
         self._sky_by_version: dict[int, Defensive2DNetworkSkyProposal] = {}
         self._lease_overrides: dict[str, Any] = {}
@@ -317,6 +339,7 @@ class CupyNoLoop2DSkyBackend(ResidentBackend):
         self._target_sigma = cupy_settings(self._meta)["target_sigma"]
         if self._target_sigma is not None:
             self._target_min_draws = cupy_settings(self._meta)["target_min_draws"]
+            self._target_depth = cupy_settings(self._meta)["target_depth"]
             if self._sky_proposal_mode != "network-2d":
                 raise ValueError("target_sigma needs the 2D sky proposal; the AV path stops on its own n_eff (fail-closed)")
             n_max = self._meta.get("n_max_samples", (self._meta.get("config") or {}).get("n_max_samples"))
@@ -406,6 +429,7 @@ class CupyNoLoop2DSkyBackend(ResidentBackend):
             "b_tile": int(self._b_tile),
             "target_sigma": self._target_sigma,
             "target_min_draws": self._target_min_draws if self._target_sigma is not None else None,
+            "target_depth": self._target_depth,
             "pilot": dict(self._pilot),
             "run_seed": int(self._run_seed),
             "phase_marginalization": bool(self._phase_marginalization),
@@ -726,7 +750,11 @@ class CupyNoLoop2DSkyBackend(ResidentBackend):
             sw2_fin = sw2_fin * (sp * sp) + float(cp.sum(wc * wc))
             m_fin = m_new
             if self._target_sigma is not None and self._target_min_draws <= s0 + n_cur < n_tot:
-                if target_sigma_met(sw_fin, sw2_fin, s0 + n_cur, self._target_sigma)[0]:
+                met = target_sigma_met(sw_fin, sw2_fin, s0 + n_cur, self._target_sigma)[0]
+                if not met and self._row_ref_raw is not None and self._target_depth is not None:
+                    ln_now = m_fin + math.log(sw_fin / float(s0 + n_cur)) if sw_fin > 0.0 else -math.inf
+                    met = self._row_ref_raw - ln_now > self._target_depth
+                if met:
                     n_tot = s0 + n_cur
                     break
 
@@ -959,6 +987,8 @@ class CupyNoLoop2DSkyBackend(ResidentBackend):
         if self._sky_proposal_mode == "none":
             lnZ_raw, sigma_val, neff_val, t_like = self._integrate_av_tiled(packed, key_seed, n_tot)
         else:
+            ref = self._target_reference(int(key[0]))
+            self._row_ref_raw = None if ref is None else ref + float(self._event_cfg["manual_logarithm_offset"])
             lnZ_raw, sigma_val, neff_val, t_like, n_tot = self._integrate_2d_sky_tiled(packed, key_seed, n_tot)
         self._cp.cuda.Stream.null.synchronize()
         t_int = float(time.monotonic() - t0)
@@ -975,10 +1005,20 @@ class CupyNoLoop2DSkyBackend(ResidentBackend):
             "ntotal": n_tot,
             "point": [float(x) for x in point_row],
             "sky": getattr(self._sky_prop, "source_sha16", None) if self._sky_proposal_mode == "network-2d" else None,
+            "target_ref": self._target_reference(int(key[0])) if self._sky_proposal_mode == "network-2d" else None,
             "t_pre": float(t_pre),
             "t_int": t_int,
             "t_like": float(t_like),
         }
+
+    def _target_reference(self, version: int) -> float | None:
+        """The depth rule's reference for rows of ``version`` (None: no depth rule), read once per
+        version from the run's shards (_sky_proposal.target_reference)."""
+        if self._target_sigma is None or self._target_depth is None or not self._run_dir:
+            return None
+        if version not in self._target_refs:
+            self._target_refs[version] = target_reference(str(self._run_dir), version)
+        return self._target_refs[version]
 
     def notify_cancel(self) -> None:
         self._cancel_requested = True
