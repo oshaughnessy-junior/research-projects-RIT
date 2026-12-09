@@ -381,7 +381,7 @@ def tick(run, engines=1, defer=(), busy=(), min_lease_rows=1, hold=False):
     cur = hist[-1]
     missing = cur["plan"]["ok"] & np.isnan(cur["lnl"])
     if cfg.get("extrinsic_required") and cur["kind"] == "frozen":
-        missing |= lacks_extrinsic(run, v, cur["plan"], cur["lnl"])
+        missing |= lacks_extrinsic(run, v, cur["plan"], cur["lnl"], (cfg.get("final_of") or {}).get("shards"))
     if missing.any():
         coming = set((int(s), int(i)) for ver, s, i in busy if ver == v)
         todo = missing & np.array([(int(s), int(i)) not in coming
@@ -435,13 +435,30 @@ def tick(run, engines=1, defer=(), busy=(), min_lease_rows=1, hold=False):
                 checks=res["checks"], efficiency=res["efficiency"])
 
 
-def lacks_extrinsic(run, version, pl, lnl):
+def lacks_extrinsic(run, version, pl, lnl, copied=None):
     """Rows of a frozen version with a finite ln L and no sidecar line (extrinsic.py): under the
     configuration key `extrinsic_required` (a final stage) the tick leases them again.  A row is
-    the same when evaluated again, so its first row stands and the new run adds the draws."""
+    the same when evaluated again, so its first row stands and the new run adds the draws.
+    `copied` names the shards the final stage copied from its run.  A key with a row in any other
+    shard was evaluated here already; an engine that wrote no draws for it will not write them on
+    a second try, so it is not leased again, and the extrinsic table then reports it missing."""
     side = extrinsic.read_sidecars(run.p("ledger"), version)
+    tried = set()
+    if copied is not None:
+        copied = set(copied)
+        for f in sorted(glob.glob(run.p("ledger", "shard-*.jsonl"))):
+            if os.path.basename(f) in copied:
+                continue
+            for line in open(f).read().split("\n"):
+                try:
+                    r = json.loads(line)
+                except ValueError:                      # empty, or the partial last line of a killed engine
+                    continue
+                if r.get("v") == version:
+                    tried.add((r["v"], r["s"], r["i"]))
     return pl["ok"] & np.isfinite(lnl) & np.array(
-        [(version, int(s), int(i)) not in side for s, i in zip(pl["stream"], pl["index"])], dtype=bool)
+        [(version, int(s), int(i)) not in side and (version, int(s), int(i)) not in tried
+         for s, i in zip(pl["stream"], pl["index"])], dtype=bool)
 
 
 # Directories a final stage copies from its certified run; the rest it starts empty.
@@ -483,9 +500,10 @@ def make_final(parent, child, target_n_eff, overrides=None, engine_update=None):
         if k not in DEFAULTS:
             raise ValueError("unknown configuration key: %s" % k)
         cfg[k] = type(DEFAULTS[k])(v)
+    shards = sorted(os.path.basename(f) for f in glob.glob(prun.p("ledger", "shard-*.jsonl")))
     cfg.update(extrinsic_required=True,
                final_of=dict(run=parent, certificate_sha256=sha256_file(cert_path), version=int(cert["version"]),
-                             per_stream=per, n_eff=n_eff))
+                             per_stream=per, n_eff=n_eff, shards=shards))
     import shutil
     os.makedirs(child, exist_ok=True)
     for d in FINAL_COPIED:

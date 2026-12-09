@@ -950,6 +950,18 @@ def test_a_final_stage_extends_the_frozen_round_with_extrinsic_draws_and_leaves_
     refused = run_bounded(final + ["--set", "seed=3"], env=env, stderr=subprocess.PIPE, text=True)
     assert refused.returncode != 0 and "fixed" in refused.stderr
 
+    # An engine that writes no draws: each copied frozen row is leased once more, not without end,
+    # and the stage certifies with no extrinsic table.
+    bare = str(tmp_path / "final_bare")
+    env.pop("LEDGER_FAKE_EXTRINSIC")
+    out = run_bounded([sys.executable, "-B", RIFT_RUN, "final", "--run-dir", parent, "--final-dir", bare,
+                       "--target-n-eff", "1500", "--budget", "120"], env=env, capture_output=True, text=True)
+    assert out.returncode == 0, out.stdout[-2000:] + out.stderr[-2000:]
+    assert json.load(open(os.path.join(bare, "certificate.json")))["certified"]
+    assert not os.path.exists(os.path.join(bare, "extrinsic_posterior_samples.dat"))
+    frozen = sum(1 for k in rows_p if k[0] == first["version"])
+    assert controller.Run(bare).ledger()[1]["repeats"] <= frozen
+
 
 def test_reported_parameters_and_the_prior_density():
     """Protects: chi_eff, chi_p, q and mc are the standard definitions, and the prior density is
