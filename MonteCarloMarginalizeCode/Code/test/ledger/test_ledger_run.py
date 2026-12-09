@@ -187,13 +187,9 @@ def test_a_prior_that_is_not_implemented_is_refused(change, named):
     (("--vectorized ", ""), "--vectorized"),
     (("--time-marginalization ", ""), "--time-marginalization"),
     (("--sampler-method AV", "--sampler-method GMM"), "--sampler-method AV"),
-    (("--distance-marginalization", "--auto-logarithm-offset"), "--auto-logarithm-offset"),
+    # Each full name in engine.ILE_REFUSED is refused in test_every_refused_ile_option_is_refused.
     (("--distance-marginalization", "--auto-logarithm-off"), "--auto-logarithm-offset"),       # optparse abbreviation
-    (("--distance-marginalization", "--calibration-burn-in-neff 20"), "--calibration-burn-in-neff"),
-    (("--distance-marginalization", "--mc-error-replicas 3"), "--mc-error-replicas"),
-    (("--distance-marginalization", "--sampler-sequential-warmstart"), "--sampler-sequential-warmstart"),
-    (("--distance-marginalization", "--no-adapt-after-first"), "--no-adapt-after-first"),
-    (("--distance-marginalization", "--internal-soft-fail-on-cuda-error"), "--internal-soft-fail-on-cuda-error"),
+    (("--distance-marginalization", "--calibration-n-realizations 50"), "--calibration-n-realizations"),  # any --calibration*
 ])
 def test_ile_arguments_off_the_supported_path_are_refused(change, named):
     """Protects: every engine command reaches the NoLoop likelihood under AV with a fixed
@@ -368,12 +364,15 @@ def test_the_prior_is_the_stated_prior():
     """Protects: block A and block B together are uniform in (m1, m2) inside the box with spins
     uniform in magnitude and isotropic, including when the eta range ends below 0.25.
     Oracle: an independent rejection sample of that prior (the fake likelihood divides by the
-    code's own prior density, so the end-to-end tests cannot see an error in it)."""
+    code's own prior density, so the end-to-end tests cannot see an error in it).  The in-plane
+    components, magnitudes and relative azimuth are compared too: chi_p reads magnitudes only,
+    so an azimuth drawn wrongly in block B leaves the four summaries unchanged."""
     from scipy import stats
     box = Box([25.0, 35.0], [0.12, 0.24], 0.8)
     prop = proposal.PriorProposal(box, 3)
     a, u = zip(*(prop.draw(0, i) for i in range(40000)))
-    mine = summaries(to_grid(np.array(a), box.draw_B(np.array(a), np.array(u))))
+    grid = to_grid(np.array(a), box.draw_B(np.array(a), np.array(u)))
+    mine = summaries(grid)
     rng = np.random.default_rng(8)
     m1, m2 = rng.uniform(10, 120, 4000000), rng.uniform(10, 120, 4000000)
     mc, eta = (m1 * m2) ** 0.6 / (m1 + m2) ** 0.2, m1 * m2 / (m1 + m2) ** 2
@@ -386,9 +385,18 @@ def test_the_prior_is_the_stated_prior():
         return chi * np.sqrt(1 - cth ** 2) * np.cos(phi), chi * np.sqrt(1 - cth ** 2) * np.sin(phi), chi * cth
 
     s1, s2 = spins(), spins()
-    ref = summaries(np.column_stack([m1, m2, s1[0], s1[1], s1[2], s2[0], s2[1], s2[2]]))
+    ref_grid = np.column_stack([m1, m2, s1[0], s1[1], s1[2], s2[0], s2[1], s2[2]])
+    ref = summaries(ref_grid)
+
+    def spin_view(g):
+        phi1, phi2 = np.arctan2(g[:, 3], g[:, 2]), np.arctan2(g[:, 6], g[:, 5])
+        return dict(a1x=g[:, 2], a1y=g[:, 3], a2y=g[:, 6], chi1=np.linalg.norm(g[:, 2:5], axis=1),
+                    chi2=np.linalg.norm(g[:, 5:8], axis=1), dphi=(phi1 - phi2) % (2 * np.pi))
+
+    mine.update(spin_view(grid))
+    ref.update(spin_view(ref_grid))
     assert n > 20000
-    for name in ("mc", "q", "chi_eff", "chi_p"):
+    for name in ("mc", "q", "chi_eff", "chi_p", "a1x", "a1y", "a2y", "chi1", "chi2", "dphi"):
         assert stats.ks_2samp(mine[name], ref[name]).pvalue > 1e-3, name
 
 
@@ -482,6 +490,7 @@ def test_failed_evaluations_end_a_run_and_never_a_certificate(clean_run, tmp_pat
     cert = json.load(open(os.path.join(run_dir, "certificate.json")))
     assert not cert["certified"] and not cert["checks"]["failed"] and cert["failed_rows"] > 6
     assert cert["draws"] == 1000, "the round was extended although more draws fail at the same rate"
+    assert run_bounded(cmd, env=env).returncode == 4, "a second start reports an uncertified close as certified"
     verify = [sys.executable, "-B", RIFT_RUN, "verify", "--run-dir"]
     assert run_bounded(verify + [run_dir], env=env, stdout=subprocess.DEVNULL).returncode == 0
     edits = (("certified", True), ("failed_rows", 0), ("config", dict(cert["config"], target_n_eff=1.0)),
@@ -519,9 +528,10 @@ def stub_run(tmp_path_factory):
     """One learning version through rift-run, the real engine and the real AV sampler, with
     stub_ile.py in ILE's place.  The run stops by design after version 1."""
     work = tmp_path_factory.mktemp("stub")
-    (work / "args_ile.txt").write_text("X --manual-logarithm-offset 0 --time-marginalization --vectorized --gpu "
+    (work / "args_ile.txt").write_text("X --manual-logarithm-offset 3.5 --time-marginalization --vectorized --gpu "
                                        "--force-xpy --sampler-method AV --n-chunk 2000\n")
-    (work / "args_cip_list.txt").write_text(FINAL_CIP + "\n")
+    earlier = FINAL_CIP.replace("[21.418182160215295,", "[25.0,")        # the prior is the last line's
+    (work / "args_cip_list.txt").write_text(earlier + "\n" + FINAL_CIP + "\n")
     (work / "grid.dat").write_text("\n".join(controller.GRID_HEADER) + "\n")
     run_dir = str(work / "ledger")
     env = dict(os.environ, PYTHONPATH=os.pathsep.join([CODE, os.environ.get("PYTHONPATH", "")]))
@@ -535,10 +545,15 @@ def stub_run(tmp_path_factory):
 
 def test_the_engine_writes_keyed_rows_at_the_lease_sample_count(stub_run):
     """Protects: through the real engine, each row is the sampler's integral at the key's point,
-    run to the lease's sample count, and a fresh process returns the same rows bit for bit.
-    Oracle: analytic (ln L of stub_ile.py) and metamorphic (replay)."""
+    run to the lease's sample count, and a fresh process returns the same rows bit for bit; the
+    run takes its prior box from the final posterior line and its ln L offset from the ILE line.
+    Oracle: analytic (ln L of stub_ile.py; the ranges and offset written in the two files) and
+    metamorphic (replay)."""
     run_dir, env, work = stub_run
     run = controller.Run(run_dir)
+    assert run.cfg["lnl_offset"] == 3.5                  # ln Z is reported as the integral plus this
+    assert run.box.to_json() == dict(mc_range=[21.418182160215295, 41.97447913941358],
+                                     eta_range=[0.045351473922902494, 0.25], chi_max=0.99)
     rows, stat = run.ledger()
     pl = run.plan(1)
     assert stat["rows"] == int(pl["ok"].sum()) == 80
@@ -817,7 +832,8 @@ def test_a_device_lost_in_mid_run_fails_no_point(tmp_path):
 @pytest.fixture(scope="module")
 def changed_run(tmp_path_factory):
     """A certified run whose engine file was edited between two starts, with some rows marked
-    collapsed.  Returns the directory and the exit status and output of the refused start."""
+    collapsed.  Returns the directory and the exit status and output of the refused start, once
+    for each transport."""
     run_dir = str(tmp_path_factory.mktemp("ledger") / "changed")
     cmd, env = _command(run_dir)
     env["LEDGER_FAKE_COLLAPSED"] = "0.05"
@@ -825,17 +841,19 @@ def changed_run(tmp_path_factory):
     path = os.path.join(run_dir, "engine.json")
     spec = json.load(open(path))
     open(path, "w").write(json.dumps(dict(spec, command=spec["command"] + " ")))
-    refused = run_bounded(cmd, env=env, stderr=subprocess.PIPE, text=True)
+    refused = [run_bounded(cmd + extra, env=env, stderr=subprocess.PIPE, text=True) for extra in ([], ["--transport", "spool"])]
     assert run_bounded(cmd + ["--accept-engine-change"], env=env).returncode == 0
-    return run_dir, refused.returncode, refused.stderr
+    return run_dir, [r.returncode for r in refused], [r.stderr for r in refused]
 
 
 def test_a_run_does_not_change_its_engine_unnoticed(changed_run, tmp_path):
     """Protects: rows do not name the command that made them, so a start refuses an engine file
-    that changed since the last start; a change the user accepts is listed in the certificate;
-    and a configuration edited after the first start is refused.  Oracle: analytic."""
-    run_dir, status, message = changed_run
-    assert status not in (0, 3) and "--accept-engine-change" in message
+    that changed since the last start, as a pilot of either transport; a change the user accepts
+    is listed in the certificate; and a configuration edited after the first start is refused.
+    Oracle: analytic."""
+    run_dir, statuses, messages = changed_run
+    for status, message in zip(statuses, messages):
+        assert status not in (0, 3) and "--accept-engine-change" in message
     cert = json.load(open(os.path.join(run_dir, "certificate.json")))
     assert cert["certified"] and len(cert["engine_history"]) == 2 and cert["engine_history"][1] == cert["engine_sha256"]
     assert controller.Run(run_dir).ledger()[0], "the refused start ran no engine, the accepted one did"

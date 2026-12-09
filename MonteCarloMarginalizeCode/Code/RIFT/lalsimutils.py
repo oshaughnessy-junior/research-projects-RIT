@@ -3854,8 +3854,13 @@ def hlmoft(P, Lmax=2,nr_polarization_convention=False, fixed_tapering=False, sil
               hlmsT[mode].data.data = -1*hlmsT[mode].data.data   # shifts polarization angle
           # Assume fourier transform is CENTERED.  This makes sure any ringdown dies out. In practice, too pessimistic .. better to be asymmetric
           factor_centering = fd_centering_factor   # not clear it works right if we shift it
-          hlmsT[mode].data.data = np.roll(hlmsT[mode].data.data,-int(hlmsT[mode].data.length*(1-factor_centering)))  
-          hlmsT[mode].epoch = -(hlmsT[mode].data.length*hlmsT[mode].deltaT)*(factor_centering)
+          # The roll is a whole number of samples, so the epoch must follow the roll actually
+          # applied, not the nominal fraction: -T*factor_centering is off the sample grid whenever
+          # N*(1-factor_centering) is not an integer (e.g. the 0.9 fallback in a 4 s buffer:
+          # 1638.4 samples), which mislabels the template time by up to one sample (issue 559).
+          n_roll = int(hlmsT[mode].data.length*(1-factor_centering))
+          hlmsT[mode].data.data = np.roll(hlmsT[mode].data.data,-n_roll)
+          hlmsT[mode].epoch = -(hlmsT[mode].data.length - n_roll)*hlmsT[mode].deltaT
           if not(no_condition):
               # Taper at the start of the segment
               hlmsT[mode].data.data[:ntaper]*=vectaper

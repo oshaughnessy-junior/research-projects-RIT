@@ -244,13 +244,18 @@ def _distmarg_lnL_numpy(kappa_sq, rho_sq, d):
     return out
 
 
+# Byte cap on one (rows, npts, n_lms) complex128 gather tile in Q_fused_calmarg_numpy.
+_GATHER_MAX_BYTES = 64 * 1024 * 1024
+
+
 def Q_fused_calmarg_numpy(Q, A, ifirst, invDist, rho_sq, w_t, n_cal, N_window,
                           distmarg=None, cal_log_weights=None,
                           phase_marginalization=False, rho_sq_cal=None):
     """Pure-numpy equivalent of Q_fused_calmarg_cupy / _distmarg_cupy.
 
     Same arguments and result; distmarg=None uses the default helper, otherwise the
-    distmarg table dict.  Materializes (n_cal, n_ext, npts) -- fine for CPU / testing.
+    distmarg table dict.  Materializes (n_cal, n_ext, npts) real lnL(t); the Q gather is
+    tiled over extrinsic rows (_GATHER_MAX_BYTES), so no (n_ext, npts, n_lms) window is built.
 
     rho_sq_cal : optional (n_cal, n_ext) per-realization template self-term
         rho_sq_c = <C_c h | C_c h> (fused-calmarg self-term fix,
@@ -281,15 +286,21 @@ def Q_fused_calmarg_numpy(Q, A, ifirst, invDist, rho_sq, w_t, n_cal, N_window,
 
     tgrid = np.arange(npts)
     lnLt_all = np.empty((n_cal, n_ext, npts), dtype=np.float64)
+    # Gather in tiles of extrinsic rows so the (rows, npts, n_lms) window stays under
+    # _GATHER_MAX_BYTES; each kappa row depends only on its own rows of ifirst and A.
+    rows = max(1, int(_GATHER_MAX_BYTES) // max(1, 16 * npts * n_lms))
     for c in range(n_cal):
         kappa = np.zeros((n_ext, npts), dtype=np.complex128)
         for dd in range(n_det):
-            within = ifirst[dd][:, None] + tgrid[None, :]        # (n_ext, npts)
-            valid = (within >= 0) & (within < N_window)
-            idx = np.clip(within + c * N_window, 0, npts_full - 1)
-            gathered = Q[dd][idx]                                # (n_ext, npts, n_lms)
-            gathered[~valid] = 0.0                               # out-of-block -> 0
-            kappa += np.einsum("jl,jtl->jt", A[dd], gathered)
+            for j0 in range(0, n_ext, rows):
+                j1 = min(n_ext, j0 + rows)
+                within = ifirst[dd][j0:j1, None] + tgrid[None, :]    # (rows, npts)
+                valid = (within >= 0) & (within < N_window)
+                idx = np.clip(within + c * N_window, 0, npts_full - 1)
+                gathered = Q[dd][idx]                                # (rows, npts, n_lms)
+                gathered[~valid] = 0.0                               # out-of-block -> 0
+                kappa[j0:j1] += np.einsum("jl,jtl->jt", A[dd][j0:j1], gathered)
+                del gathered     # free this tile before the next is built
         kappa_scaled = kappa * invDist[:, None]
         kappa_sq = np.abs(kappa_scaled) if phase_marginalization else kappa_scaled.real
         # Fused-calmarg self-term fix: per-realization rho_sq_c (broadcast over time to

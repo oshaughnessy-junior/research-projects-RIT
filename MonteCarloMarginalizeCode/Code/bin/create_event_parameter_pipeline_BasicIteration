@@ -241,6 +241,8 @@ parser.add_argument("--cip-args",default=None,help="filename of args_cip.txt fil
 parser.add_argument("--cip-args-list",default=None,help="filename of args_cip_list.file, which holds CIP arguments.  Overrides cip-args if present. One CIP_n.sub file is created for each line in the file, which is used for an integer m iterations, where m is the first item of each line (normally 'X' in CIP)")
 parser.add_argument("--cip-explode-jobs",default=None,type=int,help="Number of CIP jobs to use to use in parallel to produce posterior samples for each iteration. Code will generate a fit first, save it, use this number of workers in parallel to generate samples, and then consolidates the samples together. Note that --n-output-samples and --n-eff are NOT adjusted ... if the user wants to adaptively fix the resolution, that needs to be controlled at a higher level")
 parser.add_argument("--cip-explode-jobs-last",default=None,type=int,help="Like cip_explode_jobs, but ONLY for last batch. Only applies if using --cip-args-list. Note does NOT adjust control settinggs like n-eff, n-max, so you will need to do this in outside control tools")
+parser.add_argument("--cip-n-eff-last",default=None,type=int,help="If set, the --n-eff of the final-iteration CIP workers when --last-iteration-extrinsic is set. Replaces the default, last_iteration_extrinsic_nsamples/cip_explode_jobs_last; --n-output-samples per worker keeps that default. pseudo_pipe passes --internal-cip-neff-internal-last here. Default unset (no change).")
+parser.add_argument("--cip-n-eff-last-lower-bound",default=None,type=int,help="If set, a floor on the --n-eff of the final-iteration CIP workers when --last-iteration-extrinsic is set, applied last. pseudo_pipe passes --internal-cip-neff-lower-bound here. Default unset (no change).")
 parser.add_argument("--cip-explode-jobs-dag",action='store_true',help="If using a worker, that worker has its own node, not a 'queue N' statement on one node. Helps for stability with many workers with high failure probability")
 parser.add_argument("--cip-explode-jobs-subdag",action='store_true',help="If using a worker, create a subdag that iterates until the target number of samples are produced, using a POST script on a subdag to repeat effort. Imposes cip_explode_jobs_dag. Note that the actual number used for cip_explode_jobs MAY NOT BE IMPLEMENTED or may be a cap (in progress)")
 parser.add_argument("--cip-explode-jobs-flat",action='store_true',help="Pass to use the same arguments for all worker jobs. The main job will be /bin/true.")
@@ -1333,13 +1335,16 @@ _add_hpip_condor_env(cip_job)
 cip_job.write_sub_file()
 if opts.cip_explode_jobs:
     print(" Exploding stage 1, with  ",opts.cip_explode_jobs, " workers producing samples ")
-    cip_args_base = cip_args_base.replace('fit-save-gp','fit-load-gp')
+    # The saved stage can request its own fit output. Only the builder's
+    # shared fit should turn into a worker input.
+    cip_args_base = cip_args
+    if not opts.cip_explode_jobs_flat:
+        cip_args_base += " --fit-load-gp " + out_dir_inside_cip + "/my_fit.pkl"
     n_explode =opts.cip_explode_jobs
     fname_out = 'overlap-grid-$(macroiterationnext)-$(process)'
     if opts.cip_explode_jobs_dag:
         n_explode=1
         fname_out = 'overlap-grid-$(macroiterationnext)-$(cluster)'
-    cip_args_base = cip_args_base.replace('my_fit', 'my_fit.pkl')  # yes, asymmetric arguments
     transfer_files_cip =['../all.net']
     if opts.use_osg_cip and 'fit-method gp' in cip_args_base and not opts.cip_explode_jobs_flat:
         transfer_files_cip += ['my_fit.pkl']  # transfer current working directory fit; flat mode has no shared fit to transfer
@@ -1575,6 +1580,11 @@ else:
                        # CIP permits a Kish stage with no explicit --n-eff; fall back to the
                        # CIP default (3e3) so the declared target is still the worker's target
                        final_target = float(final_values.get('--n-eff', 3e3))
+               # An explicit final-group value replaces the default and the Kish target; the floor applies last.
+               if opts.cip_n_eff_last is not None:
+                   final_target = opts.cip_n_eff_last
+               if (opts.cip_n_eff_last_lower_bound is not None) and (final_target < opts.cip_n_eff_last_lower_bound):
+                   final_target = opts.cip_n_eff_last_lower_bound
                cip_args_extra +=" --n-eff {} --n-output-samples {} ".format(final_target,n_samples_per_job)
                if not (opts.use_eccentricity_squared_sampling):
                    cip_args_lines[indx] = cip_args_lines[indx].replace(' --parameter eccentricity_squared ',' --parameter-implied eccentricity_squared --parameter-nofit eccentricity ')
@@ -2263,6 +2273,8 @@ for it in np.arange(it_start,opts.n_iterations):
                 cmd += " --use-meanPerAno "
         if opts.cip_explode_jobs:
             cmd += " --cip-explode-jobs {} ".format(opts.cip_explode_jobs)
+            if opts.cip_explode_jobs_flat:
+                cmd += " --cip-explode-jobs-flat "
         if opts.cip_explode_jobs_dag:   # should be deafult
             cmd += " --cip-explode-jobs-dag "  
         if opts.cip_explode_jobs_subdag:   # should be deafult
