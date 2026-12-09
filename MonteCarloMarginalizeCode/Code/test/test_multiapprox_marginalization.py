@@ -1406,3 +1406,22 @@ def test_nr_builder_fits_once_with_the_line_for_the_last_iteration(
     """The NR builder refines in the loop and runs CIP once, at iteration n."""
     _build_cip_schedule(tmp_path, NR_BUILDER, prefixes, n_iterations)
     assert _cip_line_per_iteration(tmp_path, n_iterations + 1) == n_iterations * [None] + [line]
+
+
+@pytest.mark.parametrize("options,expected", [
+    ([], None),                                          # unset: CIP's own default
+    (["--cip-n-eff-last", "40"], 40),
+    (["--cip-n-eff-last-lower-bound", "2000"], 3000),    # no --n-eff in the line: CIP's default
+    (["--cip-n-eff-last", "40", "--cip-n-eff-last-lower-bound", "60"], 60),
+    (["--cip-n-eff-last", "40", "--cip-n-eff-last-lower-bound", "20"], 40),
+])
+def test_terminal_cip_n_eff_overrides(tmp_path, options, expected):
+    """pseudo_pipe forwards its final-group --n-eff overrides to every builder."""
+    _build_multiapprox(tmp_path, N_ITERATIONS, options)
+    args = next(l for l in (tmp_path / "CIP_terminal.sub").read_text().splitlines()
+                if l.startswith("arguments"))
+    n_eff = re.findall(r"--n-eff\s+(\S+)", args)
+    if expected is None:
+        assert n_eff == []
+    else:
+        assert float(n_eff[-1]) == expected

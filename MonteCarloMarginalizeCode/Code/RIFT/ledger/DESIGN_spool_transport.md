@@ -21,12 +21,12 @@ start together create the run once.
 |---|---|---|
 | `spool/open/<lease>.json` | ticker | the lease dict plus `base`, by `write_atomic` |
 | `spool/claimed/<lease>.<pilot>.json` | claiming pilot | the same ticket, by rename |
-| `spool/done/<lease>.json` | pilot, or ticker for a lost pilot | `lease_record`: status, rows, rows missing, key in flight, stopped, NoLoop-off lines |
+| `spool/done/<lease>.json` | pilot, or ticker for a lost pilot | `lease_record`: status, rows, rows missing, key in flight, `killed` (stopped), NoLoop-off lines |
 | `spool/pilots/<pilot>.json` | pilot | card: host, slots, pid, held leases, `beat` counter |
 | `ctl/tick.lock`, `start.lock` | exclusive create | the holder's pilot id |
 | `<lock>.gate` | exclusive create | held while a lock is broken or released |
-| `ctl/pilots/<pilot>.jsonl` | pilot | start, claim, engine ended, lock broken, exit |
-| `ctl/supervisor_state.json` | ticker | strikes, settled leases, `lost_on` |
+| `ctl/pilots/<pilot>.jsonl` | pilot | start, claim, engine ended, lock broken, lock lost, io error, no more leases, exit |
+| `ctl/supervisor_state.json` | ticker | launches, strikes, settled leases, deferred keys (`defer`), `lost_on` |
 
 The lease, shard, in-flight and log files are as in the one-host transport.
 
@@ -55,7 +55,7 @@ A pilot writes its card again every `stale_after`/6 seconds (`Spool.beat`) with 
 higher counter, naming the leases its engines hold. `Spool.idle` gives, for each claimed
 lease with no record, how long this pilot's own monotonic clock has seen the claimer's
 counter stand still. No file time and no other host's clock is read. Past `--stale-after`
-the ticker writes a `done/` record for the lease with `stale=True` and `stopped=True`
+the ticker writes a `done/` record for the lease with `stale=True` and `killed=True`
 (`Spool.tick`). A pilot starts with nothing watched, so it closes nothing in its first
 `--stale-after` seconds. The rows already in the shard stay.
 
@@ -80,13 +80,14 @@ rather than leaving it to a retry of the same node.
 ## The lock
 
 `Lock` is an exclusive create; there is no `flock`. `Lock.age` compares the times of
-creation, by the reader's clock, of a probe file and the lock. A lock older than
+creation of a new probe file and of the lock, as the filesystem records them. A lock older than
 `LOCK_STALE` (120 s, fixed) is broken, under `<lock>.gate`, after measuring its age
-again there. `Lock.held` is checked before a tick writes leases; a tick whose lock was
-broken writes none. The tick settles each record once and counts NoLoop-off lines over all
+again there. `Lock.held` is checked before a tick writes the state file and again before it writes
+tickets; a tick whose lock was broken writes neither. The lease files it made get no
+ticket, and the next tick leases their rows again. The tick settles each record once and counts NoLoop-off lines over all
 records before it writes anything else (`_stop_off_noloop`). `HEAD.json` and the state
 file are found by listing the directory (`listed_json`); a file that is listed and
-unreadable ends the pass.
+unreadable ends the tick.
 
 ## Run directory requirements
 
@@ -112,6 +113,7 @@ name need not be.
 
 Exit statuses are those of the one-host transport. Every pilot exits with the run's status,
 except a barren pilot alone (6) and a pilot whose budget ended or that was stopped (3).
+A pilot that cannot start an engine exits 1 with the error.
 
 ## Known limits
 
