@@ -817,7 +817,8 @@ def test_a_device_lost_in_mid_run_fails_no_point(tmp_path):
 @pytest.fixture(scope="module")
 def changed_run(tmp_path_factory):
     """A certified run whose engine file was edited between two starts, with some rows marked
-    collapsed.  Returns the directory and the exit status and output of the refused start."""
+    collapsed.  Returns the directory and the exit status and output of the refused start, once
+    for each transport."""
     run_dir = str(tmp_path_factory.mktemp("ledger") / "changed")
     cmd, env = _command(run_dir)
     env["LEDGER_FAKE_COLLAPSED"] = "0.05"
@@ -825,17 +826,19 @@ def changed_run(tmp_path_factory):
     path = os.path.join(run_dir, "engine.json")
     spec = json.load(open(path))
     open(path, "w").write(json.dumps(dict(spec, command=spec["command"] + " ")))
-    refused = run_bounded(cmd, env=env, stderr=subprocess.PIPE, text=True)
+    refused = [run_bounded(cmd + extra, env=env, stderr=subprocess.PIPE, text=True) for extra in ([], ["--transport", "spool"])]
     assert run_bounded(cmd + ["--accept-engine-change"], env=env).returncode == 0
-    return run_dir, refused.returncode, refused.stderr
+    return run_dir, [r.returncode for r in refused], [r.stderr for r in refused]
 
 
 def test_a_run_does_not_change_its_engine_unnoticed(changed_run, tmp_path):
     """Protects: rows do not name the command that made them, so a start refuses an engine file
-    that changed since the last start; a change the user accepts is listed in the certificate;
-    and a configuration edited after the first start is refused.  Oracle: analytic."""
-    run_dir, status, message = changed_run
-    assert status not in (0, 3) and "--accept-engine-change" in message
+    that changed since the last start, as a pilot of either transport; a change the user accepts
+    is listed in the certificate; and a configuration edited after the first start is refused.
+    Oracle: analytic."""
+    run_dir, statuses, messages = changed_run
+    for status, message in zip(statuses, messages):
+        assert status not in (0, 3) and "--accept-engine-change" in message
     cert = json.load(open(os.path.join(run_dir, "certificate.json")))
     assert cert["certified"] and len(cert["engine_history"]) == 2 and cert["engine_history"][1] == cert["engine_sha256"]
     assert controller.Run(run_dir).ledger()[0], "the refused start ran no engine, the accepted one did"
