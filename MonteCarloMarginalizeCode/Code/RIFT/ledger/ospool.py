@@ -1069,7 +1069,8 @@ def write_submit(run_dir, fleet, image, event_bundle=None, ship_code=False, budg
         "request_gpus            = 1",
         "require_gpus            = %s" % os.environ.get("RIFT_REQUIRE_GPUS", require_gpus),
     ] if gpus else []) + [
-        "environment             = \"OMP_NUM_THREADS=1\"",
+        # CPU pilots: JAX on its CPU backend (the JAX resident backend accepts it only when told)
+        "environment             = \"OMP_NUM_THREADS=1%s\"" % ("" if gpus else " JAX_PLATFORMS=cpu"),
         "request_cpus            = %d" % int(request_cpus),
         "request_memory          = %s" % request_memory,
         "request_disk            = %s" % request_disk,
