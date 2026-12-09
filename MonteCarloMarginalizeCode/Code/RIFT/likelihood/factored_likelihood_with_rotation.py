@@ -864,7 +864,6 @@ def DiscreteFactoredLogLikelihoodViaArrayVectorNoLoopWithRotation(
         else:
             ifirst = np.floor(sample_first).astype(int)
             frac_first = (sample_first - np.floor(sample_first)).astype(np.float64)
-        ilast = ifirst + npts
 
         # ---- arrival-time post-phase (see rotation_post_phase) ----
         # Output sample j of extrinsic sample i is the template placed at arrival time
@@ -912,18 +911,15 @@ def DiscreteFactoredLogLikelihoodViaArrayVectorNoLoopWithRotation(
                 res = FL._q_inner_product_gpu(Q, conjY_d, ifirst_i32, frac_d, npts, time_interp)
                 term1 += _apply_post_phase(a, xpy.conj(Cg_d(a)), res)
         else:
+            # Tiled over extrinsic rows (FL._q_inner_product_numpy), so no (n_ex,npts,n_lms)
+            # window either.  Zero extension at the edges, as on the GPU branch above.
+            conjY = np.conj(Ylms)
+            frac_cpu = None if time_interp == 'nearest' else frac_first
             for a in a_list:
                 det_rho = rho_by_a[det][a]
-                if time_interp == 'nearest':
-                    Qa = np.empty((npts_ex, npts, n_lms), dtype=np.complex128)
-                    for i in range(npts_ex):
-                        Qa[i] = det_rho[..., ifirst[i]:ilast[i]].T
-                else:
-                    # sub-sample interpolation; the helpers expect Q_block shape (n_time, n_lm).
-                    Qa = FL._q_window_numpy_interp(det_rho.T, ifirst, frac_first, npts,
-                                                  time_interp)
-                term1 += _apply_post_phase(a, np.conj(Cg(a)),
-                                           np.einsum('xi,xti->xt', np.conj(Ylms), Qa))
+                res = FL._q_inner_product_numpy(det_rho.T, conjY, ifirst, frac_cpu, npts,
+                                                time_interp)
+                term1 += _apply_post_phase(a, np.conj(Cg(a)), res)
         term1 = term1.real * inv_dist[:, None]
 
         # term2 also carries the post-phase, and it enters ONLY through m = n_a' - n_a for both

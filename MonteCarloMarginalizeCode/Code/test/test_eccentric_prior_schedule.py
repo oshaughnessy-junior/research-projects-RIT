@@ -102,12 +102,13 @@ def test_convergence_subdag_before_extrinsic_group_uses_target_prior():
     assert priors(result) == ['uniform', 'log_uniform', 'log_uniform']
 
 
-@pytest.mark.parametrize('final_prior,extrinsic,worker_subdag', [
-    ('log_uniform', True, False), ('log_uniform', True, True),
-    ('uniform', True, False), ('log_uniform', False, False),
+@pytest.mark.parametrize('final_prior,extrinsic,worker_subdag,phase_coordinates', [
+    ('log_uniform', True, False, False), ('log_uniform', True, True, False),
+    ('uniform', True, False, False), ('log_uniform', False, False, False),
+    ('log_uniform', False, True, True),
 ])
-def test_real_build_convergence_children_keep_target_prior(tmp_path, final_prior,
-                                                          extrinsic, worker_subdag):
+def test_real_build_convergence_children_keep_target_prior(tmp_path, final_prior, extrinsic,
+                                                          worker_subdag, phase_coordinates):
     """Build real parent/child DAGs and inspect actual CIP submit arguments."""
     import os
     import re
@@ -143,7 +144,7 @@ def test_real_build_convergence_children_keep_target_prior(tmp_path, final_prior
     shim.mkdir()
     (shim / 'python').symlink_to(sys.executable)
     env = dict(os.environ, PYTHONPATH=str(CODE), GW_SURROGATE='',
-               RIFT_LOWLATENCY='True', OMP_NUM_THREADS='1',
+               RIFT_DAG_BACKEND='htcondor', RIFT_LOWLATENCY='True', OMP_NUM_THREADS='1',
                MPLCONFIGDIR=str(tmp_path.parent / 'mpl-cache'))
     env['PATH'] = os.pathsep.join([str(shim), str(CODE / 'bin'), env.get('PATH', '')])
     run = tmp_path / 'run'
@@ -156,6 +157,9 @@ def test_real_build_convergence_children_keep_target_prior(tmp_path, final_prior
                '--internal-n-iterations-subdag-max', '2']
     if worker_subdag:
         command += ['--cip-explode-jobs-dag', '2']
+    if phase_coordinates:
+        command += ['--use-meanPerAno', '--eccentric-phase-coordinates',
+                    '--eccentric-phase-target-frequency', '20', '--fit-save-gp']
     result = subprocess.run(command, cwd=tmp_path, env=env, text=True,
                             stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
                             timeout=120)
@@ -175,6 +179,14 @@ def test_real_build_convergence_children_keep_target_prior(tmp_path, final_prior
         assert priors(child.read_text().splitlines()) == [final_prior]
         subs = list(child.parent.glob('CIP*.sub'))
         assert subs, result.stdout[-8000:]
+        if phase_coordinates:
+            worker = child.parent / 'CIP_worker.sub'
+            arguments = next(line.split('=', 1)[1].strip() for line in worker.read_text().splitlines()
+                             if line.lower().startswith('arguments'))
+            tokens = shlex.split(arguments.strip('"'))
+            assert '--eccentric-phase-coordinates' in tokens
+            assert '--fit-load-gp' not in tokens
+            assert tokens[tokens.index('--fit-save-gp') + 1] == 'my_gp'
         for sub in subs:
             arguments = next(line.split('=', 1)[1].strip() for line in sub.read_text().splitlines()
                              if line.lower().startswith('arguments'))
@@ -218,3 +230,93 @@ def test_target_log_prior_installed_in_actual_cip_coordinates(coordinate, ecc_mi
     x = np.geomspace(lower, upper, 100)
     density = namespace['prior_map'][coordinate](x)
     np.testing.assert_allclose(density * x, np.full_like(x, 1 / np.log(upper / lower)), rtol=1e-12)
+
+
+def test_local_eccentric_rf_convergence_runs_and_returns_grid(tmp_path):
+    """Execute real CIP workers inside a generated, scheduler-free Z sub-DAG."""
+    import os
+    import shlex
+    import subprocess
+    import sys
+
+    import numpy as np
+
+    pytest.importorskip('lal')
+    pytest.importorskip('igwn_ligolw')
+    from RIFT.misc import hyperpipeline_io as hpio
+
+    bin_dir = CODE / 'bin'
+    shim = tmp_path / 'bin'
+    shim.mkdir()
+    (shim / 'python').symlink_to(sys.executable)
+    env = dict(os.environ, PYTHONPATH=str(CODE), GW_SURROGATE='',
+               RIFT_DAG_BACKEND='local', RIFT_HYPERPIPELINE_FORMAT='1',
+               RIFT_LOWLATENCY='True', OMP_NUM_THREADS='1', OPENBLAS_NUM_THREADS='1',
+               MPLBACKEND='Agg', MPLCONFIGDIR=str(tmp_path / 'mpl'))
+    env['PATH'] = os.pathsep.join([str(shim), str(bin_dir), env.get('PATH', '')])
+
+    # ILE's data-free mode evaluates this grid at a constant log likelihood.
+    rng = np.random.default_rng(528)
+    count = 120
+    eta = rng.uniform(.2, .249, count)
+    total = rng.uniform(15, 17, count) / eta**.6
+    mass_difference = total * np.sqrt(1 - 4 * eta)
+    seed = tmp_path / 'seed.dat'
+    columns = hpio.build_column_list(use_eccentricity=True, use_meanPerAno=True)
+    hpio.write_table(seed, columns, np.c_[
+        np.zeros((count, 2)), (total + mass_difference) / 2,
+        (total - mass_difference) / 2, np.zeros((count, 6)),
+        rng.uniform(.07, .14, count), rng.uniform(0, 2 * np.pi, count),
+    ])
+
+    cip_stage = (
+        '--fit-method rf --fit-save-gp my_fit --sampler-method AV '
+        '--mc-range [15,17] --eta-range [.2,.249] --ecc-min .07 --ecc-max .14 '
+        '--use-eccentricity --use-meanPerAno --parameter mc --parameter eta '
+        '--parameter eccentricity --parameter meanPerAno --eccentric-phase-coordinates '
+        '--eccentric-phase-reference-frequency 15 --eccentric-phase-target-frequency 20 '
+        '--n-chunk 2000 --n-max 10000 --tripwire-fraction 2 --n-eff 100 '
+        '--n-output-samples 120 --no-plots'
+    )
+    (tmp_path / 'args_cip.txt').write_text(f'1 {cip_stage}\nZ {cip_stage}\n')
+    (tmp_path / 'args_ile.txt').write_text('X --zero-likelihood --zero-likelihood-data-free\n')
+    (tmp_path / 'args_test.txt').write_text('X --parameter m1 --method lame --always-succeed\n')
+    build = subprocess.run([
+        sys.executable, str(bin_dir / 'create_event_parameter_pipeline_BasicIteration'),
+        '--working-directory', str(tmp_path), '--input-grid', str(seed),
+        '--ile-exe', str(bin_dir / 'integrate_likelihood_extrinsic_batchmode'),
+        '--ile-args', str(tmp_path / 'args_ile.txt'),
+        '--cip-args-list', str(tmp_path / 'args_cip.txt'),
+        '--test-args', str(tmp_path / 'args_test.txt'),
+        '--n-iterations', '2', '--n-iterations-subdag-max', '2',
+        '--ile-n-events-to-analyze', str(count), '--n-samples-per-job', '100',
+        '--neff-threshold', '50', '--use-eccentricity', '--use-meanPerAno',
+        '--cip-explode-jobs', '2', '--cip-explode-jobs-dag', '--cip-explode-jobs-flat',
+        '--condor-nogrid-nonworker', '--general-retries', '0',
+    ], cwd=tmp_path, env=env, capture_output=True, text=True, timeout=90)
+    assert build.returncode == 0, build.stdout + build.stderr
+
+    child = tmp_path / 'iteration_1_cip'
+    # The parent unifier globs the child composite symlink before the child
+    # reaches its first unifier. An empty target is ignored by the ASCII reader.
+    (child / 'all.net').touch()
+
+    run = subprocess.run([
+        'bash', 'marginalize_intrinsic_parameters_BasicIterationWorkflow_local.sh',
+    ], cwd=tmp_path, env=env, capture_output=True, text=True, timeout=180)
+    assert run.returncode == 0, run.stdout + run.stderr + '\n'.join(
+        path.read_text() for path in child.glob('iteration_*_cip/logs/cip-*.err')
+    )
+    worker_command = next(line for line in (child / 'CIP_worker.sub').read_text().splitlines()
+                          if line.startswith('exec '))
+    tokens = shlex.split(worker_command)
+    assert '--fit-load-gp' not in tokens
+    assert tokens[tokens.index('--fit-save-gp') + 1] == 'my_fit'
+    workers = sorted(child.glob('iteration_*_cip/logs/cip-*.out'))
+    assert len(workers) == 4, run.stdout
+    assert all('FIT METHOD  rf  IS RF' in path.read_text() for path in workers)
+    child_grid, child_columns = hpio.read_table(child / 'overlap-grid-2.dat')
+    parent_grid, parent_columns = hpio.read_table(tmp_path / 'overlap-grid-2.dat')
+    assert len(child_grid) == 2 * count
+    assert parent_columns == child_columns
+    np.testing.assert_array_equal(parent_grid, child_grid)
