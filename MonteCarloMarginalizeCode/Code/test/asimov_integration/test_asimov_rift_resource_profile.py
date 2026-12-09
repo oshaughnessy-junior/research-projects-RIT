@@ -69,6 +69,7 @@ def _pipe(monkeypatch, tmp_path, resource_profile, manual_args="--n-chunk 40000"
     monkeypatch.setattr(Rift, "before_build", lambda self: None)
     values = {("condor", "user"): "rift-ci", ("general", "calibration"): "C01",
               ("general", "calibration_directory"): "C01_offline",
+              ("project", "root"): str(tmp_path),
               ("pipelines", "environment"): str(tmp_path / "env"),
               ("rift", "environment"): str(tmp_path / "env")}
 

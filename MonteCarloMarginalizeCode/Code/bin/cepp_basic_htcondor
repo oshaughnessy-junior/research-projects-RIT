@@ -991,15 +991,18 @@ if opts.use_full_submit_paths:
 cip_job.write_sub_file()
 if opts.cip_explode_jobs:
     print(" Exploding stage 1, with  ",opts.cip_explode_jobs, " workers producing samples ")
-    cip_args_base = cip_args_base.replace('fit-save-gp','fit-load-gp')
+    # The saved stage can request its own fit output. Only the builder's
+    # shared fit should turn into a worker input.
+    cip_args_base = cip_args
+    if not opts.cip_explode_jobs_flat:
+        cip_args_base += " --fit-load-gp " + out_dir_inside_cip + "/my_fit.pkl"
     n_explode =opts.cip_explode_jobs
     fname_out = 'overlap-grid-$(macroiterationnext)-$(process)'
     if opts.cip_explode_jobs_dag:
         n_explode=1
         fname_out = 'overlap-grid-$(macroiterationnext)-$(cluster)'
-    cip_args_base = cip_args_base.replace('my_fit', 'my_fit.pkl')  # yes, asymmetric arguments
     transfer_files_cip =['../all.net']
-    if opts.use_osg_cip and 'fit-method gp' in cip_args_base:
+    if opts.use_osg_cip and 'fit-method gp' in cip_args_base and not opts.cip_explode_jobs_flat:
         transfer_files_cip += ['my_fit.pkl']  # transfer current working directory fit
     cip_job_worker, cip_job_worker_name = dag_utils.write_CIP_sub(tag='CIP_worker',log_dir=None,arg_str=cip_args_base,request_memory=opts.request_memory_CIP,request_memory_flex=opts.request_memory_CIP_flex,input_net=working_dir_inside_cip+'/all.net',output=fname_out,out_dir=out_dir_inside_cip,exe=cip_exe,ncopies=n_explode,universe=local_worker_universe_cip,no_grid=cip_no_grid,use_osg=opts.use_osg_cip,use_singularity=opts.use_osg_cip and opts.use_singularity,singularity_image=singularity_image,use_simple_osg_requirements=opts.use_osg_cip,use_oauth_files=opts.use_oauth_files,transfer_files=transfer_files_cip)
     # Modify: set 'initialdir'
@@ -1135,7 +1138,7 @@ else:
                if not (opts.use_eccentricity_squared_sampling):
                    cip_args_lines[indx] = cip_args_lines[indx].replace(' --parameter eccentricity_squared ',' --parameter-implied eccentricity_squared --parameter-nofit eccentricity ')
            transfer_files_cip=['../all.net']
-           if opts.use_osg_cip and 'fit-method gp' in cip_args_base:
+           if opts.use_osg_cip and 'fit-method gp' in cip_args_base and not opts.cip_explode_jobs_flat:
                transfer_files_cip += ['my_fit.pkl']  # transfer current working directory fit
            cip_job_worker, cip_job_worker_name = dag_utils.write_CIP_sub(tag='CIP_worker'+str(indx),log_dir=None,arg_str=cip_args_lines[indx]+cip_args_extra,request_memory=opts.request_memory_CIP,request_memory_flex=opts.request_memory_CIP_flex,input_net=working_dir_inside_cip+'/all.net',output=fname_out,out_dir=out_dir_inside_cip,exe=cip_exe_here,ncopies=n_explode,universe=local_worker_universe_cip,no_grid=cip_no_grid,use_osg=opts.use_osg_cip,use_singularity=opts.use_osg_cip and opts.use_singularity,singularity_image=singularity_image,use_simple_osg_requirements=opts.use_osg_cip,use_oauth_files=opts.use_oauth_files,transfer_files=transfer_files_cip)
            # Modify: set 'initialdir'
@@ -1666,6 +1669,8 @@ for it in np.arange(it_start,opts.n_iterations):
                 cmd += " --use-meanPerAno "
         if opts.cip_explode_jobs:
             cmd += " --cip-explode-jobs {} ".format(opts.cip_explode_jobs)
+            if opts.cip_explode_jobs_flat:
+                cmd += " --cip-explode-jobs-flat "
         if opts.cip_explode_jobs_dag:   # should be deafult
             cmd += " --cip-explode-jobs-dag "  
         if opts.cip_explode_jobs_subdag:   # should be deafult

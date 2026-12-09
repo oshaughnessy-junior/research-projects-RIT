@@ -98,6 +98,10 @@ FILES=(
   "$C/test/test_sky_rotations.py"
   # -- pseudo_pipe: per-class disk requests reach their own job class
   "$C/test/test_pseudo_pipe_request_disk.py"
+  # -- pseudo_pipe: CIP --n-eff overrides (internal, internal-last, lower bound)
+  "$C/test/test_pseudo_pipe_cip_neff_overrides.py"
+  "$C/test/test_pseudo_pipe_explode_jobs_last.py"
+  "$C/test/test_cip_n_eff_last_reaches_workers.py"
   "$C/test/test_auxiliary_grid_transfers.py"
   # The Bilby-convention noise evidence: its normalization is checked against the
   # 4/T sum |d|^2/S formula through the real ComplexIP, so a factor of two regresses
@@ -277,6 +281,8 @@ FILES=(
   # -- hlmoft ChooseFDModes end taper is capped in duration: long buffers keep the merger,
   # buffers <= 100 s are bit-identical to the uncapped 1% rule.
   "$C/test/test_fd_end_taper_cap.py"
+  # -- hlmoft ChooseFDModes epoch follows the integer centering roll (issue #559).
+  "$C/test/test_fd_roll_epoch.py"
   # -- approximant fallback sentinels in lalsimutils are distinct (issue #488): a shared code
   # routes a model missing from LALSuite down another model's hlmoft branch.
   "$C/test/test_lalsimutils_fallback_codes.py"
@@ -653,7 +659,15 @@ done
 # direct-sum check of log_retained_density (1), analytic sampling_density check (1): +8 tests.
 # PR #549: two out-of-box known-answer tests and an empty-chunk test: +3 tests. No skips ->
 # PROVISIONAL 1783 (1772 CIT measurement plus +8 and +3, not re-measured).
-EXPECTED_TESTS=1783
+# test_fd_roll_epoch.py (#559) adds 7 tests (one function, two three-case parametrizes, no
+# skips; 7 passed locally, lalsuite 7.7.0) -> PROVISIONAL 1790.
+# test_pseudo_pipe_cip_neff_overrides.py adds 10 tests (one seven-case parametrize plus three
+# functions, no skips; 10 passed locally) -> PROVISIONAL 1800.
+# test_pseudo_pipe_explode_jobs_last.py adds 4 tests (one three-case parametrize plus one
+# function, no skips; 4 passed locally) -> PROVISIONAL 1804.
+# test_cip_n_eff_last_reaches_workers.py adds 13 tests (a 2x5 builder parametrize, needs lal,
+# plus a three-case parametrize; no skips; 13 passed locally) -> PROVISIONAL 1817.
+EXPECTED_TESTS=1817
 # Outcomes, not just exit status: a collection floor cannot see a test that collects, runs and
 # asserts nothing, and a pytest.skip can quietly absorb a lost gate.  The 13 skips are
 # environment legs -- cupy in test_seeding_reproducibility, device legs in
@@ -704,7 +718,11 @@ EXPECTED_TESTS=1783
 # PR #518 at rift_O4d 93305ba0 plus both review rounds: measured locally, see EXPECTED_TESTS.
 # test_av_retained_density.py: PR #547 +8 passes, PR #549 +3 passes -> PROVISIONAL 1750
 # (see EXPECTED_TESTS).
-EXPECTED_PASSED=1750
+# test_fd_roll_epoch.py (#559): +7 passes -> PROVISIONAL 1757.
+# test_pseudo_pipe_cip_neff_overrides.py: +10 passes -> PROVISIONAL 1767.
+# test_pseudo_pipe_explode_jobs_last.py: +4 passes -> PROVISIONAL 1771.
+# test_cip_n_eff_last_reaches_workers.py: +13 passes -> PROVISIONAL 1784.
+EXPECTED_PASSED=1784
 # PR #382: +1 skip, the CuPy leg of test_cached_matern_gp.py (no GPU on the CI runner).
 # The six solver="gs" tests in test_td_inner_product.py need tdanalysis >= 1.1, which this
 # job does not install, so they skip here; ci.yml's time-domain likelihood step runs them
