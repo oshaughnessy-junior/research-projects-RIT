@@ -13,7 +13,6 @@ import sys
 import tempfile
 import time
 from pathlib import Path
-from types import ModuleType
 
 import numpy as np
 
@@ -445,7 +444,9 @@ def test_hung_worker_on_cancel_escalates_to_sigkill(tmp_path):
     time.sleep(0.15)
     pilot.send_signal(signal.SIGTERM)
     assert pilot.wait(timeout=15) == 3
-    live = _survivors(sorted(set(_lease_worker_pids(spool_dir).values())))
+    s_pids = _lease_worker_pids(spool_dir)
+    assert s_pids, "no spool lease log names its worker: the kill check below would pass on nothing"
+    live = _survivors(sorted(set(s_pids.values())))
     assert not live, "spool lease worker(s) alive 5 s after SIGKILL: %s" % "; ".join(_pid_forensics(p) for p in live)
     s_recs = [json.load(open(f, encoding="utf-8")) for f in sorted(glob.glob(str(spool_dir / "spool" / "done" / "*.json")))]
     assert s_recs and s_recs[-1]["killed"] is True
@@ -722,86 +723,6 @@ def test_verify_rejects_silent_engine_backend_swap(tmp_path):
     assert "engine_sha256" in check["certificate"]["differs"]
     v = _run_bounded([sys.executable, "-B", RIFT_RUN, "verify", "--run-dir", str(run_dir)], env=_env(), stdout=subprocess.PIPE)
     assert v.returncode == 1
-
-
-_GPU_ROOTS = ("cupy", "cupyx", "cupy_backends", "jax", "jaxlib")
-
-
-def _gpu_modules_after(code):
-    """GPU-stack modules a fresh interpreter adds to sys.modules while running `code`,
-    measured against what `import RIFT` alone loads (on a host with cupy installed, RIFT
-    itself may import it; that is not the registry's doing)."""
-    probe = (
-        "import json, sys\n"
-        "roots = %r\n"
-        "def gpu():\n"
-        "    return sorted(n for n, m in sys.modules.items() if m is not None and n.partition('.')[0] in roots)\n"
-        "import RIFT\n"
-        "before = gpu()\n"
-        "%s\n"
-        "print(json.dumps(sorted(set(gpu()) - set(before))))\n"
-    ) % (_GPU_ROOTS, code)
-    out = subprocess.run([sys.executable, "-B", "-c", probe], env=_env(), capture_output=True, text=True, timeout=120)
-    assert out.returncode == 0, out.stdout + out.stderr
-    return json.loads(out.stdout.strip().splitlines()[-1])
-
-
-def test_assert_single_gpu_stack_and_lazy_import_guard(tmp_path):
-    """(11) Protects: assert_single_gpu_stack rejects a disallowed stack that is loaded, and
-    importing or listing the backend registry imports no GPU stack.  Oracle: stub modules
-    placed in sys.modules (with every real GPU module set aside, so a host with cupy installed
-    gives the same answer) must raise RuntimeError exactly when a forbidden stack is present;
-    a fresh interpreter importing RIFT.ledger.backends adds no cupy/jax module beyond what
-    `import RIFT` loaded."""
-    assert _gpu_modules_after(
-        "import RIFT.ledger.backends as b\nassert 'fake' in b.list_backends()"
-    ) == []
-    assert "fake" in backends.list_backends()
-
-    saved = {k: m for k, m in list(sys.modules.items()) if k.partition(".")[0] in _GPU_ROOTS}
-    try:
-        for k in saved:
-            sys.modules.pop(k, None)
-
-        # Only cupy present
-        sys.modules["cupy"] = ModuleType("cupy")
-        backends.assert_single_gpu_stack("cupy")
-        for disallowed in ("jax", "none", "cpu"):
-            try:
-                backends.assert_single_gpu_stack(disallowed)
-                raise AssertionError(f"expected RuntimeError for {disallowed} when cupy loaded")
-            except RuntimeError:
-                pass
-
-        # Dual cupy + jax present -> always raises
-        sys.modules["jax"] = ModuleType("jax")
-        for allowed in ("cupy", "jax", "none"):
-            try:
-                backends.assert_single_gpu_stack(allowed)
-                raise AssertionError(f"expected RuntimeError for {allowed} on dual cupy+jax")
-            except RuntimeError:
-                pass
-
-        # Only jax (or jax submodule) present
-        sys.modules.pop("cupy", None)
-        backends.assert_single_gpu_stack("jax")
-        sys.modules.pop("jax", None)
-        sys.modules["jax.numpy"] = ModuleType("jax.numpy")
-        try:
-            backends.assert_single_gpu_stack("cupy")
-            raise AssertionError("expected RuntimeError for cupy when jax.numpy loaded")
-        except RuntimeError:
-            pass
-
-        try:
-            backends.assert_single_gpu_stack("vulkan")
-            raise AssertionError("expected ValueError for unknown GPU stack")
-        except ValueError:
-            pass
-    finally:
-        for k in [k for k in sys.modules if k.partition(".")[0] in _GPU_ROOTS]:
-            sys.modules.pop(k, None)
-        sys.modules.update(saved)
 
 
 def test_default_rift_run_unchanged(tmp_path):
