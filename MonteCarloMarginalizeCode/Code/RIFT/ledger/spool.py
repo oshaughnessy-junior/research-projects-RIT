@@ -173,6 +173,7 @@ class Lock:
         self.path, self.me, self.stale = path, me, stale
         self.broken = []          # stale locks this holder removed
         self.lost, self.clock = False, time.monotonic
+        self.one = threading.Lock()   # a renewal and a fence never overlap
 
     def age(self, path=None):
         probe = "%s.probe.%s" % (self.path, self.me)
@@ -240,33 +241,44 @@ class Lock:
     def fence(self):
         """Raise unless the lock is still this holder's.  controller.write_atomic calls it just before
         each rename, so a holder that stood still for longer than `stale` publishes nothing.  The
-        instant between this read and the rename stays open: a filesystem has no compare-and-rename."""
-        if self.lost or not self.held():
-            raise LockLost(self.path)
+        instant between this read and the rename stays open: a filesystem has no compare-and-rename.
+        It waits for a renewal under way in the other thread, which may be putting this holder's name
+        over another's and has not yet said so in `lost`."""
+        with self.one:
+            if self.lost or not self.held():
+                raise LockLost(self.path)
 
     def renew(self):
         """Put a new file with this holder's name in the place of the lock.  Its time of creation is
         what other clients see; a time set with utime is not (module text).  It is done under the
         gate, where nobody else breaks or makes the lock.  A holder that stood still in here for
-        longer than `stale` may have replaced another's lock, so it counts its own as lost."""
-        t0 = self.clock()
-        gate = self.gate()
-        if gate is None:
-            return
-        tmp = "%s.renew.%s" % (self.path, self.me)
-        try:
-            if self.held():
-                with open(tmp, "w") as f:
-                    f.write(self.me)
-                    f.flush()
-                    os.fsync(f.fileno())
-                os.rename(tmp, self.path)
-        except OSError:
-            pass
-        finally:
-            if self.clock() - t0 > self.stale / 2.0:
-                self.lost = True
-            self.ungate(gate)
+        longer than `stale` may have lost the gate and the lock to another: it counts its own as
+        lost, and does not replace the lock if it finds that out before the rename."""
+        with self.one:
+            t0 = self.clock()
+            gate = None if self.lost else self.gate()
+            if gate is None:
+                return
+            tmp = "%s.renew.%s" % (self.path, self.me)
+
+            def late():
+                self.lost = self.lost or self.clock() - t0 > self.stale / 2.0
+                return self.lost
+            try:
+                if self.held():
+                    with open(tmp, "w") as f:
+                        f.write(self.me)
+                        f.flush()
+                        os.fsync(f.fileno())
+                    if late():
+                        os.remove(tmp)
+                    else:
+                        os.rename(tmp, self.path)
+            except OSError:
+                pass
+            finally:
+                late()
+                self.ungate(gate)
 
     @contextlib.contextmanager
     def renewed(self):

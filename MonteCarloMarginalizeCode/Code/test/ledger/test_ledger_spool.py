@@ -16,6 +16,7 @@ import shutil
 import signal
 import subprocess
 import sys
+import threading
 import time
 
 import numpy as np
@@ -829,10 +830,11 @@ def test_a_lock_outlives_its_limit_while_its_holder_lives_and_not_longer(tmp_pat
 def test_a_holder_that_stood_still_while_it_renewed_its_lock_counts_it_as_lost(tmp_path, monkeypatch):
     """Protects: A stands still between the look at its lock and the rename that renews it, B breaks
     the stale gate and the stale lock and takes it, and A's rename then puts A's name over B's: A
-    publishes nothing, though the lock names it, and neither does B.  Oracle: analytic."""
+    publishes nothing, though the lock names it, and neither does B.  Nor does A's other thread, which
+    looks at the lock after the rename and before the renewal has counted it as lost.  Oracle: analytic."""
     path, hour_ago = str(tmp_path / "tick.lock"), time.time() - 3600
     a, b = spool.Lock(path, "a"), spool.Lock(path, "b")
-    t, rename = [0.0], os.rename
+    t, rename, told = [0.0], os.rename, []
     a.clock = lambda: t[0]
     assert a.take()
 
@@ -842,16 +844,54 @@ def test_a_holder_that_stood_still_while_it_renewed_its_lock_counts_it_as_lost(t
             os.utime(f, (hour_ago, hour_ago))
         assert not b.take() and b.take()                    # the first call removes the stale gate
         rename(src, dst)
+        assert a.held()
+        other.start()
+        other.join(0.5)                                     # time for a fence that does not wait to pass
+
+    def publish():
+        try:
+            a.fence()
+            told.append("published")
+        except spool.LockLost:
+            told.append("refused")
+    other = threading.Thread(target=publish, daemon=True)
     monkeypatch.setattr(spool.os, "rename", after_an_hour)
     a.renew()
     monkeypatch.undo()
-    assert a.held()
+    other.join(30.0)
+    assert told == ["refused"] and a.held()
     for lock in (a, b):
         with pytest.raises(spool.LockLost):
             lock.fence()
     a.release()
     assert b.take() and not os.path.exists(path + ".gate")
     b.fence()
+
+
+def test_a_renewal_that_is_late_before_its_rename_leaves_the_lock_of_the_pilot_that_took_it(tmp_path, monkeypatch):
+    """Protects: A stands still after the look at its lock and before it would replace it, and B takes the
+    lock: B keeps it and goes on, and A publishes nothing.  Oracle: analytic."""
+    path, hour_ago = str(tmp_path / "tick.lock"), time.time() - 3600
+    a, b = spool.Lock(path, "a"), spool.Lock(path, "b")
+    t, held = [0.0], a.held
+    a.clock = lambda: t[0]
+    assert a.take()
+
+    def then_an_hour():
+        mine, t[0] = held(), 3600.0
+        for f in (path, path + ".gate"):
+            os.utime(f, (hour_ago, hour_ago))
+        assert not b.take() and b.take()                    # the first call removes the stale gate
+        return mine
+    monkeypatch.setattr(a, "held", then_an_hour)
+    a.renew()
+    monkeypatch.undo()
+    b.fence()
+    a.renew()                                               # the lock is not A's to renew
+    b.fence()
+    with pytest.raises(spool.LockLost):
+        a.fence()
+    assert os.listdir(str(tmp_path)) == ["tick.lock"]
 
 
 def test_head_is_looked_for_in_a_listing_and_never_taken_as_absent(tmp_path, monkeypatch):

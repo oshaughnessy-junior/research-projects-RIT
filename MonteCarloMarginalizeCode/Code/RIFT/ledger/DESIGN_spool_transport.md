@@ -86,7 +86,8 @@ creation of a new probe file and of the lock, as the filesystem records them. A 
 again there. A holder renews its lock every 20 s from a thread (`Lock.renew`), so a long
 fit keeps it: under the gate it renames a new file over the lock, since other clients see a
 time of creation and not one set with `utime`. A process that stands still renews nothing and
-loses the lock. One that stood still inside a renewal counts its lock as lost.
+loses the lock. One that stood still inside a renewal counts its lock as lost, and leaves the
+lock alone if it has not yet renamed. A renewal and a fence exclude each other in the process.
 
 Every file a tick publishes goes through `Lock.fence`: the state, proposals, plans, HEAD,
 tables, the certificate, leases and tickets. `controller.write_atomic` calls the fence with
