@@ -629,10 +629,10 @@ def test_a_line_off_the_noloop_path_stops_the_run_whichever_tick_reads_it(tmp_pa
     else:
         write = controller.write_atomic
 
-        def landing(path, text):                           # the state is written between the two listings of done/
+        def landing(path, text, *fence):                   # the state is written between the two listings of done/
             if path == state_file and tb["base"] + ".json" not in os.listdir(b.p("done")):
                 _record(b, run_dir, tb)
-            return write(path, text)
+            return write(path, text, *fence)
         monkeypatch.setattr(controller, "write_atomic", landing)
     acts = [a.tick(2, 32)]
     if case == "landing":
@@ -703,6 +703,155 @@ def test_a_ticket_claimed_during_a_tick_is_not_leased_again(tmp_path, monkeypatc
     assert a.tick(2, 32) == (None if case == "unread" else "wait")
     assert sorted(os.listdir(os.path.join(run_dir, "leases"))) == leases and not a.names("open")
     assert len(os.listdir(os.path.join(run_dir, "artifacts"))) == 1
+
+
+def _published(run_dir):
+    """{path: content} of every file a tick publishes; the pilots' own logs are not among them."""
+    names = [f for d in ("artifacts", "plans", "leases", "spool/open") for f in glob.glob(os.path.join(run_dir, d, "*"))]
+    names += [os.path.join(run_dir, "HEAD.json"), os.path.join(run_dir, "ctl", "supervisor_state.json")]
+    return {f: open(f).read() for f in names if ".tmp." not in f and (not f.endswith(".dat") or os.sep + "plans" + os.sep in f)}
+
+
+@pytest.mark.parametrize("case", ["claimed ticket", "keys of a claimed one", "keys of an open one"])
+def test_a_tick_ends_while_the_rows_of_a_lease_that_is_out_cannot_be_read(tmp_path, monkeypatch, case):
+    """Protects: a lease that is out, and whose ticket or keys this host cannot read for the
+    moment, is not taken as absent: its rows get no second lease and no version closes before its
+    record is read.  Oracle: analytic (nothing published; the next tick that can read waits)."""
+    run_dir, a, b = _two_leases(tmp_path)
+    ta, _ = a.claim()
+    _engine_here(run_dir, ta)
+    _record(a, run_dir, ta)
+    if case == "keys of an open one":
+        (tb,) = [spool.read_json(a.p("open", n)) for n in a.names("open")]
+    else:                                                   # every row is in, and its record is still to come
+        tb, _ = b.claim()
+        b.beat([tb["base"]])
+        _engine_here(run_dir, tb)
+    read, hidden = spool.read_json, "claimed" + os.sep + tb["base"] if case == "claimed ticket" else tb["keys"]
+    before = {f: t for f, t in _published(run_dir).items() if "supervisor_state" not in f}
+    with monkeypatch.context() as m:
+        m.setattr(spool, "read_json", lambda path: None if hidden in path else read(path))
+        assert a.tick(2, 32) is None
+    assert before == {f: t for f, t in _published(run_dir).items() if "supervisor_state" not in f}
+    assert a.tick(2, 32) == "wait"
+
+
+def _ready_to_close(where):
+    """As _two_leases, with every row of version 1 in and both records written: a tick fits version 2."""
+    run_dir, a, b = _two_leases(where)
+    for sp in (a, b):
+        ticket, _ = sp.claim()
+        _engine_here(run_dir, ticket)
+        _record(sp, run_dir, ticket)
+    return run_dir, a, b
+
+
+def test_a_ticker_that_lost_the_lock_publishes_nothing_more(tmp_path, monkeypatch):
+    """Protects: pilot A stands still in a tick until B, on another CPU model, breaks its lock and
+    advances the run; when A goes on it publishes nothing, so no version has two proposals and B's
+    HEAD, plan, leases and state stand.  A is stopped once inside the fit, and once before each file
+    a tick publishes.  Oracle: metamorphic (the files after A's tick are the files B left)."""
+    me = ["a"]
+    monkeypatch.setattr(controller, "cpu_model", lambda: "the CPU of " + me[0])      # `fitted_on`: other bytes for one fit
+    monkeypatch.setattr(controller.socket, "gethostname", lambda: me[0])             # names the temporary files
+
+    def b_takes_over(run_dir, a, b):
+        os.utime(a.lock.path, (time.time() - 3600, time.time() - 3600))
+        me[0], b.owed = "b", True                           # B ticks also when a ticket is already out
+        assert b.tick(2, 32) in ("run", "wait")
+        me[0] = "a"
+        return _published(run_dir)
+
+    (tmp_path / "fit").mkdir()
+    run_dir, a, b = _ready_to_close(tmp_path / "fit")
+    fit, left = controller.fit_next, []
+
+    def slow_fit(run, hist):
+        got = fit(run, hist)
+        if not left:
+            left.append(None)
+            left[0] = b_takes_over(run_dir, a, b)
+        return got
+    with monkeypatch.context() as m:
+        m.setattr(controller, "fit_next", slow_fit)
+        assert a.tick(2, 32) is None
+    assert _published(run_dir) == left[0]
+    assert len(controller.Run(run_dir).artifacts()) == 2
+
+    write = controller.write_atomic
+    for n in range(1, 40):
+        (tmp_path / str(n)).mkdir()
+        run_dir, a, b = _ready_to_close(tmp_path / str(n))
+        writes, left = [], []
+
+        def lost_before_write_n(path, text, *fence):        # not at a fence, so a write that has none is seen
+            if me[0] == "a":
+                writes.append(path)
+                if len(writes) == n:
+                    left.append(b_takes_over(run_dir, a, b))
+            return write(path, text, *fence)
+        with monkeypatch.context() as m:
+            m.setattr(controller, "write_atomic", lost_before_write_n)
+            act = a.tick(2, 32)
+        if len(writes) < n:                                 # A wrote fewer files than n: no takeover, a whole tick
+            assert act == "run"
+            break
+        assert act is None and _published(run_dir) == left[0], writes[-1]
+        assert len(controller.Run(run_dir).artifacts()) == 2
+    assert n == 10           # state, proposal, HEAD, plan and its hash, two leases, two tickets: nine files
+
+
+def test_a_lock_outlives_its_limit_while_its_holder_lives_and_not_longer(tmp_path):
+    """Protects: a fit longer than the lock's limit does not lose the lock, so it is not made again
+    and again by one pilot after another; and a holder that stops renewing loses it.
+    Each renewal is a new file, since other NFS clients do not see a time set on an old one.
+    Oracle: analytic."""
+    path = str(tmp_path / "tick.lock")
+    a, b = spool.Lock(path, "a", stale=3.0), spool.Lock(path, "b", stale=3.0)
+    assert a.take()
+    with open(path) as first:                               # held open, so its inode is not used again
+        a.renew()
+        assert os.stat(path).st_ino != os.fstat(first.fileno()).st_ino and a.held()
+    with a.renewed():
+        t_end = time.time() + 5.0
+        while time.time() < t_end:
+            assert not b.take()
+            time.sleep(0.2)
+        a.fence()
+    t_end = time.time() + 30.0
+    while not b.take():
+        assert time.time() < t_end
+        time.sleep(0.2)
+    with pytest.raises(spool.LockLost):
+        a.fence()
+
+
+def test_a_holder_that_stood_still_while_it_renewed_its_lock_counts_it_as_lost(tmp_path, monkeypatch):
+    """Protects: A stands still between the look at its lock and the rename that renews it, B breaks
+    the stale gate and the stale lock and takes it, and A's rename then puts A's name over B's: A
+    publishes nothing, though the lock names it, and neither does B.  Oracle: analytic."""
+    path, hour_ago = str(tmp_path / "tick.lock"), time.time() - 3600
+    a, b = spool.Lock(path, "a"), spool.Lock(path, "b")
+    t, rename = [0.0], os.rename
+    a.clock = lambda: t[0]
+    assert a.take()
+
+    def after_an_hour(src, dst):
+        t[0] = 3600.0
+        for f in (path, path + ".gate"):
+            os.utime(f, (hour_ago, hour_ago))
+        assert not b.take() and b.take()                    # the first call removes the stale gate
+        rename(src, dst)
+    monkeypatch.setattr(spool.os, "rename", after_an_hour)
+    a.renew()
+    monkeypatch.undo()
+    assert a.held()
+    for lock in (a, b):
+        with pytest.raises(spool.LockLost):
+            lock.fence()
+    a.release()
+    assert b.take() and not os.path.exists(path + ".gate")
+    b.fence()
 
 
 def test_head_is_looked_for_in_a_listing_and_never_taken_as_absent(tmp_path, monkeypatch):
