@@ -49,7 +49,7 @@ def main():
     FAIL = float(os.environ.get("LEDGER_FAKE_FAIL", "0"))        # fraction of keys reported FAILED, fixed by the key
     versions = meta.get("versions") or [meta["version"]] * len(grid)
     if os.environ.get("LEDGER_FAKE_OFF_NOLOOP"):
-        print(" this is the old vectorized code path not the xpy path")
+        print(" this is the old vectorized code path not the xpy path", flush=True)
     with open(shard, "a") as f:
         for (s, i), ver, g, v in zip(meta["keys"], versions, grid, val):
             if pause:
