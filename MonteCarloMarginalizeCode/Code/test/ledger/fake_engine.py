@@ -55,7 +55,7 @@ def main():
     n_extr = int(os.environ.get("LEDGER_FAKE_EXTRINSIC", "0"))
     extr = open(sidecar_path(shard), "a") if n_extr else None
     if os.environ.get("LEDGER_FAKE_OFF_NOLOOP"):
-        print(" this is the old vectorized code path not the xpy path")
+        print(" this is the old vectorized code path not the xpy path", flush=True)
     with open(shard, "a") as f:
         for (s, i), ver, g, v in zip(meta["keys"], versions, grid, val):
             if pause:

@@ -55,12 +55,14 @@ DRAWN_TABLES = ("posterior_samples.dat", extrinsic.EXTRINSIC_TABLE)
 # compares a certificate of another format on the fields it holds, and not on its texts.
 CERT_FORMAT = 3
 CERT_TEXTS = ("reading", "note")
+TOKEN = os.urandom(3).hex()                        # of this process, for the names of its temporary files
 
 
 def write_atomic(path, text, fence=None):
     """Write a file whole, by rename.  `fence` is called with the content on disk and just before the
     rename; it raises when the writer may no longer write (spool.Lock.fence)."""
-    tmp = "%s.tmp.%s.%d" % (path, socket.gethostname(), os.getpid())      # hosts that share the directory share pids
+    # hosts that share the directory share pids, and so do containers on one host
+    tmp = "%s.tmp.%s.%d.%s" % (path, socket.gethostname(), os.getpid(), TOKEN)
     with open(tmp, "w") as f:
         f.write(text)
         f.flush()
@@ -107,8 +109,8 @@ def sha256_file(path):
     return hashlib.sha256(open(path, "rb").read()).hexdigest()
 
 
-def init(path, box, grid_header=None, **overrides):
-    """Write config.json.  Refuses to replace one."""
+def init(path, box, grid_header=None, fence=None, **overrides):
+    """Write config.json.  Refuses to replace one.  `fence` is as in write_atomic."""
     unknown = sorted(set(overrides) - set(DEFAULTS))
     if unknown:
         raise ValueError("unknown configuration keys: %s" % unknown)
@@ -121,10 +123,12 @@ def init(path, box, grid_header=None, **overrides):
     if cfg["grid_header"][-1].split()[1:] != ["lnL", "sigma_lnL"] + list(GRID_COLUMNS):
         raise ValueError("unsupported grid columns: %s" % cfg["grid_header"][-1])
     os.makedirs(path, exist_ok=True)
+    if fence is not None:
+        fence()                                       # else another start made the file, which is no error
     if os.path.exists(os.path.join(path, "config.json")):
         raise FileExistsError("config.json exists in %s" % path)
-    write_atomic(os.path.join(path, "config.json"), json.dumps(cfg, indent=1, sort_keys=True))
-    write_atomic(os.path.join(path, "config.sha256"), sha256_file(os.path.join(path, "config.json")) + "\n")
+    write_atomic(os.path.join(path, "config.json"), json.dumps(cfg, indent=1, sort_keys=True), fence)
+    write_atomic(os.path.join(path, "config.sha256"), sha256_file(os.path.join(path, "config.json")) + "\n", fence)
     return cfg
 
 
