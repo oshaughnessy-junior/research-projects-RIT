@@ -190,6 +190,8 @@ def test_a_prior_that_is_not_implemented_is_refused(change, named):
     # Each full name in engine.ILE_REFUSED is refused in test_every_refused_ile_option_is_refused.
     (("--distance-marginalization", "--auto-logarithm-off"), "--auto-logarithm-offset"),       # optparse abbreviation
     (("--distance-marginalization", "--calibration-n-realizations 50"), "--calibration-n-realizations"),  # any --calibration*
+    (("--distance-marginalization", "-k map.fits"), "--skymap-file"),                          # its short name
+    (("--distance-marginalization", "-dkmap.fits"), "--skymap-file"),                          # behind a flag, value attached
 ])
 def test_ile_arguments_off_the_supported_path_are_refused(change, named):
     """Protects: every engine command reaches the NoLoop likelihood under AV with a fixed
@@ -913,7 +915,8 @@ def test_reported_parameters_and_the_prior_density():
 REFUSED = ["--auto-logarithm-offset", "--zero-likelihood", "--rom-integrate-intrinsic", "--pin-distance-to-sim",
            "--save-eccentricity", "--export-eos-index", "--calibration-burn-in-neff", "--sampler-warmstart-retry-neff",
            "--mc-error-replicas", "--sampler-sequential-warmstart", "--no-adapt-after-first", "--sampler-load-state",
-           "--sampler-save-state", "--sampler-warmstart-samples", "--internal-soft-fail-on-cuda-error",
+           "--sampler-save-state", "--sampler-warmstart-samples", "--skymap-file", "--extrinsic-proposal-field",
+           "--internal-soft-fail-on-cuda-error",
            "--internal-make-empty-file-on-error", "--check-good-enough", "--log-noise-evidence-only",
            "--glitch-basis", "--glitch-basis-file"]
 
