@@ -625,6 +625,34 @@ def test_redline_off_noloop_returns_exit_5(tmp_path):
     assert out2.returncode == 5
 
 
+def test_a_resident_pilot_stops_a_done_run_when_its_engine_left_the_noloop_path(tmp_path):
+    """Protects: a resident pilot stands still while its engine, off the NoLoop path, runs on, and a
+    peer closes the lease and finishes the run.  When the pilot goes on the run is FAILED and its exit
+    status is 5; so is that of a pilot that starts on such a run.  Oracle: analytic."""
+    run_dir = tmp_path / "late"
+    cmd = _base_cmd(run_dir, ["--transport", "spool", "--poll", "0.05"])
+    quiet = dict(stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    pilot = subprocess.Popen(cmd, env=_env({"LEDGER_FAKE_SLEEP": "0.2", "LEDGER_FAKE_OFF_NOLOOP": "1"}), **quiet)
+    try:
+        logs, t_end = str(run_dir / "logs" / "lease-*.log"), time.time() + 60
+        while not any(inproc._off_noloop(f) for f in glob.glob(logs)) and time.time() < t_end:
+            time.sleep(0.05)
+        pilot.send_signal(signal.SIGSTOP)
+        (claimed,) = glob.glob(str(run_dir / "spool" / "claimed" / "*.json"))
+        base, ticket = os.path.basename(claimed).split(".")[0], json.load(open(claimed))
+        rec = dict(inproc.lease_record(ticket, base, str(run_dir / "no-such.log"), None, True, 1.0), pilot="peer", stale=True)
+        assert rec["off_noloop"] == 0
+        assert spool.create_exclusive(str(run_dir / "spool" / "done" / (base + ".json")), json.dumps(rec))
+        run = controller.Run(str(run_dir))
+        run.set_head(**dict(run.head(), state="DONE"))
+        pilot.send_signal(signal.SIGCONT)
+        assert pilot.wait(timeout=60) == 5 and controller.off_noloop(run.head())
+    finally:
+        pilot.kill()
+    run.set_head(**dict(run.head(), state="DONE"))
+    assert _run_bounded(cmd, env=_env(), **quiet).returncode == 5 and controller.off_noloop(run.head())
+
+
 def test_spool_peer_revocation_cancels_and_escalates(tmp_path):
     """(9) Protects: a spool peer's done/<base> record cancels the resident lease, and a worker
     that ignores the cancel is SIGKILLed.  Oracle: the peer's record survives, the pilot exits

@@ -315,6 +315,7 @@ class Spool:
         self.run_dir, self.me, self.stale_after = run_dir, me, stale_after
         self.about, self.count = dict(card or {}), 0     # what this pilot's card says of it; its counter
         self.owed, self.told = False, set()              # its last tick ended early; leases it reported unread
+        self.off = 0                                     # log lines off the NoLoop path that this pilot found
         self.seen, self.clock = {}, time.monotonic       # {what was watched: (its value, when first seen)}
         for d in ("open", "claimed", "done", "pilots"):
             os.makedirs(self.p(d), exist_ok=True)
@@ -433,6 +434,26 @@ class Spool:
         finally:
             self.lock.release()
 
+    def stop_off(self, poll):
+        """This pilot found lines off the NoLoop path: stop the run, also one that is DONE, and
+        return the exit status.  The pilot leaves by no other way, whatever made it leave, since
+        a run that is DONE has no later tick.  It writes HEAD under the lock: a ticker that had
+        not seen the lines could otherwise write DONE after it."""
+        while True:
+            head = listed_json(os.path.join(self.run_dir, "HEAD.json"))[1]
+            if controller.off_noloop(head):
+                return EXIT_REDLINE
+            if head is None or not self.lock.take():
+                time.sleep(poll)
+                continue
+            try:
+                with self.lock.renewed():
+                    _stop_off_noloop(self.run_dir, self.off, self.lock.fence)
+            except LockLost:
+                self.event("lock lost")
+            finally:
+                self.lock.release()
+
     def _tick_locked(self, state_file, head_file, fleet, min_lease_rows, cleanup):
         """The body of `tick`.  Every file it publishes is written through the lock's fence."""
         listed, state = listed_json(state_file)
@@ -451,15 +472,16 @@ class Spool:
                 rec = lease_record(ticket, base, os.path.join(self.run_dir, "logs", base + ".log"), None, True, age, cleanup)
                 rec.update(pilot=pilot, host=pilot.rsplit("-", 2)[0], stale=True)
                 create_exclusive(self.p("done", base + ".json"), json.dumps(rec))
-        # lines that the engine of a lease closed above, or by an earlier tick, wrote later
-        off = sum(n.endswith(".off") for n in os.listdir(self.p("done")))
         # records not yet settled, each once; lines off the NoLoop path over every record
+        off = 0
         for name in self.names("done"):
             base = name[:-5]
             rec = read_json(self.p("done", name))
             if rec is None:
                 continue
             off += rec.get("off_noloop", 0)
+            if rec.get("stale") and not rec.get("off_noloop", 0):     # its engine may have written since
+                off += _off_noloop(os.path.join(self.run_dir, "logs", base + ".log"))
             if base in settled:
                 continue
             self.lock.fence()
@@ -473,7 +495,7 @@ class Spool:
                     pass
         self.lock.fence()
         if off:
-            _stop_off_noloop(self.run_dir, off)       # first: a ticker that dies after this line leaves the run stopped
+            _stop_off_noloop(self.run_dir, off, self.lock.fence)       # first: a ticker that dies after this line leaves the run stopped
         controller.write_atomic(state_file, json.dumps(state), self.lock.fence)
         if off:
             return "over"
@@ -538,8 +560,8 @@ def _run_resident(run_dir, resident_command, cwd=None, engines=1, gpus=None, bud
         sp.event("exit", status=status)
         return status
 
-    off = sum(_off_noloop(f) for f in glob.glob(os.path.join(run_dir, "logs", "*.log*")))
-    if off and listed_json(os.path.join(run_dir, "HEAD.json"))[0]:
+    sp.off = sum(_off_noloop(f) for f in glob.glob(os.path.join(run_dir, "logs", "*.log*")))
+    if sp.off and listed_json(os.path.join(run_dir, "HEAD.json"))[0]:
         os.close(leash_w)
         os.close(leash_r)
         os.close(wake_w)
@@ -548,7 +570,7 @@ def _run_resident(run_dir, resident_command, cwd=None, engines=1, gpus=None, bud
             os.remove(sp.card)
         except OSError:
             pass
-        return _stop_off_noloop(run_dir, off)
+        return leave(sp.stop_off(poll))
 
     t_end = time.time() + budget
     slots = {}
@@ -585,6 +607,7 @@ def _run_resident(run_dir, resident_command, cwd=None, engines=1, gpus=None, bud
         rec.update(pilot=me, host=socket.gethostname(), **(dict(hung=True) if job.get("hung") else {}))
         still.seen.pop(job["base"], None)
         kept = create_exclusive(sp.p("done", job["base"] + ".json"), json.dumps(rec))
+        sp.off += rec["off_noloop"]
         del slots[slot]
         sp.event("engine ended", lease=job["base"], status=rec["status"], stopped=stopped_flag, rows=rec["rows"],
                  missing=rec["missing"], recorded=kept)
@@ -667,18 +690,20 @@ def _run_resident(run_dir, resident_command, cwd=None, engines=1, gpus=None, bud
 
                 head = listed_json(os.path.join(run_dir, "HEAD.json"))[1]
                 over = head is not None and head["state"] in controller.STATES_OVER
-                if over or stopping[0] or t_end - time.time() < min_left:
+                if over or sp.off or stopping[0] or t_end - time.time() < min_left:
                     if slots:
                         rem = [s for s in slots if not slots[s]["done"]]
                         _cancel_resident_jobs([(slots[s], workers.get(s)) for s in rem], resident_cancel_grace, workers)
                         for s in list(slots):
                             record_done(s, True)
                     _shutdown_resident_workers(workers, resident_cancel_grace)
+                    if sp.off:
+                        return leave(sp.stop_off(poll))
                     if over:
                         print("ledger run %s" % head["state"].lower(), flush=True)
                         if head["state"] == "DONE":
                             return leave(EXIT_DONE)
-                        return leave(EXIT_REDLINE if "NoLoop" in head.get("reason", "") else EXIT_FAILED)
+                        return leave(EXIT_REDLINE if controller.off_noloop(head) else EXIT_FAILED)
                     print("ledger run: this pilot's budget is spent or it was told to stop; the run resumes "
                           "with any pilot", flush=True)
                     return leave(EXIT_BUDGET)
@@ -802,9 +827,9 @@ def run(run_dir, engine_command, cwd=None, engines=1, gpus=None, budget=float("i
     def leave(status):
         sp.event("exit", status=status)
         return status
-    off = sum(_off_noloop(f) for f in glob.glob(os.path.join(run_dir, "logs", "*.log*")))
-    if off and listed_json(os.path.join(run_dir, "HEAD.json"))[0]:
-        return _stop_off_noloop(run_dir, off)
+    sp.off = sum(_off_noloop(f) for f in glob.glob(os.path.join(run_dir, "logs", "*.log*")))
+    if sp.off and listed_json(os.path.join(run_dir, "HEAD.json"))[0]:
+        return leave(sp.stop_off(poll))
     t_end = time.time() + budget
     slots = {}                # slot -> dict(ticket, path, base, logf, lf, eng, t0)
     stopping, barren, last_beat, errors = [False], 0, None, 0
@@ -831,10 +856,7 @@ def run(run_dir, engine_command, cwd=None, engines=1, gpus=None, budget=float("i
         rec.update(pilot=me, host=socket.gethostname(), **(dict(hung=True) if job.get("hung") else {}))
         still.seen.pop(job["base"], None)
         kept = create_exclusive(sp.p("done", job["base"] + ".json"), json.dumps(rec))   # a record of a lease closed as stale stays
-        if not kept and rec["off_noloop"]:
-            # the record that stands does not know of these lines: the next tick, whoever makes it, must
-            create_exclusive(sp.p("done", "%s.%s.off" % (job["base"], me)), str(rec["off_noloop"]))
-            sp.owed = True
+        sp.off += rec["off_noloop"]
         del slots[slot]
         sp.event("engine ended", lease=job["base"], status=rec["status"], stopped=bool(stopped), rows=rec["rows"],
                  missing=rec["missing"], recorded=kept)
@@ -869,14 +891,16 @@ def run(run_dir, engine_command, cwd=None, engines=1, gpus=None, budget=float("i
                     finish(slot, False)
                 head = listed_json(os.path.join(run_dir, "HEAD.json"))[1]
                 over = head is not None and head["state"] in controller.STATES_OVER
-                if over or stopping[0] or t_end - time.time() < min_left:
+                if over or sp.off or stopping[0] or t_end - time.time() < min_left:
                     for slot in list(slots):
                         finish(slot, True)
+                    if sp.off:
+                        return leave(sp.stop_off(poll))
                     if over:
                         print("ledger run %s" % head["state"].lower(), flush=True)
                         if head["state"] == "DONE":
                             return leave(EXIT_DONE)
-                        return leave(EXIT_REDLINE if "NoLoop" in head.get("reason", "") else EXIT_FAILED)
+                        return leave(EXIT_REDLINE if controller.off_noloop(head) else EXIT_FAILED)
                     print("ledger run: this pilot's budget is spent or it was told to stop; the run resumes "
                           "with any pilot", flush=True)
                     return leave(EXIT_BUDGET)

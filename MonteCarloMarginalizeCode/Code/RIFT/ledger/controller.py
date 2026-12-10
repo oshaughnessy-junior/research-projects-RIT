@@ -51,6 +51,13 @@ STATES_OVER = ("DONE", "FAILED")
 # Tables that are draws made with floating-point weights: `verify` on another CPU model compares
 # them by the hash the certificate records, not by drawing them again.
 DRAWN_TABLES = ("posterior_samples.dat", extrinsic.EXTRINSIC_TABLE)
+OFF_REASON = "an engine left the NoLoop likelihood path"
+
+
+def off_noloop(head):
+    """Is this the HEAD of a run that was stopped because an engine left the NoLoop path?"""
+    return bool(head) and head["state"] == "FAILED" and head.get("reason") == OFF_REASON
+
 # The certificate's format.  Raise it when a field is added or a fixed text changes: `verify`
 # compares a certificate of another format on the fields it holds, and not on its texts.
 CERT_FORMAT = 3
@@ -815,6 +822,8 @@ def verify_certificate(run, inputs=None):
                               hashlib.sha256(text.encode()).hexdigest() if exact or name not in drawn
                               else (cert.get("products") or {}).get("sha256", {}).get(name))
                           for name, text in tables.items()})
+        if off_noloop(run.head()):                # the certificate was written before the lines were found
+            out["certificate"].update(same_result=False, differs=differs + ["HEAD.json: " + OFF_REASON])
     elif (run.head() or {}).get("state") == "DONE":
         out["certificate"] = dict(same_result=False, differs=["certificate.json is missing"], plans_match={},
                                   tables_match={}, exact=True)

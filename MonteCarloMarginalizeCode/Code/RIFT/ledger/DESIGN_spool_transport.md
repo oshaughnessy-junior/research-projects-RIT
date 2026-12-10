@@ -22,7 +22,6 @@ start together create the run once.
 | `spool/open/<lease>.json` | ticker | the lease dict plus `base`, by `write_atomic` |
 | `spool/claimed/<lease>.<pilot>.json` | claiming pilot | the same ticket, by rename |
 | `spool/done/<lease>.json` | pilot, or ticker for a lost pilot | `lease_record`: status, rows, rows missing, key in flight, `killed` (stopped), NoLoop-off lines |
-| `spool/done/<lease>.<pilot>.off` | pilot | NoLoop-off lines of an engine whose lease another pilot had closed |
 | `spool/pilots/<pilot>.json` | pilot | card: host, slots, pid, held leases, `beat` counter |
 | `ctl/tick.lock.<n>`, `start.lock.<n>` | exclusive create | turn n of a lock: its holder's pilot id |
 | `<lock>.<n>.beat`, `<lock>.<n>.free` | the holder of turn n | it lives; it is done |
@@ -64,8 +63,7 @@ the ticker writes a `done/` record for the lease with `stale=True` and `killed=T
 A closed lease is evidence of nothing. It carries the key in flight and the host. The key
 goes last in its next lease, earns no strike, and `lost_on` in the state file names the
 host. A pilot whose lease another pilot closed sees the record and kills its own engine
-(`finish(slot, True)`). A late record is ignored by `create_exclusive`; if its log holds lines
-off the NoLoop path the pilot writes them to `<lease>.<pilot>.off`, and the next tick stops the run. A SIGTERM to a
+(`finish(slot, True)`). A late record is ignored by `create_exclusive`. A SIGTERM to a
 pilot, or to its engine, is recorded as stopped. Engines run under `LEASH`, which kills
 the engine's process group when the pilot's end of a pipe closes. `--engine-idle` kills an
 engine whose shard, in-flight file and log stand still, and judges it as an engine death.
@@ -105,9 +103,16 @@ making a probe file so that the client does not list from its cache. The first s
 fenced in the same way: a pilot that stood still joins the run another made. Lease files with no ticket
 are ignored, and the next tick leases their rows again. The tick settles each record once
 and counts NoLoop-off lines over all records before it writes anything else
-(`_stop_off_noloop`). `HEAD.json` and the state
-file are found by listing the directory (`listed_json`); a file that is listed and
-unreadable ends the tick.
+(`_stop_off_noloop`). For a lease closed as stale it reads the log again, since the engine may
+have written after the close.
+
+A pilot that finds such lines itself, in an old log at its start or in the log of its own engine,
+leaves only through `Spool.stop_off`. That takes the lock, sets `HEAD.json` to FAILED and
+returns 5, also when the run is DONE: a finished run has no later tick to do it. Other pilots may
+have left with 0 by then. `verify` then exits 1 for the certificate.
+
+`HEAD.json` and the state file are found by listing the directory (`listed_json`); a file that
+is listed and unreadable ends the tick.
 
 ## Run directory requirements
 
@@ -142,6 +147,8 @@ A pilot that cannot start an engine exits 1 with the error.
 - The fleet is fixed at submit time; nothing starts pilots.
 - A pilot stalled for `--stale-after` seconds, without dying, loses its lease. Its late
   rows repeat keys; the first row of a key wins.
+- A pilot that is lost for good after its lease was closed reports nothing. Lines its engine
+  writes after the last tick are found only by a pilot that starts on the run later.
 - Late rows of a lease closed as stale repeat keys under a shard name that may sort first. After
   the certificate they can make `verify` report a difference; the certificate stands.
 - On CephFS a file's time comes from the client that wrote it. Hosts whose clocks differ by more
