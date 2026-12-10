@@ -70,7 +70,7 @@ def parse():
     return ap.parse_args()
 
 
-def first_start(opts):
+def first_start(opts, fence=None):
     from RIFT.ledger import controller, rundir
     from RIFT.ledger.space import Box
     engine = dict(cwd=os.getcwd())
@@ -103,8 +103,8 @@ def first_start(opts):
         os.makedirs(tmp, exist_ok=True)
     # engine.json first: config.json is what marks the directory as a started run
     os.makedirs(opts.run_dir, exist_ok=True)
-    controller.write_atomic(os.path.join(opts.run_dir, "engine.json"), json.dumps(engine, indent=1, sort_keys=True))
-    controller.init(opts.run_dir, box, header, **overrides)
+    controller.write_atomic(os.path.join(opts.run_dir, "engine.json"), json.dumps(engine, indent=1, sort_keys=True), fence)
+    controller.init(opts.run_dir, box, header, fence=fence, **overrides)
 
 
 def load_engine(run_dir):
@@ -127,11 +127,16 @@ def main():
             from RIFT.ledger import spool
             if opts.chaos:
                 raise SystemExit("rift-run: --chaos is for the inproc transport; stop a pilot to test the spool")
-            with spool.start_lock(os.path.abspath(opts.run_dir)):       # N pilots start at once; one creates the run
-                if not os.path.exists(os.path.join(opts.run_dir, "config.json")):
-                    first_start(opts)
-                engine = load_engine(opts.run_dir)
-                controller.engine_history(opts.run_dir, accept_change=opts.accept_engine_change, record=True)
+            engine = None
+            while engine is None:
+                with spool.start_lock(os.path.abspath(opts.run_dir)) as lock:       # N pilots start at once; one creates the run
+                    try:
+                        if not os.path.exists(os.path.join(opts.run_dir, "config.json")):
+                            first_start(opts, lock.fence)
+                        engine = load_engine(opts.run_dir)
+                        controller.engine_history(opts.run_dir, accept_change=opts.accept_engine_change, record=True)
+                    except spool.LockLost:
+                        pass                          # this one stood still and another created the run: look again
             return spool.run(os.path.abspath(opts.run_dir), engine["command"], cwd=engine["cwd"], engines=opts.engines,
                              gpus=gpus, budget=opts.budget, fleet=opts.fleet, stale_after=opts.stale_after,
                              min_lease_rows=opts.min_lease_rows, poll=opts.poll, cleanup=engine.get("cleanup"),

@@ -16,8 +16,8 @@ Files, all under the run directory:
     spool/done/<lease>.json             the record of the launch (inproc.lease_record)
     spool/pilots/<pilot>.json           the pilot's card: host, slots, the leases its engines
                                         hold, and a counter it raises while it lives
-    ctl/tick.lock, start.lock           exclusive-create locks, broken when stale
-    <lock>.gate                         held for the instant in which a lock is broken or released
+    ctl/tick.lock.<n>, start.lock.<n>   turn n of a lock, made by its holder (Lock)
+    <lock>.<n>.beat, <lock>.<n>.free    the holder of turn n lives; the holder of turn n is done
     ctl/pilots/<pilot>.jsonl            what one pilot did: start, claims, engine ends, locks broken, exit
 
 Rules.  A claim is one rename, and only its winner holds the new name.  A pilot records and
@@ -59,7 +59,8 @@ Nothing here uses flock, a process id of another host, a signal to another pilot
 clock of another host.  Nor does it read a file time that another pilot set: an NFS 4.2
 client can keep the times it sets on a file it created to itself, and at CIT on 2026-11-26
 no other node saw them, while the content of the file was current at every read.  The two
-locks compare times of creation, which every client sees.  Nor does it ask by name whether a
+locks compare times of creation, which every client sees, and only to decide when to take
+over: who holds a lock does not depend on a time.  Nor does it ask by name whether a
 file exists that another pilot may have made: a client there that asked for a name before
 the file existed did not find it for most of a minute afterwards, while a listing of the
 directory was current.  HEAD.json and the state file are looked for in a listing, and one
@@ -116,7 +117,7 @@ def create_exclusive(path, text):
     """Create `path` holding `text` unless it exists.  True if this call made it.  The text is
     written under another name and linked, so `path` is never seen without its content: a
     pilot killed in this call leaves no empty record and no lock without a holder's name."""
-    tmp = "%s.new.%s.%d" % (path, socket.gethostname(), os.getpid())
+    tmp = "%s.new.%s.%d.%s" % (path, socket.gethostname(), os.getpid(), controller.TOKEN)
     with open(tmp, "w") as f:
         f.write(text)
         f.flush()
@@ -124,8 +125,6 @@ def create_exclusive(path, text):
     try:
         os.link(tmp, path)
         return True
-    except FileExistsError:
-        return False
     except OSError as err:
         if err.errno in (errno.EPERM, errno.ENOSYS, errno.ENOTSUP, errno.EOPNOTSUPP):
             raise SystemExit("ledger run: %s is on a filesystem with no hard links, which the spool "
@@ -161,124 +160,92 @@ class LockLost(Exception):
 
 
 class Lock:
-    """An exclusive-create lock file.  One older than `stale` seconds, by the filesystem's
-    own times, is taken to belong to a dead holder and is removed.  A lock is broken, and
-    released, only by the pilot that holds its gate, `<lock>.gate`, and a breaker measures the
-    age again there.  So of two pilots that found one lock stale, the second finds the
-    first's new lock and leaves it; and a holder whose lock was broken while it ran does not
-    remove the lock that replaced it.  A gate left by a pilot that died in that instant is
-    removed when it is stale in its turn."""
+    """A lock taken in numbered turns.  Turn n is the file `<lock>.<n>`, made by an exclusive
+    create, and the holder is the pilot that made the highest one.  A pilot takes the lock by
+    making the next turn, once the highest is marked free or its holder has shown no sign of life
+    for `stale` seconds by the filesystem's own times.  Nobody replaces or removes the highest turn,
+    so a pilot that stands still anywhere in here, for however long, cannot undo a turn made
+    meanwhile: it makes a turn that exists, which fails, or one below the highest, which holds nothing.
+    The times decide when to take over and never who holds.  A holder removes the turns below its own."""
 
     def __init__(self, path, me, stale=LOCK_STALE):
         self.path, self.me, self.stale = path, me, stale
-        self.broken = []          # stale locks this holder removed
-        self.lost, self.clock = False, time.monotonic
-        self.one = threading.Lock()   # a renewal and a fence never overlap
+        self.turn = 0             # the turn this holder made
+        self.broken = []          # turns of holders that showed no life, which this one ended
 
-    def age(self, path=None):
-        probe = "%s.probe.%s" % (self.path, self.me)
-        try:
-            with open(probe, "w"):
-                pass
-            return os.stat(probe).st_mtime - os.stat(path or self.path).st_mtime
-        except OSError:
-            return None
-        finally:
-            try:
-                os.remove(probe)
-            except OSError:
-                pass
+    def file(self, turn, kind=""):
+        return "%s.%08d%s" % (self.path, turn, kind)
 
-    def gate(self):
-        """Take the gate.  Returns its path, or None if another pilot holds it."""
-        gate = self.path + ".gate"
-        if create_exclusive(gate, self.me):
-            return gate
-        age = self.age(gate)
-        if age is not None and age > self.stale:
-            try:
-                os.remove(gate)                   # its holder died; the next call takes it
-            except OSError:
-                pass
-        return None
+    def look(self):
+        """(now, {turn: names of its files}), from the filesystem's clock and a listing.  The new file
+        gives the time; and a client that has just changed a directory does not list it from a
+        cache that misses what another client did there."""
+        d, name = os.path.split(self.path)
+        probe, turns = "%s.probe.%s" % (self.path, self.me), {}
+        with open(probe, "w"):
+            pass
+        now = os.stat(probe).st_mtime
+        os.remove(probe)
+        for f in os.listdir(d):
+            n, _, kind = f[len(name) + 1:].partition(".")
+            if f.startswith(name + ".") and n.isdigit():
+                turns.setdefault(int(n), set()).add(kind)
+        return now, turns
 
-    def ungate(self, gate):
-        if gate is not None:
-            try:
-                os.remove(gate)
-            except OSError:
-                pass
+    @staticmethod
+    def top(turns):
+        return max([n for n in turns if "" in turns[n]], default=0)
 
     def take(self):
-        self.lost = False
-        if create_exclusive(self.path, self.me):
-            return True
-        age = self.age()
-        if age is None or age <= self.stale:
-            return False
-        gate = self.gate()
-        if gate is None:
-            return False
+        self.turn = 0
         try:
-            age = self.age()                      # again: by now it may be the lock of the pilot that broke it
-            if age is None or age <= self.stale:
+            now, turns = self.look()
+            top, old = self.top(turns), None
+            if top and "free" not in turns[top]:
+                old = now - os.stat(self.file(top, ".beat" if "beat" in turns[top] else "")).st_mtime
+                if old <= self.stale:
+                    return False
+            if not create_exclusive(self.file(top + 1), self.me):
                 return False
-            os.remove(self.path)
-            self.broken.append(dict(lock=os.path.basename(self.path), age=age))
-            return create_exclusive(self.path, self.me)
+            self.turn = top + 1
+            turns = self.look()[1]
+            if self.top(turns) != self.turn:      # the look above was of long ago
+                return False
         except OSError:
+            self.release()
             return False
-        finally:
-            self.ungate(gate)
+        if old is not None:
+            self.broken.append(dict(lock=os.path.basename(self.file(top)), age=old))
+        for n in turns:
+            for kind in turns[n] if n < self.turn else ():
+                try:
+                    os.remove(self.file(n, kind and "." + kind))
+                except OSError:
+                    pass
+        return True
 
     def held(self):
-        """Does the lock still name this holder?  It does not once another pilot broke it."""
+        """Is the highest turn this holder's?"""
         try:
-            return open(self.path).read() == self.me
+            return self.turn > 0 and self.top(self.look()[1]) == self.turn
         except OSError:
             return False
 
     def fence(self):
         """Raise unless the lock is still this holder's.  controller.write_atomic calls it just before
-        each rename, so a holder that stood still for longer than `stale` publishes nothing.  The
-        instant between this read and the rename stays open: a filesystem has no compare-and-rename.
-        It waits for a renewal under way in the other thread, which may be putting this holder's name
-        over another's and has not yet said so in `lost`."""
-        with self.one:
-            if self.lost or not self.held():
-                raise LockLost(self.path)
+        each rename, so a holder whose lock was taken over publishes nothing.  The instant
+        between this look and the rename stays open: a filesystem has no compare-and-rename."""
+        if not self.held():
+            raise LockLost(self.path)
 
     def renew(self):
-        """Put a new file with this holder's name in the place of the lock.  Its time of creation is
-        what other clients see; a time set with utime is not (module text).  It is done under the
-        gate, where nobody else breaks or makes the lock.  A holder that stood still in here for
-        longer than `stale` may have lost the gate and the lock to another: it counts its own as
-        lost, and does not replace the lock if it finds that out before the rename."""
-        with self.one:
-            t0 = self.clock()
-            gate = None if self.lost else self.gate()
-            if gate is None:
-                return
-            tmp = "%s.renew.%s" % (self.path, self.me)
-
-            def late():
-                self.lost = self.lost or self.clock() - t0 > self.stale / 2.0
-                return self.lost
-            try:
-                if self.held():
-                    with open(tmp, "w") as f:
-                        f.write(self.me)
-                        f.flush()
-                        os.fsync(f.fileno())
-                    if late():
-                        os.remove(tmp)
-                    else:
-                        os.rename(tmp, self.path)
-            except OSError:
-                pass
-            finally:
-                late()
-                self.ungate(gate)
+        """Show a sign of life: a new file beside this holder's turn, since other clients see a time of
+        creation and not one set with utime (module text).  Only this holder writes it, and a late one
+        says nothing about a later turn."""
+        try:
+            controller.write_atomic(self.file(self.turn, ".beat"), self.me)
+        except OSError:
+            pass                                  # the next one may do better
 
     @contextlib.contextmanager
     def renewed(self):
@@ -306,19 +273,13 @@ class Lock:
         return self
 
     def release(self):
-        gate = None
-        for _ in range(40):                       # two seconds at most; then without the gate
-            gate = self.gate()
-            if gate is not None:
-                break
-            time.sleep(0.05)
+        """Mark this holder's turn free.  If that fails the next holder waits `stale` seconds."""
+        turn, self.turn = self.turn, 0
         try:
-            if self.held():
-                os.remove(self.path)
+            if turn:
+                create_exclusive(self.file(turn, ".free"), self.me)
         except OSError:
             pass
-        finally:
-            self.ungate(gate)
 
     def __enter__(self):
         return self
@@ -474,11 +435,13 @@ class Spool:
             path, pilot = out[base]
             ticket = read_json(path)
             if age > self.stale_after and ticket is not None:
+                self.lock.fence()
                 rec = lease_record(ticket, base, os.path.join(self.run_dir, "logs", base + ".log"), None, True, age, cleanup)
                 rec.update(pilot=pilot, host=pilot.rsplit("-", 2)[0], stale=True)
                 create_exclusive(self.p("done", base + ".json"), json.dumps(rec))
+        # lines that the engine of a lease closed above, or by an earlier tick, wrote later
+        off = sum(n.endswith(".off") for n in os.listdir(self.p("done")))
         # records not yet settled, each once; lines off the NoLoop path over every record
-        off = 0
         for name in self.names("done"):
             base = name[:-5]
             rec = read_json(self.p("done", name))
@@ -487,6 +450,7 @@ class Spool:
             off += rec.get("off_noloop", 0)
             if base in settled:
                 continue
+            self.lock.fence()
             settle(state, rec)
             settled.append(base)
             _log(self.run_dir, "leases.jsonl", rec)
@@ -589,6 +553,10 @@ def run(run_dir, engine_command, cwd=None, engines=1, gpus=None, budget=float("i
         rec.update(pilot=me, host=socket.gethostname(), **(dict(hung=True) if job.get("hung") else {}))
         still.seen.pop(job["base"], None)
         kept = create_exclusive(sp.p("done", job["base"] + ".json"), json.dumps(rec))   # a record of a lease closed as stale stays
+        if not kept and rec["off_noloop"]:
+            # the record that stands does not know of these lines: the next tick, whoever makes it, must
+            create_exclusive(sp.p("done", "%s.%s.off" % (job["base"], me)), str(rec["off_noloop"]))
+            sp.owed = True
         del slots[slot]
         sp.event("engine ended", lease=job["base"], status=rec["status"], stopped=bool(stopped), rows=rec["rows"],
                  missing=rec["missing"], recorded=kept)

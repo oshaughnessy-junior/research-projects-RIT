@@ -22,9 +22,10 @@ start together create the run once.
 | `spool/open/<lease>.json` | ticker | the lease dict plus `base`, by `write_atomic` |
 | `spool/claimed/<lease>.<pilot>.json` | claiming pilot | the same ticket, by rename |
 | `spool/done/<lease>.json` | pilot, or ticker for a lost pilot | `lease_record`: status, rows, rows missing, key in flight, `killed` (stopped), NoLoop-off lines |
+| `spool/done/<lease>.<pilot>.off` | pilot | NoLoop-off lines of an engine whose lease another pilot had closed |
 | `spool/pilots/<pilot>.json` | pilot | card: host, slots, pid, held leases, `beat` counter |
-| `ctl/tick.lock`, `start.lock` | exclusive create | the holder's pilot id |
-| `<lock>.gate` | exclusive create | held while a lock is broken or released |
+| `ctl/tick.lock.<n>`, `start.lock.<n>` | exclusive create | turn n of a lock: its holder's pilot id |
+| `<lock>.<n>.beat`, `<lock>.<n>.free` | the holder of turn n | it lives; it is done |
 | `ctl/pilots/<pilot>.jsonl` | pilot | start, claim, engine ended, lock broken, lock lost, lease unread, io error, no more leases, exit |
 | `ctl/supervisor_state.json` | ticker | launches, strikes, settled leases, deferred keys (`defer`), `lost_on` |
 
@@ -63,7 +64,8 @@ the ticker writes a `done/` record for the lease with `stale=True` and `killed=T
 A closed lease is evidence of nothing. It carries the key in flight and the host. The key
 goes last in its next lease, earns no strike, and `lost_on` in the state file names the
 host. A pilot whose lease another pilot closed sees the record and kills its own engine
-(`finish(slot, True)`). A late record is ignored by `create_exclusive`. A SIGTERM to a
+(`finish(slot, True)`). A late record is ignored by `create_exclusive`; if its log holds lines
+off the NoLoop path the pilot writes them to `<lease>.<pilot>.off`, and the next tick stops the run. A SIGTERM to a
 pilot, or to its engine, is recorded as stopped. Engines run under `LEASH`, which kills
 the engine's process group when the pilot's end of a pipe closes. `--engine-idle` kills an
 engine whose shard, in-flight file and log stand still, and judges it as an engine death.
@@ -80,19 +82,27 @@ rather than leaving it to a retry of the same node.
 
 ## The lock
 
-`Lock` is an exclusive create; there is no `flock`. `Lock.age` compares the times of
-creation of a new probe file and of the lock, as the filesystem records them. A lock older than
-`LOCK_STALE` (120 s, fixed) is broken, under `<lock>.gate`, after measuring its age
-again there. A holder renews its lock every 20 s from a thread (`Lock.renew`), so a long
-fit keeps it: under the gate it renames a new file over the lock, since other clients see a
-time of creation and not one set with `utime`. A process that stands still renews nothing and
-loses the lock. One that stood still inside a renewal counts its lock as lost, and leaves the
-lock alone if it has not yet renamed. A renewal and a fence exclude each other in the process.
+A lock is taken in numbered turns; there is no `flock`. Turn n is the file `<lock>.<n>`, made by
+an exclusive create, and the pilot that made the highest turn holds the lock. Rules:
+
+1. A pilot lists the turns and makes the next one, if the highest is marked free or its holder has
+   shown no sign of life for `LOCK_STALE` (120 s, fixed).
+2. A holder shows life every 20 s from a thread (`Lock.renew`), so a long fit keeps the lock. It
+   writes a new `.beat` file each time: other clients see a time of creation and not one set with
+   `utime`. The age is the difference to the time of a new probe file.
+3. A holder marks its turn free when it is done, and removes the turns below its own when it starts.
+4. Nobody replaces or removes the highest turn.
+
+By rule 4 a pilot that stands still at any step, for any time, cannot undo a later turn. When it
+goes on it makes a turn that exists, which fails, or one below the highest, which holds nothing.
+File times decide when a pilot takes over and never who holds. A wrong time costs a tick.
 
 Every file a tick publishes goes through `Lock.fence`: the state, proposals, plans, HEAD,
 tables, the certificate, leases and tickets. `controller.write_atomic` calls the fence with
 the content on disk, just before the rename. A holder whose lock was broken raises
-`LockLost` there, writes nothing more, and ticks again later. Lease files with no ticket
+`LockLost` there, writes nothing more, and ticks again later. The fence lists the turns, after
+making a probe file so that the client does not list from its cache. The first start of a run is
+fenced in the same way: a pilot that stood still joins the run another made. Lease files with no ticket
 are ignored, and the next tick leases their rows again. The tick settles each record once
 and counts NoLoop-off lines over all records before it writes anything else
 (`_stop_off_noloop`). `HEAD.json` and the state
@@ -132,6 +142,10 @@ A pilot that cannot start an engine exits 1 with the error.
 - The fleet is fixed at submit time; nothing starts pilots.
 - A pilot stalled for `--stale-after` seconds, without dying, loses its lease. Its late
   rows repeat keys; the first row of a key wins.
+- Late rows of a lease closed as stale repeat keys under a shard name that may sort first. After
+  the certificate they can make `verify` report a difference; the certificate stands.
+- On CephFS a file's time comes from the client that wrote it. Hosts whose clocks differ by more
+  than 120 s take the lock from each other, and ticks are repeated.
 - The instant between the fence's read and the rename is open: a filesystem has no
   compare-and-rename. A holder that stops there for 120 s can still publish one file.
 - Directories are not synced, so a host crash can lose a rename or a link. The tick finds
