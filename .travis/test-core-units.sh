@@ -177,6 +177,9 @@ FILES=(
   # CIP/PUFF (DAG args), posterior-stage and treatment refusals.  ~35 s.
   "$C/test/hyperpipe/tests/test_waveform_transform_pseudo_build.py"
   "$C/test/test_hyperpipeline_io.py"
+  # -- ledger runs (RIFT/ledger, bin/rift-run): the controller driven end to end with a
+  # known-answer engine and a stand-in ILE on the real AV sampler; no likelihood.  ~100 s.
+  "$C/test/ledger/test_ledger_run.py"
   # -- hyperpipe pseudo-pipe builder (PR 181).  Every file below was run individually under a
   # runner-like import environment on CIT (IGWN conda python with htcondor/asimov/pesummary
   # blocked via a sys.meta_path finder, glue present -- pip lalsuite's closure carries
@@ -664,7 +667,9 @@ done
 # function, no skips; 4 passed locally) -> PROVISIONAL 1804.
 # test_cip_n_eff_last_reaches_workers.py adds 13 tests (a 2x5 builder parametrize, needs lal,
 # plus a three-case parametrize; no skips; 13 passed locally) -> PROVISIONAL 1817.
-EXPECTED_TESTS=1817
+# test/ledger/test_ledger_run.py (PR #555) adds 92 tests (no skips; 92 passed locally, venv
+# python 3.13, no cupy/jax) -> PROVISIONAL 1909.
+EXPECTED_TESTS=1909
 # Outcomes, not just exit status: a collection floor cannot see a test that collects, runs and
 # asserts nothing, and a pytest.skip can quietly absorb a lost gate.  The 13 skips are
 # environment legs -- cupy in test_seeding_reproducibility, device legs in
@@ -719,7 +724,8 @@ EXPECTED_TESTS=1817
 # test_pseudo_pipe_cip_neff_overrides.py: +10 passes -> PROVISIONAL 1767.
 # test_pseudo_pipe_explode_jobs_last.py: +4 passes -> PROVISIONAL 1771.
 # test_cip_n_eff_last_reaches_workers.py: +13 passes -> PROVISIONAL 1784.
-EXPECTED_PASSED=1784
+# test/ledger/test_ledger_run.py (PR #555): +92 passes -> PROVISIONAL 1876.
+EXPECTED_PASSED=1876
 # PR #382: +1 skip, the CuPy leg of test_cached_matern_gp.py (no GPU on the CI runner).
 # The six solver="gs" tests in test_td_inner_product.py need tdanalysis >= 1.1, which this
 # job does not install, so they skip here; ci.yml's time-domain likelihood step runs them
