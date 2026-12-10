@@ -382,8 +382,8 @@ def tick(run, engines=1, defer=(), busy=(), min_lease_rows=1, hold=False):
     missing = cur["plan"]["ok"] & np.isnan(cur["lnl"])
     if cfg.get("extrinsic_required") and cur["kind"] == "frozen":
         missing |= lacks_extrinsic(run, v, cur["plan"], cur["lnl"], (cfg.get("final_of") or {}).get("shards"))
+    coming = set((int(s), int(i)) for ver, s, i in busy if ver == v)
     if missing.any():
-        coming = set((int(s), int(i)) for ver, s, i in busy if ver == v)
         todo = missing & np.array([(int(s), int(i)) not in coming
                                    for s, i in zip(cur["plan"]["stream"], cur["plan"]["index"])])
         if not todo.any():
@@ -419,16 +419,25 @@ def tick(run, engines=1, defer=(), busy=(), min_lease_rows=1, hold=False):
     # A failed row is a property of its point, so more draws fail at the same rate: a count this far
     # above the limit (three standard deviations of a count at the limit) will not come back under it.
     hopeless = res["failed_rows"] > allowed + 3.0 * np.sqrt(max(allowed, 1.0))
-    if res["stop"] or hopeless or head["per_stream"] >= cfg["max_frozen_per_stream"]:
+    # A final stage is for its extrinsic posterior.  By here every row has a sidecar line or was
+    # evaluated in this stage without one, and a row evaluated again gives the same draws, so
+    # draws that are missing or bad stay so: stop before the round is extended.
+    lost = None
+    if cfg.get("extrinsic_required"):
+        sel = np.flatnonzero(cur["plan"]["ok"] & np.isfinite(cur["lnl"]))
+        lost = _extrinsic_records(run, v, cur["plan"], sel, _rows_of(rows, v, cur["plan"], sel))[1].get("error")
+        if lost and coming:                         # a lease still open may be writing them
+            return dict(action="wait", ledger=stat, missing=0)
+    if res["stop"] or hopeless or lost or head["per_stream"] >= cfg["max_frozen_per_stream"]:
         res, tables = certificate(run, hist, rows, stat)
         for name, text in tables.items():
             write_atomic(run.p(name), text)
         write_atomic(run.p("certificate.json"), json.dumps(res, indent=1, sort_keys=True))
-        run.set_head(**dict(head, state="DONE" if res["stop"] else "FAILED",
-                            reason="stop rule met" if res["stop"] else (
+        run.set_head(**dict(head, state="DONE" if res["certified"] else "FAILED",
+                            reason="stop rule met" if res["certified"] else lost if lost else (
                                 "%d failed rows of %d draws" % (res["failed_rows"], len(cur["plan"]["ok"])) if hopeless
                                 else "draw limit reached with a check failing")))
-        return dict(action="done" if res["stop"] else "failed", n_eff=res["estimate"]["n_eff"])
+        return dict(action="done" if res["certified"] else "failed", n_eff=res["estimate"]["n_eff"])
     per = estimator.extend(cfg, head["per_stream"], res["forecast_more"])
     run.set_head(**dict(head, per_stream=per))
     return dict(action="again", note="frozen round extended to %d per stream" % per, n_eff=res["estimate"]["n_eff"],
@@ -441,8 +450,9 @@ def lacks_extrinsic(run, version, pl, lnl, copied=None):
     the same when evaluated again, so its first row stands and the new run adds the draws.
     `copied` names the shards the final stage copied from its run.  A key with a row in any other
     shard was evaluated here already; an engine that wrote no draws for it will not write them on
-    a second try, so it is not leased again, and the extrinsic table then reports it missing."""
-    side = extrinsic.read_sidecars(run.p("ledger"), version)
+    a second try, so it is not leased again, and the final stage fails (`tick`)."""
+    # Shards first: a row's sidecar line is written before the row, so a row read here has its line
+    # by the time the sidecars are read, even while an engine is writing.
     tried = set()
     if copied is not None:
         copied = set(copied)
@@ -456,6 +466,7 @@ def lacks_extrinsic(run, version, pl, lnl, copied=None):
                     continue
                 if r.get("v") == version:
                     tried.add((r["v"], r["s"], r["i"]))
+    side = extrinsic.read_sidecars(run.p("ledger"), version)
     return pl["ok"] & np.isfinite(lnl) & np.array(
         [(version, int(s), int(i)) not in side and (version, int(s), int(i)) not in tried
          for s, i in zip(pl["stream"], pl["index"])], dtype=bool)
@@ -463,6 +474,10 @@ def lacks_extrinsic(run, version, pl, lnl, copied=None):
 
 # Directories a final stage copies from its certified run; the rest it starts empty.
 FINAL_COPIED = ("artifacts", "plans", "leases", "ledger")
+# Settings a final stage may change: how far and in what steps the frozen round grows.  The rest
+# are the certified run's: they made the copied rows and plans (seed, n_streams, n_max_samples),
+# shift the reported ln Z (lnl_offset), or are the checks the certificate rests on.
+FINAL_SETTINGS = ("max_frozen_per_stream", "min_extension", "extension_margin", "extension_factor")
 
 
 def make_final(parent, child, target_n_eff, overrides=None, engine_update=None):
@@ -474,7 +489,9 @@ def make_final(parent, child, target_n_eff, overrides=None, engine_update=None):
     set back to FROZEN, so the next tick leases the extrinsic draws the parent's frozen rows lack
     and then extends the same frozen round until the stop rule holds at the new target.  The
     parent is not changed, so its certificate stays verifiable.  `max_frozen_per_stream` is
-    raised to twice the draws the parent's efficiency forecasts, unless `overrides` sets it.
+    raised to twice the draws the parent's efficiency forecasts, unless `overrides` sets it;
+    `overrides` may hold the keys of FINAL_SETTINGS only.  The stage certifies only with its
+    extrinsic posterior table.
     `engine_update` is merged into the copied engine.json, whose run-directory paths are
     rewritten to the child's.  Returns the child's configuration."""
     parent, child = os.path.abspath(parent), os.path.abspath(child)
@@ -496,10 +513,14 @@ def make_final(parent, child, target_n_eff, overrides=None, engine_update=None):
     cfg.update(target_n_eff=float(target_n_eff),
                max_frozen_per_stream=max(int(cfg["max_frozen_per_stream"]),
                                          int(np.ceil(2.0 * per * target_n_eff / max(n_eff, 1.0)))))
-    for k, v in (overrides or {}).items():
-        if k not in DEFAULTS:
-            raise ValueError("unknown configuration key: %s" % k)
-        cfg[k] = type(DEFAULTS[k])(v)
+    fixed = sorted(set(overrides or {}) - set(FINAL_SETTINGS))
+    if fixed:
+        raise SystemExit("rift-run final: --set %s: a final stage keeps the certified run's settings and reuses its "
+                         "rows; it may set only %s" % (", ".join(fixed), ", ".join(FINAL_SETTINGS)))
+    cfg.update({k: type(DEFAULTS[k])(v) for k, v in (overrides or {}).items()})
+    if cfg["min_extension"] < 1 or cfg["max_frozen_per_stream"] < per:
+        raise SystemExit("rift-run final: min_extension must be at least 1 and max_frozen_per_stream at least the "
+                         "certified round's %d" % per)
     shards = sorted(os.path.basename(f) for f in glob.glob(prun.p("ledger", "shard-*.jsonl")))
     cfg.update(extrinsic_required=True,
                final_of=dict(run=parent, certificate_sha256=sha256_file(cert_path), version=int(cert["version"]),
@@ -534,7 +555,7 @@ def certificate(run, hist, rows, stat):
     engine_file = run.p("engine.json")
     res.update(format=CERT_FORMAT, certified_on=cpu_model(), version=v, per_stream=per_stream,
                draws=int(len(cur["plan"]["ok"])), ledger=stat,
-               open_indices=int((cur["plan"]["ok"] & np.isnan(cur["lnl"])).sum()), certified=res["stop"],
+               open_indices=int((cur["plan"]["ok"] & np.isnan(cur["lnl"])).sum()),
                proposals=[os.path.basename(f) for f in sorted(glob.glob(run.p("artifacts", "proposal-v??-*.json")))],
                plans={os.path.basename(f): sha256_file(f) for f in run.plan_files(v)[0]},
                fits=[h["fit"] for h in hist if h["fit"]], config=cfg,
@@ -552,7 +573,13 @@ def certificate(run, hist, rows, stat):
                         "`engine_history` with more than one entry means the engine file changed during the run "
                         "and a start accepted the change as giving the same likelihood."))
     tables = product_tables(run, cur, rows, v, res)
+    # A final stage promises the joint extrinsic posterior: without that table it is not certified.
+    res["certified"] = bool(res["stop"] and (not cfg.get("extrinsic_required") or extrinsic.EXTRINSIC_TABLE in tables))
     return res, tables
+
+
+def _rows_of(rows, version, pl, sel):
+    return [rows[(version, int(pl["stream"][j]), int(pl["index"][j]))] for j in sel]
 
 
 def product_tables(run, cur, rows, version, res):
@@ -566,7 +593,7 @@ def product_tables(run, cur, rows, version, res):
         res["products"] = dict(posterior_weighted=0, posterior_samples=0, sha256={})
         return {}
     ln_w = lnl[sel] + pl["ln_pq"][sel]
-    mine = [rows[(version, int(pl["stream"][j]), int(pl["index"][j]))] for j in sel]
+    mine = _rows_of(rows, version, pl, sel)
     sigma = np.array([r.get("sigma") or 0.0 for r in mine])
     table = np.column_stack([lnl[sel] + run.cfg["lnl_offset"], sigma, pl["grid"][sel]])
     head = run.cfg["grid_header"]
@@ -594,25 +621,32 @@ def product_tables(run, cur, rows, version, res):
     return out
 
 
-def extrinsic_table(run, version, pl, sel, ln_w, mine, n_out):
-    """The frozen round's joint samples with extrinsic parameters (RIFT/ledger/extrinsic.py), or
-    None when no shard of the version has a sidecar.  Returns (info, text): text is None, and info
-    says why, when an OK row of the round has no sidecar line, a line whose ln L is not its row's,
-    a line whose draws failed, or a distance draw off the lookup table.  The certificate does not
-    depend on it."""
-    recs_by_key = extrinsic.read_sidecars(run.p("ledger"), version)
-    if not recs_by_key:
-        return None
-    keys = [(version, int(pl["stream"][j]), int(pl["index"][j])) for j in sel]
-    recs = [recs_by_key.get(k) for k in keys]
+def _extrinsic_records(run, version, pl, sel, mine):
+    """The sidecar lines of the rows `sel`, whose ledger lines are `mine`, and their counts.
+    `info["error"]` says why they give no table: an OK row with no sidecar line, a line whose ln L
+    is not its row's, a line whose draws failed, or a distance draw off the lookup table."""
+    by_key = extrinsic.read_sidecars(run.p("ledger"), version)
+    recs = [by_key.get((version, int(pl["stream"][j]), int(pl["index"][j]))) for j in sel]
     bad = dict(missing=sum(r is None for r in recs),
                lnL_mismatch=sum(r is not None and r.get("lnL") != m.get("lnL") for r, m in zip(recs, mine)),
                failed=sum(r is not None and "error" in r for r in recs))
     checks = [float(r["dist_check"]) for r in recs if r is not None and "dist_check" in r]
     info = dict(rows=len(recs), dist_check_max=max(checks) if checks else None, **bad)
-    if any(bad.values()) or (checks and max(checks) > extrinsic.DIST_CHECK_MAX):
+    if not recs or any(bad.values()) or (checks and max(checks) > extrinsic.DIST_CHECK_MAX):
         info["error"] = ("extrinsic draws incomplete or inconsistent with the rows; %s not written"
                          % extrinsic.EXTRINSIC_TABLE)
+    return recs, info
+
+
+def extrinsic_table(run, version, pl, sel, ln_w, mine, n_out):
+    """The frozen round's joint samples with extrinsic parameters (RIFT/ledger/extrinsic.py), or
+    None when no row has a sidecar line and the run is not a final stage.  Returns (info, text):
+    text is None when the rows' draws give no table (_extrinsic_records).  Only a final stage's
+    certificate depends on it."""
+    recs, info = _extrinsic_records(run, version, pl, sel, mine)
+    if info["missing"] == len(recs) and not run.cfg.get("extrinsic_required"):
+        return None
+    if "error" in info:
         return info, None
     k = min(len(r["ra"]) for r in recs)
     n = int(k * n_out)

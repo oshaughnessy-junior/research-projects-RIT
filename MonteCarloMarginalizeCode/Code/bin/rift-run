@@ -10,7 +10,9 @@
 
 `final` starts, or resumes, a final stage of the certified run DIR in FINAL: a copy of DIR
 whose frozen round is extended, with extrinsic draws, until n_eff reaches N; then FINAL holds
-its own certificate, tables and extrinsic_posterior_samples.dat.  DIR is not changed.
+its own certificate, tables and extrinsic_posterior_samples.dat.  Without that last table the
+stage fails (exit 4) and is not certified.  --set takes only the settings of how the round grows
+(RIFT.ledger.controller.FINAL_SETTINGS).  DIR is not changed.
 
 The first form creates DIR on first use and resumes it afterwards.  It reads the prior
 box from the last line of the posterior arguments, runs learning versions from the prior
@@ -312,6 +314,10 @@ def start_final(opts):
             update["extrinsic_draws"] = int(k)
         elif opts.resident_extrinsic_draws:
             raise SystemExit("rift-run final: --resident-extrinsic-draws applies to the CuPy resident backend only")
+        elif engine.get("mode") == "resident" or engine.get("ile_args"):
+            raise SystemExit("rift-run final: the engine of %s keeps no extrinsic draws, so a final stage could not "
+                             "write its extrinsic posterior; it needs a run of --resident-backend cupy-noloop-2dsky"
+                             % opts.run_dir)
         overrides = dict(kv.split("=", 1) for kv in opts.set)
         controller.make_final(opts.run_dir, opts.final_dir, opts.target_n_eff, overrides, update)
     elif opts.target_n_eff or opts.set:

@@ -6,6 +6,7 @@ test_ledger_spool.py; shared paths and commands are in ledger_common.py, fixture
 fake_engine.py evaluates ln L = ln N(A; MU, COV) - ln p(A): the posterior of block A is
 that Gaussian and the evidence is 1.  No real likelihood is involved.
 """
+import glob
 import gzip
 import json
 import os
@@ -933,7 +934,8 @@ def test_extrinsic_samples_are_the_frozen_rows_joined_with_their_own_draws(tmp_p
 def test_a_final_stage_extends_the_frozen_round_with_extrinsic_draws_and_leaves_the_run(tmp_path):
     """Protects: `rift-run final` copies a certified run made without extrinsic draws, leases the
     frozen rows again for their draws (the same rows), extends the same frozen round to the larger
-    target, and certifies it with extrinsic_posterior_samples.dat; the first run's files and its
+    target, and certifies it with extrinsic_posterior_samples.dat and not without that table; it
+    refuses settings that do not steer how the round grows; the first run's files and its
     `verify` do not change.
     Oracle: analytic, as in the test above (E[mc] = MU_mc; distance - 100 mc has sd 30); and
     differential: the final round's first rows are the first run's, bit for bit."""
@@ -968,14 +970,36 @@ def test_a_final_stage_extends_the_frozen_round_with_extrinsic_draws_and_leaves_
     refused = run_bounded(final + ["--set", "seed=3"], env=env, stderr=subprocess.PIPE, text=True)
     assert refused.returncode != 0 and "fixed" in refused.stderr
 
-    # An engine that writes no draws: each copied frozen row is leased once more, not without end,
-    # and the stage certifies with no extrinsic table.
+    # One row's draws not those of its ln L: the same round is no longer certified.
+    side = sorted(glob.glob(os.path.join(child, "ledger", "extr-*.jsonl")))[0]
+    lines = open(side).read().split("\n")
+    rec = json.loads(lines[0])
+    open(side, "w").write("\n".join([json.dumps(dict(rec, lnL=rec["lnL"] + 1.0))] + lines[1:]))
+    assert verify_as(child, "cli")[0] == 1
+    run = controller.Run(child)
+    arts, (rows, stat) = run.artifacts(), run.ledger()
+    res, _ = controller.certificate(run, controller.load_history(run, arts, rows), rows, stat)
+    assert res["stop"] and not res["certified"]
+
+    # A setting that is not about how the round grows is refused before the directory is made:
+    # lnl_offset would move ln Z on the same rows.
     bare = str(tmp_path / "final_bare")
+    base = [sys.executable, "-B", RIFT_RUN, "final", "--run-dir", parent, "--final-dir", bare, "--target-n-eff", "1500"]
+    for key in sorted(set(controller.DEFAULTS) - set(controller.FINAL_SETTINGS)):
+        with pytest.raises(SystemExit, match=key):
+            controller.make_final(parent, bare, 1500.0, {key: "1"})
+    out = run_bounded(base + ["--set", "lnl_offset=5"], env=env, stderr=subprocess.PIPE, text=True)
+    assert out.returncode != 0 and "lnl_offset" in out.stderr and not os.path.exists(bare)
+
+    # An engine that writes no draws: each copied frozen row is leased once more, not without end,
+    # and the stage fails there, before it extends the round.
     env.pop("LEDGER_FAKE_EXTRINSIC")
-    out = run_bounded([sys.executable, "-B", RIFT_RUN, "final", "--run-dir", parent, "--final-dir", bare,
-                       "--target-n-eff", "1500", "--budget", "120"], env=env, capture_output=True, text=True)
-    assert out.returncode == 0, out.stdout[-2000:] + out.stderr[-2000:]
-    assert json.load(open(os.path.join(bare, "certificate.json")))["certified"]
+    out = run_bounded(base + ["--set", "extension_factor=2", "--budget", "120"], env=env, capture_output=True, text=True)
+    assert out.returncode == inproc.EXIT_FAILED, out.stdout[-2000:] + out.stderr[-2000:]
+    cert = json.load(open(os.path.join(bare, "certificate.json")))
+    assert not cert["certified"] and "error" in cert["products"]["extrinsic"] and cert["per_stream"] == first["per_stream"]
+    assert cert["config"]["extension_factor"] == 2.0 and cert["config"]["lnl_offset"] == first["config"]["lnl_offset"]
+    assert "extrinsic draws" in json.load(open(os.path.join(bare, "HEAD.json")))["reason"]
     assert not os.path.exists(os.path.join(bare, "extrinsic_posterior_samples.dat"))
     frozen = sum(1 for k in rows_p if k[0] == first["version"])
     assert controller.Run(bare).ledger()[1]["repeats"] <= frozen
