@@ -65,6 +65,7 @@ the file existed did not find it for most of a minute afterwards, while a listin
 directory was current.  HEAD.json and the state file are looked for in a listing, and one
 that is listed and cannot be read is never taken as absent.
 """
+import contextlib
 import errno
 import glob
 import json
@@ -76,6 +77,7 @@ import signal
 import socket
 import subprocess
 import sys
+import threading
 import time
 
 from . import controller
@@ -86,7 +88,7 @@ from .inproc import (
     engine_signs, lease_record, settle,
 )
 
-LOCK_STALE = 120.0        # seconds; a tick takes a few
+LOCK_STALE = 120.0        # seconds without a renewal; a holder renews its lock six times in that span
 IO_ERRORS = 10            # passes of a pilot's loop in a row that may end on an OSError
 
 # A pilot starts each engine under this program, which leads the engine's process group and
@@ -166,6 +168,10 @@ def listed_json(path):
     return True, read_json(path)
 
 
+class LockLost(Exception):
+    """Another pilot broke this holder's lock: the holder writes nothing more."""
+
+
 class Lock:
     """An exclusive-create lock file.  One older than `stale` seconds, by the filesystem's
     own times, is taken to belong to a dead holder and is removed.  A lock is broken, and
@@ -178,6 +184,7 @@ class Lock:
     def __init__(self, path, me, stale=LOCK_STALE):
         self.path, self.me, self.stale = path, me, stale
         self.broken = []          # stale locks this holder removed
+        self.lost, self.clock = False, time.monotonic
 
     def age(self, path=None):
         probe = "%s.probe.%s" % (self.path, self.me)
@@ -214,6 +221,7 @@ class Lock:
                 pass
 
     def take(self):
+        self.lost = False
         if create_exclusive(self.path, self.me):
             return True
         age = self.age()
@@ -240,6 +248,54 @@ class Lock:
             return open(self.path).read() == self.me
         except OSError:
             return False
+
+    def fence(self):
+        """Raise unless the lock is still this holder's.  controller.write_atomic calls it just before
+        each rename, so a holder that stood still for longer than `stale` publishes nothing.  The
+        instant between this read and the rename stays open: a filesystem has no compare-and-rename."""
+        if self.lost or not self.held():
+            raise LockLost(self.path)
+
+    def renew(self):
+        """Put a new file with this holder's name in the place of the lock.  Its time of creation is
+        what other clients see; a time set with utime is not (module text).  It is done under the
+        gate, where nobody else breaks or makes the lock.  A holder that stood still in here for
+        longer than `stale` may have replaced another's lock, so it counts its own as lost."""
+        t0 = self.clock()
+        gate = self.gate()
+        if gate is None:
+            return
+        tmp = "%s.renew.%s" % (self.path, self.me)
+        try:
+            if self.held():
+                with open(tmp, "w") as f:
+                    f.write(self.me)
+                    f.flush()
+                    os.fsync(f.fileno())
+                os.rename(tmp, self.path)
+        except OSError:
+            pass
+        finally:
+            if self.clock() - t0 > self.stale / 2.0:
+                self.lost = True
+            self.ungate(gate)
+
+    @contextlib.contextmanager
+    def renewed(self):
+        """Keep the lock young while the body runs, however long a fit takes: a thread renews it every
+        `stale`/6 seconds.  A process that stands still renews nothing, so its lock is broken as before."""
+        over = threading.Event()
+
+        def keep():
+            while not over.wait(self.stale / 6.0):
+                self.renew()
+        thread = threading.Thread(target=keep, daemon=True)
+        thread.start()
+        try:
+            yield self
+        finally:
+            over.set()
+            thread.join()
 
     def wait(self, timeout=600.0, pause=0.5):
         t_end = time.time() + timeout
@@ -285,6 +341,7 @@ class Spool:
     def __init__(self, run_dir, me, stale_after, card=None):
         self.run_dir, self.me, self.stale_after = run_dir, me, stale_after
         self.about, self.count = dict(card or {}), 0     # what this pilot's card says of it; its counter
+        self.owed, self.told = False, set()              # its last tick ended early; leases it reported unread
         self.seen, self.clock = {}, time.monotonic       # {what was watched: (its value, when first seen)}
         for d in ("open", "claimed", "done", "pilots"):
             os.makedirs(self.p(d), exist_ok=True)
@@ -377,7 +434,7 @@ class Spool:
     def worth_a_tick(self, settled):
         """Without the lock and without reading the ledger: is there anything for a tick to do?"""
         out, done = self.outstanding()
-        if done - settled or not out:
+        if self.owed or done - settled or not out:
             return True
         return any(age > self.stale_after for age in self.idle(out).values())
 
@@ -392,91 +449,100 @@ class Spool:
         if not self.worth_a_tick(set((state or {}).get("settled", []))) or not self.lock.take():
             return None
         try:
-            listed, state = listed_json(state_file)
-            if (listed and state is None) or listed_json(head_file) == (True, None):
-                return None                       # a file this host cannot read yet is not an absent one
-            state = state or dict(launches=0, strikes={})
-            state.setdefault("strikes", {})
-            settled = state.setdefault("settled", [])
-            out, done = self.outstanding()
-            # leases with no sign of life: closed as stopped, which is evidence of nothing
-            for base, age in sorted(self.idle(out).items()):
-                path, pilot = out[base]
-                ticket = read_json(path)
-                if age > self.stale_after and ticket is not None:
-                    rec = lease_record(ticket, base, os.path.join(self.run_dir, "logs", base + ".log"), None, True, age, cleanup)
-                    rec.update(pilot=pilot, host=pilot.rsplit("-", 2)[0], stale=True)
-                    create_exclusive(self.p("done", base + ".json"), json.dumps(rec))
-            # records not yet settled, each once; lines off the NoLoop path over every record
-            off = 0
-            for name in self.names("done"):
-                base = name[:-5]
-                rec = read_json(self.p("done", name))
-                if rec is None:
-                    continue
-                off += rec.get("off_noloop", 0)
-                if base in settled:
-                    continue
-                settle(state, rec)
-                settled.append(base)
-                _log(self.run_dir, "leases.jsonl", rec)
-                for path in glob.glob(self.p("claimed", base + ".*.json")):
+            self.owed = True
+            with self.lock.renewed():
+                act = self._tick_locked(state_file, head_file, fleet, min_lease_rows, cleanup)
+            self.owed = act is None
+            return act
+        except LockLost:
+            self.event("lock lost")
+            return None
+        finally:
+            self.lock.release()
+
+    def _tick_locked(self, state_file, head_file, fleet, min_lease_rows, cleanup):
+        """The body of `tick`.  Every file it publishes is written through the lock's fence."""
+        listed, state = listed_json(state_file)
+        if (listed and state is None) or listed_json(head_file) == (True, None):
+            return None                       # a file this host cannot read yet is not an absent one
+        state = state or dict(launches=0, strikes={})
+        state.setdefault("strikes", {})
+        settled = state.setdefault("settled", [])
+        out, done = self.outstanding()
+        # leases with no sign of life: closed as stopped, which is evidence of nothing
+        for base, age in sorted(self.idle(out).items()):
+            path, pilot = out[base]
+            ticket = read_json(path)
+            if age > self.stale_after and ticket is not None:
+                rec = lease_record(ticket, base, os.path.join(self.run_dir, "logs", base + ".log"), None, True, age, cleanup)
+                rec.update(pilot=pilot, host=pilot.rsplit("-", 2)[0], stale=True)
+                create_exclusive(self.p("done", base + ".json"), json.dumps(rec))
+        # records not yet settled, each once; lines off the NoLoop path over every record
+        off = 0
+        for name in self.names("done"):
+            base = name[:-5]
+            rec = read_json(self.p("done", name))
+            if rec is None:
+                continue
+            off += rec.get("off_noloop", 0)
+            if base in settled:
+                continue
+            settle(state, rec)
+            settled.append(base)
+            _log(self.run_dir, "leases.jsonl", rec)
+            for path in glob.glob(self.p("claimed", base + ".*.json")):
+                try:
+                    os.remove(path)
+                except OSError:
+                    pass
+        self.lock.fence()
+        if off:
+            _stop_off_noloop(self.run_dir, off)       # first: a ticker that dies after this line leaves the run stopped
+        controller.write_atomic(state_file, json.dumps(state), self.lock.fence)
+        if off:
+            return "over"
+        # rows a lease still open or running will write get no second lease
+        out, done = self.outstanding()
+        unread = done - set(settled)                  # a record that landed during this tick, or could not be read
+        busy, running = [], 0
+        for base, (path, pilot) in out.items():
+            ticket = read_json(path)
+            if ticket is None and pilot is None:
+                # claimed since the listing: a claim is a rename, so the ticket is under claimed/
+                for n in self.names("claimed"):
+                    if n[:-5].rsplit(".", 1)[0] == base:
+                        path, pilot = self.p("claimed", n), n[:-5].rsplit(".", 1)[1]
+                        ticket = read_json(path)
+            meta = read_json(ticket["keys"]) if ticket else None
+            if meta is None:
+                # A lease that is out, open or claimed, and this host cannot say of which rows: they
+                # may be coming, and its record may say more.  The next tick looks again.
+                if base not in self.told:
+                    self.told.add(base)
+                    self.event("lease unread", lease=base, ticket=ticket is not None)
+                return None
+            running += pilot is not None
+            busy.extend((ticket["version"], s, i) for s, i in meta["keys"])
+        parts = max(int(fleet), self.live_slots() - running, 1)
+        stale_tickets = [path for path, pilot in out.values() if pilot is None]
+        while True:
+            act = controller.tick(controller.Run(self.run_dir, self.lock.fence), parts, defer=state.get("defer", []), busy=busy,
+                                  min_lease_rows=min_lease_rows, hold=running > 0 or bool(unread))
+            _log(self.run_dir, "ticks.jsonl", dict({k: v for k, v in act.items() if k != "leases"}, pilot=self.me))
+            if act["action"] in ("again", "done", "failed"):
+                # the version closed with every row in: a ticket still open would only repeat rows
+                for path in stale_tickets:
                     try:
                         os.remove(path)
                     except OSError:
                         pass
-            if not self.lock.held():
-                self.event("lock lost")
-                return None
-            if off:
-                _stop_off_noloop(self.run_dir, off)       # first: a ticker that dies after this line leaves the run stopped
-            controller.write_atomic(state_file, json.dumps(state))
-            if off:
-                return "over"
-            # rows a lease still open or running will write get no second lease
-            out, done = self.outstanding()
-            unread = done - set(settled)                  # a record that landed during this tick, or could not be read
-            busy, running = [], 0
-            for base, (path, pilot) in out.items():
-                ticket = read_json(path)
-                if ticket is None and pilot is None:
-                    # claimed since the listing: a claim is a rename, so the ticket is under claimed/
-                    for n in self.names("claimed"):
-                        if n[:-5].rsplit(".", 1)[0] == base:
-                            path, pilot = self.p("claimed", n), n[:-5].rsplit(".", 1)[1]
-                            ticket = read_json(path)
-                    if ticket is None:
-                        return None                       # its rows may be coming; the next tick reads it
-                meta = read_json(ticket["keys"]) if ticket else None
-                if meta is None:
-                    continue
-                running += pilot is not None
-                busy.extend((ticket["version"], s, i) for s, i in meta["keys"])
-            parts = max(int(fleet), self.live_slots() - running, 1)
-            stale_tickets = [path for path, pilot in out.values() if pilot is None]
-            while True:
-                act = controller.tick(controller.Run(self.run_dir), parts, defer=state.get("defer", []), busy=busy,
-                                      min_lease_rows=min_lease_rows, hold=running > 0 or bool(unread))
-                _log(self.run_dir, "ticks.jsonl", dict({k: v for k, v in act.items() if k != "leases"}, pilot=self.me))
-                if act["action"] in ("again", "done", "failed"):
-                    # the version closed with every row in: a ticket still open would only repeat rows
-                    for path in stale_tickets:
-                        try:
-                            os.remove(path)
-                        except OSError:
-                            pass
-                    stale_tickets, busy = [], []
-                if act["action"] != "again":
-                    break
-            if act.get("leases") and not self.lock.held():
-                self.event("lock lost")
-                return None                               # leases with no ticket: their rows are leased again
-            for lease in act.get("leases", []):
-                base = os.path.basename(lease["lease"])[:-4]
-                controller.write_atomic(self.p("open", base + ".json"), json.dumps(dict(lease, base=base)))
-            return act["action"]
-        finally:
-            self.lock.release()
+                stale_tickets, busy = [], []
+            if act["action"] != "again":
+                break
+        for lease in act.get("leases", []):           # a lease with no ticket, after a lost lock: its rows are leased again
+            base = os.path.basename(lease["lease"])[:-4]
+            controller.write_atomic(self.p("open", base + ".json"), json.dumps(dict(lease, base=base)), self.lock.fence)
+        return act["action"]
 
 
 def _run_resident(run_dir, resident_command, cwd=None, engines=1, gpus=None, budget=float("inf"), fleet=1,

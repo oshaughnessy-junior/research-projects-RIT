@@ -57,12 +57,23 @@ CERT_FORMAT = 3
 CERT_TEXTS = ("reading", "note")
 
 
-def write_atomic(path, text):
+def write_atomic(path, text, fence=None):
+    """Write a file whole, by rename.  `fence` is called with the content on disk and just before the
+    rename; it raises when the writer may no longer write (spool.Lock.fence)."""
     tmp = "%s.tmp.%s.%d" % (path, socket.gethostname(), os.getpid())      # hosts that share the directory share pids
     with open(tmp, "w") as f:
         f.write(text)
         f.flush()
         os.fsync(f.fileno())
+    if fence is not None:
+        try:
+            fence()
+        except BaseException:
+            try:
+                os.remove(tmp)
+            except OSError:
+                pass
+            raise
     os.rename(tmp, path)
 
 
@@ -139,8 +150,9 @@ def engine_history(path, accept_change=False, record=False):
 
 
 class Run:
-    def __init__(self, path):
-        self.path = path
+    def __init__(self, path, fence=None):
+        """`fence` is passed to every write of this object and of `tick` (write_atomic)."""
+        self.path, self.fence = path, fence
         self.cfg = json.load(open(os.path.join(path, "config.json")))
         fixed = os.path.join(path, "config.sha256")         # absent in a run made before the hash was recorded
         if os.path.exists(fixed) and open(fixed).read().strip() != sha256_file(os.path.join(path, "config.json")):
@@ -150,6 +162,9 @@ class Run:
 
     def p(self, *parts):
         return os.path.join(self.path, *parts)
+
+    def write(self, path, text):
+        write_atomic(path, text, self.fence)
 
     # ---- proposals -------------------------------------------------------------
 
@@ -162,7 +177,7 @@ class Run:
     def publish(self, version, kind, prop, info):
         text = canonical(dict(version=version, kind=kind, proposal=prop.to_json(), fit=info))
         sha = hashlib.sha256(text.encode()).hexdigest()
-        write_atomic(self.p("artifacts", "proposal-v%02d-%s.json" % (version, sha[:16])), text)
+        self.write(self.p("artifacts", "proposal-v%02d-%s.json" % (version, sha[:16])), text)
         return sha
 
     def head(self):
@@ -174,7 +189,7 @@ class Run:
         return json.load(open(self.p("HEAD.json"))) if "HEAD.json" in os.listdir(self.path) else None
 
     def set_head(self, **kw):
-        write_atomic(self.p("HEAD.json"), canonical(kw))
+        self.write(self.p("HEAD.json"), canonical(kw))
         return kw
 
     # ---- plans -----------------------------------------------------------------
@@ -202,8 +217,8 @@ class Run:
                 lines.append("%d %d %d " % (pl["stream"][j], pl["index"][j], pl["ok"][j])
                              + " ".join(repr(float(v)) for v in vals))
             name = self.p("plans", "plan-v%02d-i%06d-i%06d.dat" % (version, covered, per_stream))
-            write_atomic(name, "\n".join(lines) + "\n")
-            write_atomic(name + ".sha256", sha256_file(name) + "\n")
+            self.write(name, "\n".join(lines) + "\n")
+            self.write(name + ".sha256", sha256_file(name) + "\n")
             files.append(name)
         if not files:
             raise SystemExit("version %d has no plan" % version)
@@ -321,7 +336,7 @@ class Run:
                 f.write(text)
                 f.flush()
                 os.fsync(f.fileno())
-            write_atomic(self.p("leases", "lease-%s.json" % stem), canonical(dict(
+            self.write(self.p("leases", "lease-%s.json" % stem), canonical(dict(
                 version=version, seed=self.cfg["seed"], n_max_samples=self.cfg["n_max_samples"],
                 keys=[[int(pl["stream"][i]), int(pl["index"][i])] for i in j],
                 grid_sha256=hashlib.sha256(text.encode()).hexdigest())))
@@ -431,8 +446,8 @@ def tick(run, engines=1, defer=(), busy=(), min_lease_rows=1, hold=False):
     if res["stop"] or hopeless or lost or head["per_stream"] >= cfg["max_frozen_per_stream"]:
         res, tables = certificate(run, hist, rows, stat)
         for name, text in tables.items():
-            write_atomic(run.p(name), text)
-        write_atomic(run.p("certificate.json"), json.dumps(res, indent=1, sort_keys=True))
+            run.write(run.p(name), text)
+        run.write(run.p("certificate.json"), json.dumps(res, indent=1, sort_keys=True))
         run.set_head(**dict(head, state="DONE" if res["certified"] else "FAILED",
                             reason="stop rule met" if res["certified"] else lost if lost else (
                                 "%d failed rows of %d draws" % (res["failed_rows"], len(cur["plan"]["ok"])) if hopeless

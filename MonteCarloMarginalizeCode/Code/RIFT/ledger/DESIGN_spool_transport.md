@@ -25,7 +25,7 @@ start together create the run once.
 | `spool/pilots/<pilot>.json` | pilot | card: host, slots, pid, held leases, `beat` counter |
 | `ctl/tick.lock`, `start.lock` | exclusive create | the holder's pilot id |
 | `<lock>.gate` | exclusive create | held while a lock is broken or released |
-| `ctl/pilots/<pilot>.jsonl` | pilot | start, claim, engine ended, lock broken, lock lost, io error, no more leases, exit |
+| `ctl/pilots/<pilot>.jsonl` | pilot | start, claim, engine ended, lock broken, lock lost, lease unread, io error, no more leases, exit |
 | `ctl/supervisor_state.json` | ticker | launches, strikes, settled leases, deferred keys (`defer`), `lost_on` |
 
 The lease, shard, in-flight and log files are as in the one-host transport.
@@ -44,8 +44,9 @@ The tick creates a lease file with `O_EXCL`.
 A ticket can be claimed between the tick's listing and its read. The read of the old name
 then fails, and the tick looks for the ticket under `claimed/`. Found there, its rows count
 as busy and its lease as running, so they get no second lease and the version stays open
-until the lease's record is read. Not readable there either, the tick ends; the next tick
-reads it. An open ticket of a version that has just closed can still be claimed before the
+until the lease's record is read. A tick that cannot read a ticket, or the keys of
+a lease that is open or claimed, ends there and publishes nothing more. The pilot ticks again
+at its next pass (`Spool.owed`) and logs `lease unread` once per lease. An open ticket of a version that has just closed can still be claimed before the
 tick removes it. That lease repeats rows, which the ledger counts as `repeats` and does
 not use.
 
@@ -82,10 +83,18 @@ rather than leaving it to a retry of the same node.
 `Lock` is an exclusive create; there is no `flock`. `Lock.age` compares the times of
 creation of a new probe file and of the lock, as the filesystem records them. A lock older than
 `LOCK_STALE` (120 s, fixed) is broken, under `<lock>.gate`, after measuring its age
-again there. `Lock.held` is checked before a tick writes the state file and again before it writes
-tickets; a tick whose lock was broken writes neither. The lease files it made get no
-ticket, and the next tick leases their rows again. The tick settles each record once and counts NoLoop-off lines over all
-records before it writes anything else (`_stop_off_noloop`). `HEAD.json` and the state
+again there. A holder renews its lock every 20 s from a thread (`Lock.renew`), so a long
+fit keeps it: under the gate it renames a new file over the lock, since other clients see a
+time of creation and not one set with `utime`. A process that stands still renews nothing and
+loses the lock. One that stood still inside a renewal counts its lock as lost.
+
+Every file a tick publishes goes through `Lock.fence`: the state, proposals, plans, HEAD,
+tables, the certificate, leases and tickets. `controller.write_atomic` calls the fence with
+the content on disk, just before the rename. A holder whose lock was broken raises
+`LockLost` there, writes nothing more, and ticks again later. Lease files with no ticket
+are ignored, and the next tick leases their rows again. The tick settles each record once
+and counts NoLoop-off lines over all records before it writes anything else
+(`_stop_off_noloop`). `HEAD.json` and the state
 file are found by listing the directory (`listed_json`); a file that is listed and
 unreadable ends the tick.
 
@@ -122,6 +131,8 @@ A pilot that cannot start an engine exits 1 with the error.
 - The fleet is fixed at submit time; nothing starts pilots.
 - A pilot stalled for `--stale-after` seconds, without dying, loses its lease. Its late
   rows repeat keys; the first row of a key wins.
+- The instant between the fence's read and the rename is open: a filesystem has no
+  compare-and-rename. A holder that stops there for 120 s can still publish one file.
 - Directories are not synced, so a host crash can lose a rename or a link. The tick finds
   the loss as a lease with no record.
 - Each lease starts one ILE process, about 18 s on a quiet node.
