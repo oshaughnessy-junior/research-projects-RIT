@@ -113,9 +113,9 @@ the frozen weight. An OK row carries the point it evaluated, and the
 controller checks all eight columns against the key's.
 
 The four NoLoop flags and `--sampler-method AV` are required. Options that call the
-sampler twice per point, carry state between points, or report a failure as success are
-refused. So are the glitch-basis options, which add a constant to ln L that the run
-does not record. The check resolves each argument against the option names in the ILE script,
+sampler twice per point, carry state between points, draw before the key is seeded,
+or report a failure as success are refused. So are the glitch-basis options, which add a
+constant to ln L that the run does not record. The check resolves each argument against the option names in the ILE script,
 because optparse accepts abbreviations. A second sampler call that gets through writes
 an INVALID line and ends the process; the controller refuses a ledger that holds one.
 

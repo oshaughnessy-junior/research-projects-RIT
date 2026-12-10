@@ -40,6 +40,7 @@ not used: the shard is the record.
 """
 import json
 import os
+import re
 import runpy
 import sys
 import time
@@ -56,16 +57,19 @@ ILE_REFUSED = (
     "--calibration-burn-in-neff", "--sampler-warmstart-retry-neff", "--mc-error-replicas",   # a second sampler call
     "--sampler-sequential-warmstart", "--no-adapt-after-first", "--sampler-load-state",      # state from another point
     "--sampler-save-state", "--sampler-warmstart-samples",
+    "--skymap-file", "--extrinsic-proposal-field",           # ILE draws these warm starts before the key is seeded
     "--internal-soft-fail-on-cuda-error", "--internal-make-empty-file-on-error",             # failures reported as success
     "--check-good-enough", "--log-noise-evidence-only",                                      # ILE ends before its last point
     "--glitch-basis", "--glitch-basis-file",        # ILE adds a per-run constant to the offset that the run does not record
 )
+# ILE's one short name of a refused option, -k for --skymap-file: alone, with its value attached,
+# or behind ILE's short flags that take no value (-m, -d, -S).
+SKYMAP_SHORT = re.compile(r"-[mdS]*k")
 EXIT_DOUBLE_CALL = 70
 
 
 def option_names(script):
     """Option names an ILE script declares, read from its text; None if it cannot be read."""
-    import re
     try:
         text = open(script, errors="replace").read()
     except (OSError, TypeError):
@@ -91,6 +95,9 @@ def check_ile_arguments(argv, script=None):
                 name = full[0] if len(full) == 1 else name       # optparse rejects the ambiguous and the unknown itself
             last = name
             opts[last] = [t.split("=", 1)[1]] if "=" in t else []
+        elif SKYMAP_SHORT.match(t):
+            last = "--skymap-file"
+            opts[last] = []
         elif last is not None:
             opts[last].append(t)
     missing = [f for f in REDLINE_FLAGS if f not in opts]
