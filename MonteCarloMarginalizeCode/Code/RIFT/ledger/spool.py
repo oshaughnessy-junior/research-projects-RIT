@@ -560,8 +560,8 @@ def _run_resident(run_dir, resident_command, cwd=None, engines=1, gpus=None, bud
         sp.event("exit", status=status)
         return status
 
-    off = sum(_off_noloop(f) for f in glob.glob(os.path.join(run_dir, "logs", "*.log*")))
-    if off and listed_json(os.path.join(run_dir, "HEAD.json"))[0]:
+    sp.off = sum(_off_noloop(f) for f in glob.glob(os.path.join(run_dir, "logs", "*.log*")))
+    if sp.off and listed_json(os.path.join(run_dir, "HEAD.json"))[0]:
         os.close(leash_w)
         os.close(leash_r)
         os.close(wake_w)
@@ -570,7 +570,7 @@ def _run_resident(run_dir, resident_command, cwd=None, engines=1, gpus=None, bud
             os.remove(sp.card)
         except OSError:
             pass
-        return _stop_off_noloop(run_dir, off)
+        return leave(sp.stop_off(poll))
 
     t_end = time.time() + budget
     slots = {}
@@ -607,6 +607,7 @@ def _run_resident(run_dir, resident_command, cwd=None, engines=1, gpus=None, bud
         rec.update(pilot=me, host=socket.gethostname(), **(dict(hung=True) if job.get("hung") else {}))
         still.seen.pop(job["base"], None)
         kept = create_exclusive(sp.p("done", job["base"] + ".json"), json.dumps(rec))
+        sp.off += rec["off_noloop"]
         del slots[slot]
         sp.event("engine ended", lease=job["base"], status=rec["status"], stopped=stopped_flag, rows=rec["rows"],
                  missing=rec["missing"], recorded=kept)
@@ -689,18 +690,20 @@ def _run_resident(run_dir, resident_command, cwd=None, engines=1, gpus=None, bud
 
                 head = listed_json(os.path.join(run_dir, "HEAD.json"))[1]
                 over = head is not None and head["state"] in controller.STATES_OVER
-                if over or stopping[0] or t_end - time.time() < min_left:
+                if over or sp.off or stopping[0] or t_end - time.time() < min_left:
                     if slots:
                         rem = [s for s in slots if not slots[s]["done"]]
                         _cancel_resident_jobs([(slots[s], workers.get(s)) for s in rem], resident_cancel_grace, workers)
                         for s in list(slots):
                             record_done(s, True)
                     _shutdown_resident_workers(workers, resident_cancel_grace)
+                    if sp.off:
+                        return leave(sp.stop_off(poll))
                     if over:
                         print("ledger run %s" % head["state"].lower(), flush=True)
                         if head["state"] == "DONE":
                             return leave(EXIT_DONE)
-                        return leave(EXIT_REDLINE if "NoLoop" in head.get("reason", "") else EXIT_FAILED)
+                        return leave(EXIT_REDLINE if controller.off_noloop(head) else EXIT_FAILED)
                     print("ledger run: this pilot's budget is spent or it was told to stop; the run resumes "
                           "with any pilot", flush=True)
                     return leave(EXIT_BUDGET)
