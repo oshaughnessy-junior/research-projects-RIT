@@ -408,7 +408,7 @@ def test_verify_reads_an_older_certificate_and_refuses_a_damaged_run(clean_run, 
     """Protects: `rift-run verify` passes a certificate written before fields were added, on
     the fields it holds, and still fails it when one of those is wrong; it fails a certificate
     of the current format with a field too many or too few, and a finished run with no
-    certificate; a plan with bytes missing from its last number, or with one row in place of
+    certificate, or one that was stopped later for lines off the NoLoop path; a plan with bytes missing from its last number, or with one row in place of
     another, is refused by name.  Oracle: analytic.  The run without a certificate goes through
     `rift-run verify`; the other cases run its certificate part in this process, with the fits
     of that run, and take the exit status from the function `rift-run` uses."""
@@ -430,6 +430,11 @@ def test_verify_reads_an_older_certificate_and_refuses_a_damaged_run(clean_run, 
         return status, said["certificate"]
 
     assert check(cert)[0] == 0
+    run = controller.Run(run_dir)
+    head = run.head()
+    inproc._stop_off_noloop(run_dir, 1)                     # lines found after the certificate was written
+    assert check(cert)[0] == 1, "the certificate of a run stopped for lines off the NoLoop path"
+    run.set_head(**head)
     old = {k: v for k, v in cert.items() if k not in ("format", "engine_history", "engine_sha256", "collapsed")}
     old.update(reading="an earlier wording", products={k: v for k, v in cert["products"].items() if k != "sha256"})
     status, said = check(old)
@@ -607,18 +612,24 @@ def test_verify_compares_a_certificate_bit_for_bit_only_on_the_cpu_model_that_wr
     assert check(lambda c, d: {k: v for k, v in c.items() if k != "certified_on"})[0] == 1, "format 3 with no model"
 
 
-@pytest.mark.parametrize("case", ["stopped", "landing", "settled"])
+@pytest.mark.parametrize("case", ["stopped", "landing", "settled", "closed"])
 def test_a_line_off_the_noloop_path_stops_the_run_whichever_tick_reads_it(tmp_path, monkeypatch, case):
     """Protects: no version closes on the rows of an engine off the NoLoop path.  The record that
     carries the line may be of a launch that was stopped; it may land while a tick runs, after
     that tick listed the records; or a ticker may have died after it wrote the record as
-    settled and before it stopped the run.  Each time the run is FAILED with one proposal
+    settled and before it stopped the run; or the lease was closed as stale before its engine
+    wrote the line, and no pilot of it is left to say so.  Each time the run is FAILED with one proposal
     version, and a tick that cannot yet read a record closes nothing.  Oracle: analytic."""
     run_dir, a, b = _two_leases(tmp_path)
     (ta, _), (tb, _) = a.claim(), b.claim()
     a.beat([ta["base"]])
     b.beat([tb["base"]])
     _engine_here(run_dir, ta)
+    if case == "closed":
+        open(os.path.join(run_dir, "logs", tb["base"] + ".log"), "w").close()
+        rec = dict(inproc.lease_record(tb, tb["base"], os.path.join(run_dir, "logs", tb["base"] + ".log"), None, True, 1.0),
+                   pilot="b", stale=True)
+        assert rec["off_noloop"] == 0 and spool.create_exclusive(b.p("done", tb["base"] + ".json"), json.dumps(rec))
     _engine_here(run_dir, tb, off_noloop=True)             # every row of version 1 is in; b's log has the line
     _record(a, run_dir, ta)
     a.beat([])
@@ -628,7 +639,7 @@ def test_a_line_off_the_noloop_path_stops_the_run_whichever_tick_reads_it(tmp_pa
     elif case == "settled":
         _record(b, run_dir, tb)
         controller.write_atomic(state_file, json.dumps(dict(launches=0, strikes={}, settled=[ta["base"], tb["base"]])))
-    else:
+    elif case == "landing":
         write = controller.write_atomic
 
         def landing(path, text, *fence):                   # the state is written between the two listings of done/
@@ -929,26 +940,52 @@ def test_a_start_that_stood_still_leaves_the_run_another_pilot_created(tmp_path,
         assert controller.Run(there).cfg["seed"] == 2
 
 
-def test_lines_off_the_noloop_path_after_a_lease_was_closed_stop_the_run(tmp_path):
-    """Protects: when a lease is closed as stale while its engine still runs, and that engine is off
-    the NoLoop path, the record that stands does not say so and the pilot's own is refused; the run is
-    stopped all the same.  Oracle: analytic (exit status 5)."""
+@pytest.mark.parametrize("case", ["running", "done", "done, told to stop"])
+def test_lines_off_the_noloop_path_after_a_lease_was_closed_stop_the_run(tmp_path, case):
+    """Protects: a pilot stands still while its engine, off the NoLoop path, runs on; another pilot
+    closes its lease with a record that does not say so, and may finish the run.  When the first pilot
+    goes on the run is FAILED and its exit status is 5, also when the run was DONE and when the
+    scheduler has told it to stop.  Oracle: analytic."""
     run_dir = str(tmp_path / "off")
     (pilot,) = _pilots(run_dir, 1, env_each=[dict(LEDGER_FAKE_OFF_NOLOOP="1", LEDGER_FAKE_SLEEP="0.2")])
-    t_end = time.time() + 60
-    logs = os.path.join(run_dir, "logs", "*.log")
-    while not any(inproc._off_noloop(f) for f in glob.glob(logs)) and time.time() < t_end:
-        time.sleep(0.05)
-    (name,) = os.listdir(os.path.join(run_dir, "spool", "claimed"))
-    base, ticket = name.split(".")[0], spool.read_json(os.path.join(run_dir, "spool", "claimed", name))
-    rec = dict(lease=base, shard=ticket["shard"], rows=0, missing=ticket["n"], status=None, killed=True, wall=1.0,
-               off_noloop=0, in_flight=None, stale=True, pilot="p", host="h")
-    assert spool.create_exclusive(os.path.join(run_dir, "spool", "done", base + ".json"), json.dumps(rec))
     try:
-        assert pilot.wait(timeout=60) == 5 and controller.Run(run_dir).head()["state"] == "FAILED"
+        t_end = time.time() + 60
+        logs = os.path.join(run_dir, "logs", "*.log")
+        while not any(inproc._off_noloop(f) for f in glob.glob(logs)) and time.time() < t_end:
+            time.sleep(0.05)
+        pilot.send_signal(signal.SIGSTOP)
+        (name,) = os.listdir(os.path.join(run_dir, "spool", "claimed"))
+        base, ticket = name.split(".")[0], spool.read_json(os.path.join(run_dir, "spool", "claimed", name))
+        rec = dict(lease=base, shard=ticket["shard"], rows=0, missing=ticket["n"], status=None, killed=True, wall=1.0,
+                   off_noloop=0, in_flight=None, stale=True, pilot="p", host="h")
+        assert spool.create_exclusive(os.path.join(run_dir, "spool", "done", base + ".json"), json.dumps(rec))
+        run = controller.Run(run_dir)
+        if case != "running":
+            run.set_head(**dict(run.head(), state="DONE"))
+        if case == "done, told to stop":
+            pilot.send_signal(signal.SIGTERM)
+        pilot.send_signal(signal.SIGCONT)
+        assert pilot.wait(timeout=60) == 5 and controller.off_noloop(run.head())
     finally:
         pilot.kill()
     assert spool.read_json(os.path.join(run_dir, "spool", "done", base + ".json"))["off_noloop"] == 0
+
+
+def test_a_run_is_stopped_under_the_lock_and_not_overwritten_by_a_ticker(tmp_path):
+    """Protects: a pilot that found lines off the NoLoop path while another is in a tick waits for
+    that tick, which may still write DONE, and then stops the run.  Oracle: analytic."""
+    run_dir, a, b = _two_leases(tmp_path)
+    run, b.off, said = controller.Run(run_dir), 1, []
+    assert a.lock.take()
+    stop = threading.Thread(target=lambda: said.append(b.stop_off(0.01)), daemon=True)
+    stop.start()
+    time.sleep(0.5)
+    assert stop.is_alive() and run.head()["state"] == "LEARN"
+    run.set_head(**dict(run.head(), state="DONE"))
+    a.lock.release()
+    stop.join(timeout=60)
+    assert said == [inproc.EXIT_REDLINE] and controller.off_noloop(run.head())
+    assert a.lock.take()                                    # the pilot that stopped the run let the lock go
 
 
 def test_head_is_looked_for_in_a_listing_and_never_taken_as_absent(tmp_path, monkeypatch):

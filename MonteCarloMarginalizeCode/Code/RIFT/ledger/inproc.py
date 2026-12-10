@@ -85,10 +85,11 @@ def _off_noloop(logf):
     return sum(text.count(s) for s in OFF_NOLOOP)
 
 
-def _stop_off_noloop(run_dir, off):
-    """Rows from an engine off the NoLoop path must not enter a fit or an estimate: end the run."""
-    r = controller.Run(run_dir)
-    r.set_head(**dict(r.head() or {}, state="FAILED", reason="an engine left the NoLoop likelihood path"))
+def _stop_off_noloop(run_dir, off, fence=None):
+    """Rows from an engine off the NoLoop path must not enter a fit or an estimate: end the run,
+    also one that is DONE."""
+    r = controller.Run(run_dir, fence)
+    r.set_head(**dict(r.head() or {}, state="FAILED", reason=controller.OFF_REASON))
     print("ledger run: %d engine log lines show the likelihood off the NoLoop path; stopping" % off, flush=True)
     return EXIT_REDLINE
 
