@@ -6,6 +6,9 @@
              [--transport spool --fleet N]
     rift-run status|verify|replay-check --run-dir DIR
     rift-run replay --run-dir DIR [--replay-keys N]
+    rift-run --transport ospool --run-dir DIR ... --fleet N [--station-for SECONDS]
+    rift-run ospool-submit --run-dir DIR --fleet N --image IMAGE [--event-bundle URL] [--ship-code]
+    rift-run ospool-pilot --run-dir WORK [--event-dir DIR] [--engines G] [--budget SECONDS]
     rift-run final --run-dir DIR --final-dir FINAL --target-n-eff N [--resident-extrinsic-draws K]
 
 `final` starts, or resumes, a final stage of the certified run DIR in FINAL: a copy of DIR
@@ -23,6 +26,12 @@ DIR/extrinsic_posterior_samples.dat).
 With `--transport spool` the same command is a pilot: start one per scheduler job, all on
 one DIR that the jobs' hosts share, and they divide the run among themselves
 (RIFT/ledger/spool.py).  A pilot exits with the run's status when the run is over.
+
+With `--transport ospool` the command runs on the OSPool access point beside DIR, as the
+run's station, for --station-for seconds; start it again (cron) until it exits 0 or 4.
+`ospool-submit` writes DIR/ospool/pilot.sub for a cluster of --fleet pilots, and
+`ospool-pilot` is what each of those jobs runs, with WORK its sandbox
+(RIFT/ledger/ospool.py).
 
 Exit status: 0 certified; 3 time budget spent (start again to resume); 4 stopped without
 a certificate; 5 an engine left the NoLoop likelihood path; 6 the engine is not working
@@ -42,17 +51,47 @@ import sys
 
 def parse():
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    ap.add_argument("command", nargs="?", default="run", choices=["run", "status", "verify", "replay", "replay-check", "final"])
+    ap.add_argument("command", nargs="?", default="run",
+                    choices=["run", "status", "verify", "replay", "replay-check", "final", "ospool-submit", "ospool-pilot"])
     ap.add_argument("--run-dir", required=True, help="directory holding the whole state of the run")
-    ap.add_argument("--transport", default="inproc", choices=["inproc", "spool"],
+    ap.add_argument("--transport", default="inproc", choices=["inproc", "spool", "ospool"],
                     help="inproc: this process is the whole run.  spool: this process is one pilot of several that "
-                         "share --run-dir on a filesystem their hosts share")
+                         "share --run-dir on a filesystem their hosts share.  ospool: this process is the station of "
+                         "a run whose pilots are OSPool jobs (see ospool-submit)")
     ap.add_argument("--fleet", type=int, default=1, help="spool: engine slots expected over all pilots; a version's "
                     "rows are cut into at least this many leases")
-    ap.add_argument("--stale-after", type=float, default=180.0, help="spool: seconds for which a pilot's card must stand still before "
-                    "another pilot closes its lease as stopped")
+    ap.add_argument("--stale-after", type=float, help="spool, ospool: seconds for which a pilot's card must stand still "
+                    "before another pilot (the station) closes its lease as stopped (default 180; ospool 600)")
     ap.add_argument("--min-lease-rows", type=int, default=32, help="spool: no lease is cut smaller than this")
-    ap.add_argument("--poll", type=float, default=2.0, help="spool: seconds between looks at the spool while idle")
+    ap.add_argument("--poll", type=float, default=2.0, help="spool, ospool: seconds between looks at the spool while idle")
+    og = ap.add_argument_group("ospool (RIFT/ledger/ospool.py)")
+    og.add_argument("--station-for", type=float, default=3300.0, help="ospool: seconds the station runs before it "
+                    "exits with status 3; keep it above twice --stale-after")
+    og.add_argument("--image", help="ospool-submit: container image of the pilots (a CVMFS path, or osdf://)")
+    og.add_argument("--event-bundle", help="ospool-submit: the event bundle (local path or osdf:// URL); default: "
+                    "build DIR/ospool/event-<sha16>.tar.gz from the ILE arguments of engine.json")
+    og.add_argument("--ship-code", action="store_true", help="ospool-submit: send this host's RIFT package with each "
+                    "pilot, ahead of the image's on PYTHONPATH")
+    og.add_argument("--pilot-budget", type=float, default=8 * 3600.0, help="ospool-submit: seconds each pilot runs "
+                    "before it stops its engines and exits 3 (default 8 h)")
+    og.add_argument("--request-memory", default="16GB", help="ospool-submit")
+    og.add_argument("--request-disk", default="8GB", help="ospool-submit")
+    og.add_argument("--request-cpus", type=int, default=4, help="ospool-submit")
+    og.add_argument("--require-gpus", default="(GlobalMemoryMb >= 15000) && (Capability >= 7.0)",
+                    help="ospool-submit: condor require_gpus expression")
+    og.add_argument("--project", help="ospool-submit: +ProjectName")
+    og.add_argument("--pilot-python", default="python3", help="ospool-submit: the pilots' interpreter, for example "
+                    "the IGWN conda environment on CVMFS, which has cupy, lalsuite and htchirp (default python3)")
+    og.add_argument("--pilot-no-gpu", action="store_true", help="ospool-submit, testing: CPU pilots (fake backend)")
+    og.add_argument("--log-dir", help="ospool-submit: directory of the pilots' user log and stdout (under HOME on "
+                    "ap41); default DIR/ospool/logs")
+    og.add_argument("--event-dir", help="ospool-pilot: working directory of the engines, where the event bundle is "
+                    "unpacked; the ILE arguments' relative paths resolve there")
+    og.add_argument("--link-dir", help="ospool-pilot, testing: reach the AP's run directory as this local directory "
+                    "instead of through chirp")
+    og.add_argument("--link-faults", help="ospool-pilot, testing, with --link-dir: seed=S,put=P,fetch=Q makes that "
+                    "fraction of puts fail after half their bytes, and of fetches fail")
+    og.add_argument("--uplink-every", type=float, default=20.0, help="ospool-pilot: seconds between packets of rows")
     ap.add_argument("--ile-args-file", help="ILE argument line (pseudo_pipe args_ile.txt); read at the first start")
     ap.add_argument("--prior-args-file", help="posterior argument schedule (args_cip_list.txt); its last line gives the prior")
     ap.add_argument("--grid-template", help="a hyperpipeline grid of this run (proposed-grid.dat); its header is reused")
@@ -325,31 +364,71 @@ def start_final(opts):
     opts.run_dir, opts.command, opts.set = opts.final_dir, "run", []
 
 
+def start_shared(opts):
+    """Create the run directory, or check this call against it, when several processes may start at
+    once.  Returns (engine.json, the resident arguments of the pilot loop)."""
+    from RIFT.ledger import controller, spool
+    while True:
+        with spool.start_lock(os.path.abspath(opts.run_dir)) as lock:       # N pilots start at once; one creates the run
+            try:
+                if not os.path.exists(os.path.join(opts.run_dir, "config.json")):
+                    first_start(opts, lock.fence)
+                engine = load_engine(opts.run_dir)
+                check_resident_settings(opts, engine)
+                extra = _resident_run_kwargs(opts, engine)
+                controller.engine_history(opts.run_dir, accept_change=opts.accept_engine_change, record=True)
+                return engine, extra
+            except spool.LockLost:
+                pass                          # this one stood still and another created the run: look again
+
+
 def main():
     opts = parse()
     from RIFT.ledger import controller, inproc
+    if opts.command == "ospool-pilot":
+        from RIFT.ledger import ospool
+        gpus = [g for g in (opts.engine_gpus or "").split(",") if g]
+        work = os.path.abspath(opts.run_dir)
+        os.makedirs(work, exist_ok=True)
+        link = ospool.DirLink(os.path.abspath(opts.link_dir), opts.link_faults) if opts.link_dir else ospool.ChirpLink(work)
+        return ospool.pilot(link, work, engines=opts.engines, gpus=gpus, budget=opts.budget, poll=opts.poll,
+                            uplink_every=opts.uplink_every, engine_idle=opts.engine_idle,
+                            resident_cancel_grace=opts.resident_cancel_grace,
+                            event_dir=os.path.abspath(opts.event_dir) if opts.event_dir else None)
+    if opts.command == "ospool-submit":
+        from RIFT.ledger import ospool
+        load_engine(opts.run_dir)
+        if not opts.image:
+            raise SystemExit("rift-run: ospool-submit needs --image")
+        out = ospool.write_submit(os.path.abspath(opts.run_dir), opts.fleet, opts.image, event_bundle=opts.event_bundle,
+                                  ship_code=opts.ship_code, budget=opts.pilot_budget, engines=opts.engines,
+                                  request_memory=opts.request_memory, request_disk=opts.request_disk,
+                                  request_cpus=opts.request_cpus, require_gpus=opts.require_gpus,
+                                  project=opts.project, log_dir=opts.log_dir, poll=opts.poll,
+                                  stale_after=opts.stale_after or 600.0, station_for=opts.station_for,
+                                  python=opts.pilot_python, gpus=not opts.pilot_no_gpu)
+        print(json.dumps(out, indent=1))
+        return 0
     if opts.command == "final":
         start_final(opts)
     if opts.command == "run":
         gpus = [g for g in (opts.engine_gpus or "").split(",") if g]
+        if opts.transport == "ospool":
+            from RIFT.ledger import ospool
+            if opts.chaos:
+                raise SystemExit("rift-run: --chaos is for the inproc transport")
+            if start_shared(opts)[0].get("mode") != "resident":
+                raise SystemExit("rift-run: the ospool transport runs resident engines only (--resident-backend)")
+            return ospool.station(os.path.abspath(opts.run_dir), duration=opts.station_for, poll=opts.poll,
+                                  fleet=opts.fleet, stale_after=opts.stale_after or 600.0,
+                                  min_lease_rows=opts.min_lease_rows)
         if opts.transport == "spool":
             from RIFT.ledger import spool
             if opts.chaos:
                 raise SystemExit("rift-run: --chaos is for the inproc transport; stop a pilot to test the spool")
-            engine = None
-            while engine is None:
-                with spool.start_lock(os.path.abspath(opts.run_dir)) as lock:       # N pilots start at once; one creates the run
-                    try:
-                        if not os.path.exists(os.path.join(opts.run_dir, "config.json")):
-                            first_start(opts, lock.fence)
-                        engine = load_engine(opts.run_dir)
-                        check_resident_settings(opts, engine)
-                        extra = _resident_run_kwargs(opts, engine)
-                        controller.engine_history(opts.run_dir, accept_change=opts.accept_engine_change, record=True)
-                    except spool.LockLost:
-                        pass                          # this one stood still and another created the run: look again
+            engine, extra = start_shared(opts)
             return spool.run(os.path.abspath(opts.run_dir), engine["command"], cwd=engine["cwd"], engines=opts.engines,
-                             gpus=gpus, budget=opts.budget, fleet=opts.fleet, stale_after=opts.stale_after,
+                             gpus=gpus, budget=opts.budget, fleet=opts.fleet, stale_after=opts.stale_after or 180.0,
                              min_lease_rows=opts.min_lease_rows, poll=opts.poll, cleanup=engine.get("cleanup"),
                              engine_idle=opts.engine_idle, **extra)
         if not os.path.exists(os.path.join(opts.run_dir, "config.json")):

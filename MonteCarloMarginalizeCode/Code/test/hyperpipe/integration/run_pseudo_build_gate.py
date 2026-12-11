@@ -154,6 +154,13 @@ def _build(builder: Optional[str], run_base: Path, seed_grid: Path, cache: Path,
 ALTERNATE_ITERATIONS = (1, 3)
 
 
+# Options a user gives the ledger stage through --ledger-run-args: the resident
+# engine at the operating point of run cert7 (65536 draws in one tile, the sky
+# refit at each version, two workers on one GPU).
+LEDGER_RUN_ARGS = ("--budget 600 --engines 2 --resident-backend cupy-noloop-2dsky "
+                   "--resident-sky-refit version --resident-cupy-tile 65536")
+
+
 def _build_ledger(run_base: Path, seed_grid: Path, cache: Path):
     """A Hyperpipe build whose iteration loop is replaced by one ledger run."""
     rundir = run_base / "hyperpipe-ledger-run"
@@ -175,7 +182,7 @@ def _build_ledger(run_base: Path, seed_grid: Path, cache: Path):
         "--ile-jobs-per-worker", "3",
         "--ile-sampler-method", "AV",
         "--ledger-run",
-        "--ledger-run-args", "--budget 600",
+        "--ledger-run-args", LEDGER_RUN_ARGS,
         "--skip-reproducibility",
     ]
     result = subprocess.run(
@@ -196,8 +203,17 @@ def _assert_ledger_run_contract(ledger: Path):
     starts, and refuses what it does not implement.  A build that such a start
     would refuse is a pipeline that submits and then fails, so the same checks
     run here against the files this build wrote.
+
+    Protects: the options given in --ledger-run-args, the resident engine's
+    included, reach rift-run as the stage runs it, and rift-run would start
+    with them.  Oracle: rift-run's own parser and first-start checks, against
+    the options this build was given.
     """
+    import importlib.util
+    from importlib.machinery import SourceFileLoader
     from RIFT.ledger import rundir as ledger_rundir
+    from RIFT.ledger.backends import engine_settings
+    from RIFT.ledger.backends._cpu_precompute import unapplied_ile_options
     manifest = json.loads((ledger / "terminal_stage_specs.json").read_text())
     assert [stage["name"] for stage in manifest["stages"]] == ["ledger_run"]
     jobs, edges = _dag_jobs_and_edges(
@@ -205,11 +221,41 @@ def _assert_ledger_run_contract(ledger: Path):
     assert list(jobs.values()) == ["TERMINAL_ledger_run.sub"], jobs
     assert not edges, edges
     submit = (ledger / "TERMINAL_ledger_run.sub").read_text()
-    for needed in ("--budget 600", "args_ile.txt", "args_cip_list.txt",
+    for needed in ("args_ile.txt", "args_cip_list.txt",
                    "proposed-grid.dat", "request_gpus"):
         assert needed in submit, (needed, submit)
-    ledger_rundir.check_ile_tokens(
-        ledger_rundir.read_args_line(str(ledger / "args_ile.txt")))
+    # Read the stage's command as rift-run reads it: unwrap HTCondor's
+    # quoting, then parse with rift-run's own parser.
+    value = [line.split("=", 1)[1].strip() for line in submit.splitlines()
+             if line.strip().startswith("arguments")][0]
+    if len(value) >= 2 and value[0] == value[-1] == '"':
+        value = value[1:-1]
+    loader = SourceFileLoader("rift_run_gate", str(BIN / "rift-run"))
+    rift_run = importlib.util.module_from_spec(
+        importlib.util.spec_from_loader(loader.name, loader))
+    loader.exec_module(rift_run)
+
+    def _parse(words):
+        saved_argv = sys.argv
+        try:
+            sys.argv = ["rift-run"] + words
+            return rift_run.parse()
+        finally:
+            sys.argv = saved_argv
+    stage = _parse(shlex.split(value))
+    given = _parse(["--run-dir", "x"] + shlex.split(LEDGER_RUN_ARGS))
+    assert Path(stage.run_dir).resolve() == (ledger / "ledger").resolve(), (
+        stage.run_dir)
+    for name in ("budget", "engines", "resident_backend"):
+        assert getattr(stage, name) == getattr(given, name), (
+            name, getattr(stage, name), getattr(given, name))
+    settings = rift_run.resident_setting_opts(stage)
+    assert settings == rift_run.resident_setting_opts(given) == {
+        "sky_refit": "version", "cupy_tile": 65536}, settings
+    ile_tokens = ledger_rundir.read_args_line(str(ledger / "args_ile.txt"))
+    ledger_rundir.check_ile_tokens(ile_tokens)
+    engine_settings(stage.resident_backend, settings)
+    assert not unapplied_ile_options(ile_tokens)
     ledger_rundir.box_from_cip_tokens(
         ledger_rundir.read_args_line(str(ledger / "args_cip_list.txt")))
     ledger_rundir.grid_header(str(ledger / "proposed-grid.dat"))

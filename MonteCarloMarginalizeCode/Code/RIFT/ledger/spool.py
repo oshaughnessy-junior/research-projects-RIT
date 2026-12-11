@@ -545,8 +545,8 @@ class Spool:
 
 def _run_resident(run_dir, resident_command, cwd=None, engines=1, gpus=None, budget=float("inf"), fleet=1,
                   stale_after=180.0, min_lease_rows=32, poll=2.0, min_left=30.0, cleanup=None,
-                  engine_idle=3600.0, resident_cancel_grace=5.0):
-    me = pilot_id()
+                  engine_idle=3600.0, resident_cancel_grace=5.0, me=None, ticker=True):
+    me = me or pilot_id()
     leash_r, leash_w = os.pipe()
     wake_r, wake_w = os.pipe()
     os.set_blocking(wake_r, False)
@@ -765,7 +765,7 @@ def _run_resident(run_dir, resident_command, cwd=None, engines=1, gpus=None, bud
                     sp.event("claim", lease=base, rows=ticket["n"], pid=w.proc.pid, worker_pid=w.worker_pid)
                     busy = True
 
-                if len(slots) < engines and sp.tick(fleet, min_lease_rows, cleanup) in ("run", "again", "done", "failed", "over"):
+                if ticker and len(slots) < engines and sp.tick(fleet, min_lease_rows, cleanup) in ("run", "again", "done", "failed", "over"):
                     busy = True
                 if not busy:
                     fds = [wake_r] + [w.from_r for w in workers.values() if w.from_r is not None]
@@ -807,17 +807,20 @@ def _run_resident(run_dir, resident_command, cwd=None, engines=1, gpus=None, bud
 
 def run(run_dir, engine_command, cwd=None, engines=1, gpus=None, budget=float("inf"), fleet=1, stale_after=180.0,
         min_lease_rows=32, poll=2.0, min_left=30.0, cleanup=None, engine_idle=3600.0,
-        resident_command=None, resident_cancel_grace=5.0):
+        resident_command=None, resident_cancel_grace=5.0, me=None, ticker=True):
     """One pilot.  engine_command, cleanup and engine_idle are as in inproc.run.  `fleet` is
     the number of engine slots expected over all pilots: a version's rows are cut into at
-    least that many leases, and a pilot that arrives late finds the ones not yet claimed."""
+    least that many leases, and a pilot that arrives late finds the ones not yet claimed.
+    `me` names the pilot (default: pilot_id()).  A pilot with `ticker` False never runs a
+    tick: another process writes its tickets (the OSPool transport, RIFT/ledger/ospool.py)."""
     if resident_command is not None:
         return _run_resident(
             run_dir, resident_command, cwd=cwd, engines=engines, gpus=gpus, budget=budget, fleet=fleet,
             stale_after=stale_after, min_lease_rows=min_lease_rows, poll=poll, min_left=min_left,
             cleanup=cleanup, engine_idle=engine_idle, resident_cancel_grace=resident_cancel_grace,
+            me=me, ticker=ticker,
         )
-    me = pilot_id()
+    me = me or pilot_id()
     leash_r, leash_w = os.pipe()              # this pilot alone holds leash_w, and never writes to it
     still = Still(engine_idle / 2.0)
     sp = Spool(run_dir, me, stale_after, card=dict(host=socket.gethostname(), slots=int(engines), pid=os.getpid()))
@@ -944,7 +947,7 @@ def run(run_dir, engine_command, cwd=None, engines=1, gpus=None, budget=float("i
                     sp.beat(job["base"] for job in slots.values())      # the card names the lease from now on
                     sp.event("claim", lease=base, rows=ticket["n"], pid=eng.pid)
                     busy = True
-                if len(slots) < engines and sp.tick(fleet, min_lease_rows, cleanup) in ("run", "again", "done", "failed", "over"):
+                if ticker and len(slots) < engines and sp.tick(fleet, min_lease_rows, cleanup) in ("run", "again", "done", "failed", "over"):
                     busy = True
                 if not busy:
                     time.sleep(poll)

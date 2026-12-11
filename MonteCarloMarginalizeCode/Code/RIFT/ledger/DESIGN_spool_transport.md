@@ -147,6 +147,8 @@ A pilot that cannot start an engine exits 1 with the error.
 - The fleet is fixed at submit time; nothing starts pilots.
 - A pilot stalled for `--stale-after` seconds, without dying, loses its lease. Its late
   rows repeat keys; the first row of a key wins.
+- OSPool: a lease handed to a pilot whose budget ends before it fetches the lease waits
+  `--stale-after` seconds, then its points are leased again. No row is lost.
 - A pilot that is lost for good after its lease was closed reports nothing. Lines its engine
   writes after the last tick are found only by a pilot that starts on the run later.
 - Late rows of a lease closed as stale repeat keys under a shard name that may sort first. After

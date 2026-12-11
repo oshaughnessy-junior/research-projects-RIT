@@ -178,11 +178,12 @@ FILES=(
   "$C/test/hyperpipe/tests/test_waveform_transform_pseudo_build.py"
   "$C/test/test_hyperpipeline_io.py"
   # -- ledger runs (RIFT/ledger, bin/rift-run): the controller driven end to end with a
-  # known-answer engine and a stand-in ILE on the real AV sampler; no likelihood.  Two files so
-  # that --dist loadfile puts them on two workers: as one file they took 486 s on a laptop and
+  # known-answer engine and a stand-in ILE on the real AV sampler; no likelihood.  Three files so
+  # that --dist loadfile puts them on three workers: as one file they took 486 s on a laptop and
   # set this job's wall time.  They share test/ledger/conftest.py: keep them contiguous.
   "$C/test/ledger/test_ledger_run.py"
   "$C/test/ledger/test_ledger_spool.py"
+  "$C/test/ledger/test_ledger_ospool.py"
   # -- resident engine (RIFT/ledger/resident.py, RIFT/ledger/backends): the persistent worker with the
   # stand-in backend, and the sky proposal in NumPy.  No GPU, no jax, no cupy.
   "$C/test/ledger/test_resident_engine.py"
@@ -679,7 +680,8 @@ done
 # test/ledger/test_ledger_spool.py (PR #556) adds 31 tests (no skips) and test_ledger_run.py has one fewer -> PROVISIONAL 1939.
 # test/ledger (PR #562) adds 39 tests in the two resident-engine files, 2 of them GPU-only -> PROVISIONAL 1978.
 # test/ledger (PR #567) adds 4 tests (no skips) -> PROVISIONAL 1982.
-EXPECTED_TESTS=1982
+# test/ledger/test_ledger_ospool.py (OSPool transport) adds 9 tests (no skips) -> PROVISIONAL 1991.
+EXPECTED_TESTS=1991
 # Outcomes, not just exit status: a collection floor cannot see a test that collects, runs and
 # asserts nothing, and a pytest.skip can quietly absorb a lost gate.  The 13 skips are
 # environment legs -- cupy in test_seeding_reproducibility, device legs in
@@ -738,7 +740,8 @@ EXPECTED_TESTS=1982
 # test/ledger (PR #556): +30 passes -> PROVISIONAL 1906.
 # test/ledger (PR #562): +37 passes; the 2 GPU-only tests skip within MAX_SKIPPED -> PROVISIONAL 1943.
 # test/ledger (PR #567): +4 passes -> PROVISIONAL 1947.
-EXPECTED_PASSED=1947
+# test/ledger/test_ledger_ospool.py: +9 passes -> PROVISIONAL 1956.
+EXPECTED_PASSED=1956
 # PR #382: +1 skip, the CuPy leg of test_cached_matern_gp.py (no GPU on the CI runner).
 # The six solver="gs" tests in test_td_inner_product.py need tdanalysis >= 1.1, which this
 # job does not install, so they skip here; ci.yml's time-domain likelihood step runs them
