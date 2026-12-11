@@ -53,12 +53,12 @@ rounds without a heavy draw and made the certified ln Z worse.
 |---|---|
 | `config.json`, `config.sha256` | seed, sizes, stop rule, prior box, grid header; fixed at the first start |
 | `engine.json`, `engine_history.jsonl` | the engine command and its working directory; the hash of each version a start accepted |
-| `artifacts/proposal-vNN-<sha16>.json` | one proposal per version, never rewritten |
+| `artifacts/proposal-vNN-<sha16>.json` | one proposal per version, never rewritten; a fitted one names the CPU model of its host (`fitted_on`), `verify` refits it only on that model, and with a fit not compared and nothing differing `verify` exits 2 |
 | `plans/plan-vNN-iA-iB.dat` | draws A to B of every stream: point, support flag, `ln p - ln q` |
 | `HEAD.json` | state, current version, draws planned per stream |
 | `leases/lease-vNN-nK.{dat,json}` | points for one engine process, and their keys |
 | `ledger/shard-vNN-nK*.jsonl` | one line per finished key |
-| `certificate.json` | the estimate, checks, proposals, plan hashes and configuration |
+| `certificate.json` | the estimate, checks, proposals, plan hashes and configuration; from format 3 the CPU model of the host that wrote it (`certified_on`). On another model `verify` compares what is not a floating-point number, builds the weighted table again, reports the largest difference between the numbers, and exits 2 with nothing differing |
 | `posterior_weighted.dat`, `posterior_samples.dat` | the frozen round as hyperpipeline grids: every weighted row, and equal-weight draws |
 
 The controller (`controller.py`) is a function of these files. One tick reads them and
@@ -79,8 +79,8 @@ draw's last bits. The plan file written when a draw is first made is therefore t
 record, with its weight, and its hash is recorded. Later ticks read it and never redraw a key.
 `rift-run verify` builds the certificate and both posterior tables again from the plan
 files and the ledger, and exits 1 if any field or table differs. A certificate of an earlier format is compared
-on the fields it holds. `verify` needs the environment that made the run: on another
-machine the refits and the last bits of the estimate differ.
+on the fields it holds. On another CPU model the refits differ, and `verify` compares neither them nor the
+certificate's floating-point numbers.
 
 The engine reseeds every random stream from (run seed, key) before it evaluates a
 point. A row then does not depend on which process produced it or what that
@@ -130,7 +130,7 @@ include that term.
 
 ## Transport
 
-`inproc.py` is the only transport: a supervisor on one host that alternates a tick
+`inproc.py` is the one-host transport: a supervisor on one host that alternates a tick
 with engine processes, one per lease, side by side when `--engines` exceeds 1. It
 stops engines when its time budget ends and exits 3; the next start resumes. It holds a
 lock on the run directory, and on start it kills engines that an earlier supervisor
@@ -170,6 +170,10 @@ standard deviations of a count at the limit. A learning version with more than `
 | 4 | stopped without a certificate |
 | 5 | an engine left the NoLoop path |
 | 6 | the engine is not working: in three launches in a row no engine finished its lease or gave evidence against a point |
+
+## Spool transport
+
+See `DESIGN_spool_transport.md`.
 
 ## Hyperpipe stage
 
@@ -211,8 +215,7 @@ since the last one, because rows do not name the command that made them.
 
 ## Not implemented
 
-- Transports across hosts (shared filesystem, OSPool pilots). The lease and shard
-  files are the interface they will use.
+- Transports for hosts with no shared filesystem (OSPool).
 - Extrinsic samples. The frozen round uses distance marginalization, so its rows do
   not carry distance draws; `--add-extrinsic` is refused.
 - Priors other than the one in `space.py`: aligned spin, tides, eccentricity,
@@ -223,7 +226,8 @@ since the last one, because rows do not name the command that made them.
 
 ## Tests
 
-`test/ledger/test_ledger_run.py` has three kinds of test, none with a real likelihood.
+`test/ledger/test_ledger_run.py` and `test_ledger_spool.py` (pilots, `verify`) have three
+kinds of test, none with a real likelihood.
 
 | Kind | Covers |
 |---|---|

@@ -3,6 +3,7 @@
 
     rift-run --run-dir DIR --ile-args-file args_ile.txt --prior-args-file args_cip_list.txt \\
              --grid-template proposed-grid.dat [--budget SECONDS] [--engines G]
+             [--transport spool --fleet N]
     rift-run status|verify|replay-check --run-dir DIR
     rift-run replay --run-dir DIR [--replay-keys N]
 
@@ -11,11 +12,17 @@ box from the last line of the posterior arguments, runs learning versions from t
 until the proposal freezes, then one frozen round until the stop rule holds, and writes
 DIR/certificate.json and DIR/posterior_samples.dat.
 
+With `--transport spool` the same command is a pilot: start one per scheduler job, all on
+one DIR that the jobs' hosts share, and they divide the run among themselves
+(RIFT/ledger/spool.py).  A pilot exits with the run's status when the run is over.
+
 Exit status: 0 certified; 3 time budget spent (start again to resume); 4 stopped without
 a certificate; 5 an engine left the NoLoop likelihood path; 6 the engine is not working
 (in three launches in a row no engine finished its lease or gave evidence against one
 point).  `verify`, `replay` and `replay-check` exit 1 when what they recompute differs;
-`verify` also when a finished run has no certificate.
+`verify` also when a finished run has no certificate.  `verify` exits 2 when nothing differs
+and another CPU model than this host's made a fit or wrote the certificate: it does not
+refit that fit, and it does not compare that certificate's floating-point numbers.
 """
 import argparse
 import json
@@ -29,7 +36,15 @@ def parse():
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("command", nargs="?", default="run", choices=["run", "status", "verify", "replay", "replay-check"])
     ap.add_argument("--run-dir", required=True, help="directory holding the whole state of the run")
-    ap.add_argument("--transport", default="inproc", choices=["inproc"], help="engines are child processes on this host")
+    ap.add_argument("--transport", default="inproc", choices=["inproc", "spool"],
+                    help="inproc: this process is the whole run.  spool: this process is one pilot of several that "
+                         "share --run-dir on a filesystem their hosts share")
+    ap.add_argument("--fleet", type=int, default=1, help="spool: engine slots expected over all pilots; a version's "
+                    "rows are cut into at least this many leases")
+    ap.add_argument("--stale-after", type=float, default=180.0, help="spool: seconds for which a pilot's card must stand still before "
+                    "another pilot closes its lease as stopped")
+    ap.add_argument("--min-lease-rows", type=int, default=32, help="spool: no lease is cut smaller than this")
+    ap.add_argument("--poll", type=float, default=2.0, help="spool: seconds between looks at the spool while idle")
     ap.add_argument("--ile-args-file", help="ILE argument line (pseudo_pipe args_ile.txt); read at the first start")
     ap.add_argument("--prior-args-file", help="posterior argument schedule (args_cip_list.txt); its last line gives the prior")
     ap.add_argument("--grid-template", help="a hyperpipeline grid of this run (proposed-grid.dat); its header is reused")
@@ -43,6 +58,8 @@ def parse():
     ap.add_argument("--engines", type=int, default=1, help="engine processes run side by side")
     ap.add_argument("--engine-gpus", help="comma list; engine k gets CUDA_VISIBLE_DEVICES of entry k")
     ap.add_argument("--budget", type=float, default=float("inf"), help="seconds; engines are stopped when it ends")
+    ap.add_argument("--engine-idle", type=float, default=3600.0, help="seconds; an engine whose rows, in-flight file and "
+                    "log all stand still for this long is killed as hung, and judged as an engine that died (0: never)")
     ap.add_argument("--set", action="append", default=[], metavar="KEY=VALUE",
                     help="configuration value at the first start (see RIFT.ledger.controller.DEFAULTS)")
     ap.add_argument("--chaos", default="", help="testing: engine=N kills N engines on purpose, after lo=SEC to hi=SEC (seed=S) or at rows=K lines")
@@ -53,7 +70,7 @@ def parse():
     return ap.parse_args()
 
 
-def first_start(opts):
+def first_start(opts, fence=None):
     from RIFT.ledger import controller, rundir
     from RIFT.ledger.space import Box
     engine = dict(cwd=os.getcwd())
@@ -86,8 +103,8 @@ def first_start(opts):
         os.makedirs(tmp, exist_ok=True)
     # engine.json first: config.json is what marks the directory as a started run
     os.makedirs(opts.run_dir, exist_ok=True)
-    controller.write_atomic(os.path.join(opts.run_dir, "engine.json"), json.dumps(engine, indent=1, sort_keys=True))
-    controller.init(opts.run_dir, box, header, **overrides)
+    controller.write_atomic(os.path.join(opts.run_dir, "engine.json"), json.dumps(engine, indent=1, sort_keys=True), fence)
+    controller.init(opts.run_dir, box, header, fence=fence, **overrides)
 
 
 def load_engine(run_dir):
@@ -105,23 +122,39 @@ def main():
     opts = parse()
     from RIFT.ledger import controller, inproc
     if opts.command == "run":
+        gpus = [g for g in (opts.engine_gpus or "").split(",") if g]
+        if opts.transport == "spool":
+            from RIFT.ledger import spool
+            if opts.chaos:
+                raise SystemExit("rift-run: --chaos is for the inproc transport; stop a pilot to test the spool")
+            engine = None
+            while engine is None:
+                with spool.start_lock(os.path.abspath(opts.run_dir)) as lock:       # N pilots start at once; one creates the run
+                    try:
+                        if not os.path.exists(os.path.join(opts.run_dir, "config.json")):
+                            first_start(opts, lock.fence)
+                        engine = load_engine(opts.run_dir)
+                        controller.engine_history(opts.run_dir, accept_change=opts.accept_engine_change, record=True)
+                    except spool.LockLost:
+                        pass                          # this one stood still and another created the run: look again
+            return spool.run(os.path.abspath(opts.run_dir), engine["command"], cwd=engine["cwd"], engines=opts.engines,
+                             gpus=gpus, budget=opts.budget, fleet=opts.fleet, stale_after=opts.stale_after,
+                             min_lease_rows=opts.min_lease_rows, poll=opts.poll, cleanup=engine.get("cleanup"),
+                             engine_idle=opts.engine_idle)
         if not os.path.exists(os.path.join(opts.run_dir, "config.json")):
             first_start(opts)
         engine = load_engine(opts.run_dir)
         controller.engine_history(opts.run_dir, accept_change=opts.accept_engine_change, record=True)
-        gpus = [g for g in (opts.engine_gpus or "").split(",") if g]
         return inproc.run(os.path.abspath(opts.run_dir), engine["command"], cwd=engine["cwd"], engines=opts.engines,
-                          gpus=gpus, budget=opts.budget, chaos=opts.chaos, cleanup=engine.get("cleanup"))
+                          gpus=gpus, budget=opts.budget, chaos=opts.chaos, cleanup=engine.get("cleanup"),
+                          engine_idle=opts.engine_idle)
     run = controller.Run(os.path.abspath(opts.run_dir))
     if opts.command == "status":
         print(json.dumps(controller.status(run), indent=1))
     elif opts.command == "verify":
         out = controller.verify(run)
         print(json.dumps(out, indent=1))
-        cert = out["certificate"] or dict(same_result=True, plans_match={}, tables_match={})
-        same = (all(f["same_bytes"] for f in out["fits"]) and cert["same_result"]
-                and all(cert["plans_match"].values()) and all(cert["tables_match"].values()))
-        return 0 if same else 1
+        return controller.verify_status(out)
     elif opts.command == "replay":
         import subprocess
         lease = controller.replay_lease(run, opts.replay_keys)
