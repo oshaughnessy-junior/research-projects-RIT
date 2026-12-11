@@ -72,6 +72,7 @@ import glob
 import json
 import os
 import random
+import select
 import shlex
 import signal
 import socket
@@ -81,8 +82,12 @@ import threading
 import time
 
 from . import controller
-from .inproc import (BARREN_LIMIT, EXIT_BUDGET, EXIT_DONE, EXIT_ENGINE, EXIT_FAILED, EXIT_REDLINE, Still, _log, _off_noloop,
-                     _stop_off_noloop, engine_signs, lease_record, settle)
+from .inproc import (
+    BARREN_LIMIT, EXIT_BUDGET, EXIT_DONE, EXIT_ENGINE, EXIT_FAILED, EXIT_REDLINE,
+    Still, _cancel_resident_jobs, _dispatch_resident_lease, _log, _off_noloop,
+    _shutdown_resident_workers, _spawn_resident, _stop_off_noloop,
+    engine_signs, lease_record, settle,
+)
 
 LOCK_STALE = 120.0        # seconds without a renewal; a holder renews its lock six times in that span
 IO_ERRORS = 10            # passes of a pilot's loop in a row that may end on an OSError
@@ -102,7 +107,14 @@ def stop(n, frame):
     os.killpg(0, n)
 threading.Thread(target=gone, daemon=True).start()
 signal.signal(signal.SIGTERM, stop)
-rc = subprocess.call(sys.argv[2], shell=True)
+extra = [int(x) for x in os.environ["RIFT_LEASH_PASS_FDS"].split(",")] if os.environ.get("RIFT_LEASH_PASS_FDS") else []
+if extra:
+    p = subprocess.Popen(sys.argv[2], shell=True, pass_fds=extra)
+    for fd in extra:
+        os.close(fd)
+    rc = p.wait()
+else:
+    rc = subprocess.call(sys.argv[2], shell=True)
 if rc < 0:
     try:
         signal.signal(-rc, signal.SIG_DFL)
@@ -531,11 +543,280 @@ class Spool:
         return act["action"]
 
 
+def _run_resident(run_dir, resident_command, cwd=None, engines=1, gpus=None, budget=float("inf"), fleet=1,
+                  stale_after=180.0, min_lease_rows=32, poll=2.0, min_left=30.0, cleanup=None,
+                  engine_idle=3600.0, resident_cancel_grace=5.0):
+    me = pilot_id()
+    leash_r, leash_w = os.pipe()
+    wake_r, wake_w = os.pipe()
+    os.set_blocking(wake_r, False)
+    os.set_blocking(wake_w, False)
+    still = Still(engine_idle / 2.0)
+    sp = Spool(run_dir, me, stale_after, card=dict(host=socket.gethostname(), slots=int(engines), pid=os.getpid()))
+    sp.beat()
+    sp.event("start", host=socket.gethostname(), slots=int(engines), fleet=int(fleet), stale_after=stale_after)
+
+    def leave(status):
+        sp.event("exit", status=status)
+        return status
+
+    sp.off = sum(_off_noloop(f) for f in glob.glob(os.path.join(run_dir, "logs", "*.log*")))
+    if sp.off and listed_json(os.path.join(run_dir, "HEAD.json"))[0]:
+        os.close(leash_w)
+        os.close(leash_r)
+        os.close(wake_w)
+        os.close(wake_r)
+        try:
+            os.remove(sp.card)
+        except OSError:
+            pass
+        return leave(sp.stop_off(poll))
+
+    t_end = time.time() + budget
+    slots = {}
+    workers = {}
+    stopping, barren, last_beat, errors = [False], 0, None, 0
+
+    def on_term(signum, frame):
+        stopping[0] = True
+        try:
+            os.write(wake_w, b"x")
+        except OSError:
+            pass
+
+    def record_done(slot, stopped):
+        nonlocal barren
+        job = slots[slot]
+        if job.get("wall") is None:
+            job["wall"] = time.time() - job["t0"]
+        rc = job["rc"]
+        stopped_flag = bool(
+            stopped
+            or job.get("stopped")
+            or job.get("sigkilled")
+            or job.get("preempted")
+            or rc in (-signal.SIGTERM, 128 + signal.SIGTERM)
+        )
+        rec = lease_record(job["ticket"], job["base"], job["logf"], rc, stopped_flag, job["wall"], cleanup)
+        extra_off = 0
+        for log_path in (job.get("idle_log"), job.get("boot_log")):
+            if log_path:
+                extra_off += _off_noloop(log_path)
+        if extra_off:
+            rec["off_noloop"] += extra_off
+        rec.update(pilot=me, host=socket.gethostname(), **(dict(hung=True) if job.get("hung") else {}))
+        still.seen.pop(job["base"], None)
+        kept = create_exclusive(sp.p("done", job["base"] + ".json"), json.dumps(rec))
+        sp.off += rec["off_noloop"]
+        del slots[slot]
+        sp.event("engine ended", lease=job["base"], status=rec["status"], stopped=stopped_flag, rows=rec["rows"],
+                 missing=rec["missing"], recorded=kept)
+        if not stopped_flag:
+            evidence = rec["in_flight"] is not None and rec["rows"]
+            barren = barren + 1 if rec["missing"] and not evidence else 0
+
+    old = signal.signal(signal.SIGTERM, on_term)
+    try:
+        while True:
+            try:
+                if last_beat is None or time.monotonic() - last_beat > stale_after / 6.0:
+                    sp.beat(job["base"] for job in slots.values())
+                    sp.idle(sp.outstanding()[0])
+                    last_beat = time.monotonic()
+
+                for slot, w in list(workers.items()):
+                    w.drain()
+                    if w.state == "starting" and w.pop_op("ready") is not None:
+                        w.state = "idle"
+                        if slot in slots and slots[slot]["state"] == "waiting_ready":
+                            job = slots[slot]
+                            job["idle_log"] = w.idle_log(run_dir)
+                            if _dispatch_resident_lease(w, job["ticket"], job["base"], job["logf"]):
+                                job["state"] = "running"
+                            else:
+                                w.reap()
+                                job["done"] = True
+                                job["rc"] = w.proc.returncode
+                                job["wall"] = time.time() - job["t0"]
+                                w.close_fds()
+                                w.state = "dead"
+                                workers.pop(slot, None)
+                                continue
+                    if slot in slots and slots[slot]["state"] == "running":
+                        job = slots[slot]
+                        msg = w.pop_op("lease_done", job["base"])
+                        if msg is not None:
+                            job["done"] = True
+                            job["rc"] = int(msg.get("status", 0))
+                            job["preempted"] = bool(msg.get("preempted", False))
+                            job["wall"] = time.time() - job["t0"]
+                            w.state = "idle"
+                            continue
+                    if w.eof or w.proc.poll() is not None:
+                        w.reap()
+                        rc = w.proc.returncode
+                        w.close_fds()
+                        w.state = "dead"
+                        workers.pop(slot, None)
+                        if slot in slots and not slots[slot]["done"]:
+                            job = slots[slot]
+                            job["done"] = True
+                            job["rc"] = rc
+                            job["wall"] = time.time() - job["t0"]
+
+                if slots:
+                    closed = set(n[:-5] for n in sp.names("done"))
+                    revoked = [s for s, job in slots.items() if job["base"] in closed and not job["done"]]
+                    if revoked:
+                        _cancel_resident_jobs([(slots[s], workers.get(s)) for s in revoked], resident_cancel_grace, workers)
+                        for s in revoked:
+                            record_done(s, True)
+
+                for slot, job in list(slots.items()):
+                    if (
+                        not job["done"]
+                        and engine_idle
+                        and still.seconds(job["base"], engine_signs(job["ticket"]["shard"], job["logf"])) > engine_idle
+                    ):
+                        job["hung"] = True
+                        w = workers.pop(slot, None)
+                        job["rc"] = w.kill() if w is not None else -signal.SIGKILL
+                        job["done"] = True
+                        job["wall"] = time.time() - job["t0"]
+                        record_done(slot, False)
+
+                for slot in [s for s, job in list(slots.items()) if job["done"]]:
+                    record_done(slot, False)
+
+                head = listed_json(os.path.join(run_dir, "HEAD.json"))[1]
+                over = head is not None and head["state"] in controller.STATES_OVER
+                if over or sp.off or stopping[0] or t_end - time.time() < min_left:
+                    if slots:
+                        rem = [s for s in slots if not slots[s]["done"]]
+                        _cancel_resident_jobs([(slots[s], workers.get(s)) for s in rem], resident_cancel_grace, workers)
+                        for s in list(slots):
+                            record_done(s, True)
+                    _shutdown_resident_workers(workers, resident_cancel_grace)
+                    if sp.off:
+                        return leave(sp.stop_off(poll))
+                    if over:
+                        print("ledger run %s" % head["state"].lower(), flush=True)
+                        if head["state"] == "DONE":
+                            return leave(EXIT_DONE)
+                        return leave(EXIT_REDLINE if controller.off_noloop(head) else EXIT_FAILED)
+                    print("ledger run: this pilot's budget is spent or it was told to stop; the run resumes "
+                          "with any pilot", flush=True)
+                    return leave(EXIT_BUDGET)
+
+                if barren >= BARREN_LIMIT:
+                    if not slots and sp.about["slots"]:
+                        _shutdown_resident_workers(workers, resident_cancel_grace)
+                        print("ledger run: %d leases in a row ended on this pilot with rows missing and no evidence "
+                              "against one point; its engine is not working, see %s.  It marked no point failed, "
+                              "and takes no more leases." % (barren, os.path.join(run_dir, "logs")), flush=True)
+                        sp.about["slots"] = 0             # the card offers the others no slot of this pilot
+                        sp.beat()
+                        sp.event("no more leases", barren=barren)
+                    # As in run(): beside a live pilot wait and leave with the run's status; alone leave.
+                    if not slots and not sp.live_slots():
+                        return leave(EXIT_ENGINE)
+                    time.sleep(poll)
+                    continue
+
+                busy = False
+                while len(slots) < engines:
+                    got = sp.claim()
+                    if got is None:
+                        break
+                    ticket, path = got
+                    slot = min(set(range(int(engines))) - set(slots))
+                    base = ticket["base"]
+                    logf = os.path.join(run_dir, "logs", base + ".log")
+                    w = workers.get(slot)
+                    if w is None or w.state == "dead" or w.proc.poll() is not None:
+                        if w is not None:
+                            w.close_fds()
+                        try:
+                            w = _spawn_resident(
+                                resident_command, slot, run_dir, cwd=cwd, gpus=gpus,
+                                leash_r=leash_r, boot_tag=me,
+                            )
+                        except OSError as err:
+                            raise SystemExit("ledger run: this pilot cannot start an engine: %s" % err)
+                        workers[slot] = w
+                    job = dict(
+                        ticket=ticket, path=path, base=base, logf=logf, t0=time.time(),
+                        done=False, rc=None, killed=False, sigkilled=False, preempted=False,
+                        wall=None, state="waiting_ready", boot_log=w.boot_log, idle_log=w.idle_log(run_dir),
+                    )
+                    if w.state == "idle":
+                        if _dispatch_resident_lease(w, ticket, base, logf):
+                            job["state"] = "running"
+                        else:
+                            w.reap()
+                            job["done"] = True
+                            job["rc"] = w.proc.returncode
+                            job["wall"] = time.time() - job["t0"]
+                            w.close_fds()
+                            w.state = "dead"
+                            workers.pop(slot, None)
+                    slots[slot] = job
+                    sp.beat(j["base"] for j in slots.values())
+                    sp.event("claim", lease=base, rows=ticket["n"], pid=w.proc.pid, worker_pid=w.worker_pid)
+                    busy = True
+
+                if len(slots) < engines and sp.tick(fleet, min_lease_rows, cleanup) in ("run", "again", "done", "failed", "over"):
+                    busy = True
+                if not busy:
+                    fds = [wake_r] + [w.from_r for w in workers.values() if w.from_r is not None]
+                    timeout = min(poll, 0.1, max(0.02, stale_after / 12.0)) if slots else poll
+                    try:
+                        select.select(fds, [], [], timeout)
+                    except InterruptedError:
+                        pass
+                    try:
+                        os.read(wake_r, 64)
+                    except OSError:
+                        pass
+                errors = 0
+            except OSError as err:
+                errors += 1
+                try:
+                    sp.event("io error", error=repr(err), passes=errors)
+                except OSError:
+                    pass
+                if errors >= IO_ERRORS:
+                    raise
+                time.sleep(poll)
+    finally:
+        for w in list(workers.values()):
+            if w.state != "dead":
+                w.kill()
+        workers.clear()
+        signal.signal(signal.SIGTERM, old)
+        for fd in (leash_w, leash_r, wake_w, wake_r):
+            try:
+                os.close(fd)
+            except OSError:
+                pass
+        try:
+            os.remove(sp.card)
+        except OSError:
+            pass
+
+
 def run(run_dir, engine_command, cwd=None, engines=1, gpus=None, budget=float("inf"), fleet=1, stale_after=180.0,
-        min_lease_rows=32, poll=2.0, min_left=30.0, cleanup=None, engine_idle=3600.0):
+        min_lease_rows=32, poll=2.0, min_left=30.0, cleanup=None, engine_idle=3600.0,
+        resident_command=None, resident_cancel_grace=5.0):
     """One pilot.  engine_command, cleanup and engine_idle are as in inproc.run.  `fleet` is
     the number of engine slots expected over all pilots: a version's rows are cut into at
     least that many leases, and a pilot that arrives late finds the ones not yet claimed."""
+    if resident_command is not None:
+        return _run_resident(
+            run_dir, resident_command, cwd=cwd, engines=engines, gpus=gpus, budget=budget, fleet=fleet,
+            stale_after=stale_after, min_lease_rows=min_lease_rows, poll=poll, min_left=min_left,
+            cleanup=cleanup, engine_idle=engine_idle, resident_cancel_grace=resident_cancel_grace,
+        )
     me = pilot_id()
     leash_r, leash_w = os.pipe()              # this pilot alone holds leash_w, and never writes to it
     still = Still(engine_idle / 2.0)

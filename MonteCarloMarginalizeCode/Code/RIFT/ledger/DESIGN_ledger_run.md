@@ -156,7 +156,9 @@ launch died without that goes to the end of the next lease, and a lease of only 
 keys starts with a key that already has a row. One point that kills the engine is then
 failed after two strikes and the run continues. A lost device earns the key in flight
 one strike at most, so it fails no point. An engine that writes no in-flight file gets
-no strikes. A launch is one round of engines; three in a row with no lease finished and
+no strikes. A lease left in flight by a supervisor lost with its node has no record; the
+next start records it as lost, with no strike, and moves its key in flight to the end of
+the next lease. A launch is one round of engines; three in a row with no lease finished and
 no strike exit 6.
 
 A frozen round with more than `max_failed_fraction` failed rows is not certified. Further draws fail at the
