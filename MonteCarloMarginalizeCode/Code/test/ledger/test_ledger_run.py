@@ -6,6 +6,7 @@ test_ledger_spool.py; shared paths and commands are in ledger_common.py, fixture
 fake_engine.py evaluates ln L = ln N(A; MU, COV) - ln p(A): the posterior of block A is
 that Gaussian and the evidence is 1.  No real likelihood is involved.
 """
+import glob
 import gzip
 import json
 import os
@@ -18,7 +19,7 @@ import time
 import numpy as np
 import pytest
 
-from ledger_common import CODE, FINAL_CIP, HERE, ILE, ILE_EXE, RIFT_RUN, _command, _stub_command, run_bounded
+from ledger_common import CODE, FINAL_CIP, HERE, ILE, ILE_EXE, RIFT_RUN, _command, _stub_command, run_bounded, verify_as
 import fake_engine
 import stub_ile
 from RIFT.ledger import controller, engine, estimator, inproc, proposal, rundir
@@ -887,6 +888,123 @@ def test_the_certificate_counts_collapsed_rows_of_the_frozen_round(changed_run):
     assert cert["collapsed"]["rows"] == marked.sum() > 5
     assert 0 < cert["collapsed"]["weight_share"] < 0.5
     assert abs(cert["collapsed"]["weight_share"] / (w[marked].sum() / w.sum()) - 1) < 1e-9
+
+
+def test_extrinsic_samples_are_the_frozen_rows_joined_with_their_own_draws(tmp_path):
+    """Protects: with extrinsic sidecars in the ledger, the certificate writes
+    extrinsic_posterior_samples.dat in the production extrinsic file's columns, drawn from the
+    frozen round's rows by weight, each sample carrying a draw of its own row; `verify` rebuilds it;
+    and a sidecar whose ln L is not its row's withholds the table.
+    Oracle: analytic.  The fake engine's posterior of mc is N(MU, COV) and its draws give distance
+    N(100 mc, 30) given the row, so E[mc] = MU_mc and distance - 100 mc has mean 0 and sd 30, while a
+    draw joined to another row has sd near 145."""
+    run_dir = str(tmp_path / "extr")
+    cmd, env = _command(run_dir)
+    env["LEDGER_FAKE_EXTRINSIC"] = "3"
+    assert run_bounded(cmd, env=env).returncode == 0
+    cert = json.load(open(os.path.join(run_dir, "certificate.json")))
+    info = cert["products"]["extrinsic"]
+    assert info["draws_per_row"] == 3 and not (info["missing"] or info["lnL_mismatch"] or info["failed"]), info
+    path = os.path.join(run_dir, "extrinsic_posterior_samples.dat")
+    assert controller.sha256_file(path) == cert["products"]["sha256"]["extrinsic_posterior_samples.dat"]
+    header = open(path).readline().split()[1:]
+    from RIFT.ledger.extrinsic import POSTERIOR_HEADER
+    assert header == POSTERIOR_HEADER.split()
+    dat = np.genfromtxt(path, names=True)
+    assert len(dat) == info["samples"] == 3 * cert["products"]["posterior_samples"]
+    n_eff = cert["estimate"]["n_eff"]
+    resid = dat["distance"] - fake_engine.EXTR_SLOPE * dat["mc"]
+    assert abs(dat["mc"].mean() - fake_engine.MU[0]) < 4 * fake_engine.SD[0] / np.sqrt(n_eff)
+    assert abs(resid.mean()) < 4 * fake_engine.EXTR_SD / np.sqrt(n_eff)
+    assert abs(resid.std() / fake_engine.EXTR_SD - 1) < 0.1, resid.std()
+    assert np.allclose(dat["time"], fake_engine.EXTR_TREF, atol=0.01)
+    status, out = verify_as(run_dir, "cli")
+    assert status == 0 and out["certificate"]["tables_match"]["extrinsic_posterior_samples.dat"], out["certificate"]
+
+    side = sorted(f for f in os.listdir(os.path.join(run_dir, "ledger")) if f.startswith("extr-v%02d" % cert["version"]))[0]
+    lines = open(os.path.join(run_dir, "ledger", side)).read().splitlines()
+    first = json.loads(lines[0])
+    lines[0] = json.dumps(dict(first, lnL=first["lnL"] + 1.0))
+    open(os.path.join(run_dir, "ledger", side), "w").write("\n".join(lines) + "\n")
+    run = controller.Run(run_dir)
+    arts, (rows, stat) = run.artifacts(), run.ledger()
+    res, tables = controller.certificate(run, controller.load_history(run, arts, rows), rows, stat)
+    assert res["products"]["extrinsic"]["lnL_mismatch"] == 1 and "error" in res["products"]["extrinsic"]
+    assert "extrinsic_posterior_samples.dat" not in tables
+
+
+def test_a_final_stage_extends_the_frozen_round_with_extrinsic_draws_and_leaves_the_run(tmp_path):
+    """Protects: `rift-run final` copies a certified run made without extrinsic draws, leases the
+    frozen rows again for their draws (the same rows), extends the same frozen round to the larger
+    target, and certifies it with extrinsic_posterior_samples.dat and not without that table; it
+    refuses settings that do not steer how the round grows; the first run's files and its
+    `verify` do not change.
+    Oracle: analytic, as in the test above (E[mc] = MU_mc; distance - 100 mc has sd 30); and
+    differential: the final round's first rows are the first run's, bit for bit."""
+    parent, child = str(tmp_path / "run"), str(tmp_path / "final")
+    cmd, env = _command(parent)
+    assert run_bounded(cmd, env=env).returncode == 0
+    before = {f: controller.sha256_file(os.path.join(parent, f))
+              for f in ("certificate.json", "posterior_samples.dat", "HEAD.json", "config.json")}
+    first = json.load(open(os.path.join(parent, "certificate.json")))
+    env = dict(env, LEDGER_FAKE_EXTRINSIC="3")
+    final = [sys.executable, "-B", RIFT_RUN, "final", "--run-dir", parent, "--final-dir", child, "--target-n-eff", "1500"]
+    assert run_bounded(final, env=env).returncode == 0
+    assert before == {f: controller.sha256_file(os.path.join(parent, f)) for f in before}
+    assert not any(f.startswith("extr-") for f in os.listdir(os.path.join(parent, "ledger")))
+    assert verify_as(parent, "cli")[0] == 0
+
+    cert = json.load(open(os.path.join(child, "certificate.json")))
+    assert cert["certified"] and cert["estimate"]["n_eff"] >= 1500 and cert["version"] == first["version"]
+    assert cert["per_stream"] > first["per_stream"]
+    assert cert["config"]["final_of"]["certificate_sha256"] == before["certificate.json"]
+    info = cert["products"]["extrinsic"]
+    assert not (info["missing"] or info["lnL_mismatch"] or info["failed"]), info
+    rows_p, rows_c = controller.Run(parent).ledger()[0], controller.Run(child).ledger()[0]
+    assert all(rows_c[k]["lnL"] == r["lnL"] for k, r in rows_p.items())
+    dat = np.genfromtxt(os.path.join(child, "extrinsic_posterior_samples.dat"), names=True)
+    n_eff = cert["estimate"]["n_eff"]
+    resid = dat["distance"] - fake_engine.EXTR_SLOPE * dat["mc"]
+    assert abs(dat["mc"].mean() - fake_engine.MU[0]) < 4 * fake_engine.SD[0] / np.sqrt(n_eff)
+    assert abs(resid.std() / fake_engine.EXTR_SD - 1) < 0.1, resid.std()
+    status, out = verify_as(child, "cli")
+    assert status == 0, out["certificate"]
+    refused = run_bounded(final + ["--set", "seed=3"], env=env, stderr=subprocess.PIPE, text=True)
+    assert refused.returncode != 0 and "fixed" in refused.stderr
+
+    # One row's draws not those of its ln L: the same round is no longer certified.
+    side = sorted(glob.glob(os.path.join(child, "ledger", "extr-*.jsonl")))[0]
+    lines = open(side).read().split("\n")
+    rec = json.loads(lines[0])
+    open(side, "w").write("\n".join([json.dumps(dict(rec, lnL=rec["lnL"] + 1.0))] + lines[1:]))
+    assert verify_as(child, "cli")[0] == 1
+    run = controller.Run(child)
+    arts, (rows, stat) = run.artifacts(), run.ledger()
+    res, _ = controller.certificate(run, controller.load_history(run, arts, rows), rows, stat)
+    assert res["stop"] and not res["certified"]
+
+    # A setting that is not about how the round grows is refused before the directory is made:
+    # lnl_offset would move ln Z on the same rows.
+    bare = str(tmp_path / "final_bare")
+    base = [sys.executable, "-B", RIFT_RUN, "final", "--run-dir", parent, "--final-dir", bare, "--target-n-eff", "1500"]
+    for key in sorted(set(controller.DEFAULTS) - set(controller.FINAL_SETTINGS)):
+        with pytest.raises(SystemExit, match=key):
+            controller.make_final(parent, bare, 1500.0, {key: "1"})
+    out = run_bounded(base + ["--set", "lnl_offset=5"], env=env, stderr=subprocess.PIPE, text=True)
+    assert out.returncode != 0 and "lnl_offset" in out.stderr and not os.path.exists(bare)
+
+    # An engine that writes no draws: each copied frozen row is leased once more, not without end,
+    # and the stage fails there, before it extends the round.
+    env.pop("LEDGER_FAKE_EXTRINSIC")
+    out = run_bounded(base + ["--set", "extension_factor=2", "--budget", "120"], env=env, capture_output=True, text=True)
+    assert out.returncode == inproc.EXIT_FAILED, out.stdout[-2000:] + out.stderr[-2000:]
+    cert = json.load(open(os.path.join(bare, "certificate.json")))
+    assert not cert["certified"] and "error" in cert["products"]["extrinsic"] and cert["per_stream"] == first["per_stream"]
+    assert cert["config"]["extension_factor"] == 2.0 and cert["config"]["lnl_offset"] == first["config"]["lnl_offset"]
+    assert "extrinsic draws" in json.load(open(os.path.join(bare, "HEAD.json")))["reason"]
+    assert not os.path.exists(os.path.join(bare, "extrinsic_posterior_samples.dat"))
+    frozen = sum(1 for k in rows_p if k[0] == first["version"])
+    assert controller.Run(bare).ledger()[1]["repeats"] <= frozen
 
 
 def test_reported_parameters_and_the_prior_density():

@@ -60,6 +60,8 @@ rounds without a heavy draw and made the certified ln Z worse.
 | `ledger/shard-vNN-nK*.jsonl` | one line per finished key |
 | `certificate.json` | the estimate, checks, proposals, plan hashes and configuration; from format 3 the CPU model of the host that wrote it (`certified_on`). On another model `verify` compares what is not a floating-point number, builds the weighted table again, reports the largest difference between the numbers, and exits 2 with nothing differing |
 | `posterior_weighted.dat`, `posterior_samples.dat` | the frozen round as hyperpipeline grids: every weighted row, and equal-weight draws |
+| `ledger/extr-vNN-nK*.jsonl`, `extrinsic_posterior_samples.dat` | with `--resident-extrinsic-draws K` (CuPy): K extrinsic draws per frozen-round row; joint samples in the production extrinsic file's columns (`extrinsic.py`) |
+| final stage (`rift-run final`, its own directory) | a copy of a certified run, `final_of` in its config; it draws the extrinsic samples its frozen rows lack and extends that round to a larger `target_n_eff`. Without `extrinsic_posterior_samples.dat` it ends FAILED (exit 4). `--set` takes only `FINAL_SETTINGS`, the keys of how the round grows |
 
 The controller (`controller.py`) is a function of these files. One tick reads them and
 does one of three things: fit and publish the next proposal, extend or close the
@@ -218,8 +220,8 @@ since the last one, because rows do not name the command that made them.
 ## Not implemented
 
 - Transports for hosts with no shared filesystem (OSPool).
-- Extrinsic samples. The frozen round uses distance marginalization, so its rows do
-  not carry distance draws; `--add-extrinsic` is refused.
+- Extrinsic samples from the ILE engine; pseudo_pipe refuses `--add-extrinsic` with
+  `--ledger-run`. The resident CuPy backend gives them.
 - Priors other than the one in `space.py`: aligned spin, tides, eccentricity,
   volumetric or tapered spin priors, and extra waveform parameters.
 - Samplers other than AV in the engine.

@@ -678,7 +678,8 @@ done
 # python 3.13, no cupy/jax) -> PROVISIONAL 1909.
 # test/ledger/test_ledger_spool.py (PR #556) adds 31 tests (no skips) and test_ledger_run.py has one fewer -> PROVISIONAL 1939.
 # test/ledger (PR #562) adds 39 tests in the two resident-engine files, 2 of them GPU-only -> PROVISIONAL 1978.
-EXPECTED_TESTS=1978
+# test/ledger (PR #567) adds 4 tests (no skips) -> PROVISIONAL 1982.
+EXPECTED_TESTS=1982
 # Outcomes, not just exit status: a collection floor cannot see a test that collects, runs and
 # asserts nothing, and a pytest.skip can quietly absorb a lost gate.  The 13 skips are
 # environment legs -- cupy in test_seeding_reproducibility, device legs in
@@ -736,7 +737,8 @@ EXPECTED_TESTS=1978
 # test/ledger/test_ledger_run.py (PR #555): +92 passes -> PROVISIONAL 1876.
 # test/ledger (PR #556): +30 passes -> PROVISIONAL 1906.
 # test/ledger (PR #562): +37 passes; the 2 GPU-only tests skip within MAX_SKIPPED -> PROVISIONAL 1943.
-EXPECTED_PASSED=1943
+# test/ledger (PR #567): +4 passes -> PROVISIONAL 1947.
+EXPECTED_PASSED=1947
 # PR #382: +1 skip, the CuPy leg of test_cached_matern_gp.py (no GPU on the CI runner).
 # The six solver="gs" tests in test_td_inner_product.py need tdanalysis >= 1.1, which this
 # job does not install, so they skip here; ci.yml's time-domain likelihood step runs them
