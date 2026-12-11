@@ -153,9 +153,10 @@ def test_a_lost_pilot_costs_its_point_nothing_and_a_new_pilot_finishes(inproc_ru
 
 def test_a_run_resumes_when_its_station_and_pilots_end_on_their_budgets(inproc_run, tmp_path):
     """Protects: a station started again (cron) takes up the pilots the last one served, and
-    pilots started again take up the run: no packet of a live pilot is refused, no lease is
-    closed as lost, and the run ends with the one-process certificate.  Oracle: metamorphic,
-    against the one-process run with the same seed."""
+    pilots started again take up the run: no packet of a live pilot is refused, no lease of a
+    live pilot is closed as lost, and the run ends with the one-process certificate.  A lease
+    handed out as its pilot's budget ended is closed after --stale-after, with no rows.
+    Oracle: metamorphic, against the one-process run with the same seed."""
     ap = tmp_path / "ap"
     statuses, k = [], 0
     pilots = [_pilot(ap, tmp_path / "w0", ["--budget", "10"], env=dict(LEDGER_FAKE_SLEEP="0.004"))]
@@ -173,7 +174,10 @@ def test_a_run_resumes_when_its_station_and_pilots_end_on_their_budgets(inproc_r
     _same_certificate(inproc_run, ap)
     assert not _events(ap, "refused")
     recs = _records(ap)
-    assert not [r for r in recs if r.get("stale")]
+    left = {e["pilot"]: e["t"] for e in _events(ap, "pilot exit")}
+    for r in (r for r in recs if r.get("stale")):      # never picked up: the pilot had said it left
+        closed = os.path.getmtime(os.path.join(str(ap), "spool", "done", r["lease"] + ".json"))
+        assert r["rows"] == 0 and r["in_flight"] is None and left[r["pilot"]] < closed, (r, left, closed)
     assert any(r["killed"] and r["rows"] for r in recs)          # a lease a pilot stopped on its budget
 
 
