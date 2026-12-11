@@ -2269,8 +2269,9 @@ def template_peak_time(x_td, deltaT, epoch):
     Epoch bookkeeping (documented precisely).  Sample ``i`` of ``x_td`` sits at time
     ``t_i = float(epoch) + i * deltaT`` in the template's OWN frame -- ``epoch`` is the GPS
     time of sample 0 as carried by the lal series the mode was inverse-FFT'd from (for a
-    RIFT ``hlmoff`` FD mode this is the ``hlm.epoch`` set at lalsimutils.py:3338,
-    ``epoch = -(N deltaT) * fd_centering_factor``, i.e. the peak sits near ``t ~ 0`` in this
+    RIFT ``hlmoff`` FD mode this is the ``hlm.epoch`` set in ``lsu.hlmoft``,
+    ``epoch = -(N - n_roll) deltaT`` with ``n_roll = int(N (1 - fd_centering_factor))``
+    (issue #559), i.e. the peak sits near ``t ~ 0`` in this
     frame).  ``t_ref`` is defined as the argmax of ``|x_td|``:
 
         t_ref = float(epoch) + argmax(|x_td|) * deltaT.

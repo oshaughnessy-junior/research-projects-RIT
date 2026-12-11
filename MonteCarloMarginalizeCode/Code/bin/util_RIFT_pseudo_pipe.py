@@ -745,6 +745,9 @@ parser.add_argument("--n-output-samples-last",type=int,default=20000,help="Numbe
 parser.add_argument("--internal-last-iteration-extrinsic-samples-per-ile",default=5,type=int,help="Draw this many samples from each ILE job")
 parser.add_argument("--internal-last-iteration-extrinsic-samples-per-ile-internal",default=10,type=int,help="Draw this many samples from each ILE job")
 parser.add_argument("--internal-cip-cap-neff",type=int,default=500,help="Largest value for CIP n_eff to use for *non-final* iterations. ALWAYS APPLIED. ")
+parser.add_argument("--internal-cip-neff-internal",type=int,default=None,help="If set, the per-worker CIP --n-eff for every iteration group except the last. Replaces the default, which is min(n_output_samples/cip_explode_jobs, internal_cip_cap_neff/cip_explode_jobs + 1). Default unset (no change).")
+parser.add_argument("--internal-cip-neff-internal-last",type=int,default=None,help="If set, the per-worker CIP --n-eff for the last iteration group. Without --add-extrinsic it replaces n_output_samples/cip_explode_jobs_last in the CIP line. With --add-extrinsic the builder sets the final workers' --n-eff to n_output_samples_last/cip_explode_jobs_last, so this is also passed to the builder as --cip-n-eff-last and replaces that. Default unset (no change).")
+parser.add_argument("--internal-cip-neff-lower-bound",type=int,default=None,help="If set, a floor on the per-worker CIP --n-eff for every iteration group, applied after the defaults and --internal-cip-neff-internal[-last]. Use when many CIP workers drive internal_cip_cap_neff/cip_explode_jobs too low. Also passed to the builder as --cip-n-eff-last-lower-bound, so it reaches the final workers with --add-extrinsic. Default unset (no change).")
 # --- Alt config: resolve transverse-spin (chi1_perp) tails, esp. low mass (transverse-spin study) ---
 # The interim CIP posterior is the COMBINATION of the cip-explode-jobs worker cohort; its NET
 # effective-sample count (not any single worker's n_eff) is what resolves the transverse tails.
@@ -2455,8 +2458,8 @@ if opts.cip_explode_jobs_auto and event_dict["SNR"]:
 if opts.cip_explode_jobs_auto:
      n_eff_last_target_orig = opts.n_output_samples_last/opts.cip_explode_jobs_last
      if n_eff_last_target_orig > 300:
-          opts.cip_explode_job_last = int(opts.n_output_samples_last/300)
-          print("  LARGE OUTPUT SAMPLES, CHANGING FINAL EXPLODE to keep n_eff in CIP reasonable ", opts.cip_explode_job_last)
+          opts.cip_explode_jobs_last = int(opts.n_output_samples_last/300)
+          print("  LARGE OUTPUT SAMPLES, CHANGING FINAL EXPLODE to keep n_eff in CIP reasonable ", opts.cip_explode_jobs_last)
 
 
 # Alt config for transverse-spin tails (opt-in): scale up the CIP worker cohort AFTER the
@@ -2470,6 +2473,25 @@ if opts.internal_cip_transverse_tails:
     opts.cip_explode_jobs = int(np.ceil(_base * _sc))
     opts.cip_explode_jobs_last = int(np.ceil(_base_last * _sc))
     print("  [transverse-tails] scaled CIP worker cohort x{}: cip-explode-jobs {} -> {}, -last {} -> {}".format(_sc, _base, opts.cip_explode_jobs, _base_last, opts.cip_explode_jobs_last))
+
+def cip_n_eff_for_group(is_last, n_sample_target, n_workers, n_workers_last, cap_neff,
+                        neff_internal=None, neff_internal_last=None, neff_lower_bound=None):
+    """Per-worker CIP --n-eff for one iteration group.
+
+    With the three overrides unset this is the historical value, unchanged.
+    """
+    if not is_last:
+        n_eff = int(n_sample_target/n_workers)
+        n_eff = np.amin([cap_neff/n_workers + 1, n_eff]) # n_eff: make sure to do *less* than the limit. Lowering this saves immensely on internal/exploration runtime
+        if neff_internal is not None:
+            n_eff = neff_internal
+    else:
+        n_eff = int(n_sample_target/n_workers_last)
+        if neff_internal_last is not None:
+            n_eff = neff_internal_last
+    if (neff_lower_bound is not None) and (n_eff < neff_lower_bound):
+        n_eff = neff_lower_bound
+    return n_eff
 
 # Add arguments to the file we will use
 instructions_cip = list(map(lambda x: x.rstrip().split(' '), raw_lines))#np.loadtxt("helper_cip_arg_list.txt", dtype=str)
@@ -2497,12 +2519,10 @@ for indx in np.arange(len(instructions_cip)):
     n_workers_last =n_workers
     if opts.cip_explode_jobs_last:
         n_workers_last = opts.cip_explode_jobs_last
-    n_eff_cip_last = int(n_sample_target/n_workers_last)
-    if indx < len(instructions_cip)-1: # on all but 
-        n_eff_cip_here= int(n_sample_target/n_workers)
-        n_eff_cip_here = np.amin([opts.internal_cip_cap_neff/n_workers + 1, n_eff_cip_here]) # n_eff: make sure to do *less* than the limit. Lowering this saves immensely on internal/exploration runtime
-    else:
-        n_eff_cip_here = n_eff_cip_last
+    n_eff_cip_here = cip_n_eff_for_group(indx == len(instructions_cip)-1, n_sample_target, n_workers, n_workers_last, opts.internal_cip_cap_neff,
+                                         neff_internal=opts.internal_cip_neff_internal,
+                                         neff_internal_last=opts.internal_cip_neff_internal_last,
+                                         neff_lower_bound=opts.internal_cip_neff_lower_bound)
     n_sample_min_per_worker = int(n_eff_cip_here/100)+2  # need at least 2 samples, and don't have any worker fall down on the job too much compared to the target
 
     # Analyze the iteration report
@@ -3316,6 +3336,12 @@ if opts.cip_explode_jobs:
        cmd += " --cip-explode-jobs-flat "
    if opts.cip_explode_jobs_last:
        cmd += " --cip-explode-jobs-last {} ".format(opts.cip_explode_jobs_last)
+# With --last-iteration-extrinsic the builder sets the final CIP workers' --n-eff itself,
+# after the CIP line, so the final-group overrides must reach it too.
+if opts.internal_cip_neff_internal_last is not None:
+    cmd += " --cip-n-eff-last {} ".format(opts.internal_cip_neff_internal_last)
+if opts.internal_cip_neff_lower_bound is not None:
+    cmd += " --cip-n-eff-last-lower-bound {} ".format(opts.internal_cip_neff_lower_bound)
 # Effective phase coordinates need flat workers for EVERY fit method, including the default gp:
 # CIP refuses stored fits (--fit-load-gp) with these coordinates, so each exploded worker must
 # compute its own fresh fit.  Either explode route above creates workers.

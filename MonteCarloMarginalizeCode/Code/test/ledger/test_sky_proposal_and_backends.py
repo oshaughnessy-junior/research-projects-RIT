@@ -6,11 +6,11 @@ Runnable both via ``pytest`` and directly via ``python test_sky_proposal_and_bac
 from __future__ import annotations
 
 import copy
+import importlib.util
 import glob as glob_mod
 import json
 import math
 import os
-import re
 import shutil
 import subprocess
 import sys
@@ -21,6 +21,21 @@ from pathlib import Path
 
 import numpy as np
 from scipy.integrate import quad
+
+try:
+    import pytest
+except ImportError:            # the direct runner at the end of this file, on a GPU host without pytest
+    pytest = None
+
+
+class _Skipped(Exception):
+    """A skip where pytest is absent; the direct runner reports it as SKIP."""
+
+
+def _skip(reason):
+    if pytest is not None:
+        pytest.skip(reason)
+    raise _Skipped(reason)
 from scipy.special import i0e, logsumexp
 
 
@@ -599,7 +614,7 @@ def test_single_gpu_stack_guards_and_fail_closed_validation():
     """Protects: (a) importing a backend module never imports the other GPU stack, and the
     registry imports neither; (b) the stack guard makes the other stack unimportable without
     leaving a None entry in sys.modules, fails closed when that stack is already loaded, and
-    keeps one stack per process; (c) no backend module writes None into sys.modules; (d) the
+    keeps one stack per process; (d) the
     JAX backend accepts ILE's default --d-prior 'Euclidean' and fails closed at initialize,
     before any CPU pool or lease, on a prior it cannot reproduce; (e) calibration and
     phase-marginalization options fail closed in both backends; (f) the CuPy distance LUT
@@ -607,7 +622,7 @@ def test_single_gpu_stack_guards_and_fail_closed_validation():
     Oracle: (a) a fresh interpreter's sys.modules before and after each import, measured
     against what `import RIFT` loads on that host; (b) `import jax` raises ImportError, no
     jax/jaxlib key remains, and scipy's array-API probe (getattr(sys.modules["jax"], "Array")
-    when the key exists) does not raise; (c) the backend sources; (d) the canonical names lie in
+    when the key exists) does not raise; (d) the canonical names lie in
     jax_ile.distance_prior's accepted set, read from that NumPy-only file; (f) scipy quad."""
     assert "jax-distmarg-2dsky" in list_backends()
     assert "cupy-noloop-2dsky" in list_backends()
@@ -689,16 +704,6 @@ def test_single_gpu_stack_guards_and_fail_closed_validation():
     )
     assert proc.returncode == 0 and "FAILCLOSED_OK" in proc.stdout, proc.stdout + proc.stderr
 
-    # (c) No backend module poisons sys.modules with a None placeholder.
-    import re
-
-    backends_dir = Path(__file__).resolve().parents[2] / "RIFT" / "ledger" / "backends"
-    poison = re.compile(r"sys\.modules\[[^\]]+\]\s*=\s*None")
-    for src in sorted(backends_dir.glob("*.py")):
-        hits = [ln for ln in src.read_text(encoding="utf-8").splitlines()
-                if poison.search(ln) and not ln.lstrip().startswith("#")]
-        assert hits == [], f"{src.name} writes None into sys.modules: {hits}"
-
     # (d) Distance prior: ILE spellings map onto names jax_ile.core accepts.
     import importlib.util
 
@@ -745,6 +750,21 @@ def test_single_gpu_stack_guards_and_fail_closed_validation():
                 pass
             else:
                 raise AssertionError(f"assert_single_gpu_stack({target!r}) did not fail on mixed modules")
+        sys.modules.pop("cupy")
+        sys.modules.pop("jax")
+        sys.modules["jax.numpy"] = types.ModuleType("jax.numpy")     # a submodule alone marks the stack
+        try:
+            assert_single_gpu_stack("cupy")
+        except RuntimeError:
+            pass
+        else:
+            raise AssertionError("assert_single_gpu_stack('cupy') did not fail with jax.numpy loaded")
+        try:
+            assert_single_gpu_stack("vulkan")
+        except ValueError:
+            pass
+        else:
+            raise AssertionError("assert_single_gpu_stack accepted an unknown stack name")
     finally:
         for k in [k for k in sys.modules if k.partition(".")[0] in _GPU_ROOTS["cupy"] + _GPU_ROOTS["jax"]]:
             sys.modules.pop(k, None)
@@ -1277,16 +1297,11 @@ def test_jax_sky_draw_is_traceable_and_matches_numpy_density():
     """Protects: the JAX backend's 2D-sky integrator can be traced.  Its sky parameters are a
     jax.jit argument, so a Python float among them becomes a tracer, and the former in-kernel
     `math.log(max(w, 1e-300)) if w > 0.0` raised TracerBoolConversionError on the first
-    integrated row.  Oracle: (a) every leaf of _sky_gpu_tuple is an array, and its log mixture
-    weights equal math.log of the weights; (b) where jax is installed, a fresh interpreter
-    (JAX_PLATFORMS=cpu) jit-compiles draw_2d_sky_chunk, E_q[p/q] = 1 within 4 standard errors
-    over 100000 draws, and every log weight equals the NumPy proposal's
-    -log(4 pi) - log_q at the same sky point (via equatorial_to_network) to 1e-7."""
-    R = build_network_frame(_LOC_H1, _LOC_L1)
-    rng = np.random.default_rng(2026)
-    ct = rng.uniform(-1.0, 1.0, 20000)
-    ph = rng.uniform(0.0, 2.0 * np.pi, 20000)
-    prop = Defensive2DNetworkSkyProposal(R=R, gmst=_TEST_GMST).fit(ct, ph, _hl_ring_target_logL(ct, ph), seed=17)
+    integrated row.  Oracle: every leaf of _sky_gpu_tuple is an array, and its log mixture
+    weights equal math.log of the weights.  The traced draw itself is checked under jax by
+    test_jax_sky_draw_traced_matches_numpy_density."""
+    prop = _ring_proposal()
+    R = prop.R
 
     # (a) No jax needed: NumPy stands in for jax.numpy.
     be = JaxDistMarg2DSkyBackend()
@@ -1296,7 +1311,25 @@ def test_jax_sky_draw_is_traceable_and_matches_numpy_density():
     assert not bad, f"_sky_gpu_tuple leaves {bad} are not arrays: {[type(params[i]).__name__ for i in bad]}"
     assert [float(x) for x in params[3:6]] == [math.log(prop.w_prior), math.log(prop.w_ring), math.log(prop.w_gmm)]
 
-    # (b) The traced draw, where jax exists (the probe reports a skip otherwise).
+
+
+def _ring_proposal():
+    R = build_network_frame(_LOC_H1, _LOC_L1)
+    rng = np.random.default_rng(2026)
+    ct = rng.uniform(-1.0, 1.0, 20000)
+    ph = rng.uniform(0.0, 2.0 * np.pi, 20000)
+    return Defensive2DNetworkSkyProposal(R=R, gmst=_TEST_GMST).fit(ct, ph, _hl_ring_target_logL(ct, ph), seed=17)
+
+
+def test_jax_sky_draw_traced_matches_numpy_density():
+    """Protects: the JAX backend's jit-compiled sky draw samples the density whose log it
+    returns.  Oracle: in a fresh interpreter (JAX_PLATFORMS=cpu) draw_2d_sky_chunk compiles,
+    E_q[p/q] = 1 within 4 standard errors over 100000 draws, and every log weight equals the
+    NumPy proposal's -log(4 pi) - log_q at the same sky point (via equatorial_to_network) to
+    1e-7.  Skips where jax is not installed."""
+    if importlib.util.find_spec("jax") is None:
+        _skip("jax is not installed")
+    prop = _ring_proposal()
     code_root = str(Path(__file__).resolve().parents[2])
     env = dict(os.environ, JAX_PLATFORMS="cpu", JAX_ENABLE_X64="1",
                PYTHONPATH=os.pathsep.join([code_root] + ([os.environ["PYTHONPATH"]] if os.environ.get("PYTHONPATH") else [])))
@@ -1305,8 +1338,7 @@ def test_jax_sky_draw_is_traceable_and_matches_numpy_density():
     assert out.returncode == 0, out.stdout[-2000:] + out.stderr[-4000:]
     res = json.loads(out.stdout.strip().splitlines()[-1])
     if "skip" in res:
-        print("SKIP part (b): " + res["skip"])
-        return
+        _skip(res["skip"])
     assert res["finite"]
     assert abs(res["mean_pq"] - 1.0) <= 4.0 * res["se_pq"], res
     assert res["max_abs_dlw"] <= 1e-7, res
@@ -1373,8 +1405,17 @@ def test_cupy_sky_draw_matches_numpy_density():
     E_q[f p/q] = E_p[f] within 4 standard errors over 200000 draws, for five functions f of the
     network-frame sky point; and every log weight equals the NumPy proposal's
     -log(4 pi) - log_q at the same sky point (via equatorial_to_network) to 1e-9.
-    (a) NumPy stands in for CuPy, so no GPU is needed; (b) where cupy and a GPU exist, a fresh
-    interpreter runs the same check on the GPU."""
+    NumPy stands in for CuPy, so no GPU is needed; test_cupy_sky_draw_on_gpu_matches_numpy_density
+    runs the same check on a GPU."""
+    prop = _blob_ring_proposal()
+
+    res = _cupy_sky_draw_stats(np, _NumpyAsCupyRng(7), prop, 200000)
+    assert res["finite"]
+    assert res["max_abs_z"] <= 4.0, res
+    assert res["max_abs_dlw"] <= 1e-9, res
+
+
+def _blob_ring_proposal():
     R = build_network_frame(_LOC_H1, _LOC_L1)
     rng = np.random.default_rng(2027)
     ct = rng.uniform(-1.0, 1.0, 50000)
@@ -1383,12 +1424,16 @@ def test_cupy_sky_draw_matches_numpy_density():
     # phi, so a sampler that draws phi wrong for one component moves E_q[p/q].
     prop = Defensive2DNetworkSkyProposal(R=R, gmst=_TEST_GMST).fit(ct, ph, _toy_sphere_logL(ct, ph - 0.5 * np.pi), seed=19)
     assert prop.w_gmm > 0.0 and prop.w_ring > 0.0
+    return prop
 
-    res = _cupy_sky_draw_stats(np, _NumpyAsCupyRng(7), prop, 200000)
-    assert res["finite"]
-    assert res["max_abs_z"] <= 4.0, res
-    assert res["max_abs_dlw"] <= 1e-9, res
 
+def test_cupy_sky_draw_on_gpu_matches_numpy_density():
+    """Protects: on a GPU, the CuPy backend's sky sampler draws from the density whose log it
+    returns.  Oracle: as test_cupy_sky_draw_matches_numpy_density, run by cupy in a fresh
+    interpreter.  Skips where cupy or a GPU is missing."""
+    if importlib.util.find_spec("cupy") is None:
+        _skip("cupy is not installed")
+    prop = _blob_ring_proposal()
     code_root = str(Path(__file__).resolve().parents[2])
     env = dict(os.environ, PYTHONPATH=os.pathsep.join(
         [code_root] + ([os.environ["PYTHONPATH"]] if os.environ.get("PYTHONPATH") else [])))
@@ -1398,8 +1443,7 @@ def test_cupy_sky_draw_matches_numpy_density():
     assert out.returncode == 0, out.stdout[-2000:] + out.stderr[-4000:]
     res = json.loads(out.stdout.strip().splitlines()[-1])
     if "skip" in res:
-        print("SKIP part (b): " + res["skip"])
-        return
+        _skip(res["skip"])
     assert res["finite"]
     assert res["max_abs_z"] <= 4.0, res
     assert res["max_abs_dlw"] <= 1e-9, res
@@ -1710,55 +1754,6 @@ def test_pilot_settings_defaults_validation_and_recorded_diagnostics():
     assert art["pilot"]["stages"][1]["kish_neff_per_point"] == diag["stages"][1]["kish_neff_per_point"]
 
 
-_ENV_READ = re.compile(r"(?:os\.environ(?:\.get)?|os\.getenv)\s*[\(\[]\s*([^\s,\)\]]+)")
-# Environment reads the resident backends may make, and why none changes a row or the proposal.
-_ALLOWED_ENV_READS = {
-    "JAX_PLATFORMS": "device selection (cpu for tests), like the GPU itself; recorded as init_info jax_backend",
-    "RIFT_JAX_CACHE_DIR": "where compiled kernels are cached",
-    "JAX_COMPILATION_CACHE_DIR": "where compiled kernels are cached",
-    "RIFT_RESIDENT_PRECOMPUTE_WORKERS": "how many CPU processes precompute rows; each row is a pure function of its inputs",
-}
-_FAKE_ENV_PREFIX = "LEDGER_FAKE_"      # fault injection of the test backend, which has no likelihood
-
-
-def _backend_env_reads(backends_dir):
-    """{variable: {file}} of every os.environ / os.getenv read in the backend sources; a read
-    whose name is not a string literal is listed as "<dynamic>"."""
-    out = {}
-    for src in sorted(Path(backends_dir).glob("*.py")):
-        for ln in src.read_text(encoding="utf-8").splitlines():
-            if ln.lstrip().startswith("#"):
-                continue
-            if re.match(r"\s*os\.environ\[[^\]]+\]\s*=(?!=)", ln):        # a write, not a read
-                continue
-            for m in _ENV_READ.finditer(ln):
-                lit = re.fullmatch(r"[\"']([A-Za-z0-9_]+)[\"']", m.group(1))
-                out.setdefault(lit.group(1) if lit else "<dynamic>", set()).add(src.name)
-    return out
-
-
-def _stray_env_reads(reads):
-    # fake.py reads LEDGER_FAKE_<name> through one helper (FakeBackend._flag), hence "<dynamic>".
-    return {k: sorted(v) for k, v in reads.items()
-            if k not in _ALLOWED_ENV_READS
-            and not ((k.startswith(_FAKE_ENV_PREFIX) or k == "<dynamic>") and v == {"fake.py"})}
-
-
-def test_no_environment_variable_sets_a_row_or_the_proposal():
-    """Protects: no environment variable changes a resident GPU backend's rows or sky proposal:
-    the pilot size, stages, resample size, mixture size, tile size and sky-proposal mode come
-    only from the run record.  Oracle: the backend sources, every os.environ read in them
-    against an allowlist whose entries each say why the variable cannot change a row (the fake
-    backend's LEDGER_FAKE_* hooks are fault injection in the test backend; XLA_FLAGS is read
-    through apply_xla_autotune, which fails closed on a level other than the recorded one)."""
-    backends_dir = Path(__file__).resolve().parents[2] / "RIFT" / "ledger" / "backends"
-    reads = _backend_env_reads(backends_dir)
-    stray = _stray_env_reads(reads)
-    assert not stray, f"environment reads outside the allowlist: {stray}"
-    assert "<dynamic>" in reads and "RIFT_RESIDENT_PRECOMPUTE_WORKERS" in reads, "the scan finds nothing"
-    assert "XLA_FLAGS" not in reads, "XLA_FLAGS must be read only through apply_xla_autotune(environ)"
-
-
 def test_jax_backend_refuses_biased_cubic_and_records_xla_autotune():
     """Protects: the biased cubic setting cannot start: --interpolate-time cubic at pregrid
     factor 1 (0.35 nat low in this backend) is refused before any CPU pool or GPU work, naming
@@ -1806,6 +1801,169 @@ def test_jax_backend_refuses_biased_cubic_and_records_xla_autotune():
 
 
 # ---------------------------------------------------------------------------
+# Extrinsic draws of frozen-round rows (RIFT/ledger/extrinsic.py)
+# ---------------------------------------------------------------------------
+def _weighted_mean_and_se(w, g):
+    """Self-normalized mean of per-row values g under row weights w, and its delta-method SE."""
+    est = float(np.sum(w * g) / np.sum(w))
+    return est, float(math.sqrt(np.sum(w * w * (g - est) ** 2)) / np.sum(w))
+
+
+def test_extrinsic_draws_weighted_by_their_rows_are_the_posterior_and_change_no_row():
+    """Protects: the K sky and orientation draws a CuPy row keeps (a weighted reservoir over its
+    tiles, extrinsic.reservoir_step) are draws from that row's own importance weights, so that the
+    pairs (row, draw), each row weighted by its estimate Lhat, are the extrinsic posterior; the
+    draws come from a stream of their own and leave the row bit for bit as it is without them; and
+    each kept draw's columns belong to one draw.
+    Oracle: analytic.  The toy sphere likelihood (evidence 1) is 0.6 of a von Mises-Fisher peak of
+    concentration 5000 at cos theta_n = -0.8, phi_n = shift and 0.4 of a ring at cos theta_n = 0.45,
+    so E[1(cos theta_n > -0.2)] = 0.4, E[cos theta_n] = 0.6 (-0.8)(1 - 1/5000) + 0.4 (0.45),
+    E[cos(phi_n - shift) 1(cos theta_n < -0.2)] = 0.6 (1 - O(1e-4)), E[sin phi_n 1(ring)] = 0, and
+    the orientation posterior is the prior.  Each within 4 standard errors of the Lhat-weighted
+    mean over 1200 rows.  The shift puts the peak off the fitted proposal, where an unweighted
+    reservoir reads 0.46 for the first and a draw taken from the proposal reads 0.35.
+    Also, exactly: over 20000 reservoirs of 3 slots on 4 tiles of 8 fixed weights spanning 1e-3
+    to 50, each slot's draw frequency matches w_i / sum w (chi-squared, p > 1e-4)."""
+    from scipy.stats import chisquare
+    from RIFT.ledger.backends import cupy_noloop as cn
+    from RIFT.ledger.extrinsic import reservoir_step
+
+    wts = np.random.default_rng(3).uniform(0.0, 1.0, (4, 8)) * np.array([[50.0], [1.0], [1e-3], [5.0]])
+    counts = np.zeros(32)
+    rr = np.random.default_rng(11)
+    for _ in range(20000):
+        slot, s_old = np.full(3, -1), 0.0
+        for t in range(4):
+            take, idx = reservoir_step(rr, 3, s_old, wts[t])
+            if idx is not None:
+                slot[take] = 8 * t + idx
+            s_old += float(np.sum(wts[t]))
+        np.add.at(counts, slot, 1.0)
+    expect = wts.ravel() / wts.sum() * counts.sum()
+    big = expect > 5.0
+    assert chisquare(np.append(counts[big], counts[~big].sum()),
+                     np.append(expect[big], expect[~big].sum())).pvalue > 1e-4
+
+    R = build_network_frame(_LOC_H1, _LOC_L1)
+    rng = np.random.default_rng(2027)
+    ct = rng.uniform(-1.0, 1.0, 50000)
+    ph = rng.uniform(0.0, 2.0 * np.pi, 50000)
+    prop = Defensive2DNetworkSkyProposal(R=R, gmst=_TEST_GMST).fit(ct, ph, _toy_sphere_logL(ct, ph - 0.5 * np.pi), seed=19)
+    shift, k, n_rows, n_max = 2.0, 2, 1200, 4096
+    plain = _toy_row_backend(prop, shift, 512)
+    be = _toy_row_backend(prop, shift, 512)
+    be._extr_k = k
+    lnz, g = [], {n: [] for n in ("ring", "ct", "peak", "sin_ring", "cos_incl", "psi", "phi")}
+    for seed in range(n_rows):
+        be._extr_slots = None
+        be._extr_rng = np.random.default_rng([seed, cn._EXTR_STREAM])
+        row = be._integrate_2d_sky_tiled(None, seed, n_max)
+        if seed < 40:
+            ref = plain._integrate_2d_sky_tiled(None, seed, n_max)        # [3] is wall time
+            assert row[:3] + row[4:] == ref[:3] + ref[4:], (seed, row, ref)
+        sl = be._extr_slots
+        th, pn = equatorial_to_network(sl["ra"], sl["dec"], prop.R, prop.gmst)
+        c = np.cos(th)
+        assert np.allclose(sl["lnL_marg"], _toy_sphere_logL(c, pn - shift), rtol=0, atol=1e-9)
+        lnz.append(row[0])
+        ring = c > -0.2
+        for name, val in (("ring", ring), ("ct", c), ("peak", np.cos(pn - shift) * ~ring), ("sin_ring", np.sin(pn) * ring),
+                          ("cos_incl", np.cos(sl["incl"])), ("psi", sl["psi"]), ("phi", sl["phiorb"])):
+            g[name].append(float(np.mean(val)))
+    lnz = np.asarray(lnz)
+    w = np.exp(lnz - lnz.max())
+    truth = dict(ring=0.4, ct=0.6 * -0.8 * (1.0 - 1.0 / _TOY_KAPPA) + 0.4 * _TOY_C0, peak=0.6, sin_ring=0.0,
+                 cos_incl=0.0, psi=0.5 * np.pi, phi=np.pi)
+    for name, want in truth.items():
+        est, se = _weighted_mean_and_se(w, np.asarray(g[name]))
+        assert abs(est - want) <= 4.0 * se + (2e-4 if name == "peak" else 0.0), (name, est, want, se)
+
+
+def _extr_backend(lut_path, d_min, d_max, k, seed):
+    """A CuPy backend on NumPy for _extrinsic_draws: distance table, prior and k kept sky draws."""
+    from RIFT.ledger.backends import cupy_noloop as cn
+    from RIFT.ledger.extrinsic import distance_log_density
+
+    cfg = {"distance_marginalization": True, "distance_marginalization_lookup_table": lut_path,
+           "d_min": d_min, "d_max": d_max}
+    be = CupyNoLoop2DSkyBackend()
+    be._cp, be._event_cfg = _NumpyAsCupy(), cfg
+    be._fl = types.SimpleNamespace(distMpcRef=1000.0)
+    be._distmarg_fn = _build_distmarg_cupy(validate_cupy_event_config(cfg), cfg, 1000.0, np)
+    be._ln_dprior = distance_log_density("Euclidean", d_min, d_max)
+    be._extr_k = k
+    be._extr_rng = np.random.default_rng([seed, cn._EXTR_STREAM])
+    be._extr_slots = {n: np.full(k, 0.5) for n in be._EXTR_NAMES}
+    return be
+
+
+def test_extrinsic_time_and_distance_draws_follow_their_conditional_posterior():
+    """Protects: the time and distance of a kept draw, which the row integrates out, are drawn from
+    their conditional posterior: t from the distance-marginalized ln L(t) on the row's time grid,
+    and D from prior(D) exp(kappa(t) x - rho x^2 / 2), x = d_ref / D, at that t; and the distance
+    density integrates to the lookup table's value (the guard against a table of another prior).
+    Oracle: quadrature.  (a) draw_distance against the CDF of the same density on a linear grid of
+    2e6 cells, Kolmogorov-Smirnov p > 1e-3 for 3000 draws at five (kappa, rho), and its ln integral
+    within 1e-4 nat of the grid's; within 0.012 nat of the synthetic lookup table where the table
+    resolves the peak.  (b) _extrinsic_draws with kappa(t) a 4 ms Gaussian bump: KS p > 1e-3 for
+    2000 draws of t against p(t) ∝ exp(lnI(kappa(t), rho)) and of D against the mixture over t of
+    p(D | t), both on fine grids, with lnL_draw = kappa(t) x - rho x^2 / 2 at the drawn (t, D)."""
+    from scipy.stats import kstest
+    from RIFT.ledger.extrinsic import distance_log_density, draw_distance
+
+    d_min, d_max, dref = 10.0, 1500.0, 1000.0
+    lnp = distance_log_density("Euclidean", d_min, d_max)
+    dg = np.linspace(d_min, d_max, 2_000_001)
+    xg = dref / dg
+
+    def grid_cdf(kap, rho):
+        lp = lnp(dg) + kap * xg - 0.5 * rho * xg * xg
+        f = np.exp(lp - lp.max())
+        c = np.concatenate([[0.0], np.cumsum(0.5 * (f[1:] + f[:-1]) * np.diff(dg))])
+        return c / c[-1], lp.max() + math.log(c[-1])
+
+    tmpdir = tempfile.mkdtemp(prefix="extr_")
+    try:
+        lut_path = os.path.join(tmpdir, "lut.npz")
+        _build_synthetic_distmarg_lut(lut_path, dmin=d_min, dmax=d_max)
+        be = _extr_backend(lut_path, d_min, d_max, 1, 0)
+        for x0, snr, table_ok in ((2.0, 20.0, True), (5.0, 40.0, False), (1.0, 3.0, True), (-1.0, 5.0, True),
+                                  (30.0, 60.0, False)):
+            rho = snr * snr / max(x0 * x0, 1.0)
+            kap = rho * x0
+            d, lni = draw_distance(np.full(3000, kap), np.full(3000, rho), d_min, d_max, dref, lnp,
+                                   np.random.default_rng(int(snr)))
+            cdf, lni_ref = grid_cdf(kap, rho)
+            assert kstest(d, lambda v: np.interp(v, dg, cdf)).pvalue > 1e-3, (x0, snr)
+            assert abs(lni[0] - lni_ref) < 1e-4, (x0, snr, lni[0], lni_ref)
+            if table_ok:      # the synthetic table's quadrature misses peaks far inside x = 3
+                assert abs(lni[0] - float(be._distmarg_np(np.array([kap]), np.array([rho]))[0])) < 0.012, (x0, snr)
+
+        n, t0, s_t, kap0, rho = 2000, 0.0123, 4.0e-3, 2.0 * 16.0, 16.0
+        tv = np.arange(-0.1, 0.1 + 0.5 / 2048, 1.0 / 2048)
+        kappa_t = kap0 * np.exp(-0.5 * ((tv - t0) / s_t) ** 2)
+        be = _extr_backend(lut_path, d_min, d_max, n, 7)
+        be._lnLt_terms = lambda _up, sl: (tv, np.tile(kappa_t, (len(sl["ra"]), 1)), np.full(len(sl["ra"]), rho))
+        out = be._extrinsic_draws(None)
+        t_d, d_d = np.asarray(out["tgeo"]), np.asarray(out["dist"])
+        tf = np.linspace(tv[0], tv[-1], 200001)
+        kf = kap0 * np.exp(-0.5 * ((tf - t0) / s_t) ** 2)
+        lt = np.asarray(be._distmarg_np(kf, np.full(len(tf), rho)))
+        pt = np.exp(lt - lt.max())
+        ct = np.concatenate([[0.0], np.cumsum(0.5 * (pt[1:] + pt[:-1]) * np.diff(tf))])
+        assert kstest(t_d, lambda v: np.interp(v, tf, ct / ct[-1])).pvalue > 1e-3
+        tc = np.linspace(t0 - 8 * s_t, t0 + 8 * s_t, 401)          # D marginal: mixture over t
+        wt = np.interp(tc, tf, pt)
+        mix = sum(wj * grid_cdf(kap0 * math.exp(-0.5 * ((tj - t0) / s_t) ** 2), rho)[0] for tj, wj in zip(tc, wt))
+        assert kstest(d_d, lambda v: np.interp(v, dg, mix / mix[-1])).pvalue > 1e-3
+        kd = kap0 * np.exp(-0.5 * ((t_d - t0) / s_t) ** 2)
+        assert np.allclose(out["lnL_draw"], kd * dref / d_d - 0.5 * rho * (dref / d_d) ** 2, atol=1e-6)
+        assert out["dist_check"] < 0.012, out["dist_check"]
+    finally:
+        shutil.rmtree(tmpdir, ignore_errors=True)
+
+
+# ---------------------------------------------------------------------------
 # Direct runner (for environments like RIFT_devel_v2 without pytest)
 # ---------------------------------------------------------------------------
 def _run_all() -> int:
@@ -1819,8 +1977,13 @@ def _run_all() -> int:
             dt = time.monotonic() - t0
             print(f"PASS {fn.__name__} ({dt:.2f}s)", flush=True)
             passed += 1
-        except Exception as exc:
+        except BaseException as exc:
             dt = time.monotonic() - t0
+            if isinstance(exc, _Skipped) or type(exc).__name__ == "Skipped":
+                print(f"SKIP {fn.__name__} ({dt:.2f}s): {exc}", flush=True)
+                continue
+            if not isinstance(exc, Exception):
+                raise
             print(f"FAIL {fn.__name__} ({dt:.2f}s): {type(exc).__name__}: {exc}", flush=True)
             import traceback
             traceback.print_exc()

@@ -6,11 +6,19 @@
              [--transport spool --fleet N]
     rift-run status|verify|replay-check --run-dir DIR
     rift-run replay --run-dir DIR [--replay-keys N]
+    rift-run final --run-dir DIR --final-dir FINAL --target-n-eff N [--resident-extrinsic-draws K]
+
+`final` starts, or resumes, a final stage of the certified run DIR in FINAL: a copy of DIR
+whose frozen round is extended, with extrinsic draws, until n_eff reaches N; then FINAL holds
+its own certificate, tables and extrinsic_posterior_samples.dat.  Without that last table the
+stage fails (exit 4) and is not certified.  --set takes only the settings of how the round grows
+(RIFT.ledger.controller.FINAL_SETTINGS).  DIR is not changed.
 
 The first form creates DIR on first use and resumes it afterwards.  It reads the prior
 box from the last line of the posterior arguments, runs learning versions from the prior
 until the proposal freezes, then one frozen round until the stop rule holds, and writes
-DIR/certificate.json and DIR/posterior_samples.dat.
+DIR/certificate.json and DIR/posterior_samples.dat (and, with --resident-extrinsic-draws,
+DIR/extrinsic_posterior_samples.dat).
 
 With `--transport spool` the same command is a pilot: start one per scheduler job, all on
 one DIR that the jobs' hosts share, and they divide the run among themselves
@@ -34,7 +42,7 @@ import sys
 
 def parse():
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    ap.add_argument("command", nargs="?", default="run", choices=["run", "status", "verify", "replay", "replay-check"])
+    ap.add_argument("command", nargs="?", default="run", choices=["run", "status", "verify", "replay", "replay-check", "final"])
     ap.add_argument("--run-dir", required=True, help="directory holding the whole state of the run")
     ap.add_argument("--transport", default="inproc", choices=["inproc", "spool"],
                     help="inproc: this process is the whole run.  spool: this process is one pilot of several that "
@@ -121,7 +129,14 @@ def parse():
     ap.add_argument("--resident-target-unreferenced", choices=["floor", "target"],
                     help="CuPy backend, first start, with the depth rule: rows with no earlier version to compare "
                          "with (the first version) stop at the draw floor, or keep the plain target (default floor)")
+    ap.add_argument("--resident-extrinsic-draws", type=int,
+                    help="CuPy backend, first start: keep this many extrinsic draws (sky, orientation, time, "
+                         "distance) from each frozen-round row's own importance weights, in ledger/extr-*.jsonl "
+                         "beside the shards, and write DIR/extrinsic_posterior_samples.dat with the certificate. "
+                         "It changes no row (default: none)")
     ap.add_argument("--replay-keys", type=int, default=64)
+    ap.add_argument("--final-dir", help="final: the final stage's run directory (made at the first call)")
+    ap.add_argument("--target-n-eff", type=float, help="final: the n_eff the extended frozen round must reach")
     return ap.parse_args()
 
 
@@ -134,7 +149,7 @@ _SETTING_OPTION = {
     "sky_components": "--resident-sky-components", "cupy_tile": "--resident-cupy-tile",
     "sky_refit": "--resident-sky-refit", "target_sigma": "--resident-target-sigma",
     "target_min_draws": "--resident-target-min-draws", "target_depth": "--resident-target-depth",
-    "target_unreferenced": "--resident-target-unreferenced",
+    "target_unreferenced": "--resident-target-unreferenced", "extrinsic_draws": "--resident-extrinsic-draws",
 }
 
 
@@ -163,7 +178,7 @@ def check_resident_settings(opts, engine):
                          % (differ, os.path.join(opts.run_dir, "engine.json")))
 
 
-def first_start(opts):
+def first_start(opts, fence=None):
     from RIFT.ledger import controller, rundir
     from RIFT.ledger.space import Box
     if opts.resident_backend == "none":
@@ -251,8 +266,8 @@ def first_start(opts):
         os.makedirs(tmp, exist_ok=True)
     # engine.json first: config.json is what marks the directory as a started run
     os.makedirs(opts.run_dir, exist_ok=True)
-    controller.write_atomic(os.path.join(opts.run_dir, "engine.json"), json.dumps(engine, indent=1, sort_keys=True))
-    controller.init(opts.run_dir, box, header, **overrides)
+    controller.write_atomic(os.path.join(opts.run_dir, "engine.json"), json.dumps(engine, indent=1, sort_keys=True), fence)
+    controller.init(opts.run_dir, box, header, fence=fence, **overrides)
 
 
 def load_engine(run_dir):
@@ -278,22 +293,61 @@ def _resident_run_kwargs(opts, engine):
     return {}
 
 
+FINAL_EXTRINSIC_DRAWS_DEFAULT = 8
+
+
+def start_final(opts):
+    """`rift-run final`: make the final stage at its first call; then run it as `run` would."""
+    from RIFT.ledger import controller
+    if not opts.final_dir:
+        raise SystemExit("rift-run final: give --final-dir")
+    if not os.path.exists(os.path.join(opts.final_dir, "config.json")):
+        if not opts.target_n_eff:
+            raise SystemExit("rift-run final: give --target-n-eff at the first call")
+        engine = load_engine(opts.run_dir)
+        update = {}
+        if engine.get("mode") == "resident" and str(engine.get("backend", "")).startswith("cupy"):
+            k = opts.resident_extrinsic_draws or engine.get("extrinsic_draws") or FINAL_EXTRINSIC_DRAWS_DEFAULT
+            if engine.get("extrinsic_draws") not in (None, k):
+                raise SystemExit("rift-run final: the run keeps %s extrinsic draws per row; --resident-extrinsic-draws "
+                                 "%s would mix two counts" % (engine["extrinsic_draws"], k))
+            update["extrinsic_draws"] = int(k)
+        elif opts.resident_extrinsic_draws:
+            raise SystemExit("rift-run final: --resident-extrinsic-draws applies to the CuPy resident backend only")
+        elif engine.get("mode") == "resident" or engine.get("ile_args"):
+            raise SystemExit("rift-run final: the engine of %s keeps no extrinsic draws, so a final stage could not "
+                             "write its extrinsic posterior; it needs a run of --resident-backend cupy-noloop-2dsky"
+                             % opts.run_dir)
+        overrides = dict(kv.split("=", 1) for kv in opts.set)
+        controller.make_final(opts.run_dir, opts.final_dir, opts.target_n_eff, overrides, update)
+    elif opts.target_n_eff or opts.set:
+        raise SystemExit("rift-run final: %s has started; its settings are fixed" % opts.final_dir)
+    opts.run_dir, opts.command, opts.set = opts.final_dir, "run", []
+
+
 def main():
     opts = parse()
     from RIFT.ledger import controller, inproc
+    if opts.command == "final":
+        start_final(opts)
     if opts.command == "run":
         gpus = [g for g in (opts.engine_gpus or "").split(",") if g]
         if opts.transport == "spool":
             from RIFT.ledger import spool
             if opts.chaos:
                 raise SystemExit("rift-run: --chaos is for the inproc transport; stop a pilot to test the spool")
-            with spool.start_lock(os.path.abspath(opts.run_dir)):       # N pilots start at once; one creates the run
-                if not os.path.exists(os.path.join(opts.run_dir, "config.json")):
-                    first_start(opts)
-                engine = load_engine(opts.run_dir)
-                check_resident_settings(opts, engine)
-                extra = _resident_run_kwargs(opts, engine)
-                controller.engine_history(opts.run_dir, accept_change=opts.accept_engine_change, record=True)
+            engine = None
+            while engine is None:
+                with spool.start_lock(os.path.abspath(opts.run_dir)) as lock:       # N pilots start at once; one creates the run
+                    try:
+                        if not os.path.exists(os.path.join(opts.run_dir, "config.json")):
+                            first_start(opts, lock.fence)
+                        engine = load_engine(opts.run_dir)
+                        check_resident_settings(opts, engine)
+                        extra = _resident_run_kwargs(opts, engine)
+                        controller.engine_history(opts.run_dir, accept_change=opts.accept_engine_change, record=True)
+                    except spool.LockLost:
+                        pass                          # this one stood still and another created the run: look again
             return spool.run(os.path.abspath(opts.run_dir), engine["command"], cwd=engine["cwd"], engines=opts.engines,
                              gpus=gpus, budget=opts.budget, fleet=opts.fleet, stale_after=opts.stale_after,
                              min_lease_rows=opts.min_lease_rows, poll=opts.poll, cleanup=engine.get("cleanup"),
