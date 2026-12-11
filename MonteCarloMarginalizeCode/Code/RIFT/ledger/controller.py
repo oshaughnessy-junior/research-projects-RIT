@@ -13,6 +13,8 @@ A run directory holds
     certificate.json                         the reported estimate, written once at the stop; it names the CPU
                                              model of the host that wrote it (`certified_on`)
     posterior_weighted.dat, posterior_samples.dat
+    ledger/extr-vNN-nKKKK*.jsonl             extrinsic draws of a shard's rows (engine setting extrinsic_draws)
+    extrinsic_posterior_samples.dat          joint samples with extrinsic parameters, when the frozen round has them
 
 A key is (version, stream, index).  Its point is draw `index` of stream `stream` from the
 version's proposal.  The plan file written when the draws are first made is the record
@@ -35,7 +37,7 @@ import subprocess
 
 import numpy as np
 
-from . import adapt, estimator
+from . import adapt, estimator, extrinsic
 from .proposal import PriorProposal, draw_plan, proposal_from_json
 from .space import GRID_COLUMNS, PARAMS, Box, from_grid
 
@@ -46,18 +48,41 @@ DEFAULTS = dict(seed=20261119, n_streams=4, learn_per_stream=375, frozen_per_str
 GRID_HEADER = ["# RIFT_HYPERPIPELINE_V1", "# lnL sigma_lnL " + " ".join(GRID_COLUMNS)]
 PLAN_COLUMNS = ("stream", "index", "ok", "ln_pq", "mc", "delta", "s1z", "s2z") + GRID_COLUMNS
 STATES_OVER = ("DONE", "FAILED")
+# Tables that are draws made with floating-point weights: `verify` on another CPU model compares
+# them by the hash the certificate records, not by drawing them again.
+DRAWN_TABLES = ("posterior_samples.dat", extrinsic.EXTRINSIC_TABLE)
+OFF_REASON = "an engine left the NoLoop likelihood path"
+
+
+def off_noloop(head):
+    """Is this the HEAD of a run that was stopped because an engine left the NoLoop path?"""
+    return bool(head) and head["state"] == "FAILED" and head.get("reason") == OFF_REASON
+
 # The certificate's format.  Raise it when a field is added or a fixed text changes: `verify`
 # compares a certificate of another format on the fields it holds, and not on its texts.
 CERT_FORMAT = 3
 CERT_TEXTS = ("reading", "note")
+TOKEN = os.urandom(3).hex()                        # of this process, for the names of its temporary files
 
 
-def write_atomic(path, text):
-    tmp = "%s.tmp.%s.%d" % (path, socket.gethostname(), os.getpid())      # hosts that share the directory share pids
+def write_atomic(path, text, fence=None):
+    """Write a file whole, by rename.  `fence` is called with the content on disk and just before the
+    rename; it raises when the writer may no longer write (spool.Lock.fence)."""
+    # hosts that share the directory share pids, and so do containers on one host
+    tmp = "%s.tmp.%s.%d.%s" % (path, socket.gethostname(), os.getpid(), TOKEN)
     with open(tmp, "w") as f:
         f.write(text)
         f.flush()
         os.fsync(f.fileno())
+    if fence is not None:
+        try:
+            fence()
+        except BaseException:
+            try:
+                os.remove(tmp)
+            except OSError:
+                pass
+            raise
     os.rename(tmp, path)
 
 
@@ -91,8 +116,8 @@ def sha256_file(path):
     return hashlib.sha256(open(path, "rb").read()).hexdigest()
 
 
-def init(path, box, grid_header=None, **overrides):
-    """Write config.json.  Refuses to replace one."""
+def init(path, box, grid_header=None, fence=None, **overrides):
+    """Write config.json.  Refuses to replace one.  `fence` is as in write_atomic."""
     unknown = sorted(set(overrides) - set(DEFAULTS))
     if unknown:
         raise ValueError("unknown configuration keys: %s" % unknown)
@@ -105,10 +130,12 @@ def init(path, box, grid_header=None, **overrides):
     if cfg["grid_header"][-1].split()[1:] != ["lnL", "sigma_lnL"] + list(GRID_COLUMNS):
         raise ValueError("unsupported grid columns: %s" % cfg["grid_header"][-1])
     os.makedirs(path, exist_ok=True)
+    if fence is not None:
+        fence()                                       # else another start made the file, which is no error
     if os.path.exists(os.path.join(path, "config.json")):
         raise FileExistsError("config.json exists in %s" % path)
-    write_atomic(os.path.join(path, "config.json"), json.dumps(cfg, indent=1, sort_keys=True))
-    write_atomic(os.path.join(path, "config.sha256"), sha256_file(os.path.join(path, "config.json")) + "\n")
+    write_atomic(os.path.join(path, "config.json"), json.dumps(cfg, indent=1, sort_keys=True), fence)
+    write_atomic(os.path.join(path, "config.sha256"), sha256_file(os.path.join(path, "config.json")) + "\n", fence)
     return cfg
 
 
@@ -134,8 +161,9 @@ def engine_history(path, accept_change=False, record=False):
 
 
 class Run:
-    def __init__(self, path):
-        self.path = path
+    def __init__(self, path, fence=None):
+        """`fence` is passed to every write of this object and of `tick` (write_atomic)."""
+        self.path, self.fence = path, fence
         self.cfg = json.load(open(os.path.join(path, "config.json")))
         fixed = os.path.join(path, "config.sha256")         # absent in a run made before the hash was recorded
         if os.path.exists(fixed) and open(fixed).read().strip() != sha256_file(os.path.join(path, "config.json")):
@@ -145,6 +173,9 @@ class Run:
 
     def p(self, *parts):
         return os.path.join(self.path, *parts)
+
+    def write(self, path, text):
+        write_atomic(path, text, self.fence)
 
     # ---- proposals -------------------------------------------------------------
 
@@ -157,7 +188,7 @@ class Run:
     def publish(self, version, kind, prop, info):
         text = canonical(dict(version=version, kind=kind, proposal=prop.to_json(), fit=info))
         sha = hashlib.sha256(text.encode()).hexdigest()
-        write_atomic(self.p("artifacts", "proposal-v%02d-%s.json" % (version, sha[:16])), text)
+        self.write(self.p("artifacts", "proposal-v%02d-%s.json" % (version, sha[:16])), text)
         return sha
 
     def head(self):
@@ -169,7 +200,7 @@ class Run:
         return json.load(open(self.p("HEAD.json"))) if "HEAD.json" in os.listdir(self.path) else None
 
     def set_head(self, **kw):
-        write_atomic(self.p("HEAD.json"), canonical(kw))
+        self.write(self.p("HEAD.json"), canonical(kw))
         return kw
 
     # ---- plans -----------------------------------------------------------------
@@ -197,8 +228,8 @@ class Run:
                 lines.append("%d %d %d " % (pl["stream"][j], pl["index"][j], pl["ok"][j])
                              + " ".join(repr(float(v)) for v in vals))
             name = self.p("plans", "plan-v%02d-i%06d-i%06d.dat" % (version, covered, per_stream))
-            write_atomic(name, "\n".join(lines) + "\n")
-            write_atomic(name + ".sha256", sha256_file(name) + "\n")
+            self.write(name, "\n".join(lines) + "\n")
+            self.write(name + ".sha256", sha256_file(name) + "\n")
             files.append(name)
         if not files:
             raise SystemExit("version %d has no plan" % version)
@@ -316,7 +347,7 @@ class Run:
                 f.write(text)
                 f.flush()
                 os.fsync(f.fileno())
-            write_atomic(self.p("leases", "lease-%s.json" % stem), canonical(dict(
+            self.write(self.p("leases", "lease-%s.json" % stem), canonical(dict(
                 version=version, seed=self.cfg["seed"], n_max_samples=self.cfg["n_max_samples"],
                 keys=[[int(pl["stream"][i]), int(pl["index"][i])] for i in j],
                 grid_sha256=hashlib.sha256(text.encode()).hexdigest())))
@@ -375,8 +406,10 @@ def tick(run, engines=1, defer=(), busy=(), min_lease_rows=1, hold=False):
     hist = load_history(run, arts, rows, head)
     cur = hist[-1]
     missing = cur["plan"]["ok"] & np.isnan(cur["lnl"])
+    if cfg.get("extrinsic_required") and cur["kind"] == "frozen":
+        missing |= lacks_extrinsic(run, v, cur["plan"], cur["lnl"], (cfg.get("final_of") or {}).get("shards"))
+    coming = set((int(s), int(i)) for ver, s, i in busy if ver == v)
     if missing.any():
-        coming = set((int(s), int(i)) for ver, s, i in busy if ver == v)
         todo = missing & np.array([(int(s), int(i)) not in coming
                                    for s, i in zip(cur["plan"]["stream"], cur["plan"]["index"])])
         if not todo.any():
@@ -412,20 +445,131 @@ def tick(run, engines=1, defer=(), busy=(), min_lease_rows=1, hold=False):
     # A failed row is a property of its point, so more draws fail at the same rate: a count this far
     # above the limit (three standard deviations of a count at the limit) will not come back under it.
     hopeless = res["failed_rows"] > allowed + 3.0 * np.sqrt(max(allowed, 1.0))
-    if res["stop"] or hopeless or head["per_stream"] >= cfg["max_frozen_per_stream"]:
+    # A final stage is for its extrinsic posterior.  By here every row has a sidecar line or was
+    # evaluated in this stage without one, and a row evaluated again gives the same draws, so
+    # draws that are missing or bad stay so: stop before the round is extended.
+    lost = None
+    if cfg.get("extrinsic_required"):
+        sel = np.flatnonzero(cur["plan"]["ok"] & np.isfinite(cur["lnl"]))
+        lost = _extrinsic_records(run, v, cur["plan"], sel, _rows_of(rows, v, cur["plan"], sel))[1].get("error")
+        if lost and coming:                         # a lease still open may be writing them
+            return dict(action="wait", ledger=stat, missing=0)
+    if res["stop"] or hopeless or lost or head["per_stream"] >= cfg["max_frozen_per_stream"]:
         res, tables = certificate(run, hist, rows, stat)
         for name, text in tables.items():
-            write_atomic(run.p(name), text)
-        write_atomic(run.p("certificate.json"), json.dumps(res, indent=1, sort_keys=True))
-        run.set_head(**dict(head, state="DONE" if res["stop"] else "FAILED",
-                            reason="stop rule met" if res["stop"] else (
+            run.write(run.p(name), text)
+        run.write(run.p("certificate.json"), json.dumps(res, indent=1, sort_keys=True))
+        run.set_head(**dict(head, state="DONE" if res["certified"] else "FAILED",
+                            reason="stop rule met" if res["certified"] else lost if lost else (
                                 "%d failed rows of %d draws" % (res["failed_rows"], len(cur["plan"]["ok"])) if hopeless
                                 else "draw limit reached with a check failing")))
-        return dict(action="done" if res["stop"] else "failed", n_eff=res["estimate"]["n_eff"])
+        return dict(action="done" if res["certified"] else "failed", n_eff=res["estimate"]["n_eff"])
     per = estimator.extend(cfg, head["per_stream"], res["forecast_more"])
     run.set_head(**dict(head, per_stream=per))
     return dict(action="again", note="frozen round extended to %d per stream" % per, n_eff=res["estimate"]["n_eff"],
                 checks=res["checks"], efficiency=res["efficiency"])
+
+
+def lacks_extrinsic(run, version, pl, lnl, copied=None):
+    """Rows of a frozen version with a finite ln L and no sidecar line (extrinsic.py): under the
+    configuration key `extrinsic_required` (a final stage) the tick leases them again.  A row is
+    the same when evaluated again, so its first row stands and the new run adds the draws.
+    `copied` names the shards the final stage copied from its run.  A key with a row in any other
+    shard was evaluated here already; an engine that wrote no draws for it will not write them on
+    a second try, so it is not leased again, and the final stage fails (`tick`)."""
+    # Shards first: a row's sidecar line is written before the row, so a row read here has its line
+    # by the time the sidecars are read, even while an engine is writing.
+    tried = set()
+    if copied is not None:
+        copied = set(copied)
+        for f in sorted(glob.glob(run.p("ledger", "shard-*.jsonl"))):
+            if os.path.basename(f) in copied:
+                continue
+            for line in open(f).read().split("\n"):
+                try:
+                    r = json.loads(line)
+                except ValueError:                      # empty, or the partial last line of a killed engine
+                    continue
+                if r.get("v") == version:
+                    tried.add((r["v"], r["s"], r["i"]))
+    side = extrinsic.read_sidecars(run.p("ledger"), version)
+    return pl["ok"] & np.isfinite(lnl) & np.array(
+        [(version, int(s), int(i)) not in side and (version, int(s), int(i)) not in tried
+         for s, i in zip(pl["stream"], pl["index"])], dtype=bool)
+
+
+# Directories a final stage copies from its certified run; the rest it starts empty.
+FINAL_COPIED = ("artifacts", "plans", "leases", "ledger")
+# Settings a final stage may change: how far and in what steps the frozen round grows.  The rest
+# are the certified run's: they made the copied rows and plans (seed, n_streams, n_max_samples),
+# shift the reported ln Z (lnl_offset), or are the checks the certificate rests on.
+FINAL_SETTINGS = ("max_frozen_per_stream", "min_extension", "extension_margin", "extension_factor")
+
+
+def make_final(parent, child, target_n_eff, overrides=None, engine_update=None):
+    """Start a final stage of the certified run `parent` in the new directory `child`.
+
+    The child is a copy of the parent's proposals, plans, leases and rows, at the parent's
+    frozen version, with a larger target (`target_n_eff`), `extrinsic_required` set, and
+    `final_of` naming the parent and the hash of its certificate.  Its HEAD is the parent's,
+    set back to FROZEN, so the next tick leases the extrinsic draws the parent's frozen rows lack
+    and then extends the same frozen round until the stop rule holds at the new target.  The
+    parent is not changed, so its certificate stays verifiable.  `max_frozen_per_stream` is
+    raised to twice the draws the parent's efficiency forecasts, unless `overrides` sets it;
+    `overrides` may hold the keys of FINAL_SETTINGS only.  The stage certifies only with its
+    extrinsic posterior table.
+    `engine_update` is merged into the copied engine.json, whose run-directory paths are
+    rewritten to the child's.  Returns the child's configuration."""
+    parent, child = os.path.abspath(parent), os.path.abspath(child)
+    prun = Run(parent)
+    head = prun.head() or {}
+    cert_path = prun.p("certificate.json")
+    if head.get("state") != "DONE" or not os.path.exists(cert_path):
+        raise SystemExit("rift-run final: %s is not a finished run with a certificate (state %s)"
+                         % (parent, head.get("state")))
+    cert = json.load(open(cert_path))
+    if not cert.get("certified"):
+        raise SystemExit("rift-run final: the certificate of %s is not certified" % parent)
+    if os.path.exists(os.path.join(child, "config.json")):
+        raise FileExistsError("config.json exists in %s" % child)
+    cfg = dict(prun.cfg)
+    n_eff, per = float(cert["estimate"]["n_eff"]), int(cert["per_stream"])
+    if target_n_eff <= n_eff:
+        raise SystemExit("rift-run final: target n_eff %g is not above the certified %g" % (target_n_eff, n_eff))
+    cfg.update(target_n_eff=float(target_n_eff),
+               max_frozen_per_stream=max(int(cfg["max_frozen_per_stream"]),
+                                         int(np.ceil(2.0 * per * target_n_eff / max(n_eff, 1.0)))))
+    fixed = sorted(set(overrides or {}) - set(FINAL_SETTINGS))
+    if fixed:
+        raise SystemExit("rift-run final: --set %s: a final stage keeps the certified run's settings and reuses its "
+                         "rows; it may set only %s" % (", ".join(fixed), ", ".join(FINAL_SETTINGS)))
+    cfg.update({k: type(DEFAULTS[k])(v) for k, v in (overrides or {}).items()})
+    if cfg["min_extension"] < 1 or cfg["max_frozen_per_stream"] < per:
+        raise SystemExit("rift-run final: min_extension must be at least 1 and max_frozen_per_stream at least the "
+                         "certified round's %d" % per)
+    shards = sorted(os.path.basename(f) for f in glob.glob(prun.p("ledger", "shard-*.jsonl")))
+    cfg.update(extrinsic_required=True,
+               final_of=dict(run=parent, certificate_sha256=sha256_file(cert_path), version=int(cert["version"]),
+                             per_stream=per, n_eff=n_eff, shards=shards))
+    import shutil
+    os.makedirs(child, exist_ok=True)
+    for d in FINAL_COPIED:
+        if os.path.isdir(prun.p(d)):
+            shutil.copytree(prun.p(d), os.path.join(child, d), dirs_exist_ok=False)
+    engine = json.load(open(prun.p("engine.json")))
+    for k in ("command", "resident_command", "cleanup"):
+        if isinstance(engine.get(k), str):
+            engine[k] = engine[k].replace(parent, child)
+    engine.update(engine_update or {})
+    write_atomic(os.path.join(child, "engine.json"), json.dumps(engine, indent=1, sort_keys=True))
+    if engine.get("cleanup"):
+        os.makedirs(os.path.dirname(engine["cleanup"]), exist_ok=True)
+    write_atomic(os.path.join(child, "HEAD.json"),
+                 canonical(dict({k: v for k, v in head.items() if k != "reason"}, state="FROZEN")))
+    # config.json last: it marks the directory as a started run
+    write_atomic(os.path.join(child, "config.json"), json.dumps(cfg, indent=1, sort_keys=True))
+    write_atomic(os.path.join(child, "config.sha256"), sha256_file(os.path.join(child, "config.json")) + "\n")
+    return cfg
 
 
 def certificate(run, hist, rows, stat):
@@ -437,7 +581,7 @@ def certificate(run, hist, rows, stat):
     engine_file = run.p("engine.json")
     res.update(format=CERT_FORMAT, certified_on=cpu_model(), version=v, per_stream=per_stream,
                draws=int(len(cur["plan"]["ok"])), ledger=stat,
-               open_indices=int((cur["plan"]["ok"] & np.isnan(cur["lnl"])).sum()), certified=res["stop"],
+               open_indices=int((cur["plan"]["ok"] & np.isnan(cur["lnl"])).sum()),
                proposals=[os.path.basename(f) for f in sorted(glob.glob(run.p("artifacts", "proposal-v??-*.json")))],
                plans={os.path.basename(f): sha256_file(f) for f in run.plan_files(v)[0]},
                fits=[h["fit"] for h in hist if h["fit"]], config=cfg,
@@ -455,7 +599,13 @@ def certificate(run, hist, rows, stat):
                         "`engine_history` with more than one entry means the engine file changed during the run "
                         "and a start accepted the change as giving the same likelihood."))
     tables = product_tables(run, cur, rows, v, res)
+    # A final stage promises the joint extrinsic posterior: without that table it is not certified.
+    res["certified"] = bool(res["stop"] and (not cfg.get("extrinsic_required") or extrinsic.EXTRINSIC_TABLE in tables))
     return res, tables
+
+
+def _rows_of(rows, version, pl, sel):
+    return [rows[(version, int(pl["stream"][j]), int(pl["index"][j]))] for j in sel]
 
 
 def product_tables(run, cur, rows, version, res):
@@ -469,7 +619,7 @@ def product_tables(run, cur, rows, version, res):
         res["products"] = dict(posterior_weighted=0, posterior_samples=0, sha256={})
         return {}
     ln_w = lnl[sel] + pl["ln_pq"][sel]
-    mine = [rows[(version, int(pl["stream"][j]), int(pl["index"][j]))] for j in sel]
+    mine = _rows_of(rows, version, pl, sel)
     sigma = np.array([r.get("sigma") or 0.0 for r in mine])
     table = np.column_stack([lnl[sel] + run.cfg["lnl_offset"], sigma, pl["grid"][sel]])
     head = run.cfg["grid_header"]
@@ -485,9 +635,51 @@ def product_tables(run, cur, rows, version, res):
            "posterior_samples.dat": text(table[rng.choice(len(sel), size=n_out, p=w / w.sum())])}
     collapsed = np.array([bool(r.get("collapsed")) for r in mine])
     res["collapsed"] = dict(rows=int(collapsed.sum()), weight_share=float(w[collapsed].sum() / w.sum()))
+    extr = extrinsic_table(run, version, pl, sel, ln_w, mine, n_out)
+    if extr is not None:
+        info, text = extr
+        if text is not None:
+            out[extrinsic.EXTRINSIC_TABLE] = text
     res["products"] = dict(posterior_weighted=int(len(sel)), posterior_samples=n_out,
                            sha256={k: hashlib.sha256(v.encode()).hexdigest() for k, v in out.items()})
+    if extr is not None:
+        res["products"]["extrinsic"] = info
     return out
+
+
+def _extrinsic_records(run, version, pl, sel, mine):
+    """The sidecar lines of the rows `sel`, whose ledger lines are `mine`, and their counts.
+    `info["error"]` says why they give no table: an OK row with no sidecar line, a line whose ln L
+    is not its row's, a line whose draws failed, or a distance draw off the lookup table."""
+    by_key = extrinsic.read_sidecars(run.p("ledger"), version)
+    recs = [by_key.get((version, int(pl["stream"][j]), int(pl["index"][j]))) for j in sel]
+    bad = dict(missing=sum(r is None for r in recs),
+               lnL_mismatch=sum(r is not None and r.get("lnL") != m.get("lnL") for r, m in zip(recs, mine)),
+               failed=sum(r is not None and "error" in r for r in recs))
+    checks = [float(r["dist_check"]) for r in recs if r is not None and "dist_check" in r]
+    info = dict(rows=len(recs), dist_check_max=max(checks) if checks else None, **bad)
+    if not recs or any(bad.values()) or (checks and max(checks) > extrinsic.DIST_CHECK_MAX):
+        info["error"] = ("extrinsic draws incomplete or inconsistent with the rows; %s not written"
+                         % extrinsic.EXTRINSIC_TABLE)
+    return recs, info
+
+
+def extrinsic_table(run, version, pl, sel, ln_w, mine, n_out):
+    """The frozen round's joint samples with extrinsic parameters (RIFT/ledger/extrinsic.py), or
+    None when no row has a sidecar line and the run is not a final stage.  Returns (info, text):
+    text is None when the rows' draws give no table (_extrinsic_records).  Only a final stage's
+    certificate depends on it."""
+    recs, info = _extrinsic_records(run, version, pl, sel, mine)
+    if info["missing"] == len(recs) and not run.cfg.get("extrinsic_required"):
+        return None
+    if "error" in info:
+        return info, None
+    k = min(len(r["ra"]) for r in recs)
+    n = int(k * n_out)
+    rng = np.random.default_rng([run.cfg["seed"], 910])
+    text, pick, _ = extrinsic.posterior_table(pl["grid"][sel], recs, ln_w, n, rng, float(recs[0]["tref"]), float(n_out))
+    info.update(draws_per_row=k, samples=n, distinct_rows=int(len(set(pick.tolist()))))
+    return info, text
 
 
 def status(run):
@@ -599,14 +791,17 @@ def verify_certificate(run, inputs=None):
         cert = json.load(open(run.p("certificate.json")))
         res, tables = certificate(run, hist, rows, stat)
         res = json.loads(canonical(res))
-        made, exact, apart, drawn = cert.get("certified_on"), True, 0.0, "posterior_samples.dat"
+        made, exact, apart, drawn = cert.get("certified_on"), True, 0.0, DRAWN_TABLES
         if cert.get("format", 1) == CERT_FORMAT and made is not None and made != here:
             exact, mine, theirs = False, dict(res, certified_on=made), json.loads(canonical(cert))
             for c in (mine, theirs):
-                (c.get("products") or {}).get("sha256", {}).pop(drawn, None)
+                for name in drawn:
+                    (c.get("products") or {}).get("sha256", {}).pop(name, None)
+                (c.get("products") or {}).pop("extrinsic", None)
             parts = {k: _apart_from_floats(mine.get(k), theirs.get(k)) for k in set(mine) | set(theirs)}
             differs = sorted(k for k, (same, _) in parts.items() if not same)
-            skipped = sorted(k for k in parts if _has_float(mine.get(k)) or _has_float(theirs.get(k))) + [drawn]
+            skipped = sorted(k for k in parts if _has_float(mine.get(k)) or _has_float(theirs.get(k))) + [
+                name for name in drawn if name in tables]
             apart = max(d for _, d in parts.values())
         elif cert.get("format", 1) == CERT_FORMAT:
             differs = sorted(k for k in set(res) | set(cert) if canonical(res.get(k)) != canonical(cert.get(k)))
@@ -624,9 +819,11 @@ def verify_certificate(run, inputs=None):
                          for f in run.plan_files(len(arts))[0]},
             tables_match={name: os.path.exists(run.p(name))
                           and sha256_file(run.p(name)) == (
-                              hashlib.sha256(text.encode()).hexdigest() if exact or name != drawn
+                              hashlib.sha256(text.encode()).hexdigest() if exact or name not in drawn
                               else (cert.get("products") or {}).get("sha256", {}).get(name))
                           for name, text in tables.items()})
+        if off_noloop(run.head()):                # the certificate was written before the lines were found
+            out["certificate"].update(same_result=False, differs=differs + ["HEAD.json: " + OFF_REASON])
     elif (run.head() or {}).get("state") == "DONE":
         out["certificate"] = dict(same_result=False, differs=["certificate.json is missing"], plans_match={},
                                   tables_match={}, exact=True)

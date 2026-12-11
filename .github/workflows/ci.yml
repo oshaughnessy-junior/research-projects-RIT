@@ -716,6 +716,8 @@ jobs:
             asimov-spec: 'asimov>=0.7,<0.8'
           - asimov-series: '0.8'
             asimov-spec: 'asimov==0.8.0'
+          - asimov-series: '0.8.1'
+            asimov-spec: 'asimov==0.8.1'
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-python@v5

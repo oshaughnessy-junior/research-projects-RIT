@@ -598,7 +598,8 @@ def _per_m_modes_xp(xp, P, Lmax, srate, seglen, f22_start, post, fd_standoff_fac
     m1, m2 = P.m1 / lal.MSUN_SI, P.m2 / lal.MSUN_SI
     s = lalsim.SimInspiralFinalBlackHoleSpinBound(P.s1z, P.s2z)
     t_merge = lalsim.SimInspiralMergeTimeBound(P.m1, P.m2) + lalsim.SimInspiralRingdownTimeBound(P.m1 + P.m2, s)
-    epoch = -(n * dt) * centring
+    n_roll = int(n * (1 - centring))
+    epoch = -(n - n_roll) * dt   # follows the integer roll, as lsu.hlmoft does (issue 559)
     out = {}
     for am in range(1, Lmax + 1):
         modes = [(l, sg * am) for (l, m) in XHM_MODES if m == am and l <= Lmax for sg in (1, -1)]
@@ -615,7 +616,7 @@ def _per_m_modes_xp(xp, P, Lmax, srate, seglen, f22_start, post, fd_standoff_fac
         hp[0] = 0.
         H = H[:, :n] * xp.asarray(hp[:n])
         h = -xp.fft.ifft(xp.fft.ifftshift(H, axes=-1), axis=-1) * (n * df)
-        h = xp.roll(h, -int(n * (1 - centring)), axis=-1)
+        h = xp.roll(h, -n_roll, axis=-1)
         ntaper = max(int(0.01 * n), int(1. / (fmin * dt)))
         ntaper_end = int(min(ntaper, max(int(fd_end_taper_max_time / dt), 1)))
         w = np.ones(n)

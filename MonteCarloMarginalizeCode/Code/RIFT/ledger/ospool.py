@@ -69,7 +69,8 @@ import threading
 import time
 
 from . import controller, spool
-from .inproc import EXIT_BUDGET, _log
+from .extrinsic import SIDECAR_PREFIX
+from .inproc import EXIT_BUDGET, EXIT_DONE, EXIT_FAILED, EXIT_REDLINE, _log
 
 PILOT_RE = re.compile(r"^[A-Za-z0-9_-]+$")
 PACKET_RE = re.compile(r"^(?P<pilot>[A-Za-z0-9_-]+)\.(?P<seq>\d{8})\.(?P<sha>[0-9a-f]{16})\.pkt$")
@@ -112,12 +113,14 @@ def stem_of(base):
 
 
 def owns(stem, name):
-    """Is `name` a file of the lease with this stem under ledger/: its shard, or a row-keyed
-    sidecar named after the shard (shard-<stem>.<anything>, shard-<stem>-..., shard-<stem>_...)?
-    Neither its in-flight file nor the strike file the station writes beside it."""
-    head = "shard-%s" % stem
-    return (name.startswith(head) and name[len(head):][:1] in (".", "-", "_") and not name.endswith(".inflight")
-            and not name.endswith("-ctl.jsonl") and ".tmp." not in name)
+    """Is `name` a file of the lease with this stem under ledger/: its shard, its extrinsic
+    draws (extrinsic.sidecar_path), or a row-keyed sidecar named after either (shard-<stem>.<anything>,
+    shard-<stem>-..., shard-<stem>_...)?  Neither its in-flight file nor the strike file the
+    station writes beside it."""
+    for head in ("shard-" + stem, SIDECAR_PREFIX + stem):
+        if name.startswith(head) and name[len(head):][:1] in (".", "-", "_"):
+            return not name.endswith((".inflight", "-ctl.jsonl")) and ".tmp." not in name
+    return False
 
 
 def needs_sky_fit(engine, head):
@@ -526,6 +529,11 @@ class Station:
         """One pass: ingest, tick, assign, downlink.  Returns the tick's action."""
         self.ingest()
         act = self.sp.tick(self.fleet, self.min_lease_rows)
+        if any(pl["exited"] == EXIT_REDLINE for pl in self.state["pilots"].values()):
+            # The pilot stopped its own copy of the run.  Its record says so too, unless the lease
+            # was already closed as lost; and a run that is DONE has no later tick.
+            self.sp.off = self.sp.off or 1
+            self.sp.stop_off(1.0)
         self.assign()
         self.downlink()
         return act
@@ -536,7 +544,6 @@ def station(run_dir, duration=3300.0, poll=2.0, fleet=1, stale_after=600.0, min_
     (flock on ctl/station.lock; the AP is one host).  Returns the run's exit status when the run
     is over and every pilot it knows has left or `linger` seconds have passed, else EXIT_BUDGET."""
     import fcntl
-    from .inproc import EXIT_DONE, EXIT_FAILED, EXIT_REDLINE
     os.makedirs(os.path.join(run_dir, "ctl"), exist_ok=True)
     lockf = open(os.path.join(run_dir, "ctl", "station.lock"), "a")
     try:
@@ -558,7 +565,7 @@ def station(run_dir, duration=3300.0, poll=2.0, fleet=1, stale_after=600.0, min_
                     st.log("station end", state=head["state"], pilots_left=live)
                     if head["state"] == "DONE":
                         return EXIT_DONE
-                    return EXIT_REDLINE if "NoLoop" in head.get("reason", "") else EXIT_FAILED
+                    return EXIT_REDLINE if controller.off_noloop(head) else EXIT_FAILED
             time.sleep(poll)
         st.log("station budget")
         return EXIT_BUDGET
@@ -634,7 +641,9 @@ class Relay:
         card = spool.read_json(self.r("spool", "pilots", self.me + ".json"))
         held = list((card or {}).get("leases", []))
         for stem in sorted(self.stems):
-            for path in sorted(glob.glob(self.r("ledger", "shard-%s*" % stem))):
+            # The shard is read before its draws, which the engine writes first: a row sent has its draws.
+            for path in [p for head in ("shard-", SIDECAR_PREFIX)
+                         for p in sorted(glob.glob(self.r("ledger", "%s%s*" % (head, stem))))]:
                 n = os.path.basename(path)
                 if not owns(stem, n):
                     continue

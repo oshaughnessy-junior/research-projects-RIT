@@ -180,6 +180,7 @@ def _ile_parser() -> argparse.ArgumentParser:
     ap.add_argument("--internal-waveform-extra-lalsuite-args", dest="extra_lalsuite_args", default=None)
     ap.add_argument("--internal-waveform-extra-kwargs", dest="extra_kwargs", default=None)
     ap.add_argument("--internal-precompute-ignore-threshold", dest="ignore_threshold", type=float, default=None)
+    ap.add_argument("--no-memory", dest="no_memory", action="store_true", default=False)
     ap.add_argument("--internal-use-gwpy", dest="use_gwpy", action="store_true", default=False)
     ap.add_argument("--interpolate-time", dest="interpolate_time", default=None)
     ap.add_argument("--q-time-pregrid-factor", dest="q_time_pregrid_factor", type=int, default=1)
@@ -329,6 +330,7 @@ def parse_ile_event_config(
         "fd_no_condition": bool(opts.fd_no_condition),
         "extra_waveform_kwargs": extra_waveform_kwargs,
         "ignore_threshold": opts.ignore_threshold,
+        "no_memory": bool(opts.no_memory),
         "use_gwpy": bool(opts.use_gwpy),
         "time_interp": time_interp,
         "q_time_pregrid_factor": q_factor,
@@ -565,6 +567,9 @@ def _worker_precompute_row(args: tuple[Sequence[float], dict[str, Any]]) -> tupl
             quiet=True,
             skip_interpolation=True,
             ignore_threshold=cfg.get("ignore_threshold"),
+            # ILE's default is False; PrecomputeLikelihoodTerms' own default, True, drops the
+            # m = 0 modes of aligned-spin points.
+            no_memory=bool(cfg.get("no_memory", False)),
             extra_waveform_kwargs=dict(cfg.get("extra_waveform_kwargs") or {}),
         )
         if guess_snr is not None and not np.isfinite(float(guess_snr)):

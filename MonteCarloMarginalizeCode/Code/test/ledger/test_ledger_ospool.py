@@ -21,7 +21,7 @@ import numpy as np
 import pytest
 
 from ledger_common import CODE, RIFT_RUN
-from RIFT.ledger import controller, ospool
+from RIFT.ledger import controller, inproc, ospool, spool
 
 BOX = ["--mc-range", "[21.4, 42.0]", "--eta-range", "[0.0454, 0.25]", "--chi-max", "0.99"]
 SIZES = ["--set", "seed=7", "--set", "learn_per_stream=250", "--set", "frozen_per_stream=250",
@@ -202,6 +202,53 @@ def test_a_point_that_kills_the_engine_twice_is_failed_in_the_run_directory(tmp_
     assert state["strikes"] == {key: 2}
     for p in pilots:
         p.wait(timeout=60)
+
+
+def test_a_final_stage_over_the_link_keeps_the_extrinsic_draws(inproc_run, tmp_path):
+    """Protects: the extrinsic draws a pilot's engine writes beside its shard reach the run
+    directory, so a final stage whose pilots are OSPool jobs certifies with its extrinsic table.
+    Oracle: metamorphic, against the one-process final stage of the same run: same estimate, and
+    the table equal byte for byte."""
+    here, ap = tmp_path / "here", tmp_path / "ap"
+    for d in (here, ap):
+        controller.make_final(str(inproc_run), str(d), 1500, {}, {})
+    draws = dict(LEDGER_FAKE_EXTRINSIC="3")
+    cmd = [sys.executable, "-B", RIFT_RUN, "--run-dir", str(here), "--resident-backend", "fake"]
+    assert subprocess.run(cmd, env=_env(draws), timeout=300).returncode == 0
+    st = _station(ap, ["--fleet", "2", "--station-for", "120"], sizes=())
+    pilots = [_pilot(ap, tmp_path / ("w%d" % k), env=draws) for k in (1, 2)]
+    assert st.wait(timeout=150) == 0
+    assert [p.wait(timeout=60) for p in pilots] == [0, 0]
+    cert = _same_certificate(here, ap)
+    info = cert["products"]["extrinsic"]
+    assert cert["certified"] and not (info["missing"] or info["lnL_mismatch"] or info["failed"]), info
+    a, b = (open(os.path.join(str(d), "extrinsic_posterior_samples.dat")).read() for d in (here, ap))
+    assert a == b and a.count("\n") > 1000
+    assert not _events(ap, "refused")
+
+
+@pytest.mark.parametrize("state", ["RUNNING", "DONE"])
+def test_a_pilot_off_the_noloop_path_stops_the_run_after_its_lease_was_closed(tmp_path, state):
+    """Protects: a pilot whose engine left the NoLoop path stops the run at the station (status 5)
+    also when the station had closed its lease with a record that does not say so, and when the run
+    was DONE.  Oracle: analytic."""
+    ap = tmp_path / "ap"
+    st = _station(ap, ["--fleet", "1", "--station-for", "40", "--stale-after", "60"])
+    pilot = _pilot(ap, tmp_path / "w1", env=dict(LEDGER_FAKE_OFF_NOLOOP="1", LEDGER_FAKE_SLEEP="0.2"))
+    t_end = time.time() + 60
+    logs = os.path.join(str(tmp_path), "w1", "run", "logs", "*.log")
+    while not any(inproc._off_noloop(f) for f in glob.glob(logs)) and time.time() < t_end:
+        time.sleep(0.05)
+    base = _events(ap, "assign")[0]["lease"]
+    st.send_signal(signal.SIGSTOP)
+    rec = dict(lease=base, shard="", rows=0, missing=1, status=None, killed=True, wall=1.0, off_noloop=0,
+               in_flight=None, stale=True, pilot="p", host="h")
+    assert spool.create_exclusive(os.path.join(str(ap), "spool", "done", base + ".json"), json.dumps(rec))
+    run = controller.Run(str(ap))
+    run.set_head(**dict(run.head(), state=state))
+    st.send_signal(signal.SIGCONT)
+    assert pilot.wait(timeout=60) == 5
+    assert st.wait(timeout=60) == 5 and controller.off_noloop(run.head())
 
 
 def test_one_lease_is_out_until_the_sky_proposal_is_in_the_run_directory(tmp_path):

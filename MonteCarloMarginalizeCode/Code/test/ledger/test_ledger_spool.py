@@ -16,6 +16,7 @@ import shutil
 import signal
 import subprocess
 import sys
+import threading
 import time
 
 import numpy as np
@@ -83,7 +84,8 @@ def test_pilots_sharing_a_directory_give_the_one_host_certificate(clean_run, tmp
     assert len(recs) == len(leases) == b["ledger"]["shards"] and not any(r["killed"] or r["missing"] for r in recs)
     assert len(set(r["pilot"] for r in recs)) >= 2
     assert os.listdir(os.path.join(run_dir, "spool", "open")) == os.listdir(os.path.join(run_dir, "spool", "claimed")) == []
-    assert not os.path.exists(os.path.join(run_dir, "ctl", "tick.lock"))
+    for d, name in ((os.path.join(run_dir, "ctl"), "tick.lock"), (run_dir, "start.lock")):
+        assert spool.Lock(os.path.join(d, name), "the test").take()             # every pilot marked its turns free
 
 
 def test_a_pilot_that_vanishes_costs_no_point(clean_run, tmp_path):
@@ -238,7 +240,7 @@ def test_a_pilot_whose_engine_cannot_start_leaves_and_the_other_finishes(clean_r
     Oracle: metamorphic, and analytic for the lease count."""
     run_dir = str(tmp_path / "bad")
     os.makedirs(os.path.join(run_dir, "ctl"))
-    for lock in (os.path.join(run_dir, "ctl", "tick.lock"), os.path.join(run_dir, "start.lock")):
+    for lock in (os.path.join(run_dir, "ctl", "tick.lock.00000007"), os.path.join(run_dir, "start.lock.00000001")):
         open(lock, "w").write("a-dead-pilot")
         os.utime(lock, (time.time() - 3600, time.time() - 3600))
     cmd, env = _command(run_dir, ["--transport", "spool", "--fleet", "2", "--poll", "0.2"])
@@ -406,7 +408,7 @@ def test_verify_reads_an_older_certificate_and_refuses_a_damaged_run(clean_run, 
     """Protects: `rift-run verify` passes a certificate written before fields were added, on
     the fields it holds, and still fails it when one of those is wrong; it fails a certificate
     of the current format with a field too many or too few, and a finished run with no
-    certificate; a plan with bytes missing from its last number, or with one row in place of
+    certificate, or one that was stopped later for lines off the NoLoop path; a plan with bytes missing from its last number, or with one row in place of
     another, is refused by name.  Oracle: analytic.  The run without a certificate goes through
     `rift-run verify`; the other cases run its certificate part in this process, with the fits
     of that run, and take the exit status from the function `rift-run` uses."""
@@ -428,6 +430,11 @@ def test_verify_reads_an_older_certificate_and_refuses_a_damaged_run(clean_run, 
         return status, said["certificate"]
 
     assert check(cert)[0] == 0
+    run = controller.Run(run_dir)
+    head = run.head()
+    inproc._stop_off_noloop(run_dir, 1)                     # lines found after the certificate was written
+    assert check(cert)[0] == 1, "the certificate of a run stopped for lines off the NoLoop path"
+    run.set_head(**head)
     old = {k: v for k, v in cert.items() if k not in ("format", "engine_history", "engine_sha256", "collapsed")}
     old.update(reading="an earlier wording", products={k: v for k, v in cert["products"].items() if k != "sha256"})
     status, said = check(old)
@@ -605,18 +612,24 @@ def test_verify_compares_a_certificate_bit_for_bit_only_on_the_cpu_model_that_wr
     assert check(lambda c, d: {k: v for k, v in c.items() if k != "certified_on"})[0] == 1, "format 3 with no model"
 
 
-@pytest.mark.parametrize("case", ["stopped", "landing", "settled"])
+@pytest.mark.parametrize("case", ["stopped", "landing", "settled", "closed"])
 def test_a_line_off_the_noloop_path_stops_the_run_whichever_tick_reads_it(tmp_path, monkeypatch, case):
     """Protects: no version closes on the rows of an engine off the NoLoop path.  The record that
     carries the line may be of a launch that was stopped; it may land while a tick runs, after
     that tick listed the records; or a ticker may have died after it wrote the record as
-    settled and before it stopped the run.  Each time the run is FAILED with one proposal
+    settled and before it stopped the run; or the lease was closed as stale before its engine
+    wrote the line, and no pilot of it is left to say so.  Each time the run is FAILED with one proposal
     version, and a tick that cannot yet read a record closes nothing.  Oracle: analytic."""
     run_dir, a, b = _two_leases(tmp_path)
     (ta, _), (tb, _) = a.claim(), b.claim()
     a.beat([ta["base"]])
     b.beat([tb["base"]])
     _engine_here(run_dir, ta)
+    if case == "closed":
+        open(os.path.join(run_dir, "logs", tb["base"] + ".log"), "w").close()
+        rec = dict(inproc.lease_record(tb, tb["base"], os.path.join(run_dir, "logs", tb["base"] + ".log"), None, True, 1.0),
+                   pilot="b", stale=True)
+        assert rec["off_noloop"] == 0 and spool.create_exclusive(b.p("done", tb["base"] + ".json"), json.dumps(rec))
     _engine_here(run_dir, tb, off_noloop=True)             # every row of version 1 is in; b's log has the line
     _record(a, run_dir, ta)
     a.beat([])
@@ -626,13 +639,13 @@ def test_a_line_off_the_noloop_path_stops_the_run_whichever_tick_reads_it(tmp_pa
     elif case == "settled":
         _record(b, run_dir, tb)
         controller.write_atomic(state_file, json.dumps(dict(launches=0, strikes={}, settled=[ta["base"], tb["base"]])))
-    else:
+    elif case == "landing":
         write = controller.write_atomic
 
-        def landing(path, text):                           # the state is written between the two listings of done/
+        def landing(path, text, *fence):                   # the state is written between the two listings of done/
             if path == state_file and tb["base"] + ".json" not in os.listdir(b.p("done")):
                 _record(b, run_dir, tb)
-            return write(path, text)
+            return write(path, text, *fence)
         monkeypatch.setattr(controller, "write_atomic", landing)
     acts = [a.tick(2, 32)]
     if case == "landing":
@@ -705,6 +718,276 @@ def test_a_ticket_claimed_during_a_tick_is_not_leased_again(tmp_path, monkeypatc
     assert len(os.listdir(os.path.join(run_dir, "artifacts"))) == 1
 
 
+def _an_hour_without_life(lock):
+    """The files of every turn of `lock` look an hour old to the pilots."""
+    for f in glob.glob(lock.path + ".0*"):
+        os.utime(f, (time.time() - 3600, time.time() - 3600))
+
+
+def _published(run_dir):
+    """{path: content} of every file a tick publishes; the pilots' own logs are not among them."""
+    names = [f for d in ("artifacts", "plans", "leases", "spool/open") for f in glob.glob(os.path.join(run_dir, d, "*"))]
+    names += [os.path.join(run_dir, "HEAD.json"), os.path.join(run_dir, "ctl", "supervisor_state.json")]
+    return {f: open(f).read() for f in names if ".tmp." not in f and (not f.endswith(".dat") or os.sep + "plans" + os.sep in f)}
+
+
+@pytest.mark.parametrize("case", ["claimed ticket", "keys of a claimed one", "keys of an open one"])
+def test_a_tick_ends_while_the_rows_of_a_lease_that_is_out_cannot_be_read(tmp_path, monkeypatch, case):
+    """Protects: a lease that is out, and whose ticket or keys this host cannot read for the
+    moment, is not taken as absent: its rows get no second lease and no version closes before its
+    record is read.  Oracle: analytic (nothing published; the next tick that can read waits)."""
+    run_dir, a, b = _two_leases(tmp_path)
+    ta, _ = a.claim()
+    _engine_here(run_dir, ta)
+    _record(a, run_dir, ta)
+    if case == "keys of an open one":
+        (tb,) = [spool.read_json(a.p("open", n)) for n in a.names("open")]
+    else:                                                   # every row is in, and its record is still to come
+        tb, _ = b.claim()
+        b.beat([tb["base"]])
+        _engine_here(run_dir, tb)
+    read, hidden = spool.read_json, "claimed" + os.sep + tb["base"] if case == "claimed ticket" else tb["keys"]
+    before = {f: t for f, t in _published(run_dir).items() if "supervisor_state" not in f}
+    with monkeypatch.context() as m:
+        m.setattr(spool, "read_json", lambda path: None if hidden in path else read(path))
+        assert a.tick(2, 32) is None
+    assert before == {f: t for f, t in _published(run_dir).items() if "supervisor_state" not in f}
+    assert a.tick(2, 32) == "wait"
+
+
+def _ready_to_close(where):
+    """As _two_leases, with every row of version 1 in and both records written: a tick fits version 2."""
+    run_dir, a, b = _two_leases(where)
+    for sp in (a, b):
+        ticket, _ = sp.claim()
+        _engine_here(run_dir, ticket)
+        _record(sp, run_dir, ticket)
+    return run_dir, a, b
+
+
+def test_a_ticker_that_lost_the_lock_publishes_nothing_more(tmp_path, monkeypatch):
+    """Protects: pilot A stands still in a tick until B, on another CPU model, breaks its lock and
+    advances the run; when A goes on it publishes nothing, so no version has two proposals and B's
+    HEAD, plan, leases and state stand.  A is stopped once inside the fit, and once before each file
+    a tick publishes.  Oracle: metamorphic (the files after A's tick are the files B left)."""
+    me = ["a"]
+    monkeypatch.setattr(controller, "cpu_model", lambda: "the CPU of " + me[0])      # `fitted_on`: other bytes for one fit
+    monkeypatch.setattr(controller.socket, "gethostname", lambda: me[0])             # names the temporary files
+
+    def b_takes_over(run_dir, a, b):
+        _an_hour_without_life(a.lock)
+        me[0], b.owed = "b", True                           # B ticks also when a ticket is already out
+        assert b.tick(2, 32) in ("run", "wait")
+        me[0] = "a"
+        return _published(run_dir)
+
+    (tmp_path / "fit").mkdir()
+    run_dir, a, b = _ready_to_close(tmp_path / "fit")
+    fit, left = controller.fit_next, []
+
+    def slow_fit(run, hist):
+        got = fit(run, hist)
+        if not left:
+            left.append(None)
+            left[0] = b_takes_over(run_dir, a, b)
+        return got
+    with monkeypatch.context() as m:
+        m.setattr(controller, "fit_next", slow_fit)
+        assert a.tick(2, 32) is None
+    assert _published(run_dir) == left[0]
+    assert len(controller.Run(run_dir).artifacts()) == 2
+
+    write = controller.write_atomic
+    for n in range(1, 40):
+        (tmp_path / str(n)).mkdir()
+        run_dir, a, b = _ready_to_close(tmp_path / str(n))
+        writes, left = [], []
+
+        def lost_before_write_n(path, text, *fence):        # not at a fence, so a write that has none is seen
+            if me[0] == "a":
+                writes.append(path)
+                if len(writes) == n:
+                    left.append(b_takes_over(run_dir, a, b))
+            return write(path, text, *fence)
+        with monkeypatch.context() as m:
+            m.setattr(controller, "write_atomic", lost_before_write_n)
+            act = a.tick(2, 32)
+        if len(writes) < n:                                 # A wrote fewer files than n: no takeover, a whole tick
+            assert act == "run"
+            break
+        assert act is None and _published(run_dir) == left[0], writes[-1]
+        assert len(controller.Run(run_dir).artifacts()) == 2
+    assert n == 10           # state, proposal, HEAD, plan and its hash, two leases, two tickets: nine files
+
+
+def test_a_lock_outlives_its_limit_while_its_holder_lives_and_not_longer(tmp_path):
+    """Protects: a fit longer than the lock's limit does not lose the lock, so it is not made again
+    and again by one pilot after another; and a holder that stops renewing loses it.
+    Each renewal is a new file, since other NFS clients do not see a time set on an old one.
+    Oracle: analytic."""
+    path = str(tmp_path / "tick.lock")
+    a, b = spool.Lock(path, "a", stale=3.0), spool.Lock(path, "b", stale=3.0)
+    assert a.take()
+    assert spool.create_exclusive(a.file(2), "c")           # the next turn is made, and nothing else is done yet
+    with pytest.raises(spool.LockLost):
+        a.fence()
+    os.remove(a.file(2))
+    a.renew()
+    with open(path + ".00000001.beat") as first:            # held open, so its inode is not used again
+        a.renew()
+        assert os.stat(first.name).st_ino != os.fstat(first.fileno()).st_ino and a.held()
+    with a.renewed():
+        t_end = time.time() + 5.0
+        while time.time() < t_end:
+            assert not b.take()
+            time.sleep(0.2)
+        a.fence()
+    t_end = time.time() + 30.0
+    while not b.take():
+        assert time.time() < t_end
+        time.sleep(0.2)
+    with pytest.raises(spool.LockLost):
+        a.fence()
+
+
+@pytest.mark.parametrize("act", ["take", "renew", "release", "fence"])
+def test_a_pilot_that_stands_still_at_any_step_of_a_lock_undoes_no_other_pilots_turn(tmp_path, monkeypatch, act):
+    """Protects: a pilot P that stands still for an hour before any one of the file operations of `act`,
+    while others take the lock over and one of them, H, holds it: when P goes on, H still holds the
+    lock and passes its fence, P does not, and no later pilot gets it before H lets it go.  P is
+    stopped before each operation in turn, with one and with three takeovers, since a holder removes
+    the turns below its own and P may then make one of those again.  Oracle: analytic."""
+    ops = {name: getattr(os, name) for name in ("link", "rename", "remove", "stat", "listdir")}
+    for takeovers in (1, 3):
+        for n in range(1, 60):
+            path = str(tmp_path / ("%s-%d-%d" % (act, takeovers, n)) / "tick.lock")
+            os.mkdir(os.path.dirname(path))
+            p, rivals = spool.Lock(path, "p"), [spool.Lock(path, "q%d" % i) for i in range(takeovers)]
+            calls, still = [0], [False]
+            spool.create_exclusive(p.file(1), "a-dead-pilot")
+            _an_hour_without_life(p)
+            if act != "take":
+                assert p.take()
+
+            def stopping(op):
+                def call(*args, **kw):
+                    calls[0] += not still[0]
+                    if calls[0] == n and not still[0]:
+                        still[0] = True
+                        for q in rivals:
+                            _an_hour_without_life(p)
+                            assert q.take()
+                            if q is not rivals[-1]:
+                                q.release()
+                        still[0] = False
+                        calls[0] = n + 1                    # no second stop
+                    return op(*args, **kw)
+                return call
+            passed = False
+            with monkeypatch.context() as m:
+                for name, op in ops.items():
+                    m.setattr(os, name, stopping(op))
+                try:
+                    getattr(p, act)()
+                    passed = act == "fence"
+                except spool.LockLost:
+                    pass
+            if calls[0] < n:
+                break                                       # `act` makes fewer operations than n
+            assert not passed
+            with pytest.raises(spool.LockLost):
+                p.fence()
+            rivals[-1].fence()
+            late = spool.Lock(path, "late")
+            assert not late.take()
+            rivals[-1].release()
+            assert late.take() and not p.held()
+        assert n > dict(take=8, renew=1, release=2, fence=3)[act]
+
+
+def test_a_start_that_stood_still_leaves_the_run_another_pilot_created(tmp_path, monkeypatch):
+    """Protects: a pilot that stands still while it creates the run, until another has created it,
+    writes neither file over the other's and joins that run.  Oracle: analytic."""
+    run_dir = str(tmp_path / "run")
+    box = Box.from_json(fake_engine.BOX)
+    write = controller.write_atomic
+    for n, (name, after) in enumerate([("engine.json", False), ("engine.json", True), ("config.json", False)]):
+        there, q = os.path.join(run_dir, str(n)), []
+        p = spool.start_lock(there, "p")
+
+        def create(who, lock):
+            controller.write_atomic(os.path.join(there, "engine.json"), json.dumps(dict(who=who)), lock.fence)
+            controller.init(there, box, seed=dict(p=1, q=2)[who], fence=lock.fence)
+
+        def then_q(path, text, *fence):
+            """P stands still before, or after, it writes `name`, while Q takes the lock and creates the run."""
+            now = not q and os.path.basename(path) == name
+            if now:
+                q.append(spool.Lock(p.path, "q"))
+            if now and after:
+                write(path, text, *fence)
+            if now:
+                _an_hour_without_life(p)
+                assert q[0].take()
+                create("q", q[0])
+            if not (now and after):
+                write(path, text, *fence)
+        with monkeypatch.context() as m:
+            m.setattr(controller, "write_atomic", then_q)
+            with pytest.raises(spool.LockLost):
+                create("p", p)
+        assert json.load(open(os.path.join(there, "engine.json"))) == dict(who="q")
+        assert controller.Run(there).cfg["seed"] == 2
+
+
+@pytest.mark.parametrize("case", ["running", "done", "done, told to stop"])
+def test_lines_off_the_noloop_path_after_a_lease_was_closed_stop_the_run(tmp_path, case):
+    """Protects: a pilot stands still while its engine, off the NoLoop path, runs on; another pilot
+    closes its lease with a record that does not say so, and may finish the run.  When the first pilot
+    goes on the run is FAILED and its exit status is 5, also when the run was DONE and when the
+    scheduler has told it to stop.  Oracle: analytic."""
+    run_dir = str(tmp_path / "off")
+    (pilot,) = _pilots(run_dir, 1, env_each=[dict(LEDGER_FAKE_OFF_NOLOOP="1", LEDGER_FAKE_SLEEP="0.2")])
+    try:
+        t_end = time.time() + 60
+        logs = os.path.join(run_dir, "logs", "*.log")
+        while not any(inproc._off_noloop(f) for f in glob.glob(logs)) and time.time() < t_end:
+            time.sleep(0.05)
+        pilot.send_signal(signal.SIGSTOP)
+        (name,) = os.listdir(os.path.join(run_dir, "spool", "claimed"))
+        base, ticket = name.split(".")[0], spool.read_json(os.path.join(run_dir, "spool", "claimed", name))
+        rec = dict(lease=base, shard=ticket["shard"], rows=0, missing=ticket["n"], status=None, killed=True, wall=1.0,
+                   off_noloop=0, in_flight=None, stale=True, pilot="p", host="h")
+        assert spool.create_exclusive(os.path.join(run_dir, "spool", "done", base + ".json"), json.dumps(rec))
+        run = controller.Run(run_dir)
+        if case != "running":
+            run.set_head(**dict(run.head(), state="DONE"))
+        if case == "done, told to stop":
+            pilot.send_signal(signal.SIGTERM)
+        pilot.send_signal(signal.SIGCONT)
+        assert pilot.wait(timeout=60) == 5 and controller.off_noloop(run.head())
+    finally:
+        pilot.kill()
+    assert spool.read_json(os.path.join(run_dir, "spool", "done", base + ".json"))["off_noloop"] == 0
+
+
+def test_a_run_is_stopped_under_the_lock_and_not_overwritten_by_a_ticker(tmp_path):
+    """Protects: a pilot that found lines off the NoLoop path while another is in a tick waits for
+    that tick, which may still write DONE, and then stops the run.  Oracle: analytic."""
+    run_dir, a, b = _two_leases(tmp_path)
+    run, b.off, said = controller.Run(run_dir), 1, []
+    assert a.lock.take()
+    stop = threading.Thread(target=lambda: said.append(b.stop_off(0.01)), daemon=True)
+    stop.start()
+    time.sleep(0.5)
+    assert stop.is_alive() and run.head()["state"] == "LEARN"
+    run.set_head(**dict(run.head(), state="DONE"))
+    a.lock.release()
+    stop.join(timeout=60)
+    assert said == [inproc.EXIT_REDLINE] and controller.off_noloop(run.head())
+    assert a.lock.take()                                    # the pilot that stopped the run let the lock go
+
+
 def test_head_is_looked_for_in_a_listing_and_never_taken_as_absent(tmp_path, monkeypatch):
     """Protects: a host that is told HEAD.json does not exist, as an NFS client is for most of
     a minute when it asked for the name before another host wrote the file, neither writes
@@ -723,7 +1006,7 @@ def test_head_is_looked_for_in_a_listing_and_never_taken_as_absent(tmp_path, mon
     read = spool.read_json
     monkeypatch.setattr(spool, "read_json", lambda path: None if path == head_file else read(path))
     assert a.tick(2, 32) is None and json.load(open(head_file)) == stopped
-    assert "tick.lock" not in os.listdir(os.path.join(run_dir, "ctl"))
+    assert b.lock.take()                                    # the tick that ended early let the lock go
 
 
 def test_a_pilot_reads_old_logs_at_its_start_and_makes_a_failed_pass_again(tmp_path, monkeypatch):
@@ -778,38 +1061,10 @@ def test_a_stop_that_reaches_the_engine_first_is_still_a_stop(tmp_path):
     assert state.get("strikes", {}) == {} and not state.get("defer")
 
 
-def test_a_lock_goes_to_one_pilot_and_a_name_never_shows_without_its_content(tmp_path, monkeypatch):
-    """Protects: of two pilots that both found a lock stale, one takes it; a holder that
-    releases its lock removes no lock that is another's, also when its own was broken while
-    it looked; and a record or lock is linked into place whole.  Oracle: analytic."""
-    path, hour_ago = str(tmp_path / "tick.lock"), time.time() - 3600
-    open(path, "w").write("a-dead-pilot")
-    os.utime(path, (hour_ago, hour_ago))
-    b, c = spool.Lock(path, "B"), spool.Lock(path, "C")
-    age, first = c.age, []
-
-    def b_breaks_it_meanwhile(p=None):                      # C has measured the age and has not acted on it yet
-        measured = age(p)
-        if not first:
-            first.append(b.take())
-        return measured
-    monkeypatch.setattr(c, "age", b_breaks_it_meanwhile)
-    assert not c.take() and first == [True] and open(path).read() == "B"
-    c.release()
-    assert open(path).read() == "B"                         # C does not hold it and leaves it
-
-    monkeypatch.setattr(c, "age", age)
-    held, took = b.held, []
-
-    def c_breaks_it_meanwhile():                            # B has read its own name in the lock and not yet removed it
-        mine = held()
-        os.utime(path, (hour_ago, hour_ago))
-        took.append(c.take())
-        return mine
-    monkeypatch.setattr(b, "held", c_breaks_it_meanwhile)
-    b.release()
-    assert took == [False] and not os.path.exists(path) and sorted(os.listdir(str(tmp_path))) == []
-
+def test_a_name_never_shows_without_its_content(tmp_path, monkeypatch):
+    """Protects: a record or a turn of a lock is linked into place whole, by one pilot; and a link
+    that was made and then reported as there already, as a request sent twice is, counts as made.
+    Oracle: analytic."""
     record, link, seen = str(tmp_path / "lease.json"), os.link, []
 
     def linked(src, dst):
@@ -818,7 +1073,13 @@ def test_a_lock_goes_to_one_pilot_and_a_name_never_shows_without_its_content(tmp
     monkeypatch.setattr(os, "link", linked)
     assert spool.create_exclusive(record, "whole") and not spool.create_exclusive(record, "another")
     assert seen == [("whole", False), ("another", True)] and open(record).read() == "whole"
-    assert os.listdir(str(tmp_path)) == ["lease.json"]
+
+    def linked_and_denied(src, dst):
+        link(src, dst)
+        raise FileExistsError(17, "File exists")
+    monkeypatch.setattr(os, "link", linked_and_denied)
+    assert spool.create_exclusive(record + "2", "whole")
+    assert sorted(os.listdir(str(tmp_path))) == ["lease.json", "lease.json2"]
 
 
 def test_an_engine_is_hung_when_its_watcher_has_seen_nothing_change(tmp_path):

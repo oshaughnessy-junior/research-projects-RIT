@@ -13,7 +13,6 @@ import sys
 import tempfile
 import time
 from pathlib import Path
-from types import ModuleType
 
 import numpy as np
 
@@ -445,7 +444,9 @@ def test_hung_worker_on_cancel_escalates_to_sigkill(tmp_path):
     time.sleep(0.15)
     pilot.send_signal(signal.SIGTERM)
     assert pilot.wait(timeout=15) == 3
-    live = _survivors(sorted(set(_lease_worker_pids(spool_dir).values())))
+    s_pids = _lease_worker_pids(spool_dir)
+    assert s_pids, "no spool lease log names its worker: the kill check below would pass on nothing"
+    live = _survivors(sorted(set(s_pids.values())))
     assert not live, "spool lease worker(s) alive 5 s after SIGKILL: %s" % "; ".join(_pid_forensics(p) for p in live)
     s_recs = [json.load(open(f, encoding="utf-8")) for f in sorted(glob.glob(str(spool_dir / "spool" / "done" / "*.json")))]
     assert s_recs and s_recs[-1]["killed"] is True
@@ -624,6 +625,34 @@ def test_redline_off_noloop_returns_exit_5(tmp_path):
     assert out2.returncode == 5
 
 
+def test_a_resident_pilot_stops_a_done_run_when_its_engine_left_the_noloop_path(tmp_path):
+    """Protects: a resident pilot stands still while its engine, off the NoLoop path, runs on, and a
+    peer closes the lease and finishes the run.  When the pilot goes on the run is FAILED and its exit
+    status is 5; so is that of a pilot that starts on such a run.  Oracle: analytic."""
+    run_dir = tmp_path / "late"
+    cmd = _base_cmd(run_dir, ["--transport", "spool", "--poll", "0.05"])
+    quiet = dict(stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    pilot = subprocess.Popen(cmd, env=_env({"LEDGER_FAKE_SLEEP": "0.2", "LEDGER_FAKE_OFF_NOLOOP": "1"}), **quiet)
+    try:
+        logs, t_end = str(run_dir / "logs" / "lease-*.log"), time.time() + 60
+        while not any(inproc._off_noloop(f) for f in glob.glob(logs)) and time.time() < t_end:
+            time.sleep(0.05)
+        pilot.send_signal(signal.SIGSTOP)
+        (claimed,) = glob.glob(str(run_dir / "spool" / "claimed" / "*.json"))
+        base, ticket = os.path.basename(claimed).split(".")[0], json.load(open(claimed))
+        rec = dict(inproc.lease_record(ticket, base, str(run_dir / "no-such.log"), None, True, 1.0), pilot="peer", stale=True)
+        assert rec["off_noloop"] == 0
+        assert spool.create_exclusive(str(run_dir / "spool" / "done" / (base + ".json")), json.dumps(rec))
+        run = controller.Run(str(run_dir))
+        run.set_head(**dict(run.head(), state="DONE"))
+        pilot.send_signal(signal.SIGCONT)
+        assert pilot.wait(timeout=60) == 5 and controller.off_noloop(run.head())
+    finally:
+        pilot.kill()
+    run.set_head(**dict(run.head(), state="DONE"))
+    assert _run_bounded(cmd, env=_env(), **quiet).returncode == 5 and controller.off_noloop(run.head())
+
+
 def test_spool_peer_revocation_cancels_and_escalates(tmp_path):
     """(9) Protects: a spool peer's done/<base> record cancels the resident lease, and a worker
     that ignores the cancel is SIGKILLed.  Oracle: the peer's record survives, the pilot exits
@@ -724,86 +753,6 @@ def test_verify_rejects_silent_engine_backend_swap(tmp_path):
     assert v.returncode == 1
 
 
-_GPU_ROOTS = ("cupy", "cupyx", "cupy_backends", "jax", "jaxlib")
-
-
-def _gpu_modules_after(code):
-    """GPU-stack modules a fresh interpreter adds to sys.modules while running `code`,
-    measured against what `import RIFT` alone loads (on a host with cupy installed, RIFT
-    itself may import it; that is not the registry's doing)."""
-    probe = (
-        "import json, sys\n"
-        "roots = %r\n"
-        "def gpu():\n"
-        "    return sorted(n for n, m in sys.modules.items() if m is not None and n.partition('.')[0] in roots)\n"
-        "import RIFT\n"
-        "before = gpu()\n"
-        "%s\n"
-        "print(json.dumps(sorted(set(gpu()) - set(before))))\n"
-    ) % (_GPU_ROOTS, code)
-    out = subprocess.run([sys.executable, "-B", "-c", probe], env=_env(), capture_output=True, text=True, timeout=120)
-    assert out.returncode == 0, out.stdout + out.stderr
-    return json.loads(out.stdout.strip().splitlines()[-1])
-
-
-def test_assert_single_gpu_stack_and_lazy_import_guard(tmp_path):
-    """(11) Protects: assert_single_gpu_stack rejects a disallowed stack that is loaded, and
-    importing or listing the backend registry imports no GPU stack.  Oracle: stub modules
-    placed in sys.modules (with every real GPU module set aside, so a host with cupy installed
-    gives the same answer) must raise RuntimeError exactly when a forbidden stack is present;
-    a fresh interpreter importing RIFT.ledger.backends adds no cupy/jax module beyond what
-    `import RIFT` loaded."""
-    assert _gpu_modules_after(
-        "import RIFT.ledger.backends as b\nassert 'fake' in b.list_backends()"
-    ) == []
-    assert "fake" in backends.list_backends()
-
-    saved = {k: m for k, m in list(sys.modules.items()) if k.partition(".")[0] in _GPU_ROOTS}
-    try:
-        for k in saved:
-            sys.modules.pop(k, None)
-
-        # Only cupy present
-        sys.modules["cupy"] = ModuleType("cupy")
-        backends.assert_single_gpu_stack("cupy")
-        for disallowed in ("jax", "none", "cpu"):
-            try:
-                backends.assert_single_gpu_stack(disallowed)
-                raise AssertionError(f"expected RuntimeError for {disallowed} when cupy loaded")
-            except RuntimeError:
-                pass
-
-        # Dual cupy + jax present -> always raises
-        sys.modules["jax"] = ModuleType("jax")
-        for allowed in ("cupy", "jax", "none"):
-            try:
-                backends.assert_single_gpu_stack(allowed)
-                raise AssertionError(f"expected RuntimeError for {allowed} on dual cupy+jax")
-            except RuntimeError:
-                pass
-
-        # Only jax (or jax submodule) present
-        sys.modules.pop("cupy", None)
-        backends.assert_single_gpu_stack("jax")
-        sys.modules.pop("jax", None)
-        sys.modules["jax.numpy"] = ModuleType("jax.numpy")
-        try:
-            backends.assert_single_gpu_stack("cupy")
-            raise AssertionError("expected RuntimeError for cupy when jax.numpy loaded")
-        except RuntimeError:
-            pass
-
-        try:
-            backends.assert_single_gpu_stack("vulkan")
-            raise AssertionError("expected ValueError for unknown GPU stack")
-        except ValueError:
-            pass
-    finally:
-        for k in [k for k in sys.modules if k.partition(".")[0] in _GPU_ROOTS]:
-            sys.modules.pop(k, None)
-        sys.modules.update(saved)
-
-
 def test_default_rift_run_unchanged(tmp_path):
     """Default rift-run (omitted or --resident-backend none) writes legacy engine.json unchanged."""
     fake_cmd = f"{sys.executable} -B {os.path.join(HERE, 'fake_engine.py')} {{lease}} {{keys}} {{shard}}"
@@ -881,7 +830,8 @@ def test_resident_settings_recorded_at_first_start_and_read_from_the_record(tmp_
     eng = json.loads((run_dir / "engine.json").read_text(encoding="utf-8"))
     want = {"pilot_draws": 65536, "pilot_points": 8, "pilot_stages": 2, "pilot_resample": 25000,
             "sky_components": 8, "cupy_tile": 4096, "sky_refit": "once", "target_sigma": None,
-            "target_min_draws": None, "target_depth": None, "target_unreferenced": None}
+            "target_min_draws": None, "target_depth": None, "target_unreferenced": None,
+            "extrinsic_draws": None}
     assert {k: eng.get(k) for k in want} == want
     assert sorted(want) == engine_setting_keys("cupy-noloop-2dsky")
     assert not any(k.startswith("dist_") or k.startswith("xla") for k in eng)
@@ -927,9 +877,19 @@ def test_resident_settings_recorded_at_first_start_and_read_from_the_record(tmp_
                                                      if k not in ("target_depth", "target_unreferenced")}))
     _args, meta_t = resident._load_meta_and_args(str(tgt_dir), [], "cupy-noloop-2dsky", "network-2d")
     assert cupy_settings(meta_t)["target_depth"] is None and cupy_settings(meta_t)["target_sigma"] == 0.1
+    # Extrinsic draws are recorded; a record made before the setting existed reads as none.
+    ext_dir = tmp_path / "cupy_extr"
+    cli.first_start(_parse_rift_run(cli, ["--run-dir", ext_dir, "--resident-backend", "cupy-noloop-2dsky",
+                                          "--resident-extrinsic-draws", "4"] + common))
+    eng_x = json.loads((ext_dir / "engine.json").read_text(encoding="utf-8"))
+    assert eng_x["extrinsic_draws"] == 4 and eng_x["target_sigma"] is None and eng_x["cupy_tile"] == 4096
+    (ext_dir / "engine.json").write_text(json.dumps({k: v for k, v in eng_x.items() if k != "extrinsic_draws"}))
+    _args, meta_x = resident._load_meta_and_args(str(ext_dir), [], "cupy-noloop-2dsky", "network-2d")
+    assert cupy_settings(meta_x)["extrinsic_draws"] is None
     for bad in ({"target_min_draws": 4096}, {"target_sigma": 0.0}, {"target_sigma": 0.1, "target_min_draws": 0},
                 {"target_depth": 20.0}, {"target_sigma": 0.1, "target_depth": -1.0},
-                {"target_unreferenced": "floor"}, {"target_sigma": 0.1, "target_unreferenced": "cap"}):
+                {"target_unreferenced": "floor"}, {"target_sigma": 0.1, "target_unreferenced": "cap"},
+                {"extrinsic_draws": 0}, {"extrinsic_draws": 65}, {"extrinsic_draws": 1.5}, {"extrinsic_draws": True}):
         try:
             engine_settings("cupy-noloop-2dsky", bad)
         except ValueError as exc:

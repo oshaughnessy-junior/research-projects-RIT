@@ -177,6 +177,14 @@ class FakeBackend(ResidentBackend):
         if coll_frac and np.random.default_rng([int(key_seed), 99]).random() < coll_frac:
             row["collapsed"] = True
             row["collapse_reason"] = "fake collapsed"
+        k = int(self._flag("extrinsic", "LEDGER_FAKE_EXTRINSIC", 0) or 0)
+        if k:                              # K draws with distance N(100 mc, 30), as in test/ledger/fake_engine.py
+            r = np.random.default_rng([int(key_seed), 55])
+            draws = dict(ra=r.uniform(0, 2 * np.pi, k), dec=r.uniform(-1, 1, k), tgeo=r.normal(0, 1e-3, k),
+                         phiorb=r.uniform(0, 2 * np.pi, k), incl=r.uniform(0, np.pi, k), psi=r.uniform(0, np.pi, k),
+                         dist=100.0 * float(a[0, 0]) + 30.0 * r.standard_normal(k), lnL_draw=np.full(k, lnl))
+            row["extrinsic"] = dict(tref=1126259462.391, dist_check=0.0,
+                                    **{name: [float(x) for x in x_k] for name, x_k in draws.items()})
         return row
 
     def close(self) -> None:

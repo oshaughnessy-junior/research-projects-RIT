@@ -16,8 +16,8 @@ Files, all under the run directory:
     spool/done/<lease>.json             the record of the launch (inproc.lease_record)
     spool/pilots/<pilot>.json           the pilot's card: host, slots, the leases its engines
                                         hold, and a counter it raises while it lives
-    ctl/tick.lock, start.lock           exclusive-create locks, broken when stale
-    <lock>.gate                         held for the instant in which a lock is broken or released
+    ctl/tick.lock.<n>, start.lock.<n>   turn n of a lock, made by its holder (Lock)
+    <lock>.<n>.beat, <lock>.<n>.free    the holder of turn n lives; the holder of turn n is done
     ctl/pilots/<pilot>.jsonl            what one pilot did: start, claims, engine ends, locks broken, exit
 
 Rules.  A claim is one rename, and only its winner holds the new name.  A pilot records and
@@ -59,12 +59,14 @@ Nothing here uses flock, a process id of another host, a signal to another pilot
 clock of another host.  Nor does it read a file time that another pilot set: an NFS 4.2
 client can keep the times it sets on a file it created to itself, and at CIT on 2026-11-26
 no other node saw them, while the content of the file was current at every read.  The two
-locks compare times of creation, which every client sees.  Nor does it ask by name whether a
+locks compare times of creation, which every client sees, and only to decide when to take
+over: who holds a lock does not depend on a time.  Nor does it ask by name whether a
 file exists that another pilot may have made: a client there that asked for a name before
 the file existed did not find it for most of a minute afterwards, while a listing of the
 directory was current.  HEAD.json and the state file are looked for in a listing, and one
 that is listed and cannot be read is never taken as absent.
 """
+import contextlib
 import errno
 import glob
 import json
@@ -76,6 +78,7 @@ import signal
 import socket
 import subprocess
 import sys
+import threading
 import time
 
 from . import controller
@@ -86,7 +89,7 @@ from .inproc import (
     engine_signs, lease_record, settle,
 )
 
-LOCK_STALE = 120.0        # seconds; a tick takes a few
+LOCK_STALE = 120.0        # seconds without a renewal; a holder renews its lock six times in that span
 IO_ERRORS = 10            # passes of a pilot's loop in a row that may end on an OSError
 
 # A pilot starts each engine under this program, which leads the engine's process group and
@@ -126,7 +129,7 @@ def create_exclusive(path, text):
     """Create `path` holding `text` unless it exists.  True if this call made it.  The text is
     written under another name and linked, so `path` is never seen without its content: a
     pilot killed in this call leaves no empty record and no lock without a holder's name."""
-    tmp = "%s.new.%s.%d" % (path, socket.gethostname(), os.getpid())
+    tmp = "%s.new.%s.%d.%s" % (path, socket.gethostname(), os.getpid(), controller.TOKEN)
     with open(tmp, "w") as f:
         f.write(text)
         f.flush()
@@ -134,8 +137,6 @@ def create_exclusive(path, text):
     try:
         os.link(tmp, path)
         return True
-    except FileExistsError:
-        return False
     except OSError as err:
         if err.errno in (errno.EPERM, errno.ENOSYS, errno.ENOTSUP, errno.EOPNOTSUPP):
             raise SystemExit("ledger run: %s is on a filesystem with no hard links, which the spool "
@@ -166,80 +167,114 @@ def listed_json(path):
     return True, read_json(path)
 
 
+class LockLost(Exception):
+    """Another pilot broke this holder's lock: the holder writes nothing more."""
+
+
 class Lock:
-    """An exclusive-create lock file.  One older than `stale` seconds, by the filesystem's
-    own times, is taken to belong to a dead holder and is removed.  A lock is broken, and
-    released, only by the pilot that holds its gate, `<lock>.gate`, and a breaker measures the
-    age again there.  So of two pilots that found one lock stale, the second finds the
-    first's new lock and leaves it; and a holder whose lock was broken while it ran does not
-    remove the lock that replaced it.  A gate left by a pilot that died in that instant is
-    removed when it is stale in its turn."""
+    """A lock taken in numbered turns.  Turn n is the file `<lock>.<n>`, made by an exclusive
+    create, and the holder is the pilot that made the highest one.  A pilot takes the lock by
+    making the next turn, once the highest is marked free or its holder has shown no sign of life
+    for `stale` seconds by the filesystem's own times.  Nobody replaces or removes the highest turn,
+    so a pilot that stands still anywhere in here, for however long, cannot undo a turn made
+    meanwhile: it makes a turn that exists, which fails, or one below the highest, which holds nothing.
+    The times decide when to take over and never who holds.  A holder removes the turns below its own."""
 
     def __init__(self, path, me, stale=LOCK_STALE):
         self.path, self.me, self.stale = path, me, stale
-        self.broken = []          # stale locks this holder removed
+        self.turn = 0             # the turn this holder made
+        self.broken = []          # turns of holders that showed no life, which this one ended
 
-    def age(self, path=None):
-        probe = "%s.probe.%s" % (self.path, self.me)
-        try:
-            with open(probe, "w"):
-                pass
-            return os.stat(probe).st_mtime - os.stat(path or self.path).st_mtime
-        except OSError:
-            return None
-        finally:
-            try:
-                os.remove(probe)
-            except OSError:
-                pass
+    def file(self, turn, kind=""):
+        return "%s.%08d%s" % (self.path, turn, kind)
 
-    def gate(self):
-        """Take the gate.  Returns its path, or None if another pilot holds it."""
-        gate = self.path + ".gate"
-        if create_exclusive(gate, self.me):
-            return gate
-        age = self.age(gate)
-        if age is not None and age > self.stale:
-            try:
-                os.remove(gate)                   # its holder died; the next call takes it
-            except OSError:
-                pass
-        return None
+    def look(self):
+        """(now, {turn: names of its files}), from the filesystem's clock and a listing.  The new file
+        gives the time; and a client that has just changed a directory does not list it from a
+        cache that misses what another client did there."""
+        d, name = os.path.split(self.path)
+        probe, turns = "%s.probe.%s" % (self.path, self.me), {}
+        with open(probe, "w"):
+            pass
+        now = os.stat(probe).st_mtime
+        os.remove(probe)
+        for f in os.listdir(d):
+            n, _, kind = f[len(name) + 1:].partition(".")
+            if f.startswith(name + ".") and n.isdigit():
+                turns.setdefault(int(n), set()).add(kind)
+        return now, turns
 
-    def ungate(self, gate):
-        if gate is not None:
-            try:
-                os.remove(gate)
-            except OSError:
-                pass
+    @staticmethod
+    def top(turns):
+        return max([n for n in turns if "" in turns[n]], default=0)
 
     def take(self):
-        if create_exclusive(self.path, self.me):
-            return True
-        age = self.age()
-        if age is None or age <= self.stale:
-            return False
-        gate = self.gate()
-        if gate is None:
-            return False
+        self.turn = 0
         try:
-            age = self.age()                      # again: by now it may be the lock of the pilot that broke it
-            if age is None or age <= self.stale:
+            now, turns = self.look()
+            top, old = self.top(turns), None
+            if top and "free" not in turns[top]:
+                old = now - os.stat(self.file(top, ".beat" if "beat" in turns[top] else "")).st_mtime
+                if old <= self.stale:
+                    return False
+            if not create_exclusive(self.file(top + 1), self.me):
                 return False
-            os.remove(self.path)
-            self.broken.append(dict(lock=os.path.basename(self.path), age=age))
-            return create_exclusive(self.path, self.me)
+            self.turn = top + 1
+            turns = self.look()[1]
+            if self.top(turns) != self.turn:      # the look above was of long ago
+                return False
         except OSError:
+            self.release()
             return False
-        finally:
-            self.ungate(gate)
+        if old is not None:
+            self.broken.append(dict(lock=os.path.basename(self.file(top)), age=old))
+        for n in turns:
+            for kind in turns[n] if n < self.turn else ():
+                try:
+                    os.remove(self.file(n, kind and "." + kind))
+                except OSError:
+                    pass
+        return True
 
     def held(self):
-        """Does the lock still name this holder?  It does not once another pilot broke it."""
+        """Is the highest turn this holder's?"""
         try:
-            return open(self.path).read() == self.me
+            return self.turn > 0 and self.top(self.look()[1]) == self.turn
         except OSError:
             return False
+
+    def fence(self):
+        """Raise unless the lock is still this holder's.  controller.write_atomic calls it just before
+        each rename, so a holder whose lock was taken over publishes nothing.  The instant
+        between this look and the rename stays open: a filesystem has no compare-and-rename."""
+        if not self.held():
+            raise LockLost(self.path)
+
+    def renew(self):
+        """Show a sign of life: a new file beside this holder's turn, since other clients see a time of
+        creation and not one set with utime (module text).  Only this holder writes it, and a late one
+        says nothing about a later turn."""
+        try:
+            controller.write_atomic(self.file(self.turn, ".beat"), self.me)
+        except OSError:
+            pass                                  # the next one may do better
+
+    @contextlib.contextmanager
+    def renewed(self):
+        """Keep the lock young while the body runs, however long a fit takes: a thread renews it every
+        `stale`/6 seconds.  A process that stands still renews nothing, so its lock is broken as before."""
+        over = threading.Event()
+
+        def keep():
+            while not over.wait(self.stale / 6.0):
+                self.renew()
+        thread = threading.Thread(target=keep, daemon=True)
+        thread.start()
+        try:
+            yield self
+        finally:
+            over.set()
+            thread.join()
 
     def wait(self, timeout=600.0, pause=0.5):
         t_end = time.time() + timeout
@@ -250,19 +285,13 @@ class Lock:
         return self
 
     def release(self):
-        gate = None
-        for _ in range(40):                       # two seconds at most; then without the gate
-            gate = self.gate()
-            if gate is not None:
-                break
-            time.sleep(0.05)
+        """Mark this holder's turn free.  If that fails the next holder waits `stale` seconds."""
+        turn, self.turn = self.turn, 0
         try:
-            if self.held():
-                os.remove(self.path)
+            if turn:
+                create_exclusive(self.file(turn, ".free"), self.me)
         except OSError:
             pass
-        finally:
-            self.ungate(gate)
 
     def __enter__(self):
         return self
@@ -285,6 +314,8 @@ class Spool:
     def __init__(self, run_dir, me, stale_after, card=None):
         self.run_dir, self.me, self.stale_after = run_dir, me, stale_after
         self.about, self.count = dict(card or {}), 0     # what this pilot's card says of it; its counter
+        self.owed, self.told = False, set()              # its last tick ended early; leases it reported unread
+        self.off = 0                                     # log lines off the NoLoop path that this pilot found
         self.seen, self.clock = {}, time.monotonic       # {what was watched: (its value, when first seen)}
         for d in ("open", "claimed", "done", "pilots"):
             os.makedirs(self.p(d), exist_ok=True)
@@ -377,7 +408,7 @@ class Spool:
     def worth_a_tick(self, settled):
         """Without the lock and without reading the ledger: is there anything for a tick to do?"""
         out, done = self.outstanding()
-        if done - settled or not out:
+        if self.owed or done - settled or not out:
             return True
         return any(age > self.stale_after for age in self.idle(out).values())
 
@@ -392,91 +423,124 @@ class Spool:
         if not self.worth_a_tick(set((state or {}).get("settled", []))) or not self.lock.take():
             return None
         try:
-            listed, state = listed_json(state_file)
-            if (listed and state is None) or listed_json(head_file) == (True, None):
-                return None                       # a file this host cannot read yet is not an absent one
-            state = state or dict(launches=0, strikes={})
-            state.setdefault("strikes", {})
-            settled = state.setdefault("settled", [])
-            out, done = self.outstanding()
-            # leases with no sign of life: closed as stopped, which is evidence of nothing
-            for base, age in sorted(self.idle(out).items()):
-                path, pilot = out[base]
-                ticket = read_json(path)
-                if age > self.stale_after and ticket is not None:
-                    rec = lease_record(ticket, base, os.path.join(self.run_dir, "logs", base + ".log"), None, True, age, cleanup)
-                    rec.update(pilot=pilot, host=pilot.rsplit("-", 2)[0], stale=True)
-                    create_exclusive(self.p("done", base + ".json"), json.dumps(rec))
-            # records not yet settled, each once; lines off the NoLoop path over every record
-            off = 0
-            for name in self.names("done"):
-                base = name[:-5]
-                rec = read_json(self.p("done", name))
-                if rec is None:
-                    continue
-                off += rec.get("off_noloop", 0)
-                if base in settled:
-                    continue
-                settle(state, rec)
-                settled.append(base)
-                _log(self.run_dir, "leases.jsonl", rec)
-                for path in glob.glob(self.p("claimed", base + ".*.json")):
+            self.owed = True
+            with self.lock.renewed():
+                act = self._tick_locked(state_file, head_file, fleet, min_lease_rows, cleanup)
+            self.owed = act is None
+            return act
+        except LockLost:
+            self.event("lock lost")
+            return None
+        finally:
+            self.lock.release()
+
+    def stop_off(self, poll):
+        """This pilot found lines off the NoLoop path: stop the run, also one that is DONE, and
+        return the exit status.  The pilot leaves by no other way, whatever made it leave, since
+        a run that is DONE has no later tick.  It writes HEAD under the lock: a ticker that had
+        not seen the lines could otherwise write DONE after it."""
+        while True:
+            head = listed_json(os.path.join(self.run_dir, "HEAD.json"))[1]
+            if controller.off_noloop(head):
+                return EXIT_REDLINE
+            if head is None or not self.lock.take():
+                time.sleep(poll)
+                continue
+            try:
+                with self.lock.renewed():
+                    _stop_off_noloop(self.run_dir, self.off, self.lock.fence)
+            except LockLost:
+                self.event("lock lost")
+            finally:
+                self.lock.release()
+
+    def _tick_locked(self, state_file, head_file, fleet, min_lease_rows, cleanup):
+        """The body of `tick`.  Every file it publishes is written through the lock's fence."""
+        listed, state = listed_json(state_file)
+        if (listed and state is None) or listed_json(head_file) == (True, None):
+            return None                       # a file this host cannot read yet is not an absent one
+        state = state or dict(launches=0, strikes={})
+        state.setdefault("strikes", {})
+        settled = state.setdefault("settled", [])
+        out, done = self.outstanding()
+        # leases with no sign of life: closed as stopped, which is evidence of nothing
+        for base, age in sorted(self.idle(out).items()):
+            path, pilot = out[base]
+            ticket = read_json(path)
+            if age > self.stale_after and ticket is not None:
+                self.lock.fence()
+                rec = lease_record(ticket, base, os.path.join(self.run_dir, "logs", base + ".log"), None, True, age, cleanup)
+                rec.update(pilot=pilot, host=pilot.rsplit("-", 2)[0], stale=True)
+                create_exclusive(self.p("done", base + ".json"), json.dumps(rec))
+        # records not yet settled, each once; lines off the NoLoop path over every record
+        off = 0
+        for name in self.names("done"):
+            base = name[:-5]
+            rec = read_json(self.p("done", name))
+            if rec is None:
+                continue
+            off += rec.get("off_noloop", 0)
+            if rec.get("stale") and not rec.get("off_noloop", 0):     # its engine may have written since
+                off += _off_noloop(os.path.join(self.run_dir, "logs", base + ".log"))
+            if base in settled:
+                continue
+            self.lock.fence()
+            settle(state, rec)
+            settled.append(base)
+            _log(self.run_dir, "leases.jsonl", rec)
+            for path in glob.glob(self.p("claimed", base + ".*.json")):
+                try:
+                    os.remove(path)
+                except OSError:
+                    pass
+        self.lock.fence()
+        if off:
+            _stop_off_noloop(self.run_dir, off, self.lock.fence)       # first: a ticker that dies after this line leaves the run stopped
+        controller.write_atomic(state_file, json.dumps(state), self.lock.fence)
+        if off:
+            return "over"
+        # rows a lease still open or running will write get no second lease
+        out, done = self.outstanding()
+        unread = done - set(settled)                  # a record that landed during this tick, or could not be read
+        busy, running = [], 0
+        for base, (path, pilot) in out.items():
+            ticket = read_json(path)
+            if ticket is None and pilot is None:
+                # claimed since the listing: a claim is a rename, so the ticket is under claimed/
+                for n in self.names("claimed"):
+                    if n[:-5].rsplit(".", 1)[0] == base:
+                        path, pilot = self.p("claimed", n), n[:-5].rsplit(".", 1)[1]
+                        ticket = read_json(path)
+            meta = read_json(ticket["keys"]) if ticket else None
+            if meta is None:
+                # A lease that is out, open or claimed, and this host cannot say of which rows: they
+                # may be coming, and its record may say more.  The next tick looks again.
+                if base not in self.told:
+                    self.told.add(base)
+                    self.event("lease unread", lease=base, ticket=ticket is not None)
+                return None
+            running += pilot is not None
+            busy.extend((ticket["version"], s, i) for s, i in meta["keys"])
+        parts = max(int(fleet), self.live_slots() - running, 1)
+        stale_tickets = [path for path, pilot in out.values() if pilot is None]
+        while True:
+            act = controller.tick(controller.Run(self.run_dir, self.lock.fence), parts, defer=state.get("defer", []), busy=busy,
+                                  min_lease_rows=min_lease_rows, hold=running > 0 or bool(unread))
+            _log(self.run_dir, "ticks.jsonl", dict({k: v for k, v in act.items() if k != "leases"}, pilot=self.me))
+            if act["action"] in ("again", "done", "failed"):
+                # the version closed with every row in: a ticket still open would only repeat rows
+                for path in stale_tickets:
                     try:
                         os.remove(path)
                     except OSError:
                         pass
-            if not self.lock.held():
-                self.event("lock lost")
-                return None
-            if off:
-                _stop_off_noloop(self.run_dir, off)       # first: a ticker that dies after this line leaves the run stopped
-            controller.write_atomic(state_file, json.dumps(state))
-            if off:
-                return "over"
-            # rows a lease still open or running will write get no second lease
-            out, done = self.outstanding()
-            unread = done - set(settled)                  # a record that landed during this tick, or could not be read
-            busy, running = [], 0
-            for base, (path, pilot) in out.items():
-                ticket = read_json(path)
-                if ticket is None and pilot is None:
-                    # claimed since the listing: a claim is a rename, so the ticket is under claimed/
-                    for n in self.names("claimed"):
-                        if n[:-5].rsplit(".", 1)[0] == base:
-                            path, pilot = self.p("claimed", n), n[:-5].rsplit(".", 1)[1]
-                            ticket = read_json(path)
-                    if ticket is None:
-                        return None                       # its rows may be coming; the next tick reads it
-                meta = read_json(ticket["keys"]) if ticket else None
-                if meta is None:
-                    continue
-                running += pilot is not None
-                busy.extend((ticket["version"], s, i) for s, i in meta["keys"])
-            parts = max(int(fleet), self.live_slots() - running, 1)
-            stale_tickets = [path for path, pilot in out.values() if pilot is None]
-            while True:
-                act = controller.tick(controller.Run(self.run_dir), parts, defer=state.get("defer", []), busy=busy,
-                                      min_lease_rows=min_lease_rows, hold=running > 0 or bool(unread))
-                _log(self.run_dir, "ticks.jsonl", dict({k: v for k, v in act.items() if k != "leases"}, pilot=self.me))
-                if act["action"] in ("again", "done", "failed"):
-                    # the version closed with every row in: a ticket still open would only repeat rows
-                    for path in stale_tickets:
-                        try:
-                            os.remove(path)
-                        except OSError:
-                            pass
-                    stale_tickets, busy = [], []
-                if act["action"] != "again":
-                    break
-            if act.get("leases") and not self.lock.held():
-                self.event("lock lost")
-                return None                               # leases with no ticket: their rows are leased again
-            for lease in act.get("leases", []):
-                base = os.path.basename(lease["lease"])[:-4]
-                controller.write_atomic(self.p("open", base + ".json"), json.dumps(dict(lease, base=base)))
-            return act["action"]
-        finally:
-            self.lock.release()
+                stale_tickets, busy = [], []
+            if act["action"] != "again":
+                break
+        for lease in act.get("leases", []):           # a lease with no ticket, after a lost lock: its rows are leased again
+            base = os.path.basename(lease["lease"])[:-4]
+            controller.write_atomic(self.p("open", base + ".json"), json.dumps(dict(lease, base=base)), self.lock.fence)
+        return act["action"]
 
 
 def _run_resident(run_dir, resident_command, cwd=None, engines=1, gpus=None, budget=float("inf"), fleet=1,
@@ -496,8 +560,8 @@ def _run_resident(run_dir, resident_command, cwd=None, engines=1, gpus=None, bud
         sp.event("exit", status=status)
         return status
 
-    off = sum(_off_noloop(f) for f in glob.glob(os.path.join(run_dir, "logs", "*.log*")))
-    if off and listed_json(os.path.join(run_dir, "HEAD.json"))[0]:
+    sp.off = sum(_off_noloop(f) for f in glob.glob(os.path.join(run_dir, "logs", "*.log*")))
+    if sp.off and listed_json(os.path.join(run_dir, "HEAD.json"))[0]:
         os.close(leash_w)
         os.close(leash_r)
         os.close(wake_w)
@@ -506,7 +570,7 @@ def _run_resident(run_dir, resident_command, cwd=None, engines=1, gpus=None, bud
             os.remove(sp.card)
         except OSError:
             pass
-        return _stop_off_noloop(run_dir, off)
+        return leave(sp.stop_off(poll))
 
     t_end = time.time() + budget
     slots = {}
@@ -543,6 +607,7 @@ def _run_resident(run_dir, resident_command, cwd=None, engines=1, gpus=None, bud
         rec.update(pilot=me, host=socket.gethostname(), **(dict(hung=True) if job.get("hung") else {}))
         still.seen.pop(job["base"], None)
         kept = create_exclusive(sp.p("done", job["base"] + ".json"), json.dumps(rec))
+        sp.off += rec["off_noloop"]
         del slots[slot]
         sp.event("engine ended", lease=job["base"], status=rec["status"], stopped=stopped_flag, rows=rec["rows"],
                  missing=rec["missing"], recorded=kept)
@@ -625,18 +690,20 @@ def _run_resident(run_dir, resident_command, cwd=None, engines=1, gpus=None, bud
 
                 head = listed_json(os.path.join(run_dir, "HEAD.json"))[1]
                 over = head is not None and head["state"] in controller.STATES_OVER
-                if over or stopping[0] or t_end - time.time() < min_left:
+                if over or sp.off or stopping[0] or t_end - time.time() < min_left:
                     if slots:
                         rem = [s for s in slots if not slots[s]["done"]]
                         _cancel_resident_jobs([(slots[s], workers.get(s)) for s in rem], resident_cancel_grace, workers)
                         for s in list(slots):
                             record_done(s, True)
                     _shutdown_resident_workers(workers, resident_cancel_grace)
+                    if sp.off:
+                        return leave(sp.stop_off(poll))
                     if over:
                         print("ledger run %s" % head["state"].lower(), flush=True)
                         if head["state"] == "DONE":
                             return leave(EXIT_DONE)
-                        return leave(EXIT_REDLINE if "NoLoop" in head.get("reason", "") else EXIT_FAILED)
+                        return leave(EXIT_REDLINE if controller.off_noloop(head) else EXIT_FAILED)
                     print("ledger run: this pilot's budget is spent or it was told to stop; the run resumes "
                           "with any pilot", flush=True)
                     return leave(EXIT_BUDGET)
@@ -763,9 +830,9 @@ def run(run_dir, engine_command, cwd=None, engines=1, gpus=None, budget=float("i
     def leave(status):
         sp.event("exit", status=status)
         return status
-    off = sum(_off_noloop(f) for f in glob.glob(os.path.join(run_dir, "logs", "*.log*")))
-    if off and listed_json(os.path.join(run_dir, "HEAD.json"))[0]:
-        return _stop_off_noloop(run_dir, off)
+    sp.off = sum(_off_noloop(f) for f in glob.glob(os.path.join(run_dir, "logs", "*.log*")))
+    if sp.off and listed_json(os.path.join(run_dir, "HEAD.json"))[0]:
+        return leave(sp.stop_off(poll))
     t_end = time.time() + budget
     slots = {}                # slot -> dict(ticket, path, base, logf, lf, eng, t0)
     stopping, barren, last_beat, errors = [False], 0, None, 0
@@ -792,6 +859,7 @@ def run(run_dir, engine_command, cwd=None, engines=1, gpus=None, budget=float("i
         rec.update(pilot=me, host=socket.gethostname(), **(dict(hung=True) if job.get("hung") else {}))
         still.seen.pop(job["base"], None)
         kept = create_exclusive(sp.p("done", job["base"] + ".json"), json.dumps(rec))   # a record of a lease closed as stale stays
+        sp.off += rec["off_noloop"]
         del slots[slot]
         sp.event("engine ended", lease=job["base"], status=rec["status"], stopped=bool(stopped), rows=rec["rows"],
                  missing=rec["missing"], recorded=kept)
@@ -826,14 +894,16 @@ def run(run_dir, engine_command, cwd=None, engines=1, gpus=None, budget=float("i
                     finish(slot, False)
                 head = listed_json(os.path.join(run_dir, "HEAD.json"))[1]
                 over = head is not None and head["state"] in controller.STATES_OVER
-                if over or stopping[0] or t_end - time.time() < min_left:
+                if over or sp.off or stopping[0] or t_end - time.time() < min_left:
                     for slot in list(slots):
                         finish(slot, True)
+                    if sp.off:
+                        return leave(sp.stop_off(poll))
                     if over:
                         print("ledger run %s" % head["state"].lower(), flush=True)
                         if head["state"] == "DONE":
                             return leave(EXIT_DONE)
-                        return leave(EXIT_REDLINE if "NoLoop" in head.get("reason", "") else EXIT_FAILED)
+                        return leave(EXIT_REDLINE if controller.off_noloop(head) else EXIT_FAILED)
                     print("ledger run: this pilot's budget is spent or it was told to stop; the run resumes "
                           "with any pilot", flush=True)
                     return leave(EXIT_BUDGET)
