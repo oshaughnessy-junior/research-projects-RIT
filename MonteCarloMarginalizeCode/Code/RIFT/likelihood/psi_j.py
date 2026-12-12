@@ -6,27 +6,39 @@ uses a source-frame azimuth and is not this projected coordinate.
 """
 from copy import copy
 
+import lal
 import numpy as np
 
 
 def projected_j_angle(P, inclination, phi_orb, xpy=np):
     """Signed turn from projected L to projected J about the sightline N.
 
-    P holds one intrinsic row with Cartesian L-frame spins. RIFT's PN
+    P holds one intrinsic row with Cartesian L-frame spins and masses
+    in kg (ILE) or solar masses (joint fit tables). RIFT's PN
     reference J uses max(fref, fmin), as in lalsimutils.extract_JL_angles.
     In the binary basis N has azimuth pi/2 - phi_orb. The two atan2
     arguments are N.(L x J) and L.J - (N.L)(N.J) for unit L, divided
     by sin(inclination). This gives the phase-dependent limit at an L pole.
     Use zero turn for numerically vanishing J projection or aligned axes.
     """
-    # The PN orbital term assigns spin 1 to the heavier mass. Reorder
-    # only for this calculation, without changing the phase or the grid.
-    if P.m1 < P.m2:
+    # Keep the normal SI row untouched. Squaring SI masses overflows
+    # float32, including when NumPy casts a scalar to a spin array's dtype.
+    solar = P.m1 < 1e10
+    if solar != (P.m2 < 1e10):
+        raise ValueError("component masses must use the same units")
+    intrinsic = (P.m1, P.m2, P.s1x, P.s1y, P.s1z, P.s2x, P.s2y, P.s2z)
+    if solar or P.m1 < P.m2 or any(isinstance(v, (np.float16, np.float32)) for v in intrinsic):
         P = copy(P)
-        P.m1, P.m2 = P.m2, P.m1
-        P.s1x, P.s2x = P.s2x, P.s1x
-        P.s1y, P.s2y = P.s2y, P.s1y
-        P.s1z, P.s2z = P.s2z, P.s1z
+        P.m1, P.m2, P.s1x, P.s1y, P.s1z, P.s2x, P.s2y, P.s2z = map(np.float64, intrinsic)
+        if solar:
+            P.m1 *= lal.MSUN_SI
+            P.m2 *= lal.MSUN_SI
+        # The PN orbital term assigns spin 1 to the heavier mass.
+        if P.m1 < P.m2:
+            P.m1, P.m2 = P.m2, P.m1
+            P.s1x, P.s2x = P.s2x, P.s1x
+            P.s1y, P.s2y = P.s2y, P.s1y
+            P.s1z, P.s2z = P.s2z, P.s1z
     jx, jy, jz = P.TotalAngularMomentumAtReferenceOverM2()
     if not np.isfinite([jx, jy, jz]).all():
         raise ValueError("nonfinite reference angular momentum")

@@ -399,6 +399,17 @@ def _validate_sampler_selection(opts):
 
 
 opts, args = optp.parse_args(_normalize_interpolate_time_argv(sys.argv[1:]))
+
+# Command-line sky pins are equatorial angles, even for direct ILE calls.
+# A network rotation couples both angles, so a single pin rules it out.
+if opts.internal_sky_network_coordinates and (opts.right_ascension is not None or opts.declination is not None):
+    print("Disabling --internal-sky-network-coordinates for an equatorial sky pin")
+    opts.internal_sky_network_coordinates = False
+    opts.internal_sky_network_coordinates_raw = False
+if opts.declination_cosine_sampler and opts.declination is not None:
+    print("Disabling --declination-cosine-sampler for a declination pin in radians")
+    opts.declination_cosine_sampler = False
+
 if opts.precompute_batch_size < 1:
     optp.error('--precompute-batch-size must be positive')
 if not opts.log_noise_evidence_only:
