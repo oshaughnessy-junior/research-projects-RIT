@@ -6015,10 +6015,10 @@ def chieff_aligned_spins(m1, m2, s1z, s2z, xi):
 
 
 def _projected_psi_row_setup(x, names, columns, fref):
-    """Return constructor options and column assignment order for each row."""
+    """Return constructor options, assignment order and an optional mass mask."""
     indices = range(len(columns))
     if not set(projected_psi_names).intersection(names):
-        return {}, indices
+        return {}, indices, None
     required = {'m1', 'm2', 'incl', 'phiref', 'psi', 's1x', 's1y', 's1z', 's2x', 's2y', 's2z'}
     frequencies = {'fmin', 'fref'}
     for name in required | frequencies:
@@ -6044,10 +6044,16 @@ def _projected_psi_row_setup(x, names, columns, fref):
         if not np.isfinite(start).all() or np.any(start < 0):
             raise ValueError("joint polarization requires finite nonnegative fmin")
     # Set frequencies before spin setters evaluate L. The default fmin
-    # must not override a lower fref. Assign the physical components last:
-    # mc and eta can reorder the masses without exchanging their spins.
-    order = sorted(indices, key=lambda i: (columns[i] not in frequencies, columns[i] in required))
-    return dict(fmin=0., fref=fref if fref is not None else 0.), order
+    # must not override a lower fref. Skip redundant mass setters entirely:
+    # they can reorder the bodies or fail on single-precision eta.
+    derived = {'mc', 'eta', 'mtot', 'q', 'delta', 'delta_mc', 'log_mc'}
+    inputs = (i for i in indices if columns[i] not in derived)
+    order = sorted(inputs, key=lambda i: (columns[i] not in frequencies, columns[i] in required))
+    # A scalar projection raises on invalid masses. In a proposal batch
+    # reject only that draw, including when a BH is exempt from EOS bounds.
+    masses = np.asarray(x)[:, [columns.index('m1'), columns.index('m2')]]
+    valid = np.all(np.isfinite(masses) & (masses > 0), axis=1)
+    return dict(fmin=0., fref=fref if fref is not None else 0.), order, valid
 
 
 def convert_waveform_coordinates(x_in,coord_names=['mc', 'eta'],low_level_coord_names=['m1','m2'],enforce_kerr=False,source_redshift=0,fref=None):
@@ -6612,13 +6618,16 @@ def convert_waveform_coordinates(x_in,coord_names=['mc', 'eta'],low_level_coord_
     if len(coord_names_reduced)<1:
         return x_out
 
-    row_options, order = _projected_psi_row_setup(x_in, coord_names_reduced, low_level_coord_names, fref)
+    row_options, order, valid_mass = _projected_psi_row_setup(x_in, coord_names_reduced, low_level_coord_names, fref)
     print(" Fallthrough to non-vector-coords for ", coord_names_reduced,low_level_coord_names)
     
     # note NO MASS CONVERSION here, because the fit is in solar mass units!
     for indx_out  in np.arange(len(x_in)):
         # Fresh P per row: assign_param reads the current state for some coordinates (mu1, mu2, q,
         # chi1_perp_bar, ...), so a reused P makes a row's output depend on the previous row.
+        if valid_mass is not None and not valid_mass[indx_out]:
+            x_out[indx_out] = -np.inf
+            continue
         P = ChooseWaveformParams(**row_options)
         for indx in order:
             if low_level_coord_names[indx] != 'chi_pavg':
@@ -6668,16 +6677,30 @@ def convert_waveform_coordinates_with_eos(x_in,coord_names=['mc', 'eta'],low_lev
             values = evaluate_eos_lambda(eos_class, x_out_temp_mass[supported, column]*lal.MSUN_SI)
             x_in_extended[supported, n_fields_normal+column] = values
             invalid[supported] |= ~np.isfinite(values)
-        result = convert_waveform_coordinates(x_in_extended, coord_names=coord_names,
-            low_level_coord_names=low_level_coord_names_extended, enforce_kerr=enforce_kerr,
-            source_redshift=source_redshift, fref=fref)
+        # A rejected EOS row need not even have a defined projection.
+        # Never evaluate its J or let it invalidate neighboring proposals.
+        skip = invalid.any() and bool(set(projected_psi_names).intersection(coord_names))
+        if skip:
+            x_out.fill(-np.inf)
+            if invalid.all():
+                return x_out
+            x_in_extended = x_in_extended[~invalid]
+        result = convert_waveform_coordinates(x_in_extended,
+            coord_names=coord_names, low_level_coord_names=low_level_coord_names_extended,
+            enforce_kerr=enforce_kerr, source_redshift=source_redshift, fref=fref)
+        if skip:
+            x_out[~invalid] = result
+            return x_out
         result[invalid] = -np.inf
         return result
             
-    row_options, order = _projected_psi_row_setup(x_in, coord_names, low_level_coord_names, fref)
+    row_options, order, valid_mass = _projected_psi_row_setup(x_in, coord_names, low_level_coord_names, fref)
     if fref is not None:
         row_options['fref'] = fref
     for indx_out  in np.arange(len(x_in)):
+        if valid_mass is not None and not valid_mass[indx_out]:
+            x_out[indx_out] = -np.inf
+            continue
         P = ChooseWaveformParams(**row_options)
         # WARNING UNUSUAL CONVENTION
         #   note, P.m1, P.m2 in Msun units here

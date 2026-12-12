@@ -185,6 +185,15 @@ def test_joint_reference_and_orientation_across_converters(path):
     p.fref = p.fmin = 20.
     expected = [p.extract_param(k) for k in JOINT]
     np.testing.assert_allclose(convert(ROW, COLUMNS)[0], expected)
+    # One unphysical proposal must not discard its valid neighbors.
+    draws = np.repeat(ROW, 4, axis=0)
+    draws[1, 0] = 0.
+    draws[2, 1] = -1.
+    draws[-1, -1] += .2
+    out = convert(draws, COLUMNS)
+    np.testing.assert_allclose(out[[0, 3]], convert(draws[[0, 3]], COLUMNS))
+    assert np.isneginf(out[1:3]).all()
+    assert np.isneginf(convert(draws[1:3], COLUMNS)).all()
     # A redundant derived mass must not sort just the masses and leave
     # the Cartesian spins attached to the wrong bodies.
     swapped = ROW[:, [1, 0, 5, 6, 7, 2, 3, 4, 8, 9, 10]]
@@ -247,3 +256,53 @@ def test_projection_requires_positive_finite_masses(mass):
     p.m1 = mass
     with pytest.raises(ValueError, match='positive'):
         projected_j_angle(p, 1., .2)
+
+
+@pytest.mark.parametrize('eos', [False, True])
+def test_redundant_single_precision_eta(eos):
+    from RIFT import lalsimutils as lsu
+    table = ROW.astype(np.float32)
+    table[:, :2] = 1.4
+    kw = dict(coord_names=JOINT, fref=20.)
+    convert = lsu.convert_waveform_coordinates
+    if eos:
+        convert = lsu.convert_waveform_coordinates_with_eos
+        kw.update(eos_class=object(), no_matter1=True, no_matter2=True)
+        kw['backstop_novector'] = True
+    base = convert(table, low_level_coord_names=COLUMNS, **kw)
+    extra = np.c_[table, np.float32(.25)]
+    np.testing.assert_allclose(convert(extra, low_level_coord_names=COLUMNS+['eta'], **kw), base)
+
+
+def test_vector_eos_skips_rejected_projections():
+    from RIFT.lalsimutils import convert_waveform_coordinates_with_eos as convert
+
+    class EOS:
+        mMinMsun = 1.
+        mMaxMsun = 2.3
+
+        def lambda_from_m(self, m):
+            return 400.
+
+    draws = np.repeat(ROW, 3, axis=0)
+    draws[:, 0] = [1.4, 0., 1.8]
+    kw = dict(coord_names=JOINT+['lambda1'], low_level_coord_names=COLUMNS,
+              fref=20., eos_class=EOS())
+    expected = convert(draws[[0, 2]], **kw)
+    for mass in (0., 2.5):
+        draws[1, 0] = mass
+        draws[1, 2] = np.nan  # this row is already outside EOS support
+        out = convert(draws, **kw)
+        np.testing.assert_allclose(out[[0, 2]], expected)
+        assert np.isneginf(out[1]).all()
+        assert np.isneginf(convert(draws[1:2], **kw)).all()
+
+    # The mu converter needs a first row. An empty supported subset must
+    # still return a rejection for each input and every requested column.
+    from RIFT.lalsimutils import mchirp
+    draws[:, :2] = 2.5
+    rejected = np.column_stack((draws, np.full(len(draws), mchirp(2.5, 2.5)), np.zeros(len(draws))))
+    out = convert(rejected, ['psiJ_projected', 'mu1', 'mu2'],
+                  COLUMNS+['mc', 'delta_mc'], fref=20., eos_class=EOS())
+    assert out.shape == (len(draws), 3)
+    assert np.isneginf(out).all()
