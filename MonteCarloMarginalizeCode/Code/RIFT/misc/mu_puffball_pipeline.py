@@ -18,6 +18,10 @@ def discovery_arguments(arguments):
     allowed = {'--puff-factor', '--fmin', '--fref', '--enforce-duration-bound',
                '--downselect-parameter', '--downselect-parameter-range',
                '--mc-range', '--eta-range', '--mtot-range', '--random-seed'}
+    # Covariance-chart options (pseudo_pipe --internal-puff-anisotropic and
+    # --internal-puff-force-away-quantile) mean nothing to the random redraw: drop
+    # them here; refinement stages keep the original argument string.
+    covariance_only = {'--puff-factor-parameter', '--force-away-quantile'}
     i = 0
     while i < len(tokens):
         name, equals, value = tokens[i].partition('=')
@@ -25,7 +29,10 @@ def discovery_arguments(arguments):
             output.append(name)
             i += 1
             continue
-        if name not in allowed | {'--parameter', '--reflect-parameter', '--force-away', '--unwrap-parameter', '--unwrap-center'}:
+        if name == '--force-away-unpuffed':
+            i += 1
+            continue
+        if name not in allowed | covariance_only | {'--parameter', '--reflect-parameter', '--force-away', '--unwrap-parameter', '--unwrap-center'}:
             raise ValueError('early mu/random-transverse puff cannot inherit ' + name)
         if not equals:
             i += 1
@@ -35,7 +42,7 @@ def discovery_arguments(arguments):
         if name in ('--parameter', '--reflect-parameter', '--unwrap-parameter'):
             if value not in mass_spin:
                 raise ValueError('early mu puff cannot replace nuisance coordinate ' + value)
-        elif name not in ('--force-away', '--unwrap-center'):
+        elif name not in ('--force-away', '--unwrap-center') and name not in covariance_only:
             output.extend((name, value))
         i += 1
     return shlex.join(['--puff-coordinate-system', 'mu-random-transverse',
