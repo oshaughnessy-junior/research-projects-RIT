@@ -23,6 +23,8 @@ def projected_j_angle(P, inclination, phi_orb, xpy=np):
     """
     # Keep the normal SI row untouched. Squaring SI masses overflows
     # float32, including when NumPy casts a scalar to a spin array's dtype.
+    if not (0 < P.m1 < np.inf and 0 < P.m2 < np.inf):
+        raise ValueError("projected J requires finite positive component masses")
     solar = P.m1 < 1e10
     if solar != (P.m2 < 1e10):
         raise ValueError("component masses must use the same units")

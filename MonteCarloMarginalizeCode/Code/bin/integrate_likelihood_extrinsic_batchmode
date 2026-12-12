@@ -1455,6 +1455,8 @@ if opts.sample_psi_j:
         ("full sampled psi (no --psi, --limit-psi or --psi-marginalization)",
          opts.psi is None and opts.limit_psi is None and not opts.psi_marginalization),
         ("no --internal-rotate-phase", not opts.internal_rotate_phase),
+        ("no --inclination pin with --inclination-cosine-sampler",
+         opts.inclination is None or not opts.inclination_cosine_sampler),
         ("angle adaptation (no --no-adapt)", not opts.no_adapt),
         ("standard NoLoop evaluation", not (opts.zero_likelihood or opts.maximize_only or
          opts.calibration_dump_responsibilities or opts.rotation_slow or opts.freqresponse or

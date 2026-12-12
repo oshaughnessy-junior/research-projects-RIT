@@ -185,6 +185,17 @@ def test_joint_reference_and_orientation_across_converters(path):
     p.fref = p.fmin = 20.
     expected = [p.extract_param(k) for k in JOINT]
     np.testing.assert_allclose(convert(ROW, COLUMNS)[0], expected)
+    # A redundant derived mass must not sort just the masses and leave
+    # the Cartesian spins attached to the wrong bodies.
+    swapped = ROW[:, [1, 0, 5, 6, 7, 2, 3, 4, 8, 9, 10]]
+    for key, fn in [('mc', lsu.mchirp), ('eta', lsu.symRatio)]:
+        derived = fn(swapped[:, 0], swapped[:, 1])
+        np.testing.assert_allclose(convert(np.c_[swapped, derived], COLUMNS+[key]),
+                                   convert(swapped, COLUMNS))
+        np.testing.assert_allclose(convert(np.c_[derived, swapped], [key]+COLUMNS),
+                                   convert(swapped, COLUMNS))
+    with pytest.raises(ValueError, match='duplicate.*fref'):
+        convert(np.c_[ROW, [20.], [80.]], COLUMNS+['fref', 'fref'])
     p.fmin = 40.
     starts = np.column_stack((np.repeat(ROW, 2, axis=0), [20., 40.]))
     np.testing.assert_allclose(convert(starts, COLUMNS+['fmin']), [expected, [p.extract_param(k) for k in JOINT]])
@@ -205,3 +216,34 @@ def test_projected_reference_per_row():
     expected = [convert_waveform_coordinates(ROW, ['psiJ_projected'], COLUMNS, fref=f)[0]
                 for f in rows[:, -1]]
     np.testing.assert_allclose(actual, expected)
+
+
+def test_cartesian_projection_with_rounded_spherical_summaries():
+    from RIFT.lalsimutils import convert_waveform_coordinates as convert
+    columns = COLUMNS + 'chi1 chi2 cos_theta1 cos_theta2 phi1 phi2 fref'.split()
+    table = np.c_[ROW, [[.92, .11, -.38, 0., .17, 2.29, 20.]]]
+    expected = convert(ROW, JOINT, COLUMNS, fref=20.)
+    with np.errstate(divide='raise', invalid='raise'):
+        np.testing.assert_allclose(convert(table, JOINT, columns, fref=20.), expected)
+        np.testing.assert_allclose(convert(table, JOINT[:1], columns), expected[:, :1])
+
+
+@pytest.mark.parametrize('mass', [2.3, 29.5])
+def test_equal_mass_projection_is_continuous(mass):
+    from RIFT.lalsimutils import convert_waveform_coordinates
+    rows = np.repeat(ROW, 3, axis=0)
+    rows[:, :2] = mass
+    rows[0, 0] = np.nextafter(mass, 0.)
+    rows[2, 0] = np.nextafter(mass, np.inf)
+    with np.errstate(invalid='raise'):
+        angles = convert_waveform_coordinates(rows, ['psiJ_projected'], COLUMNS, fref=20.)
+    assert np.isfinite(angles).all()
+    np.testing.assert_allclose(angles, angles[1, 0], atol=1e-13, rtol=0.)
+
+
+@pytest.mark.parametrize('mass', [0., -1., np.nan, np.inf])
+def test_projection_requires_positive_finite_masses(mass):
+    p = binary()
+    p.m1 = mass
+    with pytest.raises(ValueError, match='positive'):
+        projected_j_angle(p, 1., .2)
