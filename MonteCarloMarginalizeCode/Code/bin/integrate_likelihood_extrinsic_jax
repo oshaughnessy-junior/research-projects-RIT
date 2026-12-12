@@ -236,7 +236,7 @@ _ILE_BOOL_OPTS = {
     "--distance-slice-all-fresh",
     "--distance-slice-warm-start",
     "--distance-slice-randomize",
-    "--psi-marginalization",
+    "--psi-marginalization", "--sample-psi-j",
     "--log-noise-evidence-only",
 }
 # ILE options taking repeated values (action=append).
@@ -378,7 +378,7 @@ _ILE_ALL_OPTS = {
     "--portfolio-revive-period", "--portfolio-varaha-can-freeze",
     "--portfolio-varaha-max-frac", "--portfolio-varaha-min-frac",
     "--portfolio-varaha-never-freeze", "--portfolio-weight-clip", "--psd-file",
-    "--psd-window-shape", "--psi-marginalization", "--random-event", "--reference-freq",
+    "--psd-window-shape", "--psi-marginalization", "--sample-psi-j", "--random-event", "--reference-freq",
     "--resample-time-marginalization", "--restricted-mode-list-file",
     "--rom-group", "--rom-integrate-intrinsic", "--rom-limit-basis-size-to",
     "--reject-collapsed-live-volume", "--rom-param", "--rom-use-basis",
@@ -703,6 +703,8 @@ def check_critical_and_report(opts, optp):
     if _sampler_method != "AV" and getattr(opts, "sampler_av_dilate_layers", None):
         # a portfolio's AV member contracts without dilation
         fatal.append("--sampler-av-dilate-layers is inert unless --sampler-method AV")
+    if is_set("--sample-psi-j"):
+        fatal.append("--sample-psi-j requires integrate_likelihood_extrinsic_batchmode")
     if is_set("--psi-marginalization"):
         fatal.append("--psi-marginalization (analytic polarization-angle "
                      "marginalization) is not implemented for psi-sampling modes "

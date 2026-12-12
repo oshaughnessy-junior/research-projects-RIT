@@ -1,0 +1,92 @@
+"""Exercise the AV proposal, the live NoLoop callback and the serialized sky angles."""
+import os
+import subprocess
+import sys
+
+import lal
+import numpy as np
+import pytest
+from igwn_ligolw import ligolw, lsctables, utils
+from scipy.spatial import cKDTree
+
+from RIFT import lalsimutils
+from RIFT.likelihood.psi_j import psi_l_from_j
+from RIFT.misc.hyperpipeline_io import write_grid_from_P_list
+from test_psi_marginalization import BIN, synthetic_fixture, _driver_cmd, _driver_env
+
+
+NOLOOP = ["--time-marginalization", "--vectorized", "--gpu", "--force-xpy"]
+
+
+@pytest.mark.parametrize("extra, expected", [
+    (["--psi", "0"], "full sampled psi"),
+    (["--limit-psi", "0,1"], "full sampled psi"),
+    (["--internal-rotate-phase"], "no --internal-rotate-phase"),
+    (["--reference-freq", "0"], "positive --reference-freq"),
+    (["--approximant", "IMRPhenomXPHM"], "--internal-waveform-fd-L-frame"),
+])
+def test_psi_j_refuses_incompatible_coordinates(extra, expected):
+    cmd = [sys.executable, str(BIN), *NOLOOP, "--event-time", "1000000000",
+           "--mass1", "35", "--mass2", "30", "--sampler-method", "AV",
+           "--sample-psi-j", *extra]
+    proc = subprocess.run(cmd, env=_driver_env(), capture_output=True, text=True, timeout=60)
+    assert proc.returncode != 0
+    assert "--sample-psi-j requires" in proc.stderr and expected in proc.stderr, proc.stderr
+
+
+def test_psi_j_requires_phase_draw(tmp_path):
+    table = tmp_path / "lookup.npz"
+    np.savez(table, phase_marginalization=True)
+    cmd = [sys.executable, str(BIN), *NOLOOP, "--event-time", "1000000000",
+           "--sampler-method", "AV", "--sample-psi-j", "--distance-marginalization",
+           "--distance-marginalization-lookup-table", str(table)]
+    proc = subprocess.run(cmd, env=_driver_env(), capture_output=True, text=True, timeout=60)
+    assert proc.returncode != 0
+    assert "--sample-psi-j requires explicit orbital phase" in proc.stderr, proc.stderr
+
+
+def test_psi_j_reaches_likelihood_and_xml(synthetic_fixture, tmp_path):
+    """Replay one common AV draw. A neutral factor captures the physical angles."""
+    p = lalsimutils.ChooseWaveformParams(
+        m1=50 * lal.MSUN_SI, m2=8 * lal.MSUN_SI, s1x=.75, s1y=-.3,
+        fref=40., fmin=40.)
+    grid = str(tmp_path / "grid.dat")
+    write_grid_from_P_list(grid, [p], ["m1", "m2", "s1x", "s1y", "lnL", "sigma_lnL"],
+                           lal_module=lal, lalsimutils_module=lalsimutils)
+    (tmp_path / "probe.py").write_text(
+        "def angles(ra, dec, phase, incl, psi, dist, xpy):\n"
+        "    xpy.save('angles.npy', xpy.column_stack([incl, phase, psi]))\n"
+        "    return 0.0\n")
+    env = _driver_env()
+    env["PYTHONPATH"] = str(tmp_path) + os.pathsep + env.get("PYTHONPATH", "")
+    for name, extra in [("l", []), ("j", ["--sample-psi-j"])]:
+        work = tmp_path / name
+        work.mkdir()
+        cmd = _driver_cmd(synthetic_fixture, *NOLOOP, "--sim-grid", grid,
+                          "--internal-waveform-fd-L-frame", "--approximant", "IMRPhenomXPHM",
+                          "--inclination-cosine-sampler", "--force-adapt-all", "--seed", "19",
+                          "--n-max", "4096", "--n-chunk", "4096", "--n-eff", "100",
+                          "--save-samples", "--fairdraw-extrinsic-output", "--output-file", "out",
+                          "--supplementary-likelihood-factor-code", "probe",
+                          "--supplementary-likelihood-factor-function", "angles", *extra)
+        proc = subprocess.run(cmd, cwd=work, env=env, stdout=subprocess.PIPE,
+                              stderr=subprocess.STDOUT, text=True, timeout=120)
+        assert proc.returncode == 0 and (work / "out_0_.xml.gz").is_file(), proc.stdout[-4000:]
+
+    l_draw = np.load(tmp_path / "l/angles.npy")
+    j_draw = np.load(tmp_path / "j/angles.npy")
+    np.testing.assert_allclose(j_draw[:, :2], l_draw[:, :2])
+    expected = psi_l_from_j(p, *l_draw.T)
+    assert not np.allclose(expected, l_draw[:, 2])
+    np.testing.assert_allclose(j_draw[:, 2], expected)
+
+    class Handler(ligolw.LIGOLWContentHandler):
+        pass
+    lsctables.use_in(Handler)
+    doc = utils.load_filename(str(tmp_path / "j/out_0_.xml.gz"), contenthandler=Handler)
+    rows = lsctables.SimInspiralTable.get_table(doc)
+    assert len(rows) > 0
+    exported = [(r.inclination, r.coa_phase, r.polarization) for r in rows]
+    # XML angles have single precision. Every fair draw must match a physical triple.
+    distances, _ = cKDTree(j_draw).query(exported)
+    assert np.max(distances) < 2e-6
