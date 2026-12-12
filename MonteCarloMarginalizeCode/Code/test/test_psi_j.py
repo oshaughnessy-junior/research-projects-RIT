@@ -96,3 +96,36 @@ def test_joint_fit_features_wrap_and_require_orientation():
         convert_waveform_coordinates(rows[:, :-3], names, columns[:-3], fref=20.)
     with pytest.raises(ValueError, match="fref"):
         convert_waveform_coordinates(rows, names, columns)
+
+
+def test_joint_chart_with_geometric4_and_exchanged_components():
+    from RIFT.lalsimutils import (convert_waveform_coordinates, projected_psi_names,
+                                 symmetry_sign_exchange)
+    p = binary()
+    p.fmin = p.fref = 20.
+    p.incl, p.phiref, p.psi = 1.3, 1.25, .1
+    columns = ['m1','m2','s1x','s1y','s1z','s2x','s2y','s2z','incl','phiref','psi']
+    x = np.array([getattr(p, k) for k in columns])
+    x[:2] /= lal.MSUN_SI
+    rows = np.stack([x, x[[1,0,5,6,7,2,3,4,8,9,10]]])
+    names = list(projected_psi_names)
+    expected = [p.extract_param(k) for k in names]
+    for fields in (names, names + ['rf_total_perp']):
+        out = convert_waveform_coordinates(rows, fields, columns, fref=20.)
+        np.testing.assert_allclose(out[:, :3], [expected, expected], atol=1e-13)
+    assert symmetry_sign_exchange(names) == [1,1,1]
+    p.fmin = 40.
+    table = np.column_stack([rows, [40., 40.]])
+    values = convert_waveform_coordinates(table, names, columns + ['fmin'], fref=20.)
+    np.testing.assert_allclose(values[0], [p.extract_param(k) for k in names])
+    assert not np.allclose(values[0], expected)
+
+
+def test_geometric4_forwards_frequency_to_native_projection():
+    from RIFT.lalsimutils import convert_waveform_coordinates
+    columns = ['m1','m2','s1x','s1y','s1z','s2x','s2y','s2z','incl','phiref','psi']
+    x = np.array([[14.,1.4,.85,.15,-.35,-.07,.08,0.,1.3,1.25,.1]])
+    for frequency in (20., 80.):
+        single = convert_waveform_coordinates(x, ['psiJ_projected'], columns, fref=frequency)
+        both = convert_waveform_coordinates(x, ['rf_total_perp','psiJ_projected'], columns, fref=frequency)
+        np.testing.assert_allclose(single[:,0], both[:,1])

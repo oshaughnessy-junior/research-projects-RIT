@@ -11,7 +11,9 @@ ile-sampler-method = "AV"
 
 The option selects AV when the sampler is unspecified. An explicit conflicting
 sampler is an error. Run with a batchmode executable and package containing
-this change, including inside worker containers.
+this change, including inside worker containers. The calibration pilot
+drops the flag because it only dumps responsibilities. The GMM handoff
+and `--no-adapt` conflict with this AV configuration.
 
 For a direct batchmode invocation add these flags to the event arguments.
 
@@ -55,6 +57,7 @@ proposal files also require different handling.
 A joint fit retaining the angles can use `psiJ_projected`, or
 `cos_2psiJ_projected` and `sin_2psiJ_projected` for continuity across the cut.
 Provide both masses, Cartesian spins, incl, phiref, psi and the reference
-frequency. Legacy `psiJ` denotes a source-frame azimuth. Ordinary intrinsic
+frequency. Include the fmin column when it exceeds fref so the fit and
+sampler use the same frequency. Legacy `psiJ` denotes a source-frame azimuth. Ordinary intrinsic
 CIP receives an angular integral and cannot recover a conditional angular
 distribution. The geometric4 transverse-spin fit is an independent choice.

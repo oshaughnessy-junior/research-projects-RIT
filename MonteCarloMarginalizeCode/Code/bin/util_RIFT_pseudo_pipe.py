@@ -943,6 +943,8 @@ if (opts.use_ini):
         # attempt to lazy-select the command-line that are present in the ini file section
         for item in rift_items:
             item_renamed = item.replace('-','_')
+            if item_renamed == "ile_sample_psi_j" and opts.ile_sample_psi_j:
+                continue  # An explicit CLI request takes precedence over an ini default.
             if (item_renamed in config_dict):
                 val = rift_items[item].strip()
 #                if not(config_dict[item_renamed]):   # needs to be set to some value. Don't *disable* what is enabled on command line
@@ -968,6 +970,8 @@ if (opts.use_ini):
 if opts.ile_sample_psi_j:
     if opts.ile_sampler_method not in (None, "AV"):
         parser.error("--ile-sample-psi-j requires --ile-sampler-method AV (check [rift-pseudo-pipe])")
+    if opts.extrinsic_handoff:
+        parser.error("--ile-sample-psi-j conflicts with --extrinsic-handoff (GMM only)")
     opts.ile_sampler_method = "AV"
     if opts.use_jax_ile or opts.lisa_known_sky or opts.ile_zero_likelihood_data_free:
         parser.error("--ile-sample-psi-j requires the ground-based batchmode likelihood")

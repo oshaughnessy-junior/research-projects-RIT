@@ -1311,7 +1311,7 @@ class ChooseWaveformParams:
             # Joint fit tables may carry solar masses. PN velocity needs SI.
             row = self
             if self.m1 < 1e10:
-                row = self.copy()
+                row = copy.copy(self)
                 row.m1 *= lal.MSUN_SI
                 row.m2 *= lal.MSUN_SI
             angle = psi_j_from_l(row, self.incl, self.phiref, self.psi)
@@ -6741,8 +6741,8 @@ def RangeProtectReduce(fn,val):
 def symmetry_sign_exchange(coord_names):
     P=ChooseWaveformParams()
     P.randomize()
-    if set(rf_transverse_param_names).intersection(coord_names) and not P.fref > 0:
-        P.fref = 20.   # rf_* need a reference frequency; exchange parity does not depend on it
+    if set(rf_transverse_param_names + projected_psi_names).intersection(coord_names) and not P.fref > 0:
+        P.fref = 20.   # these features need a reference frequency; exchange parity does not depend on it
 
     sig_list = []
     for indx in np.arange(len(coord_names)):

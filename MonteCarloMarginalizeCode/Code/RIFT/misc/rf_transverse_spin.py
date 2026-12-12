@@ -100,7 +100,8 @@ def convert(x, coord_names, low_level_coord_names, frequency, converter, **kwarg
         raise ValueError('Do not mix geometric4 radius and phase-excess coordinates')
     names = PHASE_EXCESS_NAMES if 'rf_phase_excess' in coord_names else GEOMETRIC4_NAMES
     base = [p for p in coord_names if p not in names]
-    native = converter(x, coord_names=base, low_level_coord_names=low_level_coord_names, **kwargs)
+    native = converter(x, coord_names=base, low_level_coord_names=low_level_coord_names,
+                       fref=frequency, **kwargs)
     physical_names = ['m1','m2','s1x','s1y','s1z','s2x','s2y','s2z']
     # Avoid native per-row fallback for aligned components in the standard spherical
     # sampler. Use exactly chi*cos(theta); native converter still owns masses/Kerr.

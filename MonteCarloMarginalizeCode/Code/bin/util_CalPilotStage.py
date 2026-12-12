@@ -39,7 +39,9 @@ _STRIP_OPTS = {"--sim-xml", "--n-events-to-analyze", "--output-file", "--event",
 # the pilot sums responsibilities by realization index, so it needs one shared bank, and
 # the driver refuses the flag together with --calibration-dump-responsibilities.
 # Each maps to its shortest prefix optparse accepts as unambiguous in the ILE driver.
-_STRIP_FLAGS = {"--calibration-bank-per-point": "--calibration-ba"}
+# The responsibility dump has no extrinsic sampler or polarization chart.
+_STRIP_FLAGS = {"--calibration-bank-per-point": "--calibration-ba",
+                "--sample-psi-j": "--sample-"}
 
 
 def strip_opts(arg_str, strip=_STRIP_OPTS, strip_flags=_STRIP_FLAGS):

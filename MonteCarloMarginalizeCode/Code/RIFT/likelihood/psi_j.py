@@ -4,6 +4,8 @@ Angles are radians. Retain the full 2*pi sampler interval even though the
 detector response repeats after pi. The legacy extract_system_frame psiJ
 uses a source-frame azimuth and is not this projected coordinate.
 """
+from copy import copy
+
 import numpy as np
 
 
@@ -17,6 +19,14 @@ def projected_j_angle(P, inclination, phi_orb, xpy=np):
     by sin(inclination). This gives the phase-dependent limit at an L pole.
     Use zero turn for numerically vanishing J projection or aligned axes.
     """
+    # The PN orbital term assigns spin 1 to the heavier mass. Reorder
+    # only for this calculation, without changing the phase or the grid.
+    if P.m1 < P.m2:
+        P = copy(P)
+        P.m1, P.m2 = P.m2, P.m1
+        P.s1x, P.s2x = P.s2x, P.s1x
+        P.s1y, P.s2y = P.s2y, P.s1y
+        P.s1z, P.s2z = P.s2z, P.s1z
     jx, jy, jz = P.TotalAngularMomentumAtReferenceOverM2()
     if not np.isfinite([jx, jy, jz]).all():
         raise ValueError("nonfinite reference angular momentum")

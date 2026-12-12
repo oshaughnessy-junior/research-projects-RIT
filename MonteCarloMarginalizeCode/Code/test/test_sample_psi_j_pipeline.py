@@ -2,6 +2,7 @@
 import os
 from pathlib import Path
 import re
+import runpy
 import subprocess
 import sys
 
@@ -23,6 +24,7 @@ def test_polarization_chart_in_all_ile_jobs(tmp_path, source):
         text = text.replace('ile-sampler-method="adaptive_cartesian_gpu"', 'ile-sampler-method="AV"')
     elif source == "cli":
         text = text.replace('ile-sampler-method="adaptive_cartesian_gpu"', '')
+        text = text.replace("[rift-pseudo-pipe]", "[rift-pseudo-pipe]\nile-sample-psi-j=False")
         args.append("--ile-sample-psi-j")
     ini = tmp_path / "event.ini"
     ini.write_text(text)
@@ -52,10 +54,20 @@ def test_polarization_chart_in_all_ile_jobs(tmp_path, source):
 
 @pytest.mark.parametrize("flags", [
     ["--ile-sampler-method", "adaptive_cartesian_gpu"], ["--ile-sampler-method", "GMM"], ["--internal-ile-rotate-phase"],
-    ["--internal-mitigate-fd-J-frame", "rotate"], ["--use-jax-ile"], ["--lisa-known-sky"],
+    ["--internal-mitigate-fd-J-frame", "rotate"], ["--use-jax-ile"], ["--lisa-known-sky"], ["--extrinsic-handoff"],
 ])
 def test_refuse_before_build(tmp_path, flags):
     proc = subprocess.run([sys.executable, str(PIPE), "--ile-sample-psi-j", *flags],
                           cwd=tmp_path, capture_output=True, text=True, timeout=60)
     assert proc.returncode != 0
     assert "error: --ile-sample-psi-j" in proc.stderr, proc.stderr[-1200:]
+
+
+@pytest.mark.parametrize("flag", ["--sample-psi-j", "--sample-psi", "--sample-"])
+def test_calibration_pilot_has_no_sampler_chart(flag):
+    pilot = runpy.run_path(str(CODE / "bin" / "util_CalPilotStage.py"))
+    cmd = pilot["pilot_ile_command"](
+        "X --sampler-method AV " + flag, "ile", "grid", 1, "out", "resp")
+    assert "--calibration-dump-responsibilities" in cmd
+    assert flag not in cmd
+    assert cmd[1:3] == ["--sampler-method", "AV"]

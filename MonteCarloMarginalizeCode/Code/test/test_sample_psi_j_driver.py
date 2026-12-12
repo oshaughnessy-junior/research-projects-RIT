@@ -22,6 +22,7 @@ NOLOOP = ["--time-marginalization", "--vectorized", "--gpu", "--force-xpy"]
     (["--sampler-method", "adaptive_cartesian_gpu"], "--sampler-method AV"),
     (["--psi", "0"], "full sampled psi"),
     (["--limit-psi", "0,1"], "full sampled psi"),
+    (["--no-adapt"], "no --no-adapt"),
     (["--internal-rotate-phase"], "no --internal-rotate-phase"),
     (["--reference-freq", "0"], "positive --reference-freq"),
     (["--approximant", "IMRPhenomXPHM"], "--internal-waveform-fd-L-frame"),
