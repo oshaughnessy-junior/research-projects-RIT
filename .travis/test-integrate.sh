@@ -99,7 +99,7 @@ python -m pytest -q "$_CIP_IMPORT_TESTS"
 # test).  Covers the analytic marginal against a brute-force quadrature, the driver's
 # refuse-don't-ignore prerequisite checks, and a real subprocess run on synthetic data.
 python -m pytest -q MonteCarloMarginalizeCode/Code/test/test_psi_marginalization.py
-# Projected-J AV proposals must reach NoLoop and saved samples as L-frame angles.
+# Projected-J proposals must reach NoLoop and saved samples as L-frame angles.
 python -m pytest -q MonteCarloMarginalizeCode/Code/test/test_sample_psi_j_driver.py MonteCarloMarginalizeCode/Code/test/test_psi_j.py
 # psi and phi_orb priors derived from their sampling ranges (evidence normalization): the
 # fixed 1/pi psi prior over (0, 2 pi) put +ln 2 on every ILE lnZ (+ln 8 under

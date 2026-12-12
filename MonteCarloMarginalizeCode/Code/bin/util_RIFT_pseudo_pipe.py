@@ -676,6 +676,10 @@ parser.add_argument("--choose-data-LI-seglen",action='store_true')
 parser.add_argument("--fix-bns-sky",action='store_true')
 parser.add_argument("--declination",default=0.1,type=float)
 parser.add_argument("--right-ascension",default=0.57,type=float)
+parser.add_argument("--ile-sample-psi-j", action="store_true",
+    help="Adapt polarization relative to projected J in every batchmode ILE stage, including "
+         "ILE_extr. Requires L-frame modes, sampled orbital phase and uniform polarization. "
+         "Selects AV unless a conflicting sampler was specified. Outputs retain physical L-frame psi.")
 parser.add_argument("--ile-sampler-method",type=str,default=None)
 parser.add_argument("--ile-n-eff",type=int,default=None,help="ILE n_eff passed to helper/downstream. Default internally is 50; lower is faster but less accurate, going much below 10 could be dangerous ")
 parser.add_argument("--cip-sampler-method",type=str,default=None)
@@ -959,6 +963,20 @@ if (opts.use_ini):
         for item in rift_items:
             val = rift_items[item].strip()
             ile_condor_commands.append([item, val])
+
+# Resolve after the ini and before alternate drivers can bypass batchmode.
+if opts.ile_sample_psi_j:
+    if opts.ile_sampler_method not in (None, "AV"):
+        parser.error("--ile-sample-psi-j requires --ile-sampler-method AV (check [rift-pseudo-pipe])")
+    opts.ile_sampler_method = "AV"
+    if opts.use_jax_ile or opts.lisa_known_sky or opts.ile_zero_likelihood_data_free:
+        parser.error("--ile-sample-psi-j requires the ground-based batchmode likelihood")
+    if opts.internal_mitigate_fd_J_frame != "L_frame":
+        parser.error("--ile-sample-psi-j requires L-frame modes")
+    if opts.internal_ile_rotate_phase:
+        parser.error("--ile-sample-psi-j conflicts with --internal-ile-rotate-phase")
+    if opts.export_distance_slices:
+        parser.error("--ile-sample-psi-j does not support --export-distance-slices")
 
 if opts.puff_periodic_mode not in ('off', 'gap', 'mean'):
     parser.error('--puff-periodic-mode must be off, gap, or mean')
@@ -2390,6 +2408,20 @@ refuse_unless_q_time_pregrid_emitted(
 
 if eccentric_phase_pipeline.requested(opts):
     eccentric_phase_policy.check_final_ile(eccentric_phase_build,line)
+if opts.ile_sample_psi_j:
+    # Both the iterative and the final extrinsic workers inherit this line.
+    flags = {token.split("=", 1)[0] for token in shlex.split(line)}
+    conflicts = flags.intersection({"--psi", "--limit-psi", "--psi-marginalization",
+                                    "--internal-rotate-phase", "--rotation-slow", "--freqresponse",
+                                    "--zero-likelihood"})
+    if "--use-gwsignal" in flags and opts.approx != "SEOBNRv5PHM":
+        parser.error("--ile-sample-psi-j supports GWSignal only for SEOBNRv5PHM")
+    if conflicts:
+        parser.error("--ile-sample-psi-j conflicts with " + ", ".join(sorted(conflicts)))
+    for flag in ("--time-marginalization", "--vectorized", "--gpu", "--force-xpy", "--sample-psi-j"):
+        if flag not in flags:
+            line += " " + flag + " "
+
 with open('args_ile.txt','w') as f:
         f.write(line)
 

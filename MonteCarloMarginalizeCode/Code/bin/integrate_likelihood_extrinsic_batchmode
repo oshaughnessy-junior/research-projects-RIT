@@ -561,7 +561,7 @@ integration_params.add_option("--limit-psi",default=None,help="Restrict polariza
 integration_params.add_option("--limit-distance",default=None,help="Restrict distance SAMPLING to 'LO,HI' [Mpc], WITHOUT changing the prior or its normalization.  Unlike --d-min/--d-max (which SET the prior and therefore change the numerical answer) and unlike the angular --limit-* boxes (which narrow the prior SUPPORT, so lnZ drops by the prior mass outside), this is a change of SAMPLING prior only: the distance prior keeps the normalization it has over the full [--d-min,--d-max], so the reported lnZ needs no correction and is directly comparable to a full-range run and between samplers.  Intended for high amplitude, where the distance posterior narrows as 1/rho and a box tracking it restores the resolution the quadrature was wasting -- keep the box comfortably wider than the posterior, because likelihood OUTSIDE it is simply not integrated.  WHAT 'no correction' MEANS IN PRACTICE, measured end to end rather than argued (real data, S250114ax, rho ~ 82, AV, 39 runs): the evidence the box actually TRUNCATES is bounded by the posterior mass outside it, 0.003 nats for a box holding all but 0.3 per cent of the draws -- but the lnZ difference you will OBSERVE against a full-range run is larger and of the opposite sign, +0.37 +- 0.11 nats, because it is the FULL-RANGE run's own sampling bias, which the box removes (with --no-adapt-distance, where that bias is unmistakable, the full-range run loses 4.16 nats and the box recovers 3.81).  So: comparable to the sampler's own systematic, not to machine precision, and the narrowed run is the more accurate of the two.  THE BENEFIT IS A THRESHOLD IN AMPLITUDE, NOT A GENERAL IMPROVEMENT: repeating the same measurement on S240920dw at rho 41.4 gives +0.13 +- 0.08 nats, consistent with zero, because there the full-range sampler is already healthy (n_ESS 594 vs 101 at rho 82, Pareto k-hat 0.26 vs 0.55, nothing collapsed) and the box has no bias to remove -- it even costs a little.  Use it where the full-range run is in trouble; below that it is neutral to slightly negative.  Evidence: RIFT_roboto_paper analyses/limit_distance_e2e/.  Must lie inside [--d-min,--d-max].  REFUSED (not ignored) with --distance-marginalization (no distance sampler exists: the marginal is an analytic integral over [--d-min,--d-max]), with --d-prior-redshift (the sampled coordinate is redshift, not Mpc) and with --internal-reparam-dl-incl (the sampled axis is D_eff, not d_L).")
 integration_params.add_option("--sample-psi-j", action="store_true", default=False,
     help="AV NoLoop: sample polarization about projected J at max(fref, fmin), "
-         "using the same full uniform prior. Use --force-adapt-all for angular adaptation. "
+         "using the same uniform prior. Enable adaptation for polarization and orbital phase. "
          "Requires explicit orbital phase and L-frame modes (for XPHM, XO4a and XPNR "
          "pass --internal-waveform-fd-L-frame). Outputs retain physical L-frame psi.")
 integration_params.add_option("--internal-rotate-phase", action='store_true',help="If specified, the integration sampler uses phase_p ==phi+psi and phase_m == phi-psi as sampling coordinates, both ranging from 0 to 4 pi.  The prior is twice as large.")
@@ -1447,10 +1447,11 @@ if opts.sample_psi_j:
         ("standard NoLoop evaluation", not (opts.zero_likelihood or opts.maximize_only or
          opts.calibration_dump_responsibilities or opts.rotation_slow or opts.freqresponse or
          opts.early_time_multirate or opts.rom_integrate_intrinsic or opts.log_noise_evidence_only)),
-        ("native LAL modes", not (opts.nr_group or opts.nr_lookup or opts.nr_hybrid_use or
+        ("native LAL modes or SEOBNRv5PHM via GWSignal", not (opts.nr_group or opts.nr_lookup or opts.nr_hybrid_use or
          opts.nr_use_provided_strain or opts.nr_perturbative_extraction or
          opts.nr_perturbative_extraction_full or opts.rom_group or opts.rom_use_basis or
-         opts.use_external_EOB or opts.use_gwsignal or opts.internal_waveform_extra_kwargs)),
+         opts.use_external_EOB or (opts.use_gwsignal and opts.approximant != "SEOBNRv5PHM") or
+         (opts.internal_waveform_extra_kwargs and not opts.use_gwsignal))),
         ("no external proposal or sampler-state files", not (opts.extrinsic_proposal_output or
          opts.extrinsic_proposal_field or opts.extrinsic_proposal_breadcrumb or
          opts.sampler_save_state or opts.sampler_load_state or opts.sampler_warmstart_samples)),
@@ -2900,7 +2901,7 @@ if not opts.psi_marginalization:
         left_limit = param_limits["psi"][0],
         right_limit = param_limits["psi"][1],
         prior_pdf = psi_prior_pdf,
-        adaptive_sampling=opts.internal_rotate_phase or opts.force_adapt_all)
+        adaptive_sampling=opts.internal_rotate_phase or opts.sample_psi_j or opts.force_adapt_all)
 # else: psi is not a sampled dimension at all -- --psi-marginalization integrates it out
 # analytically inside the likelihood (see the likelihood_function branch below), matching the
 # --distance-marginalization precedent of skipping add_parameter entirely for a parameter that
@@ -2943,7 +2944,7 @@ if not (opts.distance_marginalization and lookup_table["phase_marginalization"])
         left_limit = param_limits["phi_orb"][0], 
         right_limit = param_limits["phi_orb"][1],
         prior_pdf = mcsampler.ret_uniform_samp_vector_alt(phi_orb_prior_range[0], phi_orb_prior_range[1]),
-        adaptive_sampling=opts.internal_rotate_phase or opts.force_adapt_all)
+        adaptive_sampling=opts.internal_rotate_phase or opts.sample_psi_j or opts.force_adapt_all)
 
 
 #
@@ -7176,7 +7177,7 @@ def analyze_event(P_list, indx_event, data_dict, psd_dict, fmax, opts,inv_spec_t
         samples['phi_orb'] = phi_orb_true
       if opts.sample_psi_j:
         # Convert only the serialization copy, after undoing cos(iota) and
-        # before the physical-coordinate time redraw. AV keeps its own chart.
+        # before the physical-coordinate time redraw. The sampler keeps its own chart.
         samples["psi"] = psi_l_from_j(P, samples["inclination"], samples["phi_orb"],
                                       samples["psi"])
       samples["polarization"] = samples["psi"]

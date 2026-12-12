@@ -1,4 +1,4 @@
-"""Exercise the AV proposal, the live NoLoop callback and the serialized sky angles."""
+"""Exercise the proposal, the live NoLoop callback and the serialized sky angles."""
 import os
 import subprocess
 import sys
@@ -19,6 +19,7 @@ NOLOOP = ["--time-marginalization", "--vectorized", "--gpu", "--force-xpy"]
 
 
 @pytest.mark.parametrize("extra, expected", [
+    (["--sampler-method", "adaptive_cartesian_gpu"], "--sampler-method AV"),
     (["--psi", "0"], "full sampled psi"),
     (["--limit-psi", "0,1"], "full sampled psi"),
     (["--internal-rotate-phase"], "no --internal-rotate-phase"),
@@ -45,8 +46,15 @@ def test_psi_j_requires_phase_draw(tmp_path):
     assert "--sample-psi-j requires explicit orbital phase" in proc.stderr, proc.stderr
 
 
-def test_psi_j_reaches_likelihood_and_xml(synthetic_fixture, tmp_path):
-    """Replay one common AV draw. A neutral factor captures the physical angles."""
+@pytest.mark.parametrize("model,marginalize", [
+    ("IMRPhenomXPHM", False),
+    ("IMRPhenomXPHM", True),
+    ("SEOBNRv5PHM", False),
+])
+def test_psi_j_reaches_likelihood_and_xml(synthetic_fixture, tmp_path, model, marginalize):
+    """Replay one common draw. A neutral factor captures the physical angles."""
+    if model == "SEOBNRv5PHM":
+        pytest.importorskip("pyseobnr")
     p = lalsimutils.ChooseWaveformParams(
         m1=50 * lal.MSUN_SI, m2=8 * lal.MSUN_SI, s1x=.75, s1y=-.3,
         fref=40., fmin=40.)
@@ -59,12 +67,20 @@ def test_psi_j_reaches_likelihood_and_xml(synthetic_fixture, tmp_path):
         "    return 0.0\n")
     env = _driver_env()
     env["PYTHONPATH"] = str(tmp_path) + os.pathsep + env.get("PYTHONPATH", "")
-    for name, extra in [("l", []), ("j", ["--sample-psi-j"])]:
+    common = []
+    if marginalize:
+        from ledger.test_sky_proposal_and_backends import _build_synthetic_distmarg_lut
+        table = str(tmp_path / "lut.npz")
+        _build_synthetic_distmarg_lut(table)
+        common = ["--distance-marginalization", "--distance-marginalization-lookup-table",
+                  table, "--d-min", "10", "--d-max", "1500"]
+    for name, extra in [("l", ["--force-adapt-all"]), ("j", ["--sample-psi-j"])]:
         work = tmp_path / name
         work.mkdir()
         cmd = _driver_cmd(synthetic_fixture, *NOLOOP, "--sim-grid", grid,
-                          "--internal-waveform-fd-L-frame", "--approximant", "IMRPhenomXPHM",
-                          "--inclination-cosine-sampler", "--force-adapt-all", "--seed", "19",
+                          "--internal-waveform-fd-L-frame", "--approximant", model,
+                          *(["--use-gwsignal"] if model == "SEOBNRv5PHM" else []),
+                          "--inclination-cosine-sampler", *common, "--seed", "19",
                           "--n-max", "4096", "--n-chunk", "4096", "--n-eff", "100",
                           "--save-samples", "--fairdraw-extrinsic-output", "--output-file", "out",
                           "--supplementary-likelihood-factor-code", "probe",
