@@ -573,6 +573,8 @@ if opts.sample_psi_j:
         ("explicit orbital phase", not (opts.distance_marginalization and lookup_table["phase_marginalization"])),
         ("full sampled psi (no --psi or --limit-psi)", opts.psi is None and opts.limit_psi is None),
         ("no --internal-rotate-phase", not opts.internal_rotate_phase),
+        ("no --inclination pin with --inclination-cosine-sampler",
+         opts.inclination is None or not opts.inclination_cosine_sampler),
         ("angle adaptation (no --no-adapt)", not opts.no_adapt),
         ("standard NoLoop evaluation", not (opts.zero_likelihood or opts.maximize_only or
          opts.rom_integrate_intrinsic or opts.log_noise_evidence_only)),

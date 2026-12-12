@@ -105,7 +105,9 @@ def convert(x, coord_names, low_level_coord_names, frequency, converter, solar_m
     physical_names = ['m1','m2','s1x','s1y','s1z','s2x','s2y','s2z']
     # Avoid native per-row fallback for aligned components in the standard spherical
     # sampler. Use exactly chi*cos(theta); native converter still owns masses/Kerr.
-    spherical = all(p in low_level_coord_names for p in
+    # If a joint table already has Cartesian components, use them for
+    # both charts even when spherical summaries are present as well.
+    spherical = solar_mass_si is None and all(p in low_level_coord_names for p in
         ('chi1','chi2','cos_theta1','cos_theta2','phi1','phi2'))
     if spherical:
         requested = [p for p in physical_names if p not in ('s1z','s2z')]

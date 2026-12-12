@@ -1717,7 +1717,9 @@ class ChooseWaveformParams:
         eta2 = eta*eta
         eta3= eta2*eta
         eta4=eta3*eta
-        delta = np.sqrt(1 - 4 * eta)
+        # The equivalent sqrt(1 - 4*eta) loses precision near equal
+        # masses and can have a negative argument even when m1 == m2.
+        delta = abs(self.m1 - self.m2) / M
         m1_prime = (1 + delta) / 2
         m2_prime = (1 - delta) / 2
         Sl = m1_prime ** 2 * self.s1z + m2_prime ** 2 * self.s2z
@@ -5318,11 +5320,16 @@ def chieff_aligned_spins(m1, m2, s1z, s2z, xi):
     return norm*(m1*xi + m2*chiminus), norm*(m2*xi - m1*chiminus)
 
 
-def _projected_psi_row_options(x, names, columns, fref):
-    """Validate the joint chart once per table, before any row defaults apply."""
+def _projected_psi_row_setup(x, names, columns, fref):
+    """Return constructor options and column assignment order for each row."""
+    indices = range(len(columns))
     if not set(projected_psi_names).intersection(names):
-        return {}
+        return {}, indices
     required = {'m1', 'm2', 'incl', 'phiref', 'psi', 's1x', 's1y', 's1z', 's2x', 's2y', 's2z'}
+    frequencies = {'fmin', 'fref'}
+    for name in required | frequencies:
+        if columns.count(name) > 1:
+            raise ValueError("duplicate joint polarization column: " + name)
     missing = required.difference(columns)
     if missing:
         raise ValueError("missing joint polarization columns: " + ", ".join(sorted(missing)))
@@ -5342,9 +5349,11 @@ def _projected_psi_row_options(x, names, columns, fref):
         start = np.asarray(x)[:, columns.index('fmin')]
         if not np.isfinite(start).all() or np.any(start < 0):
             raise ValueError("joint polarization requires finite nonnegative fmin")
-    # The constructor's default fmin must not override a lower fref. An
-    # explicit fmin or fref column is assigned after construction.
-    return dict(fmin=0., fref=fref if fref is not None else 0.)
+    # Set frequencies before spin setters evaluate L. The default fmin
+    # must not override a lower fref. Assign the physical components last:
+    # mc and eta can reorder the masses without exchanging their spins.
+    order = sorted(indices, key=lambda i: (columns[i] not in frequencies, columns[i] in required))
+    return dict(fmin=0., fref=fref if fref is not None else 0.), order
 
 
 def convert_waveform_coordinates(x_in,coord_names=['mc', 'eta'],low_level_coord_names=['m1','m2'],enforce_kerr=False,source_redshift=0,fref=None):
@@ -5849,7 +5858,7 @@ def convert_waveform_coordinates(x_in,coord_names=['mc', 'eta'],low_level_coord_
     if len(coord_names_reduced)<1:
         return x_out
 
-    row_options = _projected_psi_row_options(x_in, coord_names_reduced, low_level_coord_names, fref)
+    row_options, order = _projected_psi_row_setup(x_in, coord_names_reduced, low_level_coord_names, fref)
     print(" Fallthrough to non-vector-coords for ", coord_names_reduced,low_level_coord_names)
     
     # note NO MASS CONVERSION here, because the fit is in solar mass units!
@@ -5857,7 +5866,7 @@ def convert_waveform_coordinates(x_in,coord_names=['mc', 'eta'],low_level_coord_
         # Fresh P per row: assign_param reads the current state for some coordinates (mu1, mu2, q,
         # chi1_perp_bar, ...), so a reused P makes a row's output depend on the previous row.
         P = ChooseWaveformParams(**row_options)
-        for indx in np.arange(len(low_level_coord_names)):
+        for indx in order:
             if low_level_coord_names[indx] != 'chi_pavg':
                 P.assign_param( low_level_coord_names[indx], x_in[indx_out,indx])            
         # Apply redshift: assume input is source-frame mass, convert m1 -> m1(1+z) = m1_z, as fit used detector frame
@@ -5884,14 +5893,14 @@ def convert_waveform_coordinates_with_eos(x_in,coord_names=['mc', 'eta'],low_lev
         print( " - Failed to load EOSManager - ")  # this will occur at the start
     assert not (eos_class==None)
     x_out = np.zeros( (len(x_in), len(coord_names) ) )
-    row_options = _projected_psi_row_options(x_in, coord_names, low_level_coord_names, fref)
+    row_options, order = _projected_psi_row_setup(x_in, coord_names, low_level_coord_names, fref)
     if fref is not None:
         row_options['fref'] = fref
     for indx_out  in np.arange(len(x_in)):
         P = ChooseWaveformParams(**row_options)
         # WARNING UNUSUAL CONVENTION
         #   note, P.m1, P.m2 in Msun units here
-        for indx in np.arange(len(low_level_coord_names)):
+        for indx in order:
             P.assign_param( low_level_coord_names[indx], x_in[indx_out,indx])
         # Impose EOS, unless no_matter1
         if no_matter1:

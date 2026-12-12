@@ -73,6 +73,7 @@ def test_polarization_chart_in_all_ile_jobs(tmp_path, source, sky):
 
 
 @pytest.mark.parametrize("flags", [
+    ["--manual-extra-ile-args=--inclination=0.4 --inclination-cosine-sampler"],
     ["--manual-extra-ile-args=--no-adapt"],
     ["--manual-extra-ile-args=--sampler-method GMM"],
     ["--manual-extra-ile-args=--sampler-method=GMM --sampler-method AV"],

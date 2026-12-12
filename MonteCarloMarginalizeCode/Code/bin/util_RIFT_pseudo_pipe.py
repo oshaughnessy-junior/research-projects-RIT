@@ -135,6 +135,8 @@ def _psi_j_ile_flags(line, parser):
                 method = tokens[i + 1] if i + 1 < len(tokens) else None
             if method != "AV":
                 parser.error("--ile-sample-psi-j requires --sampler-method AV in ILE arguments")
+    if {"--inclination", "--inclination-cosine-sampler"} <= flags:
+        parser.error("--ile-sample-psi-j cannot combine an --inclination pin with --inclination-cosine-sampler")
     conflicts = flags.intersection({"--psi", "--limit-psi", "--psi-marginalization",
                                     "--internal-rotate-phase", "--rotation-slow", "--freqresponse",
                                     "--zero-likelihood", "--no-adapt"})

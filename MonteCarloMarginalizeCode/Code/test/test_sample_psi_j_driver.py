@@ -55,6 +55,7 @@ NOLOOP = ["--time-marginalization", "--vectorized", "--gpu", "--force-xpy"]
     (["--sampler-method", "adaptive_cartesian_gpu"], "--sampler-method AV"),
     (["--psi", "0"], "full sampled psi"),
     (["--limit-psi", "0,1"], "full sampled psi"),
+    (["--inclination", "0.4", "--inclination-cosine-sampler"], "inclination"),
     (["--no-adapt"], "no --no-adapt"),
     (["--internal-rotate-phase"], "no --internal-rotate-phase"),
     (["--reference-freq", "0"], "positive --reference-freq"),
@@ -151,6 +152,10 @@ def test_equatorial_sky_pins_reach_likelihood_and_xml(synthetic_fixture, tmp_pat
     """Two IFOs are essential: a single IFO disables network rotation anyway."""
     cmd = [sys.executable, str(BIN), *synthetic_fixture, *NOLOOP,
            "--mass1", "35", "--mass2", "30"]
+    # These equal masses can round eta above 1/4 in SI. A failed J
+    # computation can return exit 0, so require both output products.
+    for flag in ("--mass1", "--mass2"):
+        cmd[cmd.index(flag) + 1] = "29.5"
     # Reuse the H1 fixture and add a second zero-strain channel.
     cache_index = cmd.index("--cache-file") + 1
     psd_path = cmd[cmd.index("--psd-file") + 1].split("=", 1)[1]
@@ -188,6 +193,7 @@ def test_equatorial_sky_pins_reach_likelihood_and_xml(synthetic_fixture, tmp_pat
     proc = subprocess.run(cmd, cwd=tmp_path, env=env, stdout=subprocess.PIPE,
                           stderr=subprocess.STDOUT, text=True, timeout=120)
     assert proc.returncode == 0 and (tmp_path / "out_0_.xml.gz").is_file(), proc.stdout[-3000:]
+    assert (tmp_path / "out_0_.dat").stat().st_size > 0
     sky = np.load(tmp_path / "sky.npy")
     np.testing.assert_allclose(sky[:, 0], 0., atol=1e-14)
     np.testing.assert_allclose(sky[:, 1], -.4)
