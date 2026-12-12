@@ -2,8 +2,10 @@
 import os
 import subprocess
 import sys
+from pathlib import Path
 
 import lal
+import lal.series
 import numpy as np
 import pytest
 from igwn_ligolw import ligolw, lsctables, utils
@@ -107,3 +109,55 @@ def test_psi_j_reaches_likelihood_and_xml(synthetic_fixture, tmp_path, model, ma
     # XML angles have single precision. Every fair draw must match a physical triple.
     distances, _ = cKDTree(j_draw).query(exported)
     assert np.max(distances) < 2e-6
+
+
+@pytest.mark.parametrize("projected", [False, True])
+def test_equatorial_sky_pins_reach_likelihood_and_xml(synthetic_fixture, tmp_path, projected):
+    """Two IFOs are essential: a single IFO disables network rotation anyway."""
+    cmd = _driver_cmd(synthetic_fixture, *NOLOOP)
+    # Reuse the H1 fixture and add a second zero-strain channel.
+    cache_index = cmd.index("--cache-file") + 1
+    psd_path = cmd[cmd.index("--psd-file") + 1].split("=", 1)[1]
+    start = int(float(cmd[cmd.index("--data-start-time") + 1]))
+    duration = int(float(cmd[cmd.index("--data-end-time") + 1])) - start
+    rate = int(cmd[cmd.index("--srate") + 1])
+    ht = lal.CreateREAL8TimeSeries("Zero strain", lal.LIGOTimeGPS(start), 0., 1. / rate,
+                                  lalsimutils.lsu_DimensionlessUnit, duration * rate)
+    ht.data.data[:] = 0.
+    frame = tmp_path / f"L-fake_strain-{start}-{duration}.gwf"
+    lalsimutils.hoft_to_frame_data(str(frame), "L1:FAKE-STRAIN", ht)
+    cache = tmp_path / "network.cache"
+    cache.write_text(Path(cmd[cache_index]).read_text().rstrip() +
+                     f"\nL fake_strain {start} {duration} file://localhost{frame}\n")
+    cmd[cache_index] = str(cache)
+    psd = lal.series.read_psd_xmldoc(utils.load_filename(
+        psd_path, contenthandler=lal.series.PSDContentHandler))["H1"]
+    utils.write_filename(lal.series.make_psd_xmldoc({"L1": psd}), str(tmp_path / "L1.xml.gz"))
+    (tmp_path / "pin_probe.py").write_text(
+        "def sky(ra, dec, phase, incl, psi, dist, xpy):\n"
+        "    xpy.save('sky.npy', xpy.column_stack([ra, dec]))\n"
+        "    return 0.0\n")
+    cmd += ["--channel-name", "L1=FAKE-STRAIN", "--psd-file", "L1=L1.xml.gz",
+            "--approximant", "IMRPhenomXPHM", "--internal-waveform-fd-L-frame",
+            "--internal-sky-network-coordinates", "--declination-cosine-sampler",
+            "--right-ascension", "0", "--declination=-0.4",
+            "--seed", "19", "--n-max", "4096", "--n-chunk", "4096", "--n-eff", "100",
+            "--save-samples", "--fairdraw-extrinsic-output", "--output-file", "out",
+            "--supplementary-likelihood-factor-code", "pin_probe",
+            "--supplementary-likelihood-factor-function", "sky"]
+    if projected:
+        cmd.append("--sample-psi-j")
+    env = _driver_env()
+    env["PYTHONPATH"] = str(tmp_path) + os.pathsep + env.get("PYTHONPATH", "")
+    proc = subprocess.run(cmd, cwd=tmp_path, env=env, stdout=subprocess.PIPE,
+                          stderr=subprocess.STDOUT, text=True, timeout=120)
+    assert proc.returncode == 0 and (tmp_path / "out_0_.xml.gz").is_file(), proc.stdout[-3000:]
+    sky = np.load(tmp_path / "sky.npy")
+    np.testing.assert_allclose(sky[:, 0], 0., atol=1e-14)
+    np.testing.assert_allclose(sky[:, 1], -.4)
+    doc = utils.load_filename(str(tmp_path / "out_0_.xml.gz"),
+                              contenthandler=ligolw.LIGOLWContentHandler)
+    rows = lsctables.SimInspiralTable.get_table(doc)
+    assert len(rows) > 0
+    np.testing.assert_allclose([row.longitude for row in rows], 0., atol=1e-7)
+    np.testing.assert_allclose([row.latitude for row in rows], -.4, atol=1e-7)

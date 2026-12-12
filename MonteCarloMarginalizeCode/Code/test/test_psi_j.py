@@ -129,3 +129,79 @@ def test_geometric4_forwards_frequency_to_native_projection():
         single = convert_waveform_coordinates(x, ['psiJ_projected'], columns, fref=frequency)
         both = convert_waveform_coordinates(x, ['rf_total_perp','psiJ_projected'], columns, fref=frequency)
         np.testing.assert_allclose(single[:,0], both[:,1])
+
+
+COLUMNS = 'm1 m2 s1x s1y s1z s2x s2y s2z incl phiref psi'.split()
+JOINT = ['psiJ_projected', 'rf_phase_excess']
+ROW = np.array([[14., 1.4, .85, .15, -.35, -.07, .08, 0., 1.3, 1.25, .1]])
+
+
+@pytest.mark.parametrize('unit', [1., lal.MSUN_SI])
+@pytest.mark.parametrize('dtype', [np.float32, np.float64])
+def test_projection_mass_units_and_precision(unit, dtype):
+    from RIFT.lalsimutils import convert_waveform_coordinates
+    x = ROW.copy()
+    x[:, :2] *= unit
+    x = x.astype(dtype)
+    original = x.copy()
+    p = ChooseWaveformParams(**dict(zip(COLUMNS, x[0])), fref=20., fmin=20.)
+    ref = binary()
+    ref.fmin = ref.fref = 20.
+    ref.incl, ref.phiref, ref.psi = ROW[0, -3:]
+    expected = [ref.extract_param(name) for name in JOINT]
+    # The fit, direct helper and scalar extraction should all see the same
+    # binary. The precision of the supplied masses limits this comparison.
+    with np.errstate(over='raise', invalid='raise'):
+        fit = convert_waveform_coordinates(x, JOINT, COLUMNS, fref=20.)
+        angle = psi_j_from_l(p, p.incl, p.phiref, p.psi)
+    np.testing.assert_allclose(fit[0], expected, atol=1e-6)
+    np.testing.assert_allclose(angle % np.pi, expected[0], atol=1e-6)
+    np.testing.assert_array_equal(x, original)
+    np.testing.assert_array_equal([getattr(p, name) for name in COLUMNS], original[0])
+
+
+@pytest.mark.parametrize('path', ['native', 'eos', 'central', 'fallback'])
+def test_joint_reference_and_orientation_across_converters(path):
+    from RIFT import lalsimutils as lsu
+    from RIFT.physics.eos_affine import convert_waveform_coordinates_with_eos_central
+
+    def convert(x, columns, fref=20.):
+        kw = dict(coord_names=JOINT, low_level_coord_names=columns, fref=fref,
+                  source_redshift=.3)
+        if path == 'native':
+            return lsu.convert_waveform_coordinates(x, **kw)
+        kw.update(eos_class=object(), no_matter1=True, no_matter2=True)
+        if path == 'central':
+            return convert_waveform_coordinates_with_eos_central(
+                x, np.zeros((len(x), 2)), m_max_all=2.5, **kw)[0]
+        if path == 'fallback':
+            kw['backstop_novector'] = True
+        return lsu.convert_waveform_coordinates_with_eos(x, **kw)
+
+    p = binary()
+    p.incl, p.phiref, p.psi = ROW[0, -3:]
+    p.m1 *= 1.3
+    p.m2 *= 1.3
+    p.fref = p.fmin = 20.
+    expected = [p.extract_param(k) for k in JOINT]
+    np.testing.assert_allclose(convert(ROW, COLUMNS)[0], expected)
+    p.fmin = 40.
+    starts = np.column_stack((np.repeat(ROW, 2, axis=0), [20., 40.]))
+    np.testing.assert_allclose(convert(starts, COLUMNS+['fmin']), [expected, [p.extract_param(k) for k in JOINT]])
+    with pytest.raises(ValueError, match='columns'):
+        convert(ROW[:, :-3], COLUMNS[:-3])
+    with pytest.raises(ValueError, match='fref'):
+        convert(ROW, COLUMNS, fref=None)
+    with pytest.raises(ValueError, match='fref'):
+        convert(np.c_[ROW, [80.]], COLUMNS+['fref'])
+    with pytest.raises(ValueError, match='fmin'):
+        convert(np.c_[ROW, [np.nan]], COLUMNS+['fmin'])
+
+
+def test_projected_reference_per_row():
+    from RIFT.lalsimutils import convert_waveform_coordinates
+    rows = np.column_stack((np.repeat(ROW, 2, axis=0), [20., 80.]))
+    actual = convert_waveform_coordinates(rows, ['psiJ_projected'], COLUMNS+['fref'])
+    expected = [convert_waveform_coordinates(ROW, ['psiJ_projected'], COLUMNS, fref=f)[0]
+                for f in rows[:, -1]]
+    np.testing.assert_allclose(actual, expected)

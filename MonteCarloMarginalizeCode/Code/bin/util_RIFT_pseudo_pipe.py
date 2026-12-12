@@ -299,6 +299,49 @@ def retrieve_event_from_coinc(fname_coinc):
     return event_dict
 
 
+def _psi_j_ile_flags(line, parser):
+    """Check every sampler request before optparse can keep only the last."""
+    tokens = shlex.split(line)
+    flags = {token.split("=", 1)[0] for token in tokens}
+    for i, token in enumerate(tokens):
+        option, sep, method = token.partition("=")
+        if option == "--sampler-method":
+            if not sep:
+                method = tokens[i + 1] if i + 1 < len(tokens) else None
+            if method != "AV":
+                parser.error("--ile-sample-psi-j requires --sampler-method AV in ILE arguments")
+    conflicts = flags.intersection({"--psi", "--limit-psi", "--psi-marginalization",
+                                    "--internal-rotate-phase", "--rotation-slow", "--freqresponse",
+                                    "--zero-likelihood", "--no-adapt"})
+    if conflicts:
+        parser.error("--ile-sample-psi-j conflicts with " + ", ".join(sorted(conflicts)))
+    return flags
+
+
+def _equatorial_sky_pins(line):
+    """Pin physical angles, even if the helper proposed a transformed sky."""
+    if not re.search(r"(?<!\S)--(?:right-ascension|declination)(?=[=\s])", line):
+        return line
+    # Keep the original quoting of other values, e.g. waveform dictionaries
+    # and Condor macros. Strip only complete worker options.
+    lexer = shlex.shlex(line, posix=True)
+    lexer.whitespace_split = True
+    lexer.commenters = ""
+    parts = []
+    start = 0
+    for token in lexer:
+        end = lexer.instream.tell()
+        parts.append((token, line[start:end]))
+        start = end
+    flags = {token.split("=", 1)[0] for token, _ in parts}
+    if not flags.intersection({"--right-ascension", "--declination"}):
+        return line
+    drop = {"--internal-sky-network-coordinates", "--internal-sky-network-coordinates-raw"}
+    if "--declination" in flags:
+        drop.add("--declination-cosine-sampler")
+    return "".join(raw for token, raw in parts if token not in drop)
+
+
 def unsafe_parse_arg_string(my_argstr,match):
     arglist  = [x for x in my_argstr.split("--") if len(x)>0]
     for x in arglist:
@@ -966,8 +1009,18 @@ if (opts.use_ini):
             val = rift_items[item].strip()
             ile_condor_commands.append([item, val])
 
+# Some ini files quote the entire manual argument list. Unwrap that list
+# before checking or emitting its individual flags. Keep quoted values intact.
+if (isinstance(opts.manual_extra_ile_args, str) and opts.manual_extra_ile_args.lstrip().startswith(('"', "'"))
+        and (opts.ile_sample_psi_j or opts.fix_bns_sky or "--declination" in opts.manual_extra_ile_args
+             or "--right-ascension" in opts.manual_extra_ile_args)):
+    _manual = shlex.split(opts.manual_extra_ile_args)
+    if len(_manual) == 1 and _manual[0].lstrip().startswith("--"):
+        opts.manual_extra_ile_args = _manual[0]
+
 # Resolve after the ini and before alternate drivers can bypass batchmode.
 if opts.ile_sample_psi_j:
+    _psi_j_ile_flags(opts.manual_extra_ile_args or "", parser)
     if opts.ile_sampler_method not in (None, "AV"):
         parser.error("--ile-sample-psi-j requires --ile-sampler-method AV (check [rift-pseudo-pipe])")
     if opts.extrinsic_handoff:
@@ -2097,7 +2150,6 @@ if opts.ile_distance_prior:
     line += " --d-prior {} ".format(opts.ile_distance_prior)
 if opts.fix_bns_sky:
     line +=" --declination " + str(opts.declination) + " --right-ascension " + str(opts.right_ascension)
-    line = line.replace('--declination-cosine-sampler', '') # if we are pinning dec, we aren't using a cosine coordinate. Don't mess up.
 if opts.ile_force_gpu:
     line +=" --force-gpu-only "
 sur_location_prefix = "my_surrogates/nr_surrogates/"
@@ -2129,8 +2181,6 @@ if opts.internal_ile_reset_adapt or ((opts.ile_sampler_method =='adaptive_cartes
     line += " --force-reset-all "
 if not(opts.manual_extra_ile_args is None):
     line += " {} ".format(opts.manual_extra_ile_args)  # embed with space on each side, avoid collisions
-    if '--declination ' in opts.manual_extra_ile_args:   # if we are pinning dec, we aren't using a cosine coordinate. Don't mess up.
-        line = line.replace('--declination-cosine-sampler', '')
 # --- Time-domain (Toeplitz) inner product + glitch marginalization passthroughs ---
 #   Default None/OFF => nothing appended => byte-identical args_ile.txt.  When the TD inner
 #   product is requested, thread the ILE flags of the same name into args_ile.txt.  The
@@ -2364,6 +2414,16 @@ if opts.extrinsic_handoff:
     else:
         line += " --extrinsic-proposal-breadcrumb {}/extr_consolidated_$(macroiterationprev).npz ".format(os.getcwd())
 
+line = _equatorial_sky_pins(line)
+if opts.ile_sample_psi_j:
+    # Both the iterative and the final extrinsic workers inherit this line.
+    flags = _psi_j_ile_flags(line, parser)
+    if "--use-gwsignal" in flags and opts.approx != "SEOBNRv5PHM":
+        parser.error("--ile-sample-psi-j supports GWSignal only for SEOBNRv5PHM")
+    for flag in ("--time-marginalization", "--vectorized", "--gpu", "--force-xpy", "--sample-psi-j"):
+        if flag not in flags:
+            line += " " + flag + " "
+
 # TIME-MARGINALIZATION QUADRATURE, part 2 of 2: the LAST chance to refuse, and the only place
 # with the whole picture.  This checks the BYTES about to be written, not the parsed options --
 # an earlier version keyed the guard on `opts` and read only the PREREQUISITES from `line`, so it
@@ -2412,20 +2472,6 @@ refuse_unless_q_time_pregrid_emitted(
 
 if eccentric_phase_pipeline.requested(opts):
     eccentric_phase_policy.check_final_ile(eccentric_phase_build,line)
-if opts.ile_sample_psi_j:
-    # Both the iterative and the final extrinsic workers inherit this line.
-    flags = {token.split("=", 1)[0] for token in shlex.split(line)}
-    conflicts = flags.intersection({"--psi", "--limit-psi", "--psi-marginalization",
-                                    "--internal-rotate-phase", "--rotation-slow", "--freqresponse",
-                                    "--zero-likelihood"})
-    if "--use-gwsignal" in flags and opts.approx != "SEOBNRv5PHM":
-        parser.error("--ile-sample-psi-j supports GWSignal only for SEOBNRv5PHM")
-    if conflicts:
-        parser.error("--ile-sample-psi-j conflicts with " + ", ".join(sorted(conflicts)))
-    for flag in ("--time-marginalization", "--vectorized", "--gpu", "--force-xpy", "--sample-psi-j"):
-        if flag not in flags:
-            line += " " + flag + " "
-
 with open('args_ile.txt','w') as f:
         f.write(line)
 

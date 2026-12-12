@@ -695,6 +695,17 @@ def _normalize_interpolate_time_argv(argv):
     return out
 
 opts, args = optp.parse_args(_normalize_interpolate_time_argv(sys.argv[1:]))
+
+# Command-line sky pins are equatorial angles, even for direct ILE calls.
+# A network rotation couples both angles, so a single pin rules it out.
+if opts.internal_sky_network_coordinates and (opts.right_ascension is not None or opts.declination is not None):
+    print("Disabling --internal-sky-network-coordinates for an equatorial sky pin")
+    opts.internal_sky_network_coordinates = False
+    opts.internal_sky_network_coordinates_raw = False
+if opts.declination_cosine_sampler and opts.declination is not None:
+    print("Disabling --declination-cosine-sampler for a declination pin in radians")
+    opts.declination_cosine_sampler = False
+
 if (opts.distance_slice_warm_block is not None and opts.distance_slice_warm_block < 1) or not (0 < opts.distance_slice_warm_seed_temper <= 1):
     optp.error("--distance-slice-warm-block must be >= 1 and --distance-slice-warm-seed-temper in (0, 1]")
 if not (opts.distance_slice_refine_dlnL >= 0) or opts.distance_slice_refine_max < 0:   # also rejects NaN

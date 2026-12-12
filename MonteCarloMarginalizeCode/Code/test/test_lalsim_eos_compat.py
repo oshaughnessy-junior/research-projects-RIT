@@ -665,6 +665,7 @@ class _MassOnlyCoordinateStub:
 
     def convert_waveform_coordinates_with_eos(self, x_in, **kwargs):
         self.eos_conversions += 1
+        self.last_fref = kwargs.get("fref")
         # Identity: the fit basis IS the sampled basis, so nothing the EOS
         # reported about lambda survives into the returned row.
         return np.array(np.atleast_2d(x_in), dtype=float, copy=True)
@@ -689,7 +690,7 @@ def _cip_eos_convert_coords(eos, no_matter1=False, no_matter2=False):
         "source_redshift": 0,
         "opts": types.SimpleNamespace(
             no_matter1=no_matter1, no_matter2=no_matter2,
-            downselect_enforce_kerr=False,
+            downselect_enforce_kerr=False, fref=23.,
         ),
     }
     # Match the driver's initialization before sampling starts. The extracted
@@ -769,6 +770,8 @@ def test_cip_stamps_out_of_support_rows_when_the_fit_basis_has_no_lambda(
     x_out = convert_coords(
         np.array([in_support, below_branch_minimum, above_branch_maximum])
     )
+
+    assert stub.last_fref == 23.
 
     # Control: the converter itself reports every row as finite.
     passthrough = stub.convert_waveform_coordinates_with_eos(
