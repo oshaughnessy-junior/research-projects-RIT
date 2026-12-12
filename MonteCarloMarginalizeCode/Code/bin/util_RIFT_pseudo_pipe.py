@@ -1085,11 +1085,6 @@ if opts.internal_ile_srate_internal:
 # strictly the next argument only does anything at the extrinsic step, otherwis it is ignored
 if opts.internal_ile_srate_time_resampling:
     line += " --srate-resample-time-marginalization {} ".format(opts.internal_ile_srate_time_resampling)
-if eccentric_phase_pipeline.requested(opts):
-    eccentric_phase_policy.check_final_ile(eccentric_phase_build,line)
-# Check the final bytes, including manual arguments and helper/version skew.
-refuse_unless_q_time_pregrid_emitted(
-    opts.internal_ile_q_time_pregrid_factor, line, "args_ile.txt")
 if opts.ile_sample_psi_j:
     # Both the iterative and the final extrinsic workers inherit this line.
     flags = {token.split("=", 1)[0] for token in shlex.split(line)}
@@ -1104,6 +1099,11 @@ if opts.ile_sample_psi_j:
         if flag not in flags:
             line += " " + flag + " "
 
+if eccentric_phase_pipeline.requested(opts):
+    eccentric_phase_policy.check_final_ile(eccentric_phase_build,line)
+# Check the final bytes, including manual arguments and helper/version skew.
+refuse_unless_q_time_pregrid_emitted(
+    opts.internal_ile_q_time_pregrid_factor, line, "args_ile.txt")
 with open('args_ile.txt','w') as f:
         f.write(line)
 
