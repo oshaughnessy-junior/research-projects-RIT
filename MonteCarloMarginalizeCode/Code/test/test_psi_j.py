@@ -74,3 +74,25 @@ def test_cupy_projection():
     result = psi_l_from_j(p, *cp.asarray(angles), xpy=cp)
     assert isinstance(result, cp.ndarray)
     np.testing.assert_allclose(cp.asnumpy(result), psi_l_from_j(p, *angles), atol=1e-12)
+
+
+def test_joint_fit_features_wrap_and_require_orientation():
+    from RIFT.lalsimutils import convert_waveform_coordinates, projected_psi_names
+    p = binary()
+    p.fmin = p.fref = 20.
+    p.incl, p.phiref, p.psi = .3, .8, .1
+    columns = ['m1', 'm2', 's1x', 's1y', 's1z', 's2x', 's2y', 's2z', 'incl', 'phiref', 'psi']
+    row = np.array([getattr(p, k) for k in columns])
+    row[:2] /= lal.MSUN_SI
+    rows = np.stack((row, row.copy()))
+    rows[1, -1] += np.pi
+    names = list(projected_psi_names)
+    fit = convert_waveform_coordinates(rows, names, columns, fref=20.)
+    expected = psi_j_from_l(p, p.incl, p.phiref, p.psi)
+    np.testing.assert_allclose(fit[0], [expected % np.pi, np.cos(2*expected), np.sin(2*expected)])
+    np.testing.assert_allclose(fit[0], fit[1])
+    np.testing.assert_allclose(fit[0], [p.extract_param(k) for k in names])
+    with pytest.raises(ValueError, match="columns"):
+        convert_waveform_coordinates(rows[:, :-3], names, columns[:-3], fref=20.)
+    with pytest.raises(ValueError, match="fref"):
+        convert_waveform_coordinates(rows, names, columns)
