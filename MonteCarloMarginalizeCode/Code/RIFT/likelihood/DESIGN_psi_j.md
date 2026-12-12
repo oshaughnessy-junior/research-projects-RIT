@@ -24,9 +24,17 @@ For a direct batchmode invocation add these flags to the event arguments.
 
 The option enables AV adaptation in polarization and orbital phase. To isolate
 the coordinate change in a comparison, use `--force-adapt-all` in both arms.
-Leave inclination free. Compare the physical conditional polarization
+Leave inclination free. The driver and pipeline reject an inclination pin
+combined with cosine sampling because the two options can give the same
+number different meanings. Compare the physical conditional polarization
 distributions at the same intrinsic points. A narrow ridge can broaden
 while the marginal likelihood stays unchanged.
+
+The pipeline rejects manual `--no-adapt` and conflicting sampler requests.
+For a fixed sky, give right ascension and declination in equatorial radians.
+Either pin disables network rotation. A declination pin also disables
+sampling in sine of declination. These rules apply with either polarization
+coordinate, including direct batchmode calls.
 
 ## Convention
 
@@ -58,6 +66,14 @@ A joint fit retaining the angles can use `psiJ_projected`, or
 `cos_2psiJ_projected` and `sin_2psiJ_projected` for continuity across the cut.
 Provide both masses, Cartesian spins, incl, phiref, psi and the reference
 frequency. Include the fmin column when it exceeds fref so the fit and
-sampler use the same frequency. Legacy `psiJ` denotes a source-frame azimuth. Ordinary intrinsic
+sampler use the same frequency. If a table contains fref, any explicit
+frequency argument must agree with it. This prevents geometric4 and
+polarization from using inconsistent reference spins. The EOS converters
+also require the orientation columns. List each physical input once. If the
+table includes derived quantities like chirp mass, the component masses
+and Cartesian spins determine the projection. This keeps each spin with its
+body even when the lighter body comes first.
+
+Legacy `psiJ` denotes a source-frame azimuth. Ordinary intrinsic
 CIP receives an angular integral and cannot recover a conditional angular
 distribution. The geometric4 transverse-spin fit is an independent choice.
