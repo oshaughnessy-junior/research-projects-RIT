@@ -527,6 +527,9 @@ RULES = [
      "The LISA driver does not call that waveform path or write its a6c/E0/p_phi0 "
      "composite layout."),
     (r"^OPTION:--calibration-spline-count$", "NA", "See the --calibration-* reason."),
+    (r"^OPTION:--sample-psi-j$", "PHYSICS",
+     "Sampling relative to projected total angular momentum assumes L-frame modes. "
+     "Check the reference-frame and polarization conventions of the TDI response before porting."),
     (r"^OPTION:--psi-marginalization$", "NA",
      "Analytic polarization-angle marginalization via "
      "factored_likelihood.NetworkLogLikelihoodPolarizationMarginalized. Per its own help "

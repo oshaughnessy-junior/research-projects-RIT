@@ -537,6 +537,10 @@
       "decision": "NA",
       "reason": "Sidereal time-dependence of an EARTH-BASED antenna pattern F(t). The LISA constellation's motion is already carried by the LISA response itself (factored_likelihood_LISA + the h5/TDI frames), so this correction is both unnecessary and wrong there -- it would apply Earth rotation to a heliocentric detector."
     },
+    "OPTION:--sample-psi-j": {
+      "decision": "PHYSICS",
+      "reason": "Sampling relative to projected total angular momentum assumes L-frame modes. Check the reference-frame and polarization conventions of the TDI response before porting."
+    },
     "OPTION:--sampler-av-dilate-layers": {
       "decision": "PORT",
       "reason": "AV axis-neighbour bin dilation each cycle. Pure AV plumbing (a sampler attribute set at construction), so it applies to LISA as it does to the ground-based driver."

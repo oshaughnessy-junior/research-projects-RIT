@@ -28,7 +28,7 @@ def test_glitch_constant_in_integral_and_saved_likelihood(constant, log_return):
     raw = np.array([-2., -1.])
     flags = ['declination_cosine_sampler', 'inclination_cosine_sampler',
              'd_prior_redshift', 'internal_reparam_dl_incl',
-             'internal_sky_network_coordinates', 'internal_rotate_phase',
+             'internal_sky_network_coordinates', 'internal_rotate_phase', 'sample_psi_j',
              'rotation_slow', 'freqresponse']
     opts = SimpleNamespace(**dict.fromkeys(flags, False), zero_likelihood=False,
                            l_max=2, _noloop_time_interp='nearest')

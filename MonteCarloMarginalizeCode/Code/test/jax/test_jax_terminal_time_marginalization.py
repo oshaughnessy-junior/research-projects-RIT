@@ -326,6 +326,8 @@ def test_jax_dropin_manifest_covers_every_batchmode_option_with_same_arity():
         drv.check_critical_and_report(opts, parser)
         return opts
 
+    with pytest.raises(SystemExit):
+        _check(["--sample-psi-j"])
     _check(["--internal-ile-inner-product", "fd-diagonal"])
     for flag, value in [("--internal-ile-inner-product", "td-toeplitz"),
                         ("--td-solver", "pcg"), ("--td-acf-duration", "1"),

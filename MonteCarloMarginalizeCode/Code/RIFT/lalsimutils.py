@@ -412,6 +412,9 @@ valid_params = ['m1', 'm2', 's1x', 's1y', 's1z', 's2x', 's2y', 's2z', 'chi1_perp
 #   - note we also provide for extrinsic: RA (phi), phiref, psi, just in case we need it in the future
 periodic_params = {'phi1':2*np.pi, 'phi2':2*np.pi, 'phi12':2*np.pi, 'phiref':2*np.pi, 'psi':np.pi, 'meanPerAno':2*np.pi, 'phi':2*np.pi, 'phiJL':2*np.pi, 'psiJ':2*np.pi}
 
+# Derived only, for joint fits with explicit orientation columns.
+projected_psi_names = ('psiJ_projected', 'cos_2psiJ_projected', 'sin_2psiJ_projected')
+periodic_params['psiJ_projected'] = np.pi
 rf_transverse_param_names = ('rf_total_perp','rf_total_azimuth','rf_residual_parallel','rf_residual_perpendicular','rf_phase_excess')
 tex_dictionary  = {
  "mtot": r'$M$',
@@ -480,6 +483,9 @@ tex_dictionary  = {
   'distance':r'$d_L$',
   'mu1':r'$\mu_1$',
   'mu2':r'$\mu_2$',
+  'psiJ_projected':r'$\psi_J$',
+  'cos_2psiJ_projected':r'$\cos(2\psi_J)$',
+  'sin_2psiJ_projected':r'$\sin(2\psi_J)$',
   # geometric4 transverse-spin chart (RIFT.misc.rf_transverse_spin); depends on fref
   'rf_total_perp':r'$|S_\perp|/M^2$',
   'rf_total_azimuth':r'$\phi_{S_\perp}$',
@@ -1298,6 +1304,20 @@ class ChooseWaveformParams:
             zfac =self.s2x + 1j*self.s2y
             phi2 =  np.angle(zfac)
             return phi2
+        if p in projected_psi_names:
+            from RIFT.likelihood.psi_j import psi_j_from_l
+            if not (self.fref > 0 and np.isfinite(self.fref)):
+                raise ValueError("projected J requires positive fref")
+            # Joint fit tables may carry solar masses. PN velocity needs SI.
+            row = self
+            if self.m1 < 1e10:
+                row = copy.copy(self)
+                row.m1 *= lal.MSUN_SI
+                row.m2 *= lal.MSUN_SI
+            angle = psi_j_from_l(row, self.incl, self.phiref, self.psi)
+            if p == 'psiJ_projected':
+                return angle % np.pi
+            return np.cos(2*angle) if p == 'cos_2psiJ_projected' else np.sin(2*angle)
         if p == 'psiJ':
             if self.fref == 0:
                 print( " Changing geometry requires a reference frequency ")
@@ -6559,6 +6579,14 @@ def convert_waveform_coordinates(x_in,coord_names=['mc', 'eta'],low_level_coord_
     if len(coord_names_reduced)<1:
         return x_out
 
+    joint_psi = bool(set(projected_psi_names).intersection(coord_names_reduced))
+    if joint_psi:
+        required = {'m1', 'm2', 'incl', 'phiref', 'psi', 's1x', 's1y', 's1z', 's2x', 's2y', 's2z'}
+        missing = required.difference(low_level_coord_names)
+        if missing:
+            raise ValueError("missing joint polarization columns: " + ", ".join(sorted(missing)))
+        if 'fref' not in low_level_coord_names and not (fref and fref > 0):
+            raise ValueError("joint polarization conversion requires fref")
     print(" Fallthrough to non-vector-coords for ", coord_names_reduced,low_level_coord_names)
     
     # note NO MASS CONVERSION here, because the fit is in solar mass units!
@@ -6566,6 +6594,11 @@ def convert_waveform_coordinates(x_in,coord_names=['mc', 'eta'],low_level_coord_
         # Fresh P per row: assign_param reads the current state for some coordinates (mu1, mu2, q,
         # chi1_perp_bar, ...), so a reused P makes a row's output depend on the previous row.
         P = ChooseWaveformParams()
+        if joint_psi:
+            # Do not let the constructor's default fmin override the fit frequency.
+            P.fmin = 0.
+            if fref is not None:
+                P.fref = fref
         for indx in np.arange(len(low_level_coord_names)):
             if low_level_coord_names[indx] != 'chi_pavg':
                 P.assign_param( low_level_coord_names[indx], x_in_source[indx_out,indx])
@@ -6708,8 +6741,8 @@ def RangeProtectReduce(fn,val):
 def symmetry_sign_exchange(coord_names):
     P=ChooseWaveformParams()
     P.randomize()
-    if set(rf_transverse_param_names).intersection(coord_names) and not P.fref > 0:
-        P.fref = 20.   # rf_* need a reference frequency; exchange parity does not depend on it
+    if set(rf_transverse_param_names + projected_psi_names).intersection(coord_names) and not P.fref > 0:
+        P.fref = 20.   # these features need a reference frequency; exchange parity does not depend on it
 
     sig_list = []
     for indx in np.arange(len(coord_names)):
