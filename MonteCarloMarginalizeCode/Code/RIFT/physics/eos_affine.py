@@ -234,10 +234,13 @@ def convert_waveform_coordinates_with_eos_central(
     x_out = np.zeros((n_rows, len(coord_names)))
     log_weight = np.zeros(n_rows)
     branch_ids = np.full((n_rows, 2), NO_BRANCH, dtype=int)
-    row_options, order = lalsimutils._projected_psi_row_setup(x_in, coord_names, low_level_coord_names, fref)
+    row_options, order, valid_mass = lalsimutils._projected_psi_row_setup(x_in, coord_names, low_level_coord_names, fref)
     if fref is not None:
         row_options['fref'] = fref
     for row in range(n_rows):
+        if valid_mass is not None and not valid_mass[row]:
+            x_out[row] = -np.inf
+            continue
         P = lalsimutils.ChooseWaveformParams(**row_options)
         # As in the mass path: P.m1, P.m2 are in Msun here.
         passthrough = {}
