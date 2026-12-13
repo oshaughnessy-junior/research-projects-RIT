@@ -30,7 +30,7 @@ from RIFT.ledger.backends._sky_proposal import (
     write_json_if_absent,
 )
 from RIFT.ledger.backends.base import ResidentBackend, block_gpu_stacks, lease_rows_from_meta
-from RIFT.ledger.extrinsic import distance_log_density, draw_distance, reservoir_step, validate_draws
+from RIFT.ledger.extrinsic import distance_log_density, draw_distance, draw_time, reservoir_step, validate_draws
 
 # Stream of the extrinsic draws' own uniforms, apart from the row's (extrinsic.reservoir_step).
 _EXTR_STREAM = 0x45585452
@@ -846,20 +846,14 @@ class CupyNoLoop2DSkyBackend(ResidentBackend):
 
     def _extrinsic_draws(self, uploaded) -> dict[str, list] | None:
         """Time and distance of each kept draw from their conditional posterior: t from the
-        distance-marginalized ln L(t) on the row's time grid (interpolated as the production
-        export does, RIFT.likelihood.time_posterior), then D given kappa(t), rho."""
-        from scipy.interpolate import CubicSpline
-        from RIFT.likelihood.time_posterior import draw_continuous_time_posterior
-
+        distance-marginalized ln L(t), with kappa(t) reconstructed between the row's time-grid
+        knots from its band limit (extrinsic.draw_time), then D given kappa(t), rho."""
         t0 = time.monotonic()
         slots, rng = self._extr_slots, self._extr_rng
         if slots is None or not np.all(np.isfinite(slots["ra"])):
             return None
         tvals, kappa, rho = self._lnLt_terms(uploaded, slots)
-        lnlt = np.asarray(self._distmarg_np(kappa, np.broadcast_to(rho[:, None], kappa.shape)), dtype=float)
-        t_draw, _ = draw_continuous_time_posterior(tvals, lnlt, rng=rng)
-        t_draw = np.atleast_1d(t_draw)
-        k_at = np.array([float(CubicSpline(tvals, kappa[j])(t_draw[j])) for j in range(len(t_draw))])
+        t_draw, k_at = draw_time(tvals, kappa, rho, self._distmarg_np, rng)
         d_ref = float(self._fl.distMpcRef)
         dist, lni = draw_distance(k_at, rho, float(self._event_cfg["d_min"]), float(self._event_cfg["d_max"]),
                                   d_ref, self._ln_dprior, rng)

@@ -207,7 +207,9 @@ def _ile_parser() -> argparse.ArgumentParser:
 
 # ILE options a resident backend takes and does not use, because it replaces what they set:
 # ILE's sampler and its stopping rule, its output, and the choice of GPU code path.  The
-# resample rate shapes only the exported time samples.  Any other option the parser does not
+# resample rate and the export mode shape only ILE's exported time samples; a resident backend
+# draws time from the band-limited reconstruction of ln L(t) at a resolution it derives from
+# the peak width (RIFT.ledger.extrinsic.draw_time).  Any other option the parser does not
 # know is refused, and so is any it reads but no backend applies (_PARSED_NOT_APPLIED).
 ILE_OPTIONS_REPLACED = frozenset({
     "--time-marginalization", "--vectorized", "--gpu", "--force-xpy", "--force-gpu-only",
