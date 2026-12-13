@@ -41,8 +41,11 @@ _LOG_4PI = float(math.log(4.0 * math.pi))
 # Tile size of the CuPy integrator: the draws of a row are made tile by tile from one stream,
 # so the tile size changes the rows.  An engine.json key (bin/rift-run --resident-cupy-tile).
 CUPY_DEFAULTS = {"cupy_tile": 4096, "sky_refit": "once", "target_sigma": None, "target_min_draws": None,
-                 "target_depth": None, "target_unreferenced": None, "extrinsic_draws": None}
+                 "target_depth": None, "target_unreferenced": None, "extrinsic_draws": None,
+                 "time_quadrature": None}
 SKY_REFIT_CHOICES = ("once", "version")
+# Rules for a row's time integral (factored_likelihood.DiscreteFactoredLogLikelihoodViaArrayVectorNoLoop).
+TIME_QUADRATURE_CHOICES = ("simpson", "trapezoid", "bandlimited", "peak-local")
 # A row stopped at a target sigma also needs this Kish n_eff: below it the delta-method sigma
 # under-reports the error several times (RIFT_roboto_paper RESULTS_resident_ref1_20261206.md).
 TARGET_MIN_NEFF = 10.0
@@ -96,7 +99,14 @@ def cupy_settings(meta: dict[str, Any] | None, first_start: bool = False) -> dic
 
     extrinsic_draws: None keeps no extrinsic draws.  K keeps K draws from each frozen-version
     row's importance weights, with time and distance drawn from their conditional posterior, in
-    the sidecar beside the row's shard (RIFT/ledger/extrinsic.py).  It changes no row."""
+    the sidecar beside the row's shard (RIFT/ledger/extrinsic.py).  It changes no row.
+
+    time_quadrature: the rule for each draw's time integral, passed to the NoLoop likelihood.  None
+    (a record made before the setting existed, or a run that does not set it) is that function's
+    default, Simpson on the 1/srate grid.  Under Simpson a peak narrower than the grid spacing
+    weights a draw by where its arrival time falls on the grid, so kept extrinsic draws cluster
+    on the grid; "bandlimited" and "peak-local" refine the grid to the peak and remove that.  It
+    changes the rows."""
     meta = meta or {}
     val = meta.get("cupy_tile") if meta.get("cupy_tile") is not None else CUPY_DEFAULTS["cupy_tile"]
     if isinstance(val, bool) or float(val) != int(float(val)) or int(float(val)) <= 0:
@@ -132,7 +142,16 @@ def cupy_settings(meta: dict[str, Any] | None, first_start: bool = False) -> dic
     return {"cupy_tile": int(float(val)), "sky_refit": str(refit),
             "target_sigma": None if tgt is None else float(tgt), "target_min_draws": mind,
             "target_depth": None if depth is None else float(depth), "target_unreferenced": unref,
-            "extrinsic_draws": validate_draws(meta.get("extrinsic_draws"))}
+            "extrinsic_draws": validate_draws(meta.get("extrinsic_draws")),
+            "time_quadrature": _validate_time_quadrature(meta.get("time_quadrature"))}
+
+
+def _validate_time_quadrature(val):
+    if val is None:
+        return None
+    if val not in TIME_QUADRATURE_CHOICES:
+        raise ValueError(f"time_quadrature must be one of {TIME_QUADRATURE_CHOICES} or None, got {val!r} (fail-closed)")
+    return str(val)
 
 
 class _PVec:
@@ -315,6 +334,7 @@ class CupyNoLoop2DSkyBackend(ResidentBackend):
         self._detectors: tuple[str, ...] = ()
         self._deltaT: float = 0.0
         self._q_delta_t: float | None = None
+        self._time_quadrature: str | None = None
         self._tref: float = 0.0
         self._gmst: float = 0.0
         self._ref_dist_si: float = 0.0
@@ -378,6 +398,7 @@ class CupyNoLoop2DSkyBackend(ResidentBackend):
             if n_max is not None and int(n_max) <= self._target_min_draws:
                 raise ValueError(f"target_sigma: n_max_samples {n_max} leaves no draws above target_min_draws "
                                  f"{self._target_min_draws}, so no row could stop early (fail-closed)")
+        self._time_quadrature = cupy_settings(self._meta)["time_quadrature"]
         self._extr_k = cupy_settings(self._meta)["extrinsic_draws"]
         if self._extr_k is not None:
             if self._sky_proposal_mode != "network-2d":
@@ -578,6 +599,8 @@ class CupyNoLoop2DSkyBackend(ResidentBackend):
         }
         if self._q_delta_t is not None:
             kwargs["q_delta_t"] = float(self._q_delta_t)
+        if self._time_quadrature is not None and not extra.get("return_lnLt"):
+            kwargs["time_quadrature"] = self._time_quadrature      # ln L(t) on the grid takes no integral
         kwargs.update(extra)
         return self._fl.DiscreteFactoredLogLikelihoodViaArrayVectorNoLoop(
             self._tvals_cp,

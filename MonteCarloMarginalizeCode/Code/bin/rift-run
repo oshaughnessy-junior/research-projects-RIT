@@ -173,6 +173,11 @@ def parse():
                          "distance) from each frozen-round row's own importance weights, in ledger/extr-*.jsonl "
                          "beside the shards, and write DIR/extrinsic_posterior_samples.dat with the certificate. "
                          "It changes no row (default: none)")
+    ap.add_argument("--resident-time-quadrature", choices=["simpson", "trapezoid", "bandlimited", "peak-local"],
+                    help="CuPy backend, first start: the rule for each draw's time integral.  Simpson on the "
+                         "1/srate grid under-resolves a peak narrower than the spacing, which biases which "
+                         "extrinsic draws are kept toward on-grid arrival times; bandlimited and peak-local refine "
+                         "the grid to the peak.  It changes the rows (default: the likelihood's, simpson)")
     ap.add_argument("--replay-keys", type=int, default=64)
     ap.add_argument("--final-dir", help="final: the final stage's run directory (made at the first call)")
     ap.add_argument("--target-n-eff", type=float, help="final: the n_eff the extended frozen round must reach")
@@ -189,6 +194,7 @@ _SETTING_OPTION = {
     "sky_refit": "--resident-sky-refit", "target_sigma": "--resident-target-sigma",
     "target_min_draws": "--resident-target-min-draws", "target_depth": "--resident-target-depth",
     "target_unreferenced": "--resident-target-unreferenced", "extrinsic_draws": "--resident-extrinsic-draws",
+    "time_quadrature": "--resident-time-quadrature",
 }
 
 
