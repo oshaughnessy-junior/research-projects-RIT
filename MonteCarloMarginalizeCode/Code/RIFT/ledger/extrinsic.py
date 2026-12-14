@@ -5,7 +5,7 @@ evaluates each row of a frozen version as before and keeps K draws from the row'
 importance weights, made by a weighted reservoir over the row's tiles
 (:func:`reservoir_step`).  Time and distance, which the row integrates out analytically,
 are then drawn from their conditional posterior at each kept sky and orientation point
-(:func:`draw_distance`).  The draws go to a sidecar beside the row's shard,
+(:func:`draw_time`, then :func:`draw_distance`).  The draws go to a sidecar beside the row's shard,
 ``ledger/extr-vNN-nKKKK.jsonl`` for ``ledger/shard-vNN-nKKKK.jsonl``, one line per row,
 written before the row's line.
 
@@ -78,6 +78,64 @@ def reservoir_step(rng: np.random.Generator, k: int, s_old: float, wc, xp=np):
     u = xp.asarray(rng.random(n_take) * float(cdf[-1]))
     idx = xp.minimum(xp.searchsorted(cdf, u, side="right"), len(wc) - 1)
     return take, idx
+
+
+def draw_time(tvals, kappa, rho, distmarg, rng: np.random.Generator):
+    """Draw geocenter time from p(t) ∝ exp(lnI(kappa(t), rho)), one per row of ``kappa``, and return
+    (t, kappa(t)).  ``tvals`` is the row integral's time grid (spacing 1/srate), ``kappa`` (k, n_time)
+    the data term at the reference distance on it, ``rho`` (k,) the time-independent self-term, and
+    ``distmarg(kappa, rho)`` the distance-marginalized ln L (NumPy arrays of one shape).
+
+    At a fixed sky position the time peak has width 1/(2 pi f rho), about 0.03 to 0.1 ms, while the grid
+    spacing is 0.5 to 1 ms.  A spline of ln L(t) through the grid cannot represent such a peak, and draws
+    from it cluster at the knots.  kappa(t) is band-limited below Nyquist, so its samples fix it between
+    the knots: each row is reconstructed by the reflected zero-padded FFT of
+    RIFT.likelihood.time_marginalization_quadrature on a grid fine enough for its peak width
+    (``required_upsample_factors``, re-checked on the fine grid as ILE's band-limited quadrature does),
+    and t is drawn with the density linear between fine knots.  kappa at the drawn t is the same
+    band-limited interpolant, evaluated there exactly."""
+    from RIFT.likelihood import time_marginalization_quadrature as tmq
+
+    tvals = np.asarray(tvals, dtype=float)
+    kappa = np.atleast_2d(np.asarray(kappa, dtype=float))
+    rho = np.atleast_1d(np.asarray(rho, dtype=float))
+    dt = float(tvals[1] - tvals[0])
+    lnl = np.asarray(distmarg(kappa, np.broadcast_to(rho[:, None], kappa.shape)), dtype=float)
+    sigma, _, meas = tmq.peak_width_from_lnL(lnl, dt)
+    factors = tmq.required_upsample_factors(np.where(meas, sigma, np.inf), dt)
+    t_out, k_out = np.empty(len(kappa)), np.empty(len(kappa))
+    for j in range(len(kappa)):
+        f = int(factors[j])
+        while True:
+            if f > tmq.UPSAMPLE_FACTOR_MAX:
+                raise RuntimeError(f"time draw needs an upsampling factor above {tmq.UPSAMPLE_FACTOR_MAX} (fail-closed)")
+            k_up = np.real(tmq.reflected_bandlimited_upsample(kappa[j:j + 1], f)) if f > 1 else kappa[j:j + 1]
+            l_up = np.asarray(distmarg(k_up, np.full(k_up.shape, rho[j])), dtype=float)
+            s_up, _, m_up = tmq.peak_width_from_lnL(l_up, dt / f)
+            if int(tmq.required_upsample_factors(np.where(m_up, s_up, np.inf), dt / f)[0]) <= 1:
+                break
+            f *= 2
+        t, _ = tmq.draw_piecewise_linear_log_posterior(l_up, dt / f, t0=float(tvals[0]), uniforms=rng.random((1, 2)))
+        t_out[j] = float(t[0])
+        k_out[j] = _reflected_bandlimited_value(kappa[j], (t_out[j] - float(tvals[0])) / dt)
+    return t_out, k_out
+
+
+def _reflected_bandlimited_value(x, u: float) -> float:
+    """The interpolant of tmq.reflected_bandlimited_upsample at fractional sample index ``u`` of the
+    real row ``x``: the trigonometric series of the 2n-periodic even reflection, the Nyquist bin
+    split evenly between +/- as in tmq.bandlimited_upsample.  Exact at every sample."""
+    x = np.asarray(x, dtype=float)
+    r = np.concatenate([x, x[::-1]])
+    m = len(r)
+    c = np.fft.fft(r) / m
+    k = np.fft.fftfreq(m, d=1.0 / m)
+    ph = np.exp(2j * np.pi * k * float(u) / m)
+    val = c * ph
+    nyq = (m % 2 == 0)
+    if nyq:            # bin m/2: 0.5 c (e^{i pi u} + e^{-i pi u})
+        val[m // 2] = c[m // 2] * np.cos(np.pi * float(u))
+    return float(np.real(np.sum(val)))
 
 
 def distance_log_density(d_prior: str, d_min: float, d_max: float):

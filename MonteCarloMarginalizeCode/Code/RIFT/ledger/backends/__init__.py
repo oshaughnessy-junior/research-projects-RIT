@@ -100,7 +100,7 @@ def engine_settings(backend: str, given: dict | None = None, environ=None) -> di
 # Settings whose value None means "off": a record made before they existed lacks them, and
 # reads as None.  Every other setting must be in the record.
 OPTIONAL_ENGINE_SETTINGS = frozenset({"target_sigma", "target_min_draws", "target_depth", "target_unreferenced",
-                                      "extrinsic_draws"})
+                                      "extrinsic_draws", "time_quadrature"})
 
 
 def engine_setting_keys(backend: str) -> list:

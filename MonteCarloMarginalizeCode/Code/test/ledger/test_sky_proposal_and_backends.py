@@ -1907,7 +1907,10 @@ def test_extrinsic_time_and_distance_draws_follow_their_conditional_posterior():
     within 1e-4 nat of the grid's; within 0.012 nat of the synthetic lookup table where the table
     resolves the peak.  (b) _extrinsic_draws with kappa(t) a 4 ms Gaussian bump: KS p > 1e-3 for
     2000 draws of t against p(t) ∝ exp(lnI(kappa(t), rho)) and of D against the mixture over t of
-    p(D | t), both on fine grids, with lnL_draw = kappa(t) x - rho x^2 / 2 at the drawn (t, D)."""
+    p(D | t), both on fine grids, with lnL_draw = kappa(t) x - rho x^2 / 2 at the drawn (t, D).
+    (c) the same with kappa(t) a 250 Hz carrier under a 4 ms envelope on a 1/1024 s grid, SNR 40:
+    the time peak (about 30 microseconds) lies between knots 1 ms apart, as in production.  The
+    spline time draw this replaced fails (c): its draws sit near the knots."""
     from scipy.stats import kstest
     from RIFT.ledger.extrinsic import distance_log_density, draw_distance
 
@@ -1959,6 +1962,23 @@ def test_extrinsic_time_and_distance_draws_follow_their_conditional_posterior():
         kd = kap0 * np.exp(-0.5 * ((t_d - t0) / s_t) ** 2)
         assert np.allclose(out["lnL_draw"], kd * dref / d_d - 0.5 * rho * (dref / d_d) ** 2, atol=1e-6)
         assert out["dist_check"] < 0.012, out["dist_check"]
+
+        # (c) a production-like peak, far narrower than the grid spacing
+        tv = np.arange(-0.1, 0.1 + 0.5 / 1024, 1.0 / 1024)
+        n, t0, s_t, f_c, rho = 2000, tv[0] + 115.45 / 1024, 4.0e-3, 250.0, 1600.0     # peak 0.45 of a cell past a knot
+        kfun = lambda t: rho * np.exp(-0.5 * ((t - t0) / s_t) ** 2) * np.cos(2 * np.pi * f_c * (t - t0))
+        be = _extr_backend(lut_path, d_min, d_max, n, 11)
+        be._lnLt_terms = lambda _up, sl: (tv, np.tile(kfun(tv), (len(sl["ra"]), 1)), np.full(len(sl["ra"]), rho))
+        out = be._extrinsic_draws(None)
+        t_d, d_d = np.asarray(out["tgeo"]), np.asarray(out["dist"])
+        tf = np.linspace(t0 - 0.004, t0 + 0.004, 400001)
+        lt = np.asarray(be._distmarg_np(kfun(tf), np.full(len(tf), rho)))
+        pt = np.exp(lt - lt.max())
+        ct = np.concatenate([[0.0], np.cumsum(0.5 * (pt[1:] + pt[:-1]) * np.diff(tf))])
+        assert kstest(t_d, lambda v: np.interp(v, tf, ct / ct[-1])).pvalue > 1e-3
+        assert abs(np.median(np.mod((t_d - tv[0]) * 1024, 1.0)) - 0.45) < 0.02     # between the knots, not on them
+        kd = kfun(t_d)
+        assert np.allclose(out["lnL_draw"], kd * dref / d_d - 0.5 * rho * (dref / d_d) ** 2, atol=1e-4)
     finally:
         shutil.rmtree(tmpdir, ignore_errors=True)
 
