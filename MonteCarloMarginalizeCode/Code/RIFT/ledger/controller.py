@@ -44,7 +44,17 @@ from .space import GRID_COLUMNS, PARAMS, Box, from_grid
 DEFAULTS = dict(seed=20261119, n_streams=4, learn_per_stream=375, frozen_per_stream=375, max_learn_versions=12,
                 target_n_eff=1000.0, lnz_tol=0.05, k_max=0.7, chi2_max=11.3, max_frozen_per_stream=2000,
                 min_extension=64, extension_margin=1.1, extension_factor=1.5, lnl_offset=0.0,
-                n_max_samples=400000, max_failed_fraction=0.002, max_failed_fraction_learn=0.2)
+                n_max_samples=400000, max_failed_fraction=0.002, max_failed_fraction_learn=0.2,
+                freeze_check="psi", block_a_coords="mc")
+# freeze_check: "psi" freezes on the tail index of p Lhat / psi over every learning row (adapt.frozen).
+# "own" also requires the newest learning version's own rows to pass against that version's density,
+# an out-of-sample test of the proposal the fits have converged to.  A run made before the setting
+# existed reads as "psi".
+FREEZE_CHECKS = ("psi", "own")
+# block_a_coords: the coordinates the block-A mixture is fitted and drawn in, "mc" (mc, delta, s1z,
+# s2z) or "mu" (mu1, delta, mu2, s2z: ledger.mu_coords, for low-mass binaries).  A run made before
+# the setting existed reads as "mc".
+BLOCK_A_COORDS = ("mc", "mu")
 GRID_HEADER = ["# RIFT_HYPERPIPELINE_V1", "# lnL sigma_lnL " + " ".join(GRID_COLUMNS)]
 PLAN_COLUMNS = ("stream", "index", "ok", "ln_pq", "mc", "delta", "s1z", "s2z") + GRID_COLUMNS
 STATES_OVER = ("DONE", "FAILED")
@@ -123,6 +133,10 @@ def init(path, box, grid_header=None, fence=None, **overrides):
         raise ValueError("unknown configuration keys: %s" % unknown)
     cfg = dict(DEFAULTS)
     cfg.update({k: type(DEFAULTS[k])(v) for k, v in overrides.items()})
+    if cfg["freeze_check"] not in FREEZE_CHECKS:
+        raise ValueError("freeze_check must be one of %s, got %r" % (FREEZE_CHECKS, cfg["freeze_check"]))
+    if cfg["block_a_coords"] not in BLOCK_A_COORDS:
+        raise ValueError("block_a_coords must be one of %s, got %r" % (BLOCK_A_COORDS, cfg["block_a_coords"]))
     if cfg["min_extension"] < 1:
         raise ValueError("min_extension must be at least 1, or a frozen round may never grow")
     cfg["box"] = box.to_json()
@@ -376,7 +390,12 @@ def fit_next(run, hist):
         a.append(h["plan"]["a"][sel])
         ln_pl.append(run.box.ln_prior_A(h["plan"]["a"][sel]) + h["lnl"][sel])
     props = [h["prop"] for h in hist]
-    return adapt.next_version(np.vstack(a), np.concatenate(ln_pl), props, run.cfg["seed"] + 1000 * len(props))
+    prop, info = adapt.next_version(np.vstack(a), np.concatenate(ln_pl), props, run.cfg["seed"] + 1000 * len(props),
+                                    coords=run.cfg.get("block_a_coords", "mc"))
+    if run.cfg.get("freeze_check", "psi") == "own":
+        # The newest version's rows were drawn from its own proposal: weigh them against it alone.
+        info.update(adapt.own_tail(a[-1], ln_pl[-1], hist[-1]["prop"]))
+    return prop, info
 
 
 def tick(run, engines=1, defer=(), busy=(), min_lease_rows=1, hold=False):

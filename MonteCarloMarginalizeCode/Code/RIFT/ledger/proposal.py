@@ -122,11 +122,30 @@ class BlockProposal:
         return cls(d["weights"], d["means"], d["chols"], d["t_loc"], d["t_chol"], d["t_df"], d["a"], d["seed"])
 
 
+class MuBlockProposal(BlockProposal):
+    """BlockProposal's mixture on u = (mu1, delta', mu2, s2z) (ledger.mu_coords), mapped to block A.
+    A draw without a preimage in block A is returned as nan, outside the support."""
+    family = "gmm+t mu, cholesky"
+
+    def ln_q(self, a):
+        from . import mu_coords
+        a = np.atleast_2d(np.asarray(a, dtype=float))
+        u = mu_coords.to_u(a)
+        return np.logaddexp(self.ln_h(u), self.ln_h(u * REFLECT)) + mu_coords.ln_jacobian(a)
+
+    def draw(self, stream, index):
+        from . import mu_coords
+        u, ub = BlockProposal.draw(self, stream, index)
+        return mu_coords.from_u(u), ub
+
+
 def proposal_from_json(d, box):
     if d["family"] == PriorProposal.family:
         return PriorProposal(box, d["seed"])
     if d["family"] == BlockProposal.family:
         return BlockProposal.from_json(d)
+    if d["family"] == MuBlockProposal.family:
+        return MuBlockProposal.from_json(d)
     raise ValueError("unknown proposal family %r" % (d["family"],))
 
 
@@ -143,7 +162,8 @@ def draw_plan(prop, box, n_streams, lo, hi):
     a, u = np.empty((n, A_DIM)), np.empty((n, 4))
     for j in range(n):
         a[j], u[j] = prop.draw(stream[j], index[j])
-    ln_p = box.ln_prior_A(a) if n else np.empty(0)
+    with np.errstate(invalid="ignore"):                     # a nan row (no preimage) is outside
+        ln_p = box.ln_prior_A(a) if n else np.empty(0)
     ok = np.isfinite(ln_p)
     grid = np.full((n, 8), np.nan)
     ln_pq = np.full(n, -np.inf)

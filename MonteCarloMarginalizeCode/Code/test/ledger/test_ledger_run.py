@@ -26,9 +26,16 @@ from RIFT.ledger import controller, engine, estimator, inproc, proposal, rundir
 from RIFT.ledger.space import Box, summaries, to_grid
 
 
-def test_certified_estimate_matches_the_known_posterior(clean_run):
-    """Protects: a certified run reports ln Z and a posterior mean within their stated errors.
+@pytest.mark.parametrize("run_name", ["clean_run", "mu_own_run"])
+def test_certified_estimate_matches_the_known_posterior(run_name, request):
+    """Protects: a certified run reports ln Z and a posterior mean within their stated errors, with
+    the default settings and with block A in mu coordinates and the out-of-sample freeze check.
     Oracle: analytic.  The fake likelihood has ln Z = 0 and a block-A posterior N(MU, COV)."""
+    clean_run = request.getfixturevalue(run_name)
+    if run_name == "mu_own_run":
+        arts = controller.Run(clean_run).artifacts()
+        assert all(a["proposal"]["family"] == proposal.MuBlockProposal.family for a in arts[1:])
+        assert all("k_hat_own" in a["fit"] for a in arts[1:]) and arts[-1]["fit"]["k_hat_own"] < 0.7
     cert = json.load(open(os.path.join(clean_run, "certificate.json")))
     est = cert["estimate"]
     assert cert["certified"] and cert["open_indices"] == 0
@@ -119,16 +126,38 @@ def _correlated_proposal():
         [0.6, 0.4], [mu, near_equal_mass], [cov, 0.5 * cov], mu, 2.25 * cov, a=0.2, seed=5)
 
 
-@pytest.mark.parametrize("kind", ["prior", "block shape", "block tail", "block fold"])
+def _mu_proposal():
+    """A low-mass proposal in mu coordinates: the u-image of a broad block-A Gaussian about a
+    GW191129-like point, widened, with its tail."""
+    from RIFT.ledger import mu_coords
+    a0, sd = np.array([8.49, 0.25, 0.07, 0.10]), np.array([0.04, 0.15, 0.15, 0.25])
+    rng = np.random.default_rng(3)
+    a = a0 + sd * rng.standard_normal((20000, 4))
+    a[:, 1] = np.abs(a[:, 1])
+    u = mu_coords.to_u(a)
+    cu = np.cov(u.T)
+    return a0, sd, proposal.MuBlockProposal.from_covariances([1.0], [u.mean(axis=0)], [2.0 * cu], u.mean(axis=0),
+                                                            4.0 * cu, a=0.2, seed=9)
+
+
+@pytest.mark.parametrize("kind", ["prior", "block shape", "block tail", "block fold", "mu coordinates"])
 def test_a_proposal_density_is_the_density_of_its_draws(kind):
     """Protects: importance weights p L / q are valid, since q is the density the points were
     drawn from.  Oracle: calibration.  E_q[g / q] = 1 for a normalised test density g inside
-    the support; the four g probe the prior's normalisation, the correlations of a component,
-    the Student-t tail and the fold in delta."""
+    the support; the g probe the prior's normalisation, the correlations of a component,
+    the Student-t tail, the fold in delta, and the Jacobian of a mixture in (mu1, mu2) mapped to
+    block A (MuBlockProposal; without the Jacobian the mean is off by about its value, ~1e4)."""
     box = Box.from_json(fake_engine.BOX)
     mu, sd, block = _correlated_proposal()
     cov = block.chols[0] @ block.chols[0].T
-    if kind == "prior":
+    if kind == "mu coordinates":
+        a0, sd_a, prop = _mu_proposal()
+        n = 40000
+        chol = np.linalg.cholesky(np.diag((0.8 * sd_a) ** 2))
+
+        def ln_g(a):       # a block-A Gaussian folded in delta
+            return np.logaddexp(proposal.ln_normal(a, a0, chol), proposal.ln_normal(a * [1, -1, 1, 1], a0, chol))
+    elif kind == "prior":
         prop, n = proposal.PriorProposal(box, 5), 120000
         lo, hi = np.array([22.0, 0.02, 0.02, -0.60]), np.array([41.0, 0.60, 0.60, -0.02])
 
@@ -146,7 +175,10 @@ def test_a_proposal_density_is_the_density_of_its_draws(kind):
         def ln_g(a):       # a Gaussian folded in delta, as the proposal is
             return np.logaddexp(proposal.ln_normal(a, centre, chol), proposal.ln_normal(a * [1, -1, 1, 1], centre, chol))
     a = np.array([prop.draw(0, i)[0] for i in range(n)])
-    val = np.exp(ln_g(a) - prop.ln_q(a))
+    has = np.isfinite(a).all(axis=1)                          # a mu draw may lack a preimage: g is 0 there
+    assert has.mean() > 0.95
+    val = np.zeros(n)
+    val[has] = np.exp(ln_g(a[has]) - prop.ln_q(a[has]))
     err = val.std(ddof=1) / np.sqrt(len(val))
     assert err < 0.02, "this test density is too rarely hit for the check to mean anything"
     assert abs(val.mean() - 1.0) < 4 * err
@@ -313,6 +345,25 @@ def test_the_estimate_is_the_weighted_one_over_every_draw():
         assert g["lnZ"] == pytest.approx(np.log(ws.mean()), abs=1e-12), "a stream's estimate counts its zero-weight draws"
         assert g["n_total"] == n_per
     assert res["efficiency"] == pytest.approx(n_eff / n, rel=1e-12)
+
+
+@pytest.mark.parametrize("scale, frozen", [(0.5, False), (1.5, True)])
+def test_the_freeze_waits_for_the_newest_versions_own_rows(scale, frozen):
+    """Protects: with freeze_check "own" a proposal narrower than the posterior is not frozen even
+    when the mixture psi passes.  Oracle: analytic.  Rows drawn from N(m, s^2 C) for a target
+    N(m, C) have weights of infinite variance for s^2 < 1/2, and bounded weights for s > 1."""
+    from RIFT.ledger import adapt
+    mu, sd, block = _correlated_proposal()
+    cov = block.chols[0] @ block.chols[0].T
+    target = np.linalg.cholesky(cov)
+    q = proposal.BlockProposal.from_covariances([1.0], [mu], [scale ** 2 * cov], mu, 4 * cov, a=1e-9, seed=11)
+    a = np.array([q.draw(0, i)[0] for i in range(20000)])
+    ln_pl = np.logaddexp(proposal.ln_normal(a, mu, target), proposal.ln_normal(a * [1, -1, 1, 1], mu, target))
+    own = adapt.own_tail(a, ln_pl, q)
+    assert (own["k_hat_own"] < adapt.K_FREEZE) == frozen, own
+    passed_psi = dict(beta=1.0, k_hat_all=0.2)
+    assert adapt.frozen([passed_psi, dict(passed_psi, **own)]) == frozen
+    assert adapt.frozen([passed_psi, passed_psi])           # a record without k_hat_own: the psi rule alone
 
 
 def test_each_line_of_the_stop_rule_can_refuse():
