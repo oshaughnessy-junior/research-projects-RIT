@@ -598,7 +598,7 @@ class CupyNoLoop2DSkyBackend(ResidentBackend):
             "time_interp": str(self._event_cfg["time_interp"]),
         }
         if self._q_delta_t is not None:
-            kwargs["q_delta_t"] = float(self._q_delta_t)
+            kwargs["q_deltaT"] = float(self._q_delta_t)
         if self._time_quadrature is not None and not extra.get("return_lnLt"):
             kwargs["time_quadrature"] = self._time_quadrature      # ln L(t) on the grid takes no integral
         kwargs.update(extra)
