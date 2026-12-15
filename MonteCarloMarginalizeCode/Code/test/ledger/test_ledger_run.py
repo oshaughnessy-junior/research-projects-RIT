@@ -367,8 +367,8 @@ def test_the_freeze_waits_for_the_newest_versions_own_rows(scale, frozen):
 
 
 def test_each_line_of_the_stop_rule_can_refuse():
-    """Protects: the stop needs each of n_eff, the ln Z error, the tail index, the stream check and
-    the failed-row limit, each at its stated threshold.  Oracle: analytic.  One threshold at a
+    """Protects: the stop needs each of n_eff, the ln Z error, the tail index, the stream check, the
+    smallest bin count and the failed-row limit, each at its stated threshold.  Oracle: analytic.  One threshold at a
     time is moved just past the round's own value."""
     pl, lnl = _synthetic_round(n_per=5000, tail=0.3)
     cfg = dict(controller.DEFAULTS, target_n_eff=100.0)
@@ -376,7 +376,8 @@ def test_each_line_of_the_stop_rule_can_refuse():
     est = res["estimate"]
     assert res["stop"] and all(res["checks"].values())
     moved = dict(n_eff=dict(target_n_eff=est["n_eff"] * 1.001), lnZ_err=dict(lnz_tol=est["lnZ_err"] * 0.999),
-                 tail=dict(k_max=est["k_hat"] - 1e-6), groups=dict(chi2_max=max(res["group_chi2"].values()) - 1e-6))
+                 tail=dict(k_max=est["k_hat"] - 1e-6), groups=dict(chi2_max=max(res["group_chi2"].values()) - 1e-6),
+                 bins=dict(min_bin_n_eff=min(est["bin_n_eff"].values()) * 1.001))
     for check, change in moved.items():
         got = estimator.frozen_estimate(dict(cfg, **change), pl, lnl)
         assert not got["stop"] and [k for k, v in got["checks"].items() if not v] == [check], check
@@ -388,6 +389,40 @@ def test_each_line_of_the_stop_rule_can_refuse():
         bad[np.argsort(lnl)[:failed]] = -np.inf                      # the smallest weights: no other check moves
         got = estimator.frozen_estimate(cfg, pl, bad)
         assert got["failed_rows"] == failed and got["checks"]["failed"] == passes and got["stop"] == passes
+
+
+def test_a_marginal_bin_resting_on_few_rows_blocks_the_stop():
+    """Protects: the bin check counts effective rows per equal-probability bin of each marginal,
+    refuses a round whose a1 tail rests on a few heavy rows while n_eff passes, and forecasts the
+    draws that would raise the count to the line.  Oracle: analytic.  Equal weights put n / 20 rows
+    in each bin; a row heavier than a bin leaves a bin empty."""
+    n = 2000
+    x = np.random.default_rng(3).permutation(n).astype(float)
+    assert estimator.bin_n_eff(np.ones(n), x) == pytest.approx(n / estimator.BINS, rel=1e-12)
+    w = np.ones(n)
+    w[x == n - 1] = 0.3 * n                          # 23% of the weight on the largest x
+    assert estimator.bin_n_eff(w, x) == 0.0
+    w = np.ones(n)
+    top = x >= n - 30                                # the top 30 rows of x carry one bin's weight unevenly
+    w[top] = np.where(x[top] == n - 1, 40.0, 1.0)
+    got = estimator.bin_n_eff(w, x)
+    assert 1.0 < got < 10.0
+    pl, lnl = _synthetic_round(n_per=5000, tail=0.3)
+    cfg = dict(controller.DEFAULTS, target_n_eff=100.0)
+    assert estimator.frozen_estimate(cfg, pl, lnl)["stop"]
+    a1 = np.linalg.norm(pl["grid"][:, 2:5], axis=1)
+    heavy = np.argsort(a1)[-5:]                      # five rows at the largest a1 carry a twentieth of the weight
+    lnl = lnl.copy()
+    lnl[heavy] = np.log(np.exp(lnl).sum() / 20 / 5)
+    res = estimator.frozen_estimate(cfg, pl, lnl)
+    est = res["estimate"]
+    assert est["n_eff"] > 10 * cfg["target_n_eff"] and est["bin_n_eff"]["a1"] < cfg["min_bin_n_eff"]
+    assert [k for k, v in res["checks"].items() if not v] == ["bins"] and not res["stop"]
+    worst = min(est["bin_n_eff"].values())
+    assert res["forecast_more"] == pytest.approx(est["n_total"] * (cfg["min_bin_n_eff"] / worst - 1.0), rel=1e-12)
+    assert estimator.frozen_estimate(dict(cfg, min_bin_n_eff=0.0), pl, lnl)["stop"]
+    old = {k: v for k, v in cfg.items() if k != "min_bin_n_eff"}      # a run made before the setting
+    assert estimator.frozen_estimate(old, pl, lnl)["checks"]["bins"]
 
 
 @pytest.mark.parametrize("k", [0.15, 0.45, 0.85])

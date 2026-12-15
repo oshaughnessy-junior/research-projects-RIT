@@ -45,7 +45,7 @@ DEFAULTS = dict(seed=20261119, n_streams=4, learn_per_stream=375, frozen_per_str
                 target_n_eff=1000.0, lnz_tol=0.05, k_max=0.7, chi2_max=11.3, max_frozen_per_stream=2000,
                 min_extension=64, extension_margin=1.1, extension_factor=1.5, lnl_offset=0.0,
                 n_max_samples=400000, max_failed_fraction=0.002, max_failed_fraction_learn=0.2,
-                freeze_check="psi", block_a_coords="mc")
+                freeze_check="psi", block_a_coords="mc", min_bin_n_eff=10.0)
 # freeze_check: "psi" freezes on the tail index of p Lhat / psi over every learning row (adapt.frozen).
 # "own" also requires the newest learning version's own rows to pass against that version's density,
 # an out-of-sample test of the proposal the fits have converged to.  A run made before the setting
@@ -55,6 +55,8 @@ FREEZE_CHECKS = ("psi", "own")
 # s2z) or "mu" (mu1, delta, mu2, s2z: ledger.mu_coords, for low-mass binaries).  A run made before
 # the setting existed reads as "mc".
 BLOCK_A_COORDS = ("mc", "mu")
+# min_bin_n_eff: the stop needs every marginal's every equal-probability bin to hold this many
+# effective rows (estimator.bin_n_eff).  A run made before the setting existed reads 0, no check.
 GRID_HEADER = ["# RIFT_HYPERPIPELINE_V1", "# lnL sigma_lnL " + " ".join(GRID_COLUMNS)]
 PLAN_COLUMNS = ("stream", "index", "ok", "ln_pq", "mc", "delta", "s1z", "s2z") + GRID_COLUMNS
 STATES_OVER = ("DONE", "FAILED")
@@ -70,7 +72,7 @@ def off_noloop(head):
 
 # The certificate's format.  Raise it when a field is added or a fixed text changes: `verify`
 # compares a certificate of another format on the fields it holds, and not on its texts.
-CERT_FORMAT = 3
+CERT_FORMAT = 4
 CERT_TEXTS = ("reading", "note")
 TOKEN = os.urandom(3).hex()                        # of this process, for the names of its temporary files
 

@@ -570,7 +570,7 @@ def test_verify_compares_a_certificate_bit_for_bit_only_on_the_cpu_model_that_wr
         open(os.path.join(run_dir, drawn), "a").write("\n")
 
     made = json.load(open(os.path.join(clean_run, "certificate.json")))
-    assert made["format"] == 3 and made["certified_on"] == here
+    assert made["format"] == controller.CERT_FORMAT and made["certified_on"] == here
     status, said = check(how="cli")
     assert status == 2 and said["same_result"] and not said["exact"] and said["certified_on"] == other
     status, said = check(on=here)
