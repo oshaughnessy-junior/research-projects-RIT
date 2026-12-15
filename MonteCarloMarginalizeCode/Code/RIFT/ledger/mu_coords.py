@@ -35,18 +35,40 @@ def to_u(a):
     return np.column_stack([mu1, d, mu2, s2z])
 
 
+def _mc_of(target, eta):
+    """The mc at which tools._cancel_psi3, positive and decreasing from inf to 0, equals target > 0.
+    tools.mu1mu2etaToMc starts from mu1^(-3/5), which fails for mu1 <= 0: a region with a
+    preimage, a fifth of the prior at mc 20 to 30."""
+    lo = hi = 1.0
+    for _ in range(400):
+        if tools._cancel_psi3(hi, eta) < target:
+            break
+        lo, hi = hi, 2.0 * hi
+    for _ in range(400):
+        if tools._cancel_psi3(lo, eta) >= target:
+            break
+        lo, hi = 0.5 * lo, lo
+    if not tools._cancel_psi3(lo, eta) >= target > tools._cancel_psi3(hi, eta):
+        return np.nan
+    while hi / lo - 1.0 > 1e-13:
+        mid = np.sqrt(lo * hi)
+        if not lo < mid < hi:
+            break
+        lo, hi = (mid, hi) if tools._cancel_psi3(mid, eta) >= target else (lo, mid)
+    return np.sqrt(lo * hi)
+
+
 def from_u(u):
     """One row (mu1, delta, mu2, s2z) to (mc, delta, s1z, s2z); nan where there is no preimage."""
     mu1, d, mu2, s2z = (float(v) for v in u)
-    if not (0.0 <= d < 1.0) or not np.isfinite([mu1, mu2, s2z]).all() or mu1 <= 0.0:
+    if not (0.0 <= d < 1.0) or not np.isfinite([mu1, mu2, s2z]).all():
         return np.full(4, np.nan)
     q, eta = _q_eta(d)
-    # tools' bisection doubles mc until a positive, decreasing function of mc falls below this
-    # target: a target <= 0 (a far tail draw) has no preimage and would never stop.
-    if not mu1 - (tools.U[0, 2] / tools.U[1, 2]) * mu2 > 0.0:
+    target = mu1 - (tools.U[0, 2] / tools.U[1, 2]) * mu2      # psi3 cancelled: a function of mc and eta
+    if not target > 0.0:                                     # a far tail draw: no preimage
         return np.full(4, np.nan)
     try:
-        mc = float(tools.mu1mu2etaToMc(mu1, mu2, eta))
+        mc = float(_mc_of(target, eta))
         s1z = float(tools.mu2Mcetachi2Tochi1(mu2, mc, eta, s2z))
     except (ValueError, OverflowError, ZeroDivisionError, FloatingPointError):
         return np.full(4, np.nan)

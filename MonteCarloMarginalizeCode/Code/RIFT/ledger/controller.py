@@ -748,6 +748,14 @@ def _apart_from_floats(a, b):
     return all(p[0] for p in parts), max([p[1] for p in parts] + [0.0])
 
 
+def _cut_to(new, old):
+    """`new` with only the fields `old` has, and no fixed texts: a certificate of an older format
+    compared with one made now."""
+    if isinstance(old, dict) and isinstance(new, dict):
+        return {k: _cut_to(new[k], v) for k, v in old.items() if k in new and k not in CERT_TEXTS}
+    return new
+
+
 def _has_float(a):
     return isinstance(a, float) or any(_has_float(v) for v in (a.values() if isinstance(a, dict) else a
                                                                  if isinstance(a, list) else ()))
@@ -769,7 +777,8 @@ def verify(run):
     ones and their sums and differences.  The floating-point numbers of the certificate are
     not compared: the fields that hold them are listed, with the largest relative difference
     found.  The table of posterior samples is a draw made with such numbers; here the file
-    must be the one whose hash the certificate records.
+    must be the one whose hash the certificate records.  This holds for every format that names
+    a model (3 on); an older one is cut to the fields it holds first.
 
     `verify_fits` and `verify_certificate` are the two parts; `verify_status` is the exit
     status of `rift-run verify`."""
@@ -813,8 +822,11 @@ def verify_certificate(run, inputs=None):
         res, tables = certificate(run, hist, rows, stat)
         res = json.loads(canonical(res))
         made, exact, apart, drawn = cert.get("certified_on"), True, 0.0, DRAWN_TABLES
-        if cert.get("format", 1) == CERT_FORMAT and made is not None and made != here:
+        fmt = cert.get("format", 1)
+        if fmt >= 3 and made is not None and made != here:          # format 3 named the CPU model first
             exact, mine, theirs = False, dict(res, certified_on=made), json.loads(canonical(cert))
+            if fmt != CERT_FORMAT:                                  # fields added since are not compared
+                mine, theirs = _cut_to(dict(mine, format=fmt), theirs), _cut_to(theirs, theirs)
             for c in (mine, theirs):
                 for name in drawn:
                     (c.get("products") or {}).get("sha256", {}).pop(name, None)
@@ -823,8 +835,10 @@ def verify_certificate(run, inputs=None):
             differs = sorted(k for k, (same, _) in parts.items() if not same)
             skipped = sorted(k for k in parts if _has_float(mine.get(k)) or _has_float(theirs.get(k))) + [
                 name for name in drawn if name in tables]
+            if fmt != CERT_FORMAT:
+                skipped += sorted((set(res) - set(cert)) | (set(cert) & set(CERT_TEXTS)))
             apart = max(d for _, d in parts.values())
-        elif cert.get("format", 1) == CERT_FORMAT:
+        elif fmt == CERT_FORMAT:
             differs = sorted(k for k in set(res) | set(cert) if canonical(res.get(k)) != canonical(cert.get(k)))
             skipped = []
         else:

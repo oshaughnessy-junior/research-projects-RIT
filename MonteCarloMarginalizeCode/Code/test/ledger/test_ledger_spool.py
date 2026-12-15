@@ -526,6 +526,7 @@ def test_verify_compares_a_certificate_bit_for_bit_only_on_the_cpu_model_that_wr
     among them.  There it still exits 1 for a count, a flag or a set of fields that differs, for a
     nan against a number, for a ledger row changed since the stop, and for a table of samples
     that is not the file the certificate records.  A certificate of format 2 names no model and is compared on any host.
+    One of format 3, made before a field was added, is compared the same way on the fields it holds.
     Oracle: analytic (the certificate and the files are edited here).  One case runs `rift-run
     verify`; the others run its certificate part in this process, with the fits of that case,
     and take the exit status from the function `rift-run` uses."""
@@ -610,6 +611,26 @@ def test_verify_compares_a_certificate_bit_for_bit_only_on_the_cpu_model_that_wr
     assert status == 0 and said["format"] == 2 and said["exact"] and "certified_on" in said["not_compared"]
     assert check(lambda c, d: format_2(more_n_eff(c, d), d))[0] == 1
     assert check(lambda c, d: {k: v for k, v in c.items() if k != "certified_on"})[0] == 1, "format 3 with no model"
+
+    def format_3(cert, run_dir):                   # before the bin check: no bins, no bin_n_eff
+        return dict(cert, format=3, checks={k: v for k, v in cert["checks"].items() if k != "bins"},
+                    estimate={k: v for k, v in cert["estimate"].items() if k != "bin_n_eff"})
+
+    status, said = check(format_3, on=here)
+    assert status == 0 and said["format"] == 3 and said["exact"]
+    status, said = check(format_3)
+    assert status == 2 and said["same_result"] and not said["exact"] and said["certified_on"] == other
+    assert all(said["tables_match"].values()) and {"estimate", drawn} <= set(said["not_compared"])
+    status, said = check(lambda c, d: more_n_eff(format_3(c, d), d))
+    assert status == 2 and 0.9e-6 < said["largest_float_difference"] < 1.1e-6
+    status, said = check(lambda c, d: dict(format_3(c, d), draws=c["draws"] + 4))
+    assert status == 1 and said["differs"] == ["draws"]
+    def format_3_other_tail(cert, run_dir):
+        old = format_3(cert, run_dir)
+        return dict(old, checks=dict(old["checks"], tail=not old["checks"]["tail"]))
+
+    status, said = check(format_3_other_tail)
+    assert status == 1 and said["differs"] == ["checks"]
 
 
 @pytest.mark.parametrize("case", ["stopped", "landing", "settled", "closed"])
