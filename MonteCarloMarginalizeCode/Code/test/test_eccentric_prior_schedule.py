@@ -320,13 +320,19 @@ def test_local_eccentric_rf_convergence_runs_and_returns_grid(tmp_path):
     parent_grid, parent_columns = hpio.read_table(tmp_path / 'overlap-grid-2.dat')
     # Each worker exports `count` rows, but CIP's systematic draw repeats a
     # point when 5*count exceeds sum(w)/max(w) (here about 530 < 600), and
-    # join_grids.sh keeps one copy (`sort -u`). So the grid holds the distinct
-    # worker rows; 2*count failed on CI whenever a worker drew a repeat.
-    shards = [path for path in child.glob('iteration_1_cip/overlap-grid-2-*.dat')
-              if re.fullmatch(r'overlap-grid-2-\d+\.dat', path.name)]
-    rows = [line for path in shards for line in path.read_text().splitlines()
-            if not line.startswith('#')]
-    assert len(shards) == 2 and len(rows) == 2 * count
-    assert len(child_grid) == len(set(rows))
+    # join_grids.sh keeps one copy (`sort -u`). So the grid is the set of
+    # distinct worker rows; 2*count failed on CI whenever a worker drew a repeat.
+    def body(path):
+        return [line for line in path.read_text().splitlines() if not line.startswith('#')]
+    shards = sorted(path for path in child.glob('iteration_1_cip/overlap-grid-2-*.dat')
+                    if re.fullmatch(r'overlap-grid-2-\d+\.dat', path.name))
+    assert len(shards) == 2 and all(len(body(path)) == count for path in shards)
+    distinct = [set(body(path)) for path in shards]
+    # Repeats are rare (0-1 per draw here); a collapsed or copied worker is not.
+    assert all(len(rows) >= 0.9 * count for rows in distinct), [len(rows) for rows in distinct]
+    assert distinct[0].isdisjoint(distinct[1])
+    grid = body(child / 'overlap-grid-2.dat')
+    assert len(grid) == len(set(grid)) == len(child_grid)
+    assert set(grid) == distinct[0] | distinct[1]
     assert parent_columns == child_columns
     np.testing.assert_array_equal(parent_grid, child_grid)
