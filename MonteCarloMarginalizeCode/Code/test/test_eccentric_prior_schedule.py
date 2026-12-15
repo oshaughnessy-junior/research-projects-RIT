@@ -235,6 +235,7 @@ def test_target_log_prior_installed_in_actual_cip_coordinates(coordinate, ecc_mi
 def test_local_eccentric_rf_convergence_runs_and_returns_grid(tmp_path):
     """Execute real CIP workers inside a generated, scheduler-free Z sub-DAG."""
     import os
+    import re
     import shlex
     import subprocess
     import sys
@@ -317,6 +318,15 @@ def test_local_eccentric_rf_convergence_runs_and_returns_grid(tmp_path):
     assert all('FIT METHOD  rf  IS RF' in path.read_text() for path in workers)
     child_grid, child_columns = hpio.read_table(child / 'overlap-grid-2.dat')
     parent_grid, parent_columns = hpio.read_table(tmp_path / 'overlap-grid-2.dat')
-    assert len(child_grid) == 2 * count
+    # Each worker exports `count` rows, but CIP's systematic draw repeats a
+    # point when 5*count exceeds sum(w)/max(w) (here about 530 < 600), and
+    # join_grids.sh keeps one copy (`sort -u`). So the grid holds the distinct
+    # worker rows; 2*count failed on CI whenever a worker drew a repeat.
+    shards = [path for path in child.glob('iteration_1_cip/overlap-grid-2-*.dat')
+              if re.fullmatch(r'overlap-grid-2-\d+\.dat', path.name)]
+    rows = [line for path in shards for line in path.read_text().splitlines()
+            if not line.startswith('#')]
+    assert len(shards) == 2 and len(rows) == 2 * count
+    assert len(child_grid) == len(set(rows))
     assert parent_columns == child_columns
     np.testing.assert_array_equal(parent_grid, child_grid)
