@@ -361,7 +361,8 @@ def test_the_freeze_waits_for_the_newest_versions_own_rows(scale, frozen):
     when the mixture psi passes, and a run's fit weighs the newest version's rows against that
     version alone.  Oracle: analytic.  Rows drawn from N(m, s^2 C) for a target N(m, C) have
     weights of infinite variance for s^2 < 1/2, and bounded weights for s > 1; the run's mixture
-    of this version with one at s = 1.5 has bounded weights either way."""
+    of this version with one at s = 1.5 has bounded weights either way; a version with no usable
+    row has no tail to judge."""
     import types
     from RIFT.ledger import adapt
     mu, sd, block = _correlated_proposal()
@@ -391,6 +392,11 @@ def test_the_freeze_waits_for_the_newest_versions_own_rows(scale, frozen):
     assert info["k_hat_own"] == pytest.approx(adapt.own_tail(b[ok], ln_t[ok], q)["k_hat_own"], rel=1e-9)
     assert (info["k_hat_own"] < adapt.K_FREEZE) == frozen, info
     assert info["k_hat_all"] < adapt.K_FREEZE, "the mixture alone would have frozen"
+    if frozen:                                      # a newest round with no usable row does not freeze
+        empty = dict(hist[-1], lnl=np.full(len(hist[-1]["lnl"]), np.nan))
+        info = controller.fit_next(run, [hist[0], empty])[1]
+        assert np.isnan(info["k_hat_own"]) and info["n_eff_own"] == 0.0
+        assert not adapt.frozen([passed_psi, dict(passed_psi, **info)])
 
 
 def test_each_line_of_the_stop_rule_can_refuse():

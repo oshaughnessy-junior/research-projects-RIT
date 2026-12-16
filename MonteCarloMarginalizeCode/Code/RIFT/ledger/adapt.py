@@ -105,7 +105,9 @@ def next_version(a, ln_pl, props, seed, coords="mc"):
 
 def own_tail(a, ln_pl, prop):
     """Tail index and Kish n_eff of p Lhat / q over rows ``a`` drawn from ``prop`` (density q):
-    the out-of-sample check of that proposal."""
+    the out-of-sample check of that proposal.  No rows give a nan k-hat, which does not freeze."""
+    if len(a) == 0:                                    # a round with no usable row: nothing to judge
+        return dict(k_hat_own=float("nan"), n_eff_own=0.0)
     ln_w = ln_pl - prop.ln_q(a)
     return dict(k_hat_own=pareto_k(np.exp(ln_w - ln_w.max())), n_eff_own=kish(ln_w))
 
