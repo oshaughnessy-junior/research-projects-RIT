@@ -420,10 +420,12 @@ jobs:
     # Hosted with 4 workers (PR #480 run 39964516925, 8176cc00c): pytest 287 s, job 5m46s;
     # 1161 collected, 1141 passed, 19 skipped, 1 xfailed, 3 subtests (junit 1164/1144/20),
     # the same counts as serial.  One test there took 201 s, so it sets the floor.
+    # Raised from 20 min in 2026-12: 2274 cases take 14 to 20 min by runner speed, and 6 of
+    # the last 25 runs were cancelled at the old limit.
     # NOTE FOR ANYONE ADDING A SUBPROCESS TEST: keep its subprocess `timeout=` BELOW this cap.
-    # A timeout above 1200 s can never fire -- the job is cancelled first, and you get no test
+    # A timeout above 1800 s can never fire -- the job is cancelled first, and you get no test
     # diagnostic at all.
-    timeout-minutes: 20
+    timeout-minutes: 30
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-python@v5
