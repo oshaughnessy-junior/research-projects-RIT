@@ -589,6 +589,8 @@ parser.add_argument("--use-coinc",default=None,type=str,help="Intended to reprod
 parser.add_argument("--manual-ifo-list",default=None,type=str,help="Overrides IFO list normally retrieve by event ID.  Use with care (e.g., glitch studies) or for events specified with --event-time.")
 parser.add_argument("--online",action='store_true')
 parser.add_argument("--calibration-reweighting",action='store_true',help="Option to add job to DAG to reweight posterior samples due to calibration uncertainty.")
+parser.add_argument("--calibration-reweighting-adaptive", action="store_true",
+                    help="Learn a calibration proposal for the posterior reweighting stage.")
 parser.add_argument("--calibration-reweighting-batchsize",type=int,default=None,help="If not 'None', tries to group the final set of points based on jobs of a fixed size")
 parser.add_argument("--calibration-reweighting-count",type=int,default=None,help="If not 'None', the number of calibration curves to request when marginalizing. Default is 100")
 parser.add_argument("--calibration-reweighting-initial-extra-args",type=str,default=None,help="If not 'None', pass through. One argument targets effective sample size, other duplicates inoutput")
@@ -1152,6 +1154,28 @@ if opts.internal_ile_q_time_pregrid_factor is not None:
             "--time-marginalization --vectorized --gpu " + _qp_early,
             "this pipeline's own options (checked before the helper runs, so the failure is "
             "immediate rather than after a workflow has been built)")
+
+if opts.calibration_reweighting_adaptive:
+    if (not opts.calibration_reweighting or not opts.add_extrinsic
+            or not opts.add_extrinsic_time_resampling
+            or not (opts.bilby_pickle_file or opts.bilby_ini_file)):
+        parser.error("--calibration-reweighting-adaptive requires --calibration-reweighting, "
+                     "--add-extrinsic --add-extrinsic-time-resampling and a Bilby pickle or ini.")
+    if (opts.lisa_known_sky or opts.pipeline_builder not in (None, "BasicIteration", "Hyperpipe")
+            or (opts.pipeline_builder is None
+                and (opts.use_subdags or opts.internal_use_amr or opts.approx_extra))):
+        parser.error("Adaptive calibration reweighting requires BasicIteration or Hyperpipe.")
+    if opts.calibration_reweighting_osg and not opts.calibration_reweighting_batchsize:
+        parser.error("Adaptive OSG calibration requires batched reweighting for output transfer.")
+    if (opts.calibration_reweighting_batchsize is not None
+            and opts.calibration_reweighting_batchsize < 1):
+        parser.error("Adaptive calibration requires a positive calibration batch size.")
+    if opts.calibration_reweighting_count is not None and opts.calibration_reweighting_count < 1:
+        parser.error("Adaptive calibration requires a positive evaluation curve count.")
+    if opts.calibration_reweighting_batchsize:
+        opts.calibration_reweighting_extra_args = (
+            f"{opts.calibration_reweighting_extra_args or ''} --adaptive-calibration "
+            f"--adaptive-expected-count {int(opts.n_output_samples_last)}").strip()
 
 if opts.lisa_known_sky:
     run_lisa_known_sky_surface(opts)
@@ -3540,6 +3564,8 @@ if opts.calibration_reweighting:
         my_extra_string += ' --fref {} '.format(fref)
     if (opts.internal_mitigate_fd_J_frame =="L_frame"):
         my_extra_string += ' --internal-waveform-fd-L-frame '
+    if opts.calibration_reweighting_adaptive:
+        my_extra_string += " --adaptive-calibration "
     if opts.calibration_reweighting_initial_extra_args:
         my_extra_string+= ' {} '.format(opts.calibration_reweighting_initial_extra_args) # make sure to add spaces/padding
     cmd += " --calibration-reweighting-initial-extra-args={} ".format(
