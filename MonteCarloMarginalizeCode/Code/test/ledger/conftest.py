@@ -15,3 +15,12 @@ def clean_run(tmp_path_factory):
     cmd, env = _command(run_dir)
     assert run_bounded(cmd, env=env).returncode == 0
     return run_dir
+
+
+@pytest.fixture(scope="module")
+def mu_own_run(tmp_path_factory):
+    """The clean run with block A in mu coordinates and the out-of-sample freeze check."""
+    run_dir = str(tmp_path_factory.mktemp("ledger") / "mu_own")
+    cmd, env = _command(run_dir, ["--set", "block_a_coords=mu", "--set", "freeze_check=own"])
+    assert run_bounded(cmd, env=env).returncode == 0
+    return run_dir

@@ -10,12 +10,18 @@ On block A (d = 4), with every earlier version drawn in equal number:
 
 The proposal is frozen when beta = 1 on two consecutive fits and the tail index of
 p Lhat / psi is below 0.7.  Rows of a frozen version never enter a fit.
+
+psi mixes every earlier version, including broad early ones, so its tail can pass while the newest
+fit is narrower and misses part of the posterior (GWTC-3 low-mass events: k-hat 0.22 against psi,
+0.72 to 0.91 in the frozen round).  With the run setting freeze_check "own" the fit record also
+holds the tail index of p Lhat / q over the newest learning version's own rows, q that version's
+density (own_tail), and the freeze requires it below 0.7 as well.
 """
 import numpy as np
 from scipy import special, stats
 
 from .estimator import pareto_k
-from .proposal import BlockProposal
+from .proposal import BlockProposal, MuBlockProposal
 from .space import A_DIM, REFLECT
 
 N_FIT = 5 * A_DIM * (A_DIM + 3) // 2
@@ -64,14 +70,22 @@ def ln_psi(props, a):
     return special.logsumexp([p.ln_q(a) for p in props], axis=0) - np.log(len(props))
 
 
-def next_version(a, ln_pl, props, seed):
+def next_version(a, ln_pl, props, seed, coords="mc"):
     """a: block-A rows of every learning version, inside the support.  ln_pl: ln p(A) + ln Lhat.
-    Returns the proposal and a record of the fit."""
+    coords "mc" fits the mixture on block A; "mu" on u = (mu1, delta, mu2, s2z) (mu_coords), where
+    the same weighted rows represent the same target.  Returns the proposal and a record of the fit."""
     ln_w = ln_pl - ln_psi(props, a)
     beta = temper(ln_w)
     w = np.exp(beta * (ln_w - ln_w.max()))
     n_fit = w.sum() ** 2 / np.sum(w ** 2)
-    x, ww = np.vstack([a, a * REFLECT]), np.concatenate([w, w]) / (2 * w.sum())
+    if coords == "mu":
+        from . import mu_coords
+        xa, family = mu_coords.to_u(a), MuBlockProposal
+    elif coords == "mc":
+        xa, family = a, BlockProposal
+    else:
+        raise ValueError("block A coordinates must be 'mc' or 'mu', got %r" % (coords,))
+    x, ww = np.vstack([xa, xa * REFLECT]), np.concatenate([w, w]) / (2 * w.sum())
     total = np.cov(x.T, aweights=ww)
     best = None
     for k in range(1, MAX_COMPONENTS + 1):
@@ -80,7 +94,7 @@ def next_version(a, ln_pl, props, seed):
         if best is None or bic < best[0]:
             best = (bic, pi, mu, cov)
     _, pi, mu, cov = best
-    prop = BlockProposal.from_covariances(pi, mu, cov, ww @ x, 1.5 ** 2 * total, a=props[-1].a, seed=seed)
+    prop = family.from_covariances(pi, mu, cov, ww @ x, 1.5 ** 2 * total, a=props[-1].a, seed=seed)
     ln_g, ln_t = prop.ln_gmm(x), prop.ln_t(x)
     resp = np.exp(np.log(prop.a) + ln_t - np.logaddexp(np.log1p(-prop.a) + ln_g, np.log(prop.a) + ln_t))
     prop.a = float(np.clip(np.sum(ww * resp), 0.1, 0.5))
@@ -89,7 +103,18 @@ def next_version(a, ln_pl, props, seed):
     return prop, info
 
 
+def own_tail(a, ln_pl, prop):
+    """Tail index and Kish n_eff of p Lhat / q over rows ``a`` drawn from ``prop`` (density q):
+    the out-of-sample check of that proposal.  No rows give a nan k-hat, which does not freeze."""
+    if len(a) == 0:                                    # a round with no usable row: nothing to judge
+        return dict(k_hat_own=float("nan"), n_eff_own=0.0)
+    ln_w = ln_pl - prop.ln_q(a)
+    return dict(k_hat_own=pareto_k(np.exp(ln_w - ln_w.max())), n_eff_own=kish(ln_w))
+
+
 def frozen(history):
-    """history: the record of each fit so far, oldest first."""
+    """history: the record of each fit so far, oldest first.  A record with k_hat_own (run
+    setting freeze_check "own") must also have it below K_FREEZE."""
     return (len(history) >= 2 and history[-1]["beta"] == 1.0 == history[-2]["beta"]
-            and history[-1]["k_hat_all"] < K_FREEZE)
+            and history[-1]["k_hat_all"] < K_FREEZE
+            and history[-1].get("k_hat_own", 0.0) < K_FREEZE)

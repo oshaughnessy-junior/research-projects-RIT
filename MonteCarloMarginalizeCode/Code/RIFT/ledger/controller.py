@@ -44,7 +44,19 @@ from .space import GRID_COLUMNS, PARAMS, Box, from_grid
 DEFAULTS = dict(seed=20261119, n_streams=4, learn_per_stream=375, frozen_per_stream=375, max_learn_versions=12,
                 target_n_eff=1000.0, lnz_tol=0.05, k_max=0.7, chi2_max=11.3, max_frozen_per_stream=2000,
                 min_extension=64, extension_margin=1.1, extension_factor=1.5, lnl_offset=0.0,
-                n_max_samples=400000, max_failed_fraction=0.002, max_failed_fraction_learn=0.2)
+                n_max_samples=400000, max_failed_fraction=0.002, max_failed_fraction_learn=0.2,
+                freeze_check="psi", block_a_coords="mc", min_bin_n_eff=10.0)
+# freeze_check: "psi" freezes on the tail index of p Lhat / psi over every learning row (adapt.frozen).
+# "own" also requires the newest learning version's own rows to pass against that version's density,
+# an out-of-sample test of the proposal the fits have converged to.  A run made before the setting
+# existed reads as "psi".
+FREEZE_CHECKS = ("psi", "own")
+# block_a_coords: the coordinates the block-A mixture is fitted and drawn in, "mc" (mc, delta, s1z,
+# s2z) or "mu" (mu1, delta, mu2, s2z: ledger.mu_coords, for low-mass binaries).  A run made before
+# the setting existed reads as "mc".
+BLOCK_A_COORDS = ("mc", "mu")
+# min_bin_n_eff: the stop needs every marginal's every equal-probability bin to hold this many
+# effective rows (estimator.bin_n_eff).  A run made before the setting existed reads 0, no check.
 GRID_HEADER = ["# RIFT_HYPERPIPELINE_V1", "# lnL sigma_lnL " + " ".join(GRID_COLUMNS)]
 PLAN_COLUMNS = ("stream", "index", "ok", "ln_pq", "mc", "delta", "s1z", "s2z") + GRID_COLUMNS
 STATES_OVER = ("DONE", "FAILED")
@@ -60,7 +72,7 @@ def off_noloop(head):
 
 # The certificate's format.  Raise it when a field is added or a fixed text changes: `verify`
 # compares a certificate of another format on the fields it holds, and not on its texts.
-CERT_FORMAT = 3
+CERT_FORMAT = 4
 CERT_TEXTS = ("reading", "note")
 TOKEN = os.urandom(3).hex()                        # of this process, for the names of its temporary files
 
@@ -123,6 +135,10 @@ def init(path, box, grid_header=None, fence=None, **overrides):
         raise ValueError("unknown configuration keys: %s" % unknown)
     cfg = dict(DEFAULTS)
     cfg.update({k: type(DEFAULTS[k])(v) for k, v in overrides.items()})
+    if cfg["freeze_check"] not in FREEZE_CHECKS:
+        raise ValueError("freeze_check must be one of %s, got %r" % (FREEZE_CHECKS, cfg["freeze_check"]))
+    if cfg["block_a_coords"] not in BLOCK_A_COORDS:
+        raise ValueError("block_a_coords must be one of %s, got %r" % (BLOCK_A_COORDS, cfg["block_a_coords"]))
     if cfg["min_extension"] < 1:
         raise ValueError("min_extension must be at least 1, or a frozen round may never grow")
     cfg["box"] = box.to_json()
@@ -376,7 +392,12 @@ def fit_next(run, hist):
         a.append(h["plan"]["a"][sel])
         ln_pl.append(run.box.ln_prior_A(h["plan"]["a"][sel]) + h["lnl"][sel])
     props = [h["prop"] for h in hist]
-    return adapt.next_version(np.vstack(a), np.concatenate(ln_pl), props, run.cfg["seed"] + 1000 * len(props))
+    prop, info = adapt.next_version(np.vstack(a), np.concatenate(ln_pl), props, run.cfg["seed"] + 1000 * len(props),
+                                    coords=run.cfg.get("block_a_coords", "mc"))
+    if run.cfg.get("freeze_check", "psi") == "own":
+        # The newest version's rows were drawn from its own proposal: weigh them against it alone.
+        info.update(adapt.own_tail(a[-1], ln_pl[-1], hist[-1]["prop"]))
+    return prop, info
 
 
 def tick(run, engines=1, defer=(), busy=(), min_lease_rows=1, hold=False):
@@ -727,6 +748,14 @@ def _apart_from_floats(a, b):
     return all(p[0] for p in parts), max([p[1] for p in parts] + [0.0])
 
 
+def _cut_to(new, old):
+    """`new` with only the fields `old` has, and no fixed texts: a certificate of an older format
+    compared with one made now."""
+    if isinstance(old, dict) and isinstance(new, dict):
+        return {k: _cut_to(new[k], v) for k, v in old.items() if k in new and k not in CERT_TEXTS}
+    return new
+
+
 def _has_float(a):
     return isinstance(a, float) or any(_has_float(v) for v in (a.values() if isinstance(a, dict) else a
                                                                  if isinstance(a, list) else ()))
@@ -748,7 +777,8 @@ def verify(run):
     ones and their sums and differences.  The floating-point numbers of the certificate are
     not compared: the fields that hold them are listed, with the largest relative difference
     found.  The table of posterior samples is a draw made with such numbers; here the file
-    must be the one whose hash the certificate records.
+    must be the one whose hash the certificate records.  This holds for every format that names
+    a model (3 on); an older one is cut to the fields it holds first.
 
     `verify_fits` and `verify_certificate` are the two parts; `verify_status` is the exit
     status of `rift-run verify`."""
@@ -792,8 +822,11 @@ def verify_certificate(run, inputs=None):
         res, tables = certificate(run, hist, rows, stat)
         res = json.loads(canonical(res))
         made, exact, apart, drawn = cert.get("certified_on"), True, 0.0, DRAWN_TABLES
-        if cert.get("format", 1) == CERT_FORMAT and made is not None and made != here:
+        fmt = cert.get("format", 1)
+        if fmt >= 3 and made is not None and made != here:          # format 3 named the CPU model first
             exact, mine, theirs = False, dict(res, certified_on=made), json.loads(canonical(cert))
+            if fmt != CERT_FORMAT:                                  # fields added since are not compared
+                mine, theirs = _cut_to(dict(mine, format=fmt), theirs), _cut_to(theirs, theirs)
             for c in (mine, theirs):
                 for name in drawn:
                     (c.get("products") or {}).get("sha256", {}).pop(name, None)
@@ -802,8 +835,10 @@ def verify_certificate(run, inputs=None):
             differs = sorted(k for k, (same, _) in parts.items() if not same)
             skipped = sorted(k for k in parts if _has_float(mine.get(k)) or _has_float(theirs.get(k))) + [
                 name for name in drawn if name in tables]
+            if fmt != CERT_FORMAT:
+                skipped += sorted((set(res) - set(cert)) | (set(cert) & set(CERT_TEXTS)))
             apart = max(d for _, d in parts.values())
-        elif cert.get("format", 1) == CERT_FORMAT:
+        elif fmt == CERT_FORMAT:
             differs = sorted(k for k in set(res) | set(cert) if canonical(res.get(k)) != canonical(cert.get(k)))
             skipped = []
         else:
