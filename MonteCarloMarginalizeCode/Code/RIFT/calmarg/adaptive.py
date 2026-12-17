@@ -137,6 +137,21 @@ def neff_from_logweights(log_w):
     return float(np.exp(2 * logsumexp(log_w) - logsumexp(2 * log_w)))
 
 
+def tempering_beta(log_weights, target_fraction):
+    """Largest exponent in [0, 1] with the requested Kish ESS fraction."""
+    target = max(1.0, target_fraction * len(log_weights))
+    if neff_from_logweights(log_weights) >= target:
+        return 1.0
+    lo, hi = 0.0, 1.0
+    for _ in range(40):
+        mid = (lo + hi) / 2
+        if neff_from_logweights(mid * log_weights) >= target:
+            lo = mid
+        else:
+            hi = mid
+    return lo
+
+
 def cal_mc_error_from_components(comp, cal_log_weights=None, sample_log_weights=None):
     """Calibration Monte-Carlo error budget for the cal-marginalized evidence.
 

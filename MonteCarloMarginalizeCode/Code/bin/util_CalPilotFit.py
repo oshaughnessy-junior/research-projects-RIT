@@ -70,17 +70,7 @@ def main(argv=None):
     beta = opts.beta
     if beta is None:
         target = max(1.0, opts.target_neff_frac * n_cal)
-        if adaptive.neff_from_logweights(log_resp) >= target:
-            beta = 1.0
-        else:
-            lo, hi = 0.0, 1.0
-            for _ in range(40):
-                mid = 0.5 * (lo + hi)
-                if adaptive.neff_from_logweights(mid * log_resp) >= target:
-                    lo = mid          # mid is healthy -> can we go higher (sharper)?
-                else:
-                    hi = mid
-            beta = lo
+        beta = adaptive.tempering_beta(log_resp, opts.target_neff_frac)
         print(" Auto-tempering: beta=%.3f (target neff>=%.0f; tempered neff=%.1f)"
               % (beta, target, adaptive.neff_from_logweights(beta * log_resp)))
 
