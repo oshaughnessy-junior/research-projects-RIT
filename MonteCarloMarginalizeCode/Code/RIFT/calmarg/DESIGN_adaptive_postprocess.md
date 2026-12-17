@@ -28,6 +28,9 @@ generate it as part of the DAG. Use the BasicIteration or Hyperpipe builder.
 All submit and execute hosts must use a RIFT version that includes this
 exporter. Use batches for OSG so that Condor transfers the adaptive files in
 `weight_files/`.
+For OSG with a pre-existing pickle, pass
+`--calibration-reweighting-envelope-directory` pointing to the matching
+envelopes named by detector, such as `H1.txt`. The builder stages those files.
 
 ## Reweight an existing posterior
 

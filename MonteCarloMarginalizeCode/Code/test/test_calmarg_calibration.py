@@ -323,7 +323,8 @@ def _resolved_calibration_policy(**overrides):
                                  and target.id == "my_extra_string"
                                  for target in child.targets)
                          for child in node.body))
-    options = dict(calibration_reweighting=True, use_gwsignal=False,
+    options = dict(calibration_reweighting=True, calibration_reweighting_adaptive=False,
+                           use_gwsignal=False,
                    assume_eccentric=False, manual_extra_ile_args=None,
                    use_ini=None, internal_mitigate_fd_J_frame="L_frame",
                    calibration_reweighting_initial_extra_args=None)

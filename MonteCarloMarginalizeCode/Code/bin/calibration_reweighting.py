@@ -450,6 +450,11 @@ for ifo in ifos_for_reweighting:
     calibration_file_path = f'{spline_calibration_envelope_dict[ifo.name]}'
     if args.use_local_cal_files:
         calibration_file_path = './cal_envelopes/' + os.path.basename(calibration_file_path) # force local, specific name. Copied in place earlier
+    if args.adaptive_calibration and args.use_local_cal_files:
+        # The DAG stages Bilby ini envelopes using detector names.
+        staged = os.path.join("cal_envelopes", f"{ifo.name}.txt")
+        if os.path.isfile(staged):
+            calibration_file_path = staged
     ifo_calibration_priors = bilby.gw.prior.CalibrationPriorDict.from_envelope_file(
         calibration_file_path, ifo.minimum_frequency, ifo.maximum_frequency, 10,
         ifo.name, correction_type=correction_type_for_ifo(

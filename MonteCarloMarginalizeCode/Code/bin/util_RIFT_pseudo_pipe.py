@@ -591,6 +591,8 @@ parser.add_argument("--online",action='store_true')
 parser.add_argument("--calibration-reweighting",action='store_true',help="Option to add job to DAG to reweight posterior samples due to calibration uncertainty.")
 parser.add_argument("--calibration-reweighting-adaptive", action="store_true",
                     help="Learn a calibration proposal for the posterior reweighting stage.")
+parser.add_argument("--calibration-reweighting-envelope-directory",
+                    help="Directory containing IFO.txt envelopes for adaptive OSG with a Bilby pickle.")
 parser.add_argument("--calibration-reweighting-batchsize",type=int,default=None,help="If not 'None', tries to group the final set of points based on jobs of a fixed size")
 parser.add_argument("--calibration-reweighting-count",type=int,default=None,help="If not 'None', the number of calibration curves to request when marginalizing. Default is 100")
 parser.add_argument("--calibration-reweighting-initial-extra-args",type=str,default=None,help="If not 'None', pass through. One argument targets effective sample size, other duplicates inoutput")
@@ -1172,6 +1174,17 @@ if opts.calibration_reweighting_adaptive:
         parser.error("Adaptive calibration requires a positive calibration batch size.")
     if opts.calibration_reweighting_count is not None and opts.calibration_reweighting_count < 1:
         parser.error("Adaptive calibration requires a positive evaluation curve count.")
+    if opts.bilby_pickle_file:
+        opts.bilby_pickle_file = os.path.abspath(os.path.expanduser(opts.bilby_pickle_file))
+        if opts.calibration_reweighting_osg:
+            directory = opts.calibration_reweighting_envelope_directory
+            if not directory or not os.path.isdir(os.path.expanduser(directory)):
+                parser.error("Adaptive OSG calibration with a Bilby pickle requires "
+                             "--calibration-reweighting-envelope-directory containing IFO.txt envelopes.")
+            opts.calibration_reweighting_envelope_directory = os.path.abspath(
+                os.path.expanduser(directory))
+    elif opts.bilby_ini_file:
+        opts.bilby_ini_file = os.path.abspath(os.path.expanduser(opts.bilby_ini_file))
     if opts.calibration_reweighting_batchsize:
         opts.calibration_reweighting_extra_args = (
             f"{opts.calibration_reweighting_extra_args or ''} --adaptive-calibration "
@@ -3276,6 +3289,17 @@ if opts.assume_eccentric:
         cmd += " --use-meanPerAno "
 if opts.assume_hyperbolic:
     cmd += " --use-hyperbolic "
+if (opts.calibration_reweighting_adaptive and opts.calibration_reweighting_osg
+        and opts.bilby_pickle_file):
+    directory = opts.calibration_reweighting_envelope_directory
+    envelopes = [f"{ifo}.txt" for ifo in event_dict["IFOs"]]
+    for envelope in envelopes:
+        if not os.path.isfile(os.path.join(directory, envelope)):
+            parser.error(f"Adaptive OSG calibration envelope is missing: {envelope} in {directory}")
+    os.makedirs("cal_envelopes", exist_ok=True)
+    for envelope in envelopes:
+        shutil.copyfile(os.path.join(directory, envelope), os.path.join("cal_envelopes", envelope))
+
 if opts.calibration_reweighting and (not opts.bilby_pickle_file):
     cmd += " --calibration-reweighting --calibration-reweighting-exe `which calibration_reweighting.py` --bilby-ini-file {} --bilby-pickle-exe `which bilby_pipe_generation` ".format(str(opts.bilby_ini_file))
     if opts.calibration_reweighting_count:
@@ -3956,6 +3980,7 @@ if opts.pipeline_builder == "Hyperpipe":
                                if opts.calibration_reweighting_count is not None
                                else 100),
                         pickle_file=calibration_pickle_file,
+                        time_marg=not opts.calibration_reweighting_adaptive,
                         use_osg=True,
                         use_oauth_files=(opts.internal_use_oauth_files or False),
                         use_singularity=True,
