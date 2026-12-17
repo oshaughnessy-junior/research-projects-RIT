@@ -76,6 +76,7 @@ def test_adaptive_osg_transfers_envelopes_and_keeps_fixed_time(tmp_path, osg_inp
     assert "--time_marginalization" not in worker_args
     assert "--start_index $(macrostartidx)" in worker_args
     assert "--end_index $(macroendidx)" in worker_args
+    assert "--adaptive-expected-count 7" in worker_args
 
     transfers = _submit_field(submit, "transfer_input_files").split(",")
     assert any(p.strip().endswith("extrinsic_posterior_samples.dat") for p in transfers)
