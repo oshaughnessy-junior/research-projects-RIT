@@ -39,6 +39,33 @@ parser = argparse.ArgumentParser()
 parser.add_argument("--inj-file", help="Name of XML file")
 parser.add_argument("--inj-file-out", default="output-puffball", help="Name of XML file")
 parser.add_argument("--puff-factor", default=1,type=float)
+parser.add_argument("--force-away-quantile", default=None, type=float,
+                    help="Set the --force-away "
+                         "threshold to this QUANTILE of the measured puffed-point-to-grid "
+                         "nearest-neighbour distances, i.e. specify the TARGET REJECTION FRACTION "
+                         "directly (0.3-0.5 recommended) instead of a distance.  A bare distance "
+                         "cannot transfer: rejection goes as 1-exp(-(r/delta)^d), so the usable "
+                         "window is a factor ~2 wide in r and delta ~ sqrt(2e)[Gamma(d/2+1)/N]^(1/d) "
+                         "moves from 0.23 at d=4 to 1.01 at d=8.  It also depends on the puff shape "
+                         "(measured puffed-to-grid median: 2.385 isotropic puff-factor 2 vs 0.956 anisotropic), so "
+                         "one number means 5%% rejection for one shape and 54%% for another.  Taking a "
+                         "quantile of the ACTUAL distribution absorbs dimensionality, grid size, puff "
+                         "shape AND hard domain edges -- near a reflecting or downselected boundary "
+                         "part of the neighbour-ball lies outside the domain, so those points sit "
+                         "farther from their neighbours and are preferentially kept, which is the "
+                         "desired behaviour for edge coverage.  Overrides --force-away when set.")
+parser.add_argument("--force-away-unpuffed", action='store_true',
+                    help="Measure --force-away "
+                         "in the UNPUFFED grid covariance instead of the puffed one, so the threshold "
+                         "means 'grid-sigma from the nearest existing point' and keeps that meaning "
+                         "across puff shapes.  The previous behaviour scaled the metric with the puff "
+                         "factor, which makes 0.05 a no-op (measured: zero rejections).")
+parser.add_argument("--puff-factor-parameter", action='append', type=str,
+                    help="Per-coordinate puff "
+                         "scale as NAME:VALUE, repeatable, e.g. --puff-factor-parameter chi1_perp_u:4 "
+                         "--puff-factor-parameter mc:0.25 .  Multiplies the global --puff-factor for "
+                         "that coordinate only, via cov -> D cov D.  Lets the puff be narrow in the "
+                         "tightly-constrained directions and wide in the transverse ones.")
 parser.add_argument("--fail-if-empty", action='store_true', help="Fail if the output file is empty. Useflu diagnostic to stop runs with undesired behavior which otherwise quietly have no puff input")
 parser.add_argument("--force-away", default=0,type=float,help="If >0, uses the icov to compute a metric, and discards points which are close to existing points")
 parser.add_argument("--approx-output",default="SEOBNRv2", help="approximant to use when writing output XML files.")
@@ -99,7 +126,8 @@ if opts.puff_coordinate_system:
     incompatible = [name for name in (
         'parameter', 'no_correlation', 'random_parameter',
         'append_with_random_parameter', 'eccentric_phase_coordinates', 'unwrap_parameter',
-        'regularize', 'force_away', 'force_scatter', 'force_plunge', 'force_zoomwhirl')
+        'regularize', 'force_away', 'force_scatter', 'force_plunge', 'force_zoomwhirl',
+        'puff_factor_parameter', 'force_away_quantile', 'force_away_unpuffed')
         if getattr(opts, name)]
     if incompatible:
         parser.error('mu-random-transverse does not support ' + ', '.join(
@@ -245,6 +273,28 @@ for name in (opts.unwrap_parameter or []):
         parser.error('--unwrap-parameter cannot reflect the same angular coordinate: ' + name)
     unwrap_dict[name] = lalsimutils.periodic_params[name]
 
+# --puff-factor-parameter: one scale per coordinate, applied in both the multi- and one-coordinate branches
+puff_scale = np.ones(len(coord_names))
+for spec in (opts.puff_factor_parameter or []):
+    nm, _, val = spec.partition(":")
+    if nm not in coord_names:
+        parser.error("--puff-factor-parameter names a coordinate that is not a --parameter: " + nm)
+    try:
+        puff_scale[coord_names.index(nm)] = float(val)
+    except ValueError:
+        parser.error("--puff-factor-parameter needs NAME:VALUE with a numeric VALUE: " + spec)
+    if not (np.isfinite(puff_scale[coord_names.index(nm)]) and puff_scale[coord_names.index(nm)] > 0):
+        # A zero scale makes the covariance singular, and the regularization below then
+        # replaces it with a 1e6 variance: the opposite of pinning the coordinate.
+        parser.error("--puff-factor-parameter needs a finite positive scale: " + spec)
+if opts.force_away_quantile is not None:
+    if not (0.0 < opts.force_away_quantile < 1.0):
+        parser.error("--force-away-quantile must be in (0,1)")
+    if len(unwrap_dict) + bool(opts.eccentric_phase_coordinates) > 1:
+        # The exact periodic-lattice test with two or more periodic coordinates returns only
+        # inside/outside a fixed radius, not the distances a quantile needs.
+        parser.error("--force-away-quantile cannot be combined with two or more periodic (unwrapped or eccentric-phase) coordinates")
+
 
 
 # ----------------------------------------------------------------------
@@ -362,6 +412,22 @@ if len(coord_names) >1:
     cov_in = np.cov(X.T)
     cov = cov_in*opts.puff_factor*opts.puff_factor
 
+    # ANISOTROPIC PUFF.
+    #
+    # Previously the WHOLE covariance was scaled by puff_factor^2, so buying transverse reach also
+    # buys displacement in mc/eta/s1z_bar, which is where the likelihood falls off a cliff.  Measured
+    # on S240629by arm D: puff points reach chi1_perp>bilby-p90 at 20.7% (grid: 1.0%) but sit at
+    # median Mahalanobis 6.15 from the lnL shell in (mc,eta,chi_eff), only 0.97% of them parallel-
+    # close, and P(shell | transversely out, parallel far) ~ 0.001.  The reach is delivered dead.
+    #
+    # cov -> D cov D with D = diag(s_i) lets the transverse coordinates keep (or exceed) their spread
+    # while the constrained ones are pulled in.  Scaling the covariance this way preserves the
+    # CORRELATION structure and stays positive semi-definite by construction, which the downstream
+    # icov/force-away logic relies on.
+    # The scaling is applied AFTER the singular-matrix regularization below: scaling first can push
+    # a nearly singular direction under the pinv cutoff, and the regularization then gives it the
+    # fallback variance (1e6), widening the direction the option was asked to narrow.
+
     # Check for singularities
     if np.min(np.linalg.eig(cov)[0])<1e-10 and not ((opts.eccentric_phase_coordinates or unwrap_dict) and opts.puff_factor==0):
         print(" ===> WARNING: SINGULAR MATRIX: are you sure you varied this parameters? <=== ")
@@ -373,7 +439,25 @@ if len(coord_names) >1:
         icov_proposed = icov_pseudo+np.diag(diag_terms)
         cov= np.linalg.inv(icov_proposed)
 
+    if opts.puff_factor_parameter:
+        D = np.diag(puff_scale)
+        cov = D @ cov @ D
+        print(" ANISOTROPIC puff: per-parameter scales ", dict(zip(coord_names, puff_scale)))
+
     cov_orig = np.array(cov)  # force copy
+    # FORCE-AWAY METRIC.
+    #
+    # The previous code copied cov_orig HERE, i.e. AFTER the puff-factor and anisotropy scaling, so
+    # --force-away measures distance in units of the PUFFED cloud.  That is backwards: shrinking the
+    # puff makes the metric tighter and rejects FEWER points, and the threshold's meaning changes
+    # every time the puff shape changes.  Measured on the real grid, --force-away 0.05 rejects
+    # exactly ZERO points in every configuration tried -- it is a no-op, not a filter.
+    #
+    # cov_unpuffed is the raw grid covariance, so a threshold of 1.0 means "one grid-sigma from the
+    # nearest existing point" and keeps that meaning across puff shapes.  Because the collapsed core
+    # is dense and the transverse tail is sparse, rejecting on this metric preferentially discards
+    # core-duplicating points and keeps tail points -- which is what force-away was for.
+    cov_unpuffed = np.array(cov_in)
     # Remove targeted covariances
     if not(corr_list is None):
       for my_pair in corr_list:
@@ -404,8 +488,14 @@ if len(coord_names) >1:
         X_out[:,indx_eta] = np.where(X_out[:,indx_eta] < 0, -X_out[:,indx_eta], X_out[:,indx_eta]) # reflection on other side
 else:
     sigma = np.std(X) * (opts.puff_factor if unwrap_dict else 1.)
+    if opts.puff_factor_parameter:
+        # The legacy one-coordinate puff ignores --puff-factor (unless unwrapped).  With the new
+        # option, the coordinate scale multiplies the global factor, as in the multi-coordinate branch.
+        sigma = np.std(X) * opts.puff_factor * puff_scale[0]
+        print(" ANISOTROPIC puff: per-parameter scales ", dict(zip(coord_names, puff_scale)))
     cov = sigma*sigma
     cov_orig = np.atleast_2d(cov)
+    cov_unpuffed = np.atleast_2d(np.var(X))
     delta_X = np.random.normal(size=len(X) if unwrap_dict else len(coord_names), scale=sigma)
     if unwrap_dict:
         delta_X = delta_X[:, None]
@@ -552,8 +642,9 @@ P_list = list(itertools.compress(P_list, indx_ok))  # https://stackoverflow.com/
 
 # Discard points which are 'close' to the original data set
 #   - there are MUCH faster codes eg in scipy which should do this
-if opts.force_away > 0:
-    icov= np.linalg.pinv(cov_orig)
+if opts.force_away > 0 or opts.force_away_quantile is not None:
+    _fa_cov = cov_unpuffed if opts.force_away_unpuffed else cov_orig
+    icov= np.linalg.pinv(_fa_cov)
     periodic_columns = [coord_names.index(n) for n in unwrap_dict]
     periodic_periods = list(unwrap_dict.values())
     if opts.eccentric_phase_coordinates:
@@ -561,12 +652,18 @@ if opts.force_away > 0:
         periodic_periods += [2*np.pi]
     # Covariance was measured before exponentiating tidal coordinates.
     # Exclusion must use that same chart, not physical lambda values.
+    # The legacy --force-away path keeps its historical chart, so its output is unchanged; the
+    # quantile and unpuffed modes always measure in the covariance chart.
     X_metric = X_out.copy()
-    if periodic_columns:
+    if periodic_columns or opts.force_away_quantile is not None or opts.force_away_unpuffed:
         for column, name in enumerate(coord_names):
             if name in log_coord_names:
                 X_metric[:, column] = np.log(X_metric[:, column])
-    if not np.any(icov):
+    if len(X_out) == 0:
+        # Nothing survived the range downselect: no distances to rank.  Fall through to the
+        # normal empty-output handling, so --fail-if-empty decides the outcome.
+        Y = np.zeros(0)
+    elif not np.any(icov):
         # A zero-factor puff has zero distance to its parents. No angular
         # inverse exists, but every proposal belongs to the exclusion set.
         Y = np.zeros(len(X_out))
@@ -587,8 +684,42 @@ if opts.force_away > 0:
         Y = eccentric_phase_puff.minimum_periodic_distances(
             X*factors, X_metric*factors, icov/np.outer(factors, factors), column)
     else:
-        Y = np.min(scipy.spatial.distance.cdist(X,X_out, metric='mahalanobis',VI=icov),axis=0)
-    Y_id = Y > opts.force_away
+        Y = np.min(scipy.spatial.distance.cdist(X,X_metric, metric='mahalanobis',VI=icov),axis=0)
+    _fa_thresh = opts.force_away
+    if opts.force_away_quantile is not None and len(Y) == 0:
+        print(" force-away QUANTILE mode: no proposals survive the range downselect")
+    elif opts.force_away_quantile is not None:
+        # Reject exactly floor(q N) proposals, the closest first.  A threshold with a strict '>'
+        # rejects every proposal tied at the cutoff, including a sole survivor.  A stable sort
+        # breaks ties by row order.
+        _n_reject = int(np.floor(opts.force_away_quantile * len(Y)))
+        _order = np.argsort(Y, kind='stable')
+        _fa_thresh = float(Y[_order[_n_reject - 1]]) if _n_reject else 0.
+        print(" force-away QUANTILE mode: target rejection {:.0%} -> rejecting {} of {}, cutoff {:.4f} grid-sigma"
+              " (d={}, N_grid={}, puffed-to-grid NN median {:.3f})".format(
+                  opts.force_away_quantile, _n_reject, len(Y), _fa_thresh, len(coord_names), len(X), float(np.median(Y))))
+    if opts.force_away_quantile is not None:
+        Y_id = np.ones(len(Y), dtype=bool)
+        if len(Y):
+            Y_id[_order[:_n_reject]] = False
+    else:
+        Y_id = Y > _fa_thresh
+    if opts.force_away_unpuffed:
+        # report where the rejections land, so it is visible whether the filter is doing the job it
+        # exists for (killing core duplicates) or just thinning everything uniformly
+        _cp = None
+        try:
+            _i = coord_names.index('chi1_perp_u')
+            _cp = X_out[:, _i]
+        except ValueError:
+            pass
+        print(" force-away metric: UNPUFFED grid covariance; threshold {} grid-sigma".format(_fa_thresh))
+        if len(Y):
+            print(" force-away distance percentiles (5/25/50/75/95): {}".format(
+                np.round(np.percentile(Y, [5, 25, 50, 75, 95]), 3)))
+        if _cp is not None and np.sum(~Y_id) > 0:
+            print(" force-away rejected: n={} median chi1_perp_u {:.3f} vs kept median {:.3f}".format(
+                int(np.sum(~Y_id)), float(np.median(_cp[~Y_id])), float(np.median(_cp[Y_id])) if np.sum(Y_id) else float('nan')))
     print(" Puffball distance rejection size change " , np.sum(Y_id), len(Y_id))
     X_out = X_out[Y_id]
     X_native = X_native[Y_id]
