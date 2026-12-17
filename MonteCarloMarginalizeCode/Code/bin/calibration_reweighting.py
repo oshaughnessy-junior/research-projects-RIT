@@ -241,7 +241,16 @@ parser.add("--adaptive-expected-count", type=int,
 parser.add("--adaptive-calibration-seed", type=int, default=0)
 parser.add("--adaptive-calibration-pilot-points", type=int, default=4)
 parser.add("--adaptive-calibration-pilot-curves", type=int, default=2000)
+parser.add("--adaptive-calibration-profile-output",
+           help="Write a diagnostic curve-budget grid as JSON and exit without reweighting.")
+parser.add("--adaptive-calibration-profile-pilot-counts", nargs="+", type=int,
+           default=[100, 300, 600, 1200, 2000])
+parser.add("--adaptive-calibration-profile-evaluation-counts", nargs="+", type=int,
+           default=[100, 200, 300, 600, 1200])
 args = parser.parse_args()
+
+if args.adaptive_calibration_profile_output and not args.adaptive_calibration:
+    parser.error("An operating-point profile requires --adaptive-calibration.")
 
 if args.data_integration_window_half is None:
     args.data_integration_window_half = 0.0 if args.adaptive_calibration else 0.1
@@ -282,7 +291,8 @@ key_swap_dict_backwards = None
 
 outdir = os.path.dirname(os.path.abspath(args.posterior_sample_file))
 # make IMMEDIATELY, so we don't get held when evicted for OSG operation
-os.makedirs(f'{outdir}/weight_files/', exist_ok=True)
+if not args.adaptive_calibration_profile_output:
+    os.makedirs(f'{outdir}/weight_files/', exist_ok=True)
 
 result=None # scoping requirement
 # read in the posterior samples for reweighting
@@ -548,6 +558,22 @@ if args.adaptive_calibration:
     prior = postprocess.bilby_prior_parameters(priors)
     make_bank = postprocess.bilby_likelihood_factory(
         original_likelihood, ifos_for_reweighting, waveform_generator, priors)
+    if args.adaptive_calibration_profile_output:
+        import json
+        from RIFT.calmarg import operating_profile
+
+        report = operating_profile.measure(
+            result.posterior.to_dict("records"), original_likelihood, make_bank, prior,
+            seed=args.adaptive_calibration_seed, first=first,
+            pilot_points=args.adaptive_calibration_pilot_points,
+            pilot_counts=args.adaptive_calibration_profile_pilot_counts,
+            evaluation_counts=args.adaptive_calibration_profile_evaluation_counts)
+        identity["profile_sha256"] = postprocess.sha256_file(operating_profile.__file__)
+        report["identity"] = identity
+        with postprocess.atomic_output(args.adaptive_calibration_profile_output, "w") as stream:
+            json.dump(report, stream, indent=2, allow_nan=False)
+            stream.write("\n")
+        sys.exit(0)
     batch = postprocess.evaluate_batch(
         result.posterior.to_dict("records"), original_likelihood, make_bank, prior,
         seed=args.adaptive_calibration_seed, first=first,
