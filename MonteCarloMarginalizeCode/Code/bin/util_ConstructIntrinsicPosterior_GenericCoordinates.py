@@ -541,8 +541,12 @@ if opts.gp_predict_backend != 'sklearn' and not (opts.fit_method == 'gp-matern' 
     parser.error('--gp-predict-backend cupy applies only to --fit-method gp-matern, or --fit-method gp with --fit-load-gp')
 if opts.gp_matern_projection:
     if (opts.fit_method != "gp-matern" or opts.gp_predict_backend != "sklearn"
-            or opts.fit_load_gp or opts.fit_load_quadratic is not None or opts.integrate_prior):
+            or opts.fit_load_gp or opts.fit_load_quadratic is not None):
         parser.error("--gp-matern-projection selects both backends for a fresh gp-matern fit")
+    if opts.integrate_prior:
+        # Both DAG builders clone the last CIP arguments for normalization.
+        print("Prior normalization skips --gp-matern-projection")
+        opts.gp_matern_projection = None
 bad_lnL_methods = ['default']
 if opts.internal_use_lnL and (opts.sampler_method  in bad_lnL_methods ):
   print(" OPTION MISMATCH : --internal-use-lnL not compatible with", opts.sampler_method, " can only use ", ok_lnL_methods)
@@ -3713,10 +3717,12 @@ if opts.sampler_method == 'portfolio' and not(opts.sampler_oracle is None):
     
 
 # The phase adapter and fit predictors operate on host arrays, even on GPU hosts.
-if opts.eccentric_phase_sampling and (opts.sampler_method == 'AV' or
+if (opts.sampler_method == 'AV' or
         (opts.sampler_method == 'portfolio' and 'AV' in opts.sampler_portfolio)):
-    from RIFT.misc.av_backend import configure_host_av
-    configure_host_av(mcsamplerAdaptiveVolume)
+    from RIFT.misc.av_backend import needs_host_av, configure_host_av
+    if opts.eccentric_phase_sampling or needs_host_av(
+            opts.fit_method, opts.gp_matern_projection or opts.gp_predict_backend, opts.gp_torch_device):
+        configure_host_av(mcsamplerAdaptiveVolume)
 
 # Sampler
 sampler = mcsampler.MCSampler()
@@ -3734,9 +3740,6 @@ if opts.sampler_method == "adaptive_cartesian_gpu":
 elif opts.sampler_method == "GMM":
     sampler = mcsamplerEnsemble.MCSampler()
 elif opts.sampler_method == "AV":
-    from RIFT.misc.av_backend import needs_host_av, configure_host_av
-    if needs_host_av(opts.fit_method, opts.gp_matern_projection or opts.gp_predict_backend, opts.gp_torch_device):
-        configure_host_av(mcsamplerAdaptiveVolume)
     sampler = mcsamplerAdaptiveVolume.MCSampler()
     opts.internal_use_lnL= True  # required!
 elif opts.sampler_method == "NFlow":

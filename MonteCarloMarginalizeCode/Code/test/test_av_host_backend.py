@@ -89,8 +89,30 @@ def test_cip_projection_dispatch_and_av_backend():
         return eval(compile(ast.Expression(gate), str(path), 'eval'), env)
     assert check()
     assert not check(gp_matern_projection='numpy')
+    assert not check(integrate_prior=True)
     for conflict in [dict(fit_method='gp-periodic'), dict(fit_load_gp='fit'),
-                     dict(fit_load_quadratic='fit'), dict(integrate_prior=True),
+                     dict(fit_load_quadratic='fit'),
                      dict(gp_predict_backend='cupy')]:
         with pytest.raises(SystemExit):
             check(**conflict)
+
+
+def test_projected_cuda_av_portfolio_dispatch():
+    import ast
+    path = Path(__file__).parents[1]/'bin/util_ConstructIntrinsicPosterior_GenericCoordinates.py'
+    node = next(n for n in ast.parse(path.read_text()).body if isinstance(n, ast.If)
+                and 'needs_host_av(' in ast.unparse(n))
+    calls = []
+    program = compile(ast.Module(body=[node], type_ignores=[]), str(path), 'exec')
+    for method, members in [('AV', None), ('portfolio', ['AV', 'GMM']),
+                            ('portfolio', ['GMM']), ('GMM', None)]:
+        opts = SimpleNamespace(sampler_method=method, sampler_portfolio=members,
+                               eccentric_phase_sampling=False, fit_method='gp-matern',
+                               gp_matern_projection='cupy', gp_predict_backend='sklearn',
+                               gp_torch_device='auto')
+        av = ModuleType('av')
+        av.MCSampler = type('MCSampler', (), {})
+        exec(program, dict(opts=opts, mcsamplerAdaptiveVolume=av))
+        if getattr(av, 'xpy_default', None) is np:
+            calls.append(method)
+    assert calls == ['AV', 'portfolio']
