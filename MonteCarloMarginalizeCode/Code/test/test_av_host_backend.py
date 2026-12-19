@@ -65,3 +65,58 @@ def test_cip_rejects_cupy_backend_for_other_fit_methods():
     with pytest.raises(SystemExit):
         run('gp')
     run('gp', load='fit.pkl'); run('gp-matern'); run('rf', backend='sklearn')
+
+
+def test_cip_projection_dispatch_and_av_backend():
+    import ast
+    import pytest
+    path = Path(__file__).parents[1]/'bin/util_ConstructIntrinsicPosterior_GenericCoordinates.py'
+    tree = ast.parse(path.read_text())
+    guard = next(n for n in tree.body if isinstance(n, ast.If)
+                 and ast.unparse(n.test) == 'opts.gp_matern_projection')
+    quadratic = next(n for n in tree.body if isinstance(n, ast.If)
+                     and 'would bypass the requested gp-matern model' in ast.unparse(n))
+    gate = next(n for n in ast.walk(tree) if isinstance(n, ast.Call)
+                and ast.unparse(n.func) == 'needs_host_av')
+    def reject(message):
+        raise SystemExit(message)
+    def check(**changes):
+        config = dict(gp_matern_projection='cupy', fit_method='gp-matern',
+                      gp_predict_backend='sklearn', gp_torch_device='auto',
+                      fit_load_gp=None, fit_load_quadratic=None, integrate_prior=False)
+        config.update(changes)
+        env = dict(opts=SimpleNamespace(**config), parser=SimpleNamespace(error=reject),
+                   needs_host_av=mod.needs_host_av)
+        exec(compile(ast.Module(body=[quadratic, guard], type_ignores=[]), str(path), 'exec'), env)
+        return eval(compile(ast.Expression(gate), str(path), 'eval'), env)
+    assert check()
+    assert not check(gp_matern_projection='numpy')
+    assert not check(integrate_prior=True)
+    for conflict in [dict(fit_method='gp-periodic'), dict(fit_load_gp='fit'),
+                     dict(fit_load_quadratic='fit'),
+                     dict(gp_matern_projection=None, fit_load_gp='gp', fit_load_quadratic='quad'),
+                     dict(gp_matern_projection=None, gp_predict_backend='cupy', fit_load_quadratic='quad'),
+                     dict(gp_predict_backend='cupy')]:
+        with pytest.raises(SystemExit):
+            check(**conflict)
+
+
+def test_projected_cuda_av_portfolio_dispatch():
+    import ast
+    path = Path(__file__).parents[1]/'bin/util_ConstructIntrinsicPosterior_GenericCoordinates.py'
+    node = next(n for n in ast.parse(path.read_text()).body if isinstance(n, ast.If)
+                and 'needs_host_av(' in ast.unparse(n))
+    calls = []
+    program = compile(ast.Module(body=[node], type_ignores=[]), str(path), 'exec')
+    for method, members in [('AV', None), ('portfolio', ['AV', 'GMM']),
+                            ('portfolio', ['GMM']), ('GMM', None)]:
+        opts = SimpleNamespace(sampler_method=method, sampler_portfolio=members,
+                               eccentric_phase_sampling=False, fit_method='gp-matern',
+                               gp_matern_projection='cupy', gp_predict_backend='sklearn',
+                               gp_torch_device='auto')
+        av = ModuleType('av')
+        av.MCSampler = type('MCSampler', (), {})
+        exec(program, dict(opts=opts, mcsamplerAdaptiveVolume=av))
+        if getattr(av, 'xpy_default', None) is np:
+            calls.append(method)
+    assert calls == ['AV', 'portfolio']

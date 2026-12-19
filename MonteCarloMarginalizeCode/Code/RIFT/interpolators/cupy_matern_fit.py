@@ -48,7 +48,7 @@ def _nlml_and_grad(theta, xs, yn, alpha_diag, xp):
     kmat = k_signal + xp.diag(alpha_diag + white)
     try:
         chol = xp.linalg.cholesky(kmat)
-    except Exception:
+    except np.linalg.LinAlgError:
         return np.inf, np.zeros_like(theta)
     del kmat
     if not bool(xp.all(xp.isfinite(chol))):
@@ -84,10 +84,16 @@ def fit_matern_gp_cupy(x, y, y_errors, *, max_train_points=4800, optimizer_maxit
     x = np.asarray(x, dtype=np.float64)
     y = np.asarray(y, dtype=np.float64)
     errors = np.asarray(y_errors, dtype=np.float64)
-    if x.ndim != 2 or y.shape != (len(x),) or errors.shape != y.shape:
+    if x.ndim != 2 or not x.shape[1] or y.shape != (len(x),) or errors.shape != y.shape:
         raise ValueError("Expected X(n,d), y(n), y_errors(n)")
     if not (np.all(np.isfinite(x)) and np.all(np.isfinite(y)) and np.all(np.isfinite(errors))) or np.any(errors < 0):
         raise ValueError("Training features/targets/errors must be finite; errors nonnegative")
+    if isinstance(optimizer_maxiter, bool) or int(optimizer_maxiter) != optimizer_maxiter or optimizer_maxiter < 1:
+        raise ValueError("optimizer_maxiter must be a positive integer")
+    if isinstance(batch_size, bool) or int(batch_size) != batch_size or batch_size < 1:
+        raise ValueError("batch_size must be a positive integer")
+    if feature_names is not None and len(feature_names) != x.shape[1]:
+        raise ValueError("feature_names must match the actual stage dimensionality")
     indices, selection = select_training_rows(y, max_train_points, seed, rho1)
     xt, yt = x[indices], y[indices]
     fmean, fscale = xt.mean(0), xt.std(0)
@@ -139,4 +145,59 @@ def fit_matern_gp_cupy(x, y, y_errors, *, max_train_points=4800, optimizer_maxit
                   error_sha256=array_hash(errors), alpha_sha256=array_hash(alpha_diag.get() if hasattr(alpha_diag, "get") else alpha_diag),
                   optimizer_maxiter=int(optimizer_maxiter), elapsed_seconds=elapsed,
                   provenance=dict(provenance or {}))
+    return model, record
+
+
+def fit_projected_matern(x, y, y_errors, *, rank, batch_size=4096, xp=None, **options):
+    """Nyström mean with pilot hyperparameters and all-row noise weighting.
+
+    Use the balanced pilot as inducing points U. Solve
+    (Kuu + Kun D^-1 Knu) beta = Kun D^-1 y in normalized units.
+    Workspace scales as rank squared plus batch_size times rank.
+    """
+    if xp is None:
+        import cupy as xp
+    model, pilot = fit_matern_gp_cupy(
+        x, y, y_errors, max_train_points=rank, batch_size=batch_size, xp=xp, **options)
+    start = time.monotonic()
+    lengths = xp.asarray(model.length_scale)
+    centers = xp.asarray(model.x_train) / lengths
+    m = len(centers)
+
+    def kernel(z):
+        squared = xp.zeros((len(z), m), dtype=xp.float64)
+        for j in range(z.shape[1]):
+            delta = z[:, j, None] - centers[None, :, j]
+            squared += delta * delta
+        r = np.sqrt(5.) * xp.sqrt(squared)
+        return model.constant * (1 + r + (5. / 3.) * squared) * xp.exp(-r)
+
+    system = kernel(centers)
+    # Coincident inducing points can make the projected system singular.
+    jitter = model.constant * 1e-9
+    system[xp.diag_indices(m)] += jitter
+    # Whiten before forming normal equations to retain the prior at high SNR.
+    basis = xp.linalg.cholesky(system)
+    system = xp.eye(m, dtype=xp.float64)
+    rhs = xp.zeros(m, dtype=xp.float64)
+    for i in range(0, len(x), model.batch_size):
+        rows = slice(i, i + model.batch_size)
+        z = (np.asarray(x[rows], dtype=float) - model.feature_mean) / model.feature_scale
+        target = (np.asarray(y[rows], dtype=float) - model.target_mean) / model.target_scale
+        variance = (np.asarray(y_errors[rows], dtype=float) / model.target_scale)**2
+        noise = xp.sqrt(xp.asarray(np.maximum(variance, 1e-10)) + pilot["white"])
+        design = _solve_lower(xp, basis, kernel(xp.asarray(z) / lengths).T).T / noise[:, None]
+        system += design.T @ design
+        rhs += design.T @ (xp.asarray(target) / noise)
+    chol = xp.linalg.cholesky(system)
+    weights = xp.linalg.solve(chol.T, _solve_lower(xp, chol, rhs))
+    weights = xp.linalg.solve(basis.T, weights)
+    model.alpha = xp.asnumpy(weights) if xp is not np else weights
+    if not np.isfinite(model.alpha).all():
+        raise ArithmeticError("Nonfinite projected Matérn weights")
+    record = dict(recipe="projected Matern5/2", training_rows=len(x), rank=m,
+                  backend=model.backend, batch_size=model.batch_size, jitter=jitter,
+                  projection_seconds=time.monotonic() - start, pilot=pilot,
+                  feature_names=pilot["feature_names"], provenance=pilot["provenance"])
+    model.rift_matern_provenance = record
     return model, record

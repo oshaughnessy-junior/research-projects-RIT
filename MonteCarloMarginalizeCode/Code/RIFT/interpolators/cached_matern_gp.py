@@ -42,6 +42,10 @@ class CachedMaternMean:
             raise ValueError("training coordinates and alpha must be finite")
         self._device_state = None
 
+    def __getstate__(self):
+        # The backend module and device arrays belong to this process.
+        return dict(vars(self), _device_state=None)
+
     def _vector(self, value, name, positive=False):
         v = np.asarray(value, dtype=np.float64)
         if v.ndim == 0:

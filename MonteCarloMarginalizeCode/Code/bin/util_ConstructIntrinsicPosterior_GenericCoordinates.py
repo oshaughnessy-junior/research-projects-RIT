@@ -293,9 +293,10 @@ parser.add_argument("--pool-size",default=3,type=int,help="Integer. Number of GP
 parser.add_argument("--fit-load-gp",default=None,type=str,help="Filename of GP fit to load. Overrides fitting process, but user MUST correctly specify coordinate system to interpret the fit with.  Does not override loading and converting the data.")
 parser.add_argument("--fit-save-gp",default=None,type=str,help="Filename base of GP fit to save (.pkl for sklearn; .pt for gp-torch, preserving an existing .pt suffix).")
 parser.add_argument("--gp-predict-backend",default="sklearn",choices=["sklearn","cupy"],help="For loaded --fit-method gp or fresh/loaded gp-matern: opt into exact cached float64 CUDA means for a fitted StandardScaler/Matérn-5/2 sklearn model. Accelerates deterministic means after CPU training without changing the sampler; other kernels are rejected.")
-parser.add_argument("--gp-predict-batch-size",default=4096,type=int,help="Maximum queries per cached CuPy GP prediction block. Used only with --gp-predict-backend cupy.")
+parser.add_argument("--gp-predict-batch-size",default=4096,type=int,help="Maximum queries per cached CuPy GP prediction block. Also bounds projected training blocks.")
 parser.add_argument("--gp-matern-max-train-points",default=4800,type=int,help="Opt-in gp-matern: deterministic balanced training bound; rho1/lnL strata when available, otherwise lnL strata. Fresh exact float64 fit on CPU.")
 parser.add_argument("--gp-matern-optimizer-maxiter",default=25,type=int,help="gp-matern: bounded single L-BFGS-B start; numerical convergence is not interpolation validation.")
+parser.add_argument("--gp-matern-projection", choices=["numpy","cupy"], help="Experimental gp-matern fit and prediction. Use --gp-matern-max-train-points as inducing rank and --gp-predict-batch-size for both stages. All retained rows contribute.")
 parser.add_argument("--gp-matern-seed",default=25062842,type=int,help="gp-matern: deterministic row selection and sklearn seed, independent of sampler randomness.")
 parser.add_argument("--gp-torch-device",default="auto",help="gp-torch device: auto chooses CUDA when available, otherwise CPU; cpu or cuda[:index] selects explicitly.")
 parser.add_argument("--gp-torch-epochs",default=60,type=int,help="Number of exact gp-torch marginal-likelihood optimization steps.")
@@ -543,6 +544,17 @@ if opts.av_stop_metric != 'max-weight' and opts.sampler_method != 'AV':
     parser.error('--av-stop-metric kish requires --sampler-method AV')
 if opts.gp_predict_backend != 'sklearn' and not (opts.fit_method == 'gp-matern' or (opts.fit_method == 'gp' and opts.fit_load_gp)):
     parser.error('--gp-predict-backend cupy applies only to --fit-method gp-matern, or --fit-method gp with --fit-load-gp')
+if (opts.fit_method == 'gp-matern' and opts.fit_load_quadratic is not None
+        and (opts.fit_load_gp or opts.gp_predict_backend == 'cupy') and not opts.integrate_prior):
+    parser.error("--fit-load-quadratic would bypass the requested gp-matern model")
+if opts.gp_matern_projection:
+    if (opts.fit_method != "gp-matern" or opts.gp_predict_backend != "sklearn"
+            or opts.fit_load_gp or opts.fit_load_quadratic is not None):
+        parser.error("--gp-matern-projection selects both backends for a fresh gp-matern fit")
+    if opts.integrate_prior:
+        # Both DAG builders clone the last CIP arguments for normalization.
+        print("Prior normalization skips --gp-matern-projection")
+        opts.gp_matern_projection = None
 bad_lnL_methods = ['default']
 if opts.internal_use_lnL and (opts.sampler_method  in bad_lnL_methods ):
   print(" OPTION MISMATCH : --internal-use-lnL not compatible with", opts.sampler_method, " can only use ", ok_lnL_methods)
@@ -1945,12 +1957,21 @@ def fit_gp_matern(x,y,y_errors=None,rho1=None):
         if record.get("feature_names") != list(coord_names):
             raise ValueError("Saved gp-matern feature coordinates differ from this CIP stage")
         prediction_offset = float(record["provenance"]["lnL_shift"]) - lnL_shift
+        if not np.isfinite(prediction_offset):
+            raise ValueError("gp-matern requires a finite lnL shift on reload")
     else:
         bound = opts.gp_matern_max_train_points
         if opts.cap_points > 0:
             bound = min(bound,opts.cap_points)
-        model,record = fit_matern_gp(x,y,y_errors,
-            max_train_points=bound,optimizer_maxiter=opts.gp_matern_optimizer_maxiter,
+        fit = fit_matern_gp
+        options = dict(max_train_points=bound)
+        if opts.gp_matern_projection:
+            from RIFT.interpolators.cupy_matern_fit import fit_projected_matern
+            fit = fit_projected_matern
+            options = dict(rank=bound, batch_size=opts.gp_predict_batch_size,
+                           xp=np if opts.gp_matern_projection == "numpy" else None)
+        model,record = fit(x,y,y_errors,**options,
+            optimizer_maxiter=opts.gp_matern_optimizer_maxiter,
             seed=opts.gp_matern_seed,rho1=rho1,feature_names=coord_names,
             provenance={"lnL_shift":float(lnL_shift),"fit_method":"gp-matern"})
         print("GP-MATERN-RECORD",json.dumps(record))
@@ -1958,7 +1979,13 @@ def fit_gp_matern(x,y,y_errors=None,rho1=None):
             joblib.dump(model,opts.fit_save_gp+".pkl")
             with open(opts.fit_save_gp+".meta.json","w") as stream:
                 json.dump(record,stream,indent=2)
-    if opts.gp_predict_backend == "cupy":
+    if opts.fit_load_gp and record.get("recipe") == "projected Matern5/2":
+        if opts.gp_predict_batch_size < 1:
+            raise ValueError("--gp-predict-batch-size must be positive")
+        model.batch_size = opts.gp_predict_batch_size
+        model.backend = "cupy" if opts.gp_predict_backend == "cupy" else "numpy"
+        model._device_state = None
+    elif opts.gp_predict_backend == "cupy":
         from RIFT.interpolators.cached_matern_gp import from_sklearn
         model = from_sklearn(model,backend="cupy",batch_size=opts.gp_predict_batch_size)
         print("Fresh/loaded cached CUDA Matérn means: float64")
@@ -1981,6 +2008,8 @@ def fit_gp(x,y,x0=None,symmetry_list=None,y_errors=None,hypercube_rescale=False,
     if opts.fit_load_gp:
         print(" WARNING: Do not re-use fits across architectures or versions : pickling is not transferrable ")
         my_gp=joblib.load(opts.fit_load_gp)
+        if getattr(my_gp, "rift_matern_provenance", {}).get("recipe") == "projected Matern5/2":
+            raise ValueError("Reload projected means with --fit-method gp-matern to restore coordinates and lnL shift")
         if opts.gp_predict_backend == "cupy":
             from RIFT.interpolators.cached_matern_gp import from_sklearn
             my_gp = from_sklearn(my_gp, backend="cupy", batch_size=opts.gp_predict_batch_size)
@@ -3713,10 +3742,12 @@ if opts.sampler_method == 'portfolio' and not(opts.sampler_oracle is None):
     
 
 # The phase adapter and fit predictors operate on host arrays, even on GPU hosts.
-if opts.eccentric_phase_sampling and (opts.sampler_method == 'AV' or
+if (opts.sampler_method == 'AV' or
         (opts.sampler_method == 'portfolio' and 'AV' in opts.sampler_portfolio)):
-    from RIFT.misc.av_backend import configure_host_av
-    configure_host_av(mcsamplerAdaptiveVolume)
+    from RIFT.misc.av_backend import needs_host_av, configure_host_av
+    if opts.eccentric_phase_sampling or needs_host_av(
+            opts.fit_method, opts.gp_matern_projection or opts.gp_predict_backend, opts.gp_torch_device):
+        configure_host_av(mcsamplerAdaptiveVolume)
 
 # Sampler
 sampler = mcsampler.MCSampler()
@@ -3734,9 +3765,6 @@ if opts.sampler_method == "adaptive_cartesian_gpu":
 elif opts.sampler_method == "GMM":
     sampler = mcsamplerEnsemble.MCSampler()
 elif opts.sampler_method == "AV":
-    from RIFT.misc.av_backend import needs_host_av, configure_host_av
-    if needs_host_av(opts.fit_method, opts.gp_predict_backend, opts.gp_torch_device):
-        configure_host_av(mcsamplerAdaptiveVolume)
     sampler = mcsamplerAdaptiveVolume.MCSampler()
     opts.internal_use_lnL= True  # required!
 elif opts.sampler_method == "NFlow":

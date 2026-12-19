@@ -189,7 +189,7 @@ def test_sampling_host_backend_gate_and_captured_device_defaults():
     from types import ModuleType
     tree=ast.parse((ROOT/'bin/util_ConstructIntrinsicPosterior_GenericCoordinates.py').read_text())
     block=next(n for n in tree.body if isinstance(n,ast.If)
-               and 'opts.eccentric_phase_sampling' in ast.unparse(n.test)
+               and 'opts.eccentric_phase_sampling' in ast.unparse(n)
                and 'opts.sampler_method' in ast.unparse(n.test))
     program=compile(ast.Module(body=[block],type_ignores=[]),'sampling-host-gate','exec')
     for enabled in [False, True]:
@@ -199,7 +199,10 @@ def test_sampling_host_backend_gate_and_captured_device_defaults():
         ns=dict(__name__=av.__name__,xpy_default=fake_device,identity_convert_togpu=forbidden,cupy_ok=True)
         exec('def draw(values,xpy=xpy_default):\n return identity_convert_togpu(xpy.asarray(values))\nclass MCSampler:\n pass\n',ns)
         av.draw=ns['draw'];av.MCSampler=ns['MCSampler'];av.xpy_default=fake_device
-        exec(program,dict(opts=SimpleNamespace(eccentric_phase_sampling=enabled,sampler_method='AV'),mcsamplerAdaptiveVolume=av))
+        opts=SimpleNamespace(eccentric_phase_sampling=enabled, sampler_method='AV',
+                             fit_method='polynomial', gp_matern_projection=None,
+                             gp_predict_backend='sklearn', gp_torch_device='auto')
+        exec(program,dict(opts=opts,mcsamplerAdaptiveVolume=av))
         if enabled:
             np.testing.assert_equal(av.draw([1.,2.]),[1.,2.])
             assert not ns['cupy_ok']
