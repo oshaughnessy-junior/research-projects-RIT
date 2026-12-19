@@ -5,6 +5,10 @@
 #include <stdlib.h>
 #include <stdbool.h>
 #include <lal/LALSimIMR.h>
+#include <lal/LALSimulationConfig.h>
+#if LALSIMULATION_VERSION_MAJOR != 7 || LALSIMULATION_VERSION_MINOR != 0 || LALSIMULATION_VERSION_MICRO != 1
+#error "Only LALSimulation 7.0.1 is supported"
+#endif
 #include "LALSimIMRPhenomXPHM.h"
 #include "LALSimIMRPhenomX_PNR.h"
 #include "LALSimIMRPhenomX_AntisymmetricWaveform.h"

@@ -36,12 +36,13 @@ set -e
 export GW_SURROGATE='' OPENBLAS_NUM_THREADS=1 OMP_NUM_THREADS=1
 export PYTHONPATH="$PWD:$PWD/test/waveforms"
 build=$(mktemp -d)
-cp test/waveforms/xpnr802/{setup.c,device.py,check.py,headers.sha256} "$build/"
+cp test/waveforms/xpnr802/{setup.c,device.py,check.py,check_splines.py,headers.sha256} "$build/"
 cd "$build"
 mkdir include
 while read -r digest name; do cp "$SRC/lalsimulation/lib/$name" include/; done < headers.sha256
 export LD_LIBRARY_PATH="$E/lib:${LD_LIBRARY_PATH:-}"
 (cd include; sha256sum -c ../headers.sha256 >/dev/null); gcc -std=gnu11 -O2 -Wall -Werror=implicit-function-declaration -Iinclude -I$E/include setup.c -L$E/lib -llalsimulation -llal -lgsl -lm -o setup802
+"$E/bin/python" -u check_splines.py
 "$E/bin/python" -u check.py --profile
 ```
 

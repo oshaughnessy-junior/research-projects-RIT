@@ -14,33 +14,61 @@ import lalsimulation as ls
 from RIFT.likelihood.gpu_waveform_xphm_hm import LMS, _column, _powers
 
 
+# Store [lower, diagonal, upper, rhs] per interior knot. Each elimination
+# step reads the old system only, so all rows can run concurrently.
+_reduce = cp.RawKernel(
+    r"""
+extern "C" __global__ void eliminate(const double4 *a,double4 *out,int n,int stride) {
+    int i=blockIdx.x*blockDim.x+threadIdx.x;
+    if(i>=n)return;
+    a+=blockIdx.y*n;
+    double4 z=a[i];
+    double4 r=make_double4(0,z.y,0,z.w);
+    if(i>=stride) {
+        double4 left=a[i-stride];
+        double q=-z.x/left.y;
+        r.x=q*left.x;
+        r.y+=q*left.z;
+        r.w+=q*left.w;
+    }
+    if(i+stride<n) {
+        double4 right=a[i+stride];
+        double q=-z.z/right.y;
+        r.z=q*right.z;
+        r.y+=q*right.x;
+        r.w+=q*right.w;
+    }
+    out[blockIdx.y*n+i]=r;
+}
+""",
+    "eliminate",
+)
+
+
 def cubic(x, y):
-    """Natural cubic coefficients. Eliminate alternate neighbors in parallel."""
+    """Natural cubic coefficients by parallel cyclic reduction."""
     h = cp.diff(x)
     slope = cp.diff(y, axis=-1) / h
     rhs = 3 * cp.diff(slope, axis=-1)
-    diag = 2 * (h[:-1] + h[1:])
-    low = cp.r_[0.0, h[1:-1]]
-    # The right off-diagonal follows the knot order.
-    high = cp.r_[h[1:-1], 0.0]
+    n = x.size - 2
+    rows = cp.empty((*rhs.shape, 4), dtype=cp.float64)
+    rows[..., 0] = h[:-1]
+    rows[..., 1] = 2 * (h[:-1] + h[1:])
+    rows[..., 2] = h[1:]
+    rows[..., 3] = rhs
+    # Boundary coefficients multiply zero (natural end conditions).
+    other = cp.empty_like(rows)
     stride = 1
-    while stride < diag.size:
-        left = -low[stride:] / diag[:-stride]
-        right = -high[:-stride] / diag[stride:]
-        nd = diag.copy()
-        nd[stride:] += left * high[:-stride]
-        nd[:-stride] += right * low[stride:]
-        nr = rhs.copy()
-        nr[..., stride:] += left * rhs[..., :-stride]
-        nr[..., :-stride] += right * rhs[..., stride:]
-        low[stride:] = left * low[:-stride]
-        high[:-stride] = right * high[stride:]
-        low[:stride] = 0
-        high[-stride:] = 0
-        diag, rhs = nd, nr
+    while stride < n:
+        _reduce(
+            ((n + 127) // 128, rhs.size // n),
+            (128,),
+            (rows, other, np.int32(n), np.int32(stride)),
+        )
+        rows, other = other, rows
         stride *= 2
     b = cp.zeros_like(y)
-    b[..., 1:-1] = rhs / diag
+    b[..., 1:-1] = rows[..., 3] / rows[..., 1]
     return cp.stack(
         [
             y[..., :-1],
@@ -172,14 +200,15 @@ def twist(packet, df, *, symmetric=False, verify=False):
     first = int(20 / df)
     mid = int(2048 / df)
     out = cp.zeros((21, 2 * mid), dtype=cp.complex128)
+    data = cp.asarray(packet)
     pos = 0
 
-    def take(size):
+    def take(size, device=False):
         nonlocal pos
         pos += size
         if pos > packet.size:
             raise ValueError("short setup output")
-        return packet[pos - size : pos]
+        return (data if device else packet)[pos - size : pos]
 
     for l in (2, 3, 4):
         for group in range(1, l + 1):
@@ -187,7 +216,7 @@ def twist(packet, df, *, symmetric=False, verify=False):
             n, nk = int(n), int(nk)
             if not (81 < n <= mid - first and 4 <= nk <= 1000000):
                 raise ValueError("unexpected PNR grid")
-            x, a, b, g = cp.asarray(take(4 * nk).reshape(4, nk))
+            x, a, b, g = take(4 * nk, True).reshape(4, nk)
             coeff, gamma = angles(x, a, b)
             if verify:
                 cp.testing.assert_allclose(gamma, g, rtol=0, atol=1e-9)
@@ -196,11 +225,12 @@ def twist(packet, df, *, symmetric=False, verify=False):
                 quad = l == 2 and k == 2
                 if quad:
                     params = take(8)
-                    phi, alpha = cp.asarray(take(2 * n).reshape(2, n))
+                    phi, alpha = take(2 * n, True).reshape(2, n)
                 mapping = take(3)
-                h = cp.asarray(take(2 * n).view(np.complex128))
+                # Packet fields are only 8-byte aligned. Realign before complex reads.
+                h = take(2 * n, True).copy().view(cp.complex128)
                 f = (mf if quad else mapped(mf, k, rd, mapping, insp)) / ms
-                if verify and bool(cp.any((f < x[0]) | (f > x[-1]))):
+                if bool(cp.any((f < x[0]) | (f > x[-1]))):
                     raise ValueError("outside PNR knots")
                 al, be, ga = evaluate(x, coeff, f)
                 phase = cp.exp(1j * k * (ga + eo))
