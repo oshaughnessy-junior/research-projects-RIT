@@ -37,7 +37,7 @@ import subprocess
 
 import numpy as np
 
-from . import adapt, estimator, extrinsic
+from . import adapt, estimator, extrinsic, placement
 from .proposal import PriorProposal, draw_plan, proposal_from_json
 from .space import GRID_COLUMNS, PARAMS, Box, from_grid
 
@@ -45,7 +45,8 @@ DEFAULTS = dict(seed=20261119, n_streams=4, learn_per_stream=375, frozen_per_str
                 target_n_eff=1000.0, lnz_tol=0.05, k_max=0.7, chi2_max=11.3, max_frozen_per_stream=2000,
                 min_extension=64, extension_margin=1.1, extension_factor=1.5, lnl_offset=0.0,
                 n_max_samples=400000, max_failed_fraction=0.002, max_failed_fraction_learn=0.2,
-                freeze_check="psi", block_a_coords="mc", min_bin_n_eff=10.0)
+                freeze_check="psi", block_a_coords="mc", min_bin_n_eff=10.0,
+                placement="p0", p1_max_rows=3000, p1_cut=15.0, p1_candidates=20000)
 # freeze_check: "psi" freezes on the tail index of p Lhat / psi over every learning row (adapt.frozen).
 # "own" also requires the newest learning version's own rows to pass against that version's density,
 # an out-of-sample test of the proposal the fits have converged to.  A run made before the setting
@@ -55,6 +56,10 @@ FREEZE_CHECKS = ("psi", "own")
 # s2z) or "mu" (mu1, delta, mu2, s2z: ledger.mu_coords, for low-mass binaries).  A run made before
 # the setting existed reads as "mc".
 BLOCK_A_COORDS = ("mc", "mu")
+# placement: how a learning version that does not freeze is drawn.  "p0" fits the mixture to the rows'
+# p Lhat; "p1" fits it to p exp(S), S a Gaussian-process fit of the rows (ledger.placement, gate G9),
+# with p1_max_rows, p1_cut and p1_candidates its settings.  A run made before the setting existed
+# reads as "p0".
 # min_bin_n_eff: the stop needs every marginal's every equal-probability bin to hold this many
 # effective rows (estimator.bin_n_eff).  A run made before the setting existed reads 0, no check.
 GRID_HEADER = ["# RIFT_HYPERPIPELINE_V1", "# lnL sigma_lnL " + " ".join(GRID_COLUMNS)]
@@ -139,6 +144,8 @@ def init(path, box, grid_header=None, fence=None, **overrides):
         raise ValueError("freeze_check must be one of %s, got %r" % (FREEZE_CHECKS, cfg["freeze_check"]))
     if cfg["block_a_coords"] not in BLOCK_A_COORDS:
         raise ValueError("block_a_coords must be one of %s, got %r" % (BLOCK_A_COORDS, cfg["block_a_coords"]))
+    if cfg["placement"] not in placement.PLACEMENTS:
+        raise ValueError("placement must be one of %s, got %r" % (placement.PLACEMENTS, cfg["placement"]))
     if cfg["min_extension"] < 1:
         raise ValueError("min_extension must be at least 1, or a frozen round may never grow")
     cfg["box"] = box.to_json()
@@ -397,6 +404,21 @@ def fit_next(run, hist):
     if run.cfg.get("freeze_check", "psi") == "own":
         # The newest version's rows were drawn from its own proposal: weigh them against it alone.
         info.update(adapt.own_tail(a[-1], ln_pl[-1], hist[-1]["prop"]))
+    if run.cfg.get("placement", "p0") == "p1" and not adapt.frozen([h["fit"] for h in hist if h["fit"]] + [info]):
+        # Freeze and the frozen proposal stay with the rows' own fit; only an unfrozen learning version moves.
+        rows = run.ledger()[0]
+        grid, ln_l, sig = [], [], []
+        for v, h in enumerate(hist, start=1):
+            sel = h["plan"]["ok"] & np.isfinite(h["lnl"])
+            grid.append(h["plan"]["grid"][sel])
+            ln_l.append(h["lnl"][sel])
+            sig.append([float(rows[(v, int(s), int(i))].get("sigma") or 0.0)
+                        for s, i in zip(h["plan"]["stream"][sel], h["plan"]["index"][sel])])
+        prop, p1 = placement.p1_version(np.vstack(grid), np.concatenate(ln_l), np.concatenate(sig), props, run.box,
+                                        run.cfg["seed"] + 1000 * len(props), coords=run.cfg.get("block_a_coords", "mc"),
+                                        max_rows=int(run.cfg["p1_max_rows"]), cut=float(run.cfg["p1_cut"]),
+                                        n_candidates=int(run.cfg["p1_candidates"]))
+        info["p1"] = p1
     return prop, info
 
 

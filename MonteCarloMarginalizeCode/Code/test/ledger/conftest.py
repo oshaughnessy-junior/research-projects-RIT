@@ -24,3 +24,12 @@ def mu_own_run(tmp_path_factory):
     cmd, env = _command(run_dir, ["--set", "block_a_coords=mu", "--set", "freeze_check=own"])
     assert run_bounded(cmd, env=env).returncode == 0
     return run_dir
+
+
+@pytest.fixture(scope="module")
+def p1_run(tmp_path_factory):
+    """The clean run with learning versions placed by a Gaussian-process fit (placement p1, gate G9)."""
+    run_dir = str(tmp_path_factory.mktemp("ledger") / "p1")
+    cmd, env = _command(run_dir, ["--set", "placement=p1"])
+    assert run_bounded(cmd, env=env).returncode == 0
+    return run_dir

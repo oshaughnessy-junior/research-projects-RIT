@@ -26,12 +26,17 @@ from RIFT.ledger import controller, engine, estimator, inproc, proposal, rundir
 from RIFT.ledger.space import Box, summaries, to_grid
 
 
-@pytest.mark.parametrize("run_name", ["clean_run", "mu_own_run"])
+@pytest.mark.parametrize("run_name", ["clean_run", "mu_own_run", "p1_run"])
 def test_certified_estimate_matches_the_known_posterior(run_name, request):
     """Protects: a certified run reports ln Z and a posterior mean within their stated errors, with
-    the default settings and with block A in mu coordinates and the out-of-sample freeze check.
+    the default settings, with block A in mu coordinates and the out-of-sample freeze check, and with
+    learning versions placed by a fit (placement p1), whose frozen proposal is still the rows' own fit.
     Oracle: analytic.  The fake likelihood has ln Z = 0 and a block-A posterior N(MU, COV)."""
     clean_run = request.getfixturevalue(run_name)
+    if run_name == "p1_run":
+        arts = controller.Run(clean_run).artifacts()
+        assert arts[-1]["kind"] == "frozen" and "p1" not in arts[-1]["fit"]
+        assert len(arts) > 2 and all("p1" in a["fit"] for a in arts[1:-1])
     if run_name == "mu_own_run":
         arts = controller.Run(clean_run).artifacts()
         assert all(a["proposal"]["family"] == proposal.MuBlockProposal.family for a in arts[1:])
