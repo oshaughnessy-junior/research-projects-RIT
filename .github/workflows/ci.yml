@@ -445,6 +445,10 @@ jobs:
       # SEOB filtering, common trimming and epoch/selection invariants (no backend).
       # The manifest includes test_phenom_lframe_conventions.py: generic-spin
       # controls and fixed-phase aligned Phenom boundary regressions.
+      - name: Test LAL waveform argument validation
+        env:
+          GW_SURROGATE: ""
+        run: python -m pytest -q MonteCarloMarginalizeCode/Code/test/test_lal_waveform_args.py
       - name: Test core collection accounting
         run: python -m pytest -q -p no:cacheprovider .travis/test_core_unit_collection.py
       - name: Run core unit gate
