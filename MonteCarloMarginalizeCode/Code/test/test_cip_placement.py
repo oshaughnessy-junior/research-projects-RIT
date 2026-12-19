@@ -1,6 +1,7 @@
 """Exercise the actual classic DAG writer with and without placement."""
 import os
 from pathlib import Path
+import shlex
 import subprocess
 import sys
 
@@ -11,14 +12,14 @@ from RIFT.misc import cip_placement
 CODE = Path(__file__).resolve().parents[1]
 
 
-def build(root, specs, staged=False):
+def build(root, specs, staged=False, ascii_grid=False):
     lal = pytest.importorskip("lal")
     from RIFT import lalsimutils
     root.mkdir()
     p = lalsimutils.ChooseWaveformParams()
     p.m1, p.m2 = 30 * lal.MSUN_SI, 20 * lal.MSUN_SI
     lalsimutils.ChooseWaveformParams_array_to_xml([p], fname=str(root / "input"))
-    (root / "ile").write_text("X --n-eff 20 --time-marginalization --vectorized --gpu --force-xpy\n")
+    (root / "ile").write_text("X --seed 20261111 --n-eff 20 --time-marginalization --vectorized --gpu --force-xpy\n")
     (root / "cip").write_text(
         "2 --fit-method=quadratic --parameter mc --parameter delta_mc --mc-range [25,26] "
         "--eta-range [0.240,0.245] --n-output-samples 8 --n-eff 150 --n-max 100000 "
@@ -37,7 +38,16 @@ def build(root, specs, staged=False):
            "--n-samples-per-job", "8", "--ile-n-events-to-analyze", "2",
            "--cip-explode-jobs", "2", "--cip-explode-jobs-dag", "--cip-explode-jobs-flat",
            "--last-iteration-extrinsic", "--last-iteration-extrinsic-nsamples", "2"]
-    if staged:
+    env["RIFT_HYPERPIPELINE_FORMAT"] = "1" if ascii_grid else "0"
+    if ascii_grid:
+        from RIFT.misc import hyperpipeline_io
+        hyperpipeline_io.write_grid_from_P_list(str(root / "input.dat"), [p],
+                                                 hyperpipeline_io.build_column_list())
+        cmd[cmd.index("--input-grid")+1] = str(root / "input.dat")
+        cmd[cmd.index("--ile-n-events-to-analyze")+1] = "1"
+    if staged == "cip-only":
+        cmd += ["--use-osg-cip"]
+    elif staged:
         (root / "frames").mkdir()
         cmd += ["--use-singularity", "--use-osg-cip", "--frames-dir", str(root / "frames")]
     for spec in specs:
@@ -63,6 +73,7 @@ def test_generated(tmp_path, staged):
     edges = [(line[1], line[3]) for line in lines if line and line[0] == "PARENT"]
     macros = {line[1]: dict(item.split("=", 1) for item in line[2:])
               for line in lines if line and line[0] == "VARS"}
+    seeds = {20261111}
     for model in ("rf", "gp_matern_" + backend):
         name = "placement_2_" + model
         fit = f"CIP_{name}.sub"
@@ -85,8 +96,27 @@ def test_generated(tmp_path, staged):
             assert "../all.net" in sub and "--fname=./" in sub
             assert str(on / name / (name + ".xml.gz")) in measure
         proposal, = [key for key in jobs if jobs[key] == fit]
+        if not staged:
+            assert "integrate_likelihood_extrinsic_batchmode" in measure
+        post, = [line[3:] for line in lines if line[:3] == ["SCRIPT", "POST", proposal]]
+        check, status, grid, export, expected = post
+        assert status == "$RETURN"
+        assert grid == str(on / name / (name + ".xml.gz"))
+        assert export == str(on / name / (name + "+annotation_export.dat"))
+        Path(grid).write_bytes(b"grid")
+        for rc, supply, ok in [(0, 0, False), (0, int(expected)-1, False),
+                               (1, expected, False), (0, expected, True)]:
+            Path(export).write_text(f"# header\n{float(expected):e} {float(supply):e} 2 2\n")
+            result = subprocess.run([check, str(rc), grid, export, expected])
+            assert (result.returncode == 0) == ok
         assert [jobs[a] for a, b in edges if b == proposal] == ["test.sub"]
         workers = [b for a, b in edges if a == proposal]
+        assert "--seed $(macroplacementseed)$(process)" in measure
+        for node in workers:
+            for copy in range(2):
+                value = int(macros[node]["macroplacementseed"].strip('"') + str(copy))
+                assert value not in seeds and 0 <= value < 2**32
+                seeds.add(value)
         assert len(workers) == 3 and all(jobs[b] == ile for b in workers)
         assert sorted(int(macros[b]["macroevent"].strip('"')) for b in workers) == [0, 2, 4]
         assert sum(int(macros[b]["macrongroup"].strip('"')) for b in workers) == (
@@ -94,6 +124,37 @@ def test_generated(tmp_path, staged):
         for worker in workers:
             child, = [b for a, b in edges if a == worker]
             assert jobs[child] == "join.sub" and macros[child]["macroiteration"] == '"2"'
+
+
+def test_js_uses_only_primary_posteriors(tmp_path):
+    pytest.importorskip("lal")
+    root = tmp_path / "js"
+    build(root, ["2:rf:5", "2:gp-matern-numpy:6:128"])
+    job = dict(line.split(" = ", 1) for line in (root / "test.sub").read_text().splitlines()
+               if " = " in line)
+    args = job["arguments"].strip('"').replace("$(macroiteration)", "3").replace(
+        "$(macroiterationlast)", "2")
+    env = dict(os.environ, PYTHONPATH=str(CODE) + os.pathsep + os.environ.get("PYTHONPATH", ""),
+               OPENBLAS_NUM_THREADS="1", OMP_NUM_THREADS="1")
+    def decision():
+        return subprocess.run([sys.executable, job["executable"], *shlex.split(args)],
+                              cwd=root, env=env, capture_output=True, text=True, timeout=60)
+
+    def write_samples(path, center):
+        path.write_text("# mc\n" + "".join(f"{center + i/100}\n" for i in range(32)))
+
+    # Adversarial samples and annotations must not enter the JS calculation.
+    for lane in root.glob("placement_*"):
+        write_samples(lane / "posterior_samples-3.dat", 900)
+        (lane / (lane.name + "+annotation.dat")).write_text("invalid\n")
+    write_samples(root / "posterior_samples-2.dat", 25)
+    write_samples(root / "posterior_samples-3.dat", 25)
+    yes = decision()
+    assert yes.returncode == 1 and (root / "INTRINSIC_CONVERGED").exists(), yes.stdout + yes.stderr
+    (root / "INTRINSIC_CONVERGED").unlink()
+    write_samples(root / "posterior_samples-3.dat", 50)
+    no = decision()
+    assert no.returncode == 0 and not (root / "INTRINSIC_CONVERGED").exists(), no.stdout + no.stderr
 
 
 @pytest.mark.parametrize("specs", [["0:rf:1"], ["3:rf:1"], ["2:rf:0"], ["2:rf:1:1"],
@@ -104,13 +165,47 @@ def test_invalid(specs):
         cip_placement.schedule(specs, 0, 3)
 
 
+def test_cip_only_transfer(tmp_path):
+    root = tmp_path / "mixed"
+    build(root, ["2:rf:5"], "cip-only")
+    for job in ("CIP_placement_2_rf", "CIP_worker0"):
+        sub = (root / (job + ".sub")).read_text()
+        assert "../all.net" in sub and "--fname=./" in sub
+        assert "--fname-output-samples=./" in sub
+    assert str(root / "placement_2_rf") in (root / "ILE_placement_2_rf.sub").read_text()
+
+
+def test_ascii_grid(tmp_path):
+    root = tmp_path / "ascii"
+    build(root, ["1:rf:2"], ascii_grid=True)
+    sub = (root / "ILE_placement_1_rf.sub").read_text()
+    assert "integrate_likelihood_extrinsic_batchmode" in sub
+    assert "--sim-grid " + str(root / "placement_1_rf/placement_1_rf.dat") in sub
+    assert "RIFT_HYPERPIPELINE_FORMAT=1" in sub
+
+
+def test_seed_split():
+    args, first = cip_placement.seeded_ile("--seed=17", 12)
+    assert args == "--seed $(macroplacementseed)$(process)"
+    _, second = cip_placement.seeded_ile("--seed 17", 12)
+    assert next(first) == next(second)
+    seeds = [int(str(prefix) + str(copy)) for prefix in [next(first) for _ in range(100)]
+             for copy in range(12)]
+    assert len(set(seeds)) == 1200 and max(seeds) < 2**32 and 17 not in seeds
+    assert cip_placement.seeded_ile("--n-eff 3", 2) == ("--n-eff 3", None)
+
+
 def test_independent_model():
     lane, = cip_placement.schedule(["2:rf:4"], 0, 3)[2]
     stage = ("--fit-method gp-matern --gp-matern-projection=cupy --gp-matern-max-train-points 20 "
              "--n-output-samples=10 --fit-save-gp my_fit --parameter mc")
     args = cip_placement.arguments(stage, lane)
     assert args == "--parameter mc --no-plots --n-output-samples 4 --fit-method rf"
-    for conflict in ("--integrate-prior", "--fit-load-quadratic=file", "--fname-output-samples=x",
+    quoted = ("--fit-save-gp 'path to fit' --contingency-unevolved-neff=quadpuff "
+              "--internal-bound-factor-if-n-eff-small 2 --eta-range '[0.1, 0.2]'")
+    assert cip_placement.arguments(quoted, lane) == (
+        "--eta-range '[0.1, 0.2]' --no-plots --n-output-samples 4 --fit-method rf")
+    for conflict in ("--integrate-prior", "--fit-load-g=x", "--fit-method", "--check-good-enough", "--fit-load-quadratic=file", "--fname-output-samples=x",
                      "--no-save-samples", "--save-hyperfile-only", "--fit-load-gp x"):
         with pytest.raises(ValueError):
             cip_placement.arguments(stage + " " + conflict, lane)

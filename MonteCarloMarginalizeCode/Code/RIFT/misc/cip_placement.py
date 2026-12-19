@@ -1,4 +1,6 @@
 """Optional proposal grids for ordinary BasicIteration ILE passes."""
+import io
+import random
 import re
 import shlex
 from typing import NamedTuple
@@ -43,19 +45,65 @@ def arguments(stage, lane):
     """Retain the physical coordinates, priors and integration settings."""
     # BasicIteration has already quoted bracketed ranges for Condor.
     # Preserve their exact spelling while removing model and export controls.
-    replace = ("--fit-method", "--n-output-samples", "--gp-matern-projection",
-               "--gp-matern-max-train-points", "--gp-predict-backend", "--fit-save-gp")
-    for token in shlex.split(stage):
-        flag = token.partition("=")[0]
-        if flag not in replace and flag.startswith((
-                "--fit-load", "--fit-save", "--fname", "--integrate-prior", "--not-worker",
-                "--no-save-samples", "--posterior-unique-draw", "--fit-uncertainty-added",
-                "--using-eos-index", "--save-hyperfile-only", "--output-prior-dictionary-file")):
+    replace = {"--fit-method", "--n-output-samples", "--gp-matern-projection",
+               "--gp-matern-max-train-points", "--gp-predict-backend", "--fit-save-gp",
+               "--contingency-unevolved-neff", "--internal-bound-factor-if-n-eff-small"}
+    incompatible = {"--fit-load-gp", "--fit-load-quadratic", "--fit-load-quadratic-path",
+                    "--fit-save-jax", "--fname", "--fname-lalinference", "--fname-output-samples",
+                    "--fname-output-integral", "--integrate-prior", "--not-worker",
+                    "--no-save-samples", "--posterior-unique-draw", "--fit-uncertainty-added",
+                    "--using-eos-index", "--save-hyperfile-only", "--output-prior-dictionary-file",
+                    "--check-good-enough"}
+    # shlex validates the values but Condor needs the original quoting.
+    # Keep each token's source span, including quoted spaces in e.g. fit paths.
+    stream = io.StringIO(stage)
+    lexer = shlex.shlex(stream, posix=True)
+    lexer.whitespace_split = True
+    lexer.commenters = ""
+    kept = []
+    while True:
+        start = stream.tell()
+        token = lexer.get_token()
+        if token is None:
+            break
+        flag, equals, value = token.partition("=")
+        if flag in replace:
+            if not equals:
+                value = lexer.get_token()
+            if not value or value.startswith("--"):
+                raise ValueError(f"missing value for {flag}")
+            continue
+        # argparse accepts unambiguous prefixes. Never let abbreviated
+        # load, output or dispatch flags bypass the independent fit.
+        if flag.startswith("--") and any(opt.startswith(flag) for opt in incompatible | replace):
             raise ValueError(f"--cip-placement cannot inherit {flag}")
-    for flag in replace:
-        stage = re.sub(r"(?<!\S)" + flag + r"(?:=|\s+)\S+", "", stage)
-    args = f"{stage.strip()} --no-plots --n-output-samples {lane.count}"
+        kept.append(stage[start:stream.tell()].strip())
+    args = " ".join(kept + ["--no-plots", "--n-output-samples", str(lane.count)])
     if lane.model == "rf":
         return args + " --fit-method rf"
     return (args + " --fit-method gp-matern --gp-matern-projection "
             + lane.model.split("-")[-1] + f" --gp-matern-max-train-points {lane.rank}")
+
+def seeded_ile(args, copies):
+    """Split a literal seed across auxiliary jobs and their Condor copies."""
+    pattern = r"(?<!\S)--seed(?:=|\s+)([0-9]+)(?!\S)"
+    matches = re.findall(pattern, args)
+    if not matches:
+        return args, None
+    seed = int(matches[-1])
+    # Condor appends an unpadded process number. Fixed-width prefixes
+    # keep the concatenation injective and below NumPy's uint32 limit.
+    scale = 10 ** (9 - len(str(copies - 1)))
+    if scale < 1:
+        raise ValueError("too many placement copies for distinct 32-bit seeds")
+
+    def prefixes():
+        rng = random.Random(seed)
+        start = rng.randrange(scale, 4 * scale)
+        for i in range(3 * scale):
+            prefix = scale + (start - scale + i) % (3 * scale)
+            if not str(seed).startswith(str(prefix)):
+                yield prefix
+        raise ValueError("exhausted placement seed prefixes")
+
+    return re.sub(pattern, "--seed $(macroplacementseed)$(process)", args), prefixes()

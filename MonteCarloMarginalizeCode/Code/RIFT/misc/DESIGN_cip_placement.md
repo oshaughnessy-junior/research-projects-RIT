@@ -16,8 +16,11 @@ The option is off by default.
 
 Each model fits the preceding all.net independently and draws a small
 grid from its fitted posterior. The proposal uses the preceding CIP
-stage's coordinates, priors, tempering and integration budget. The count
-limits exported draws. A small count can still cost a full CIP run.
+stage's coordinates, priors, tempering and integration budget. The requested count fixes the ILE batch sizes. Placement drops
+the primary stage's quadpuff contingency and low-effective-size export cap.
+The fit must supply its own draws. HTCondor and the local backend check
+the producer status, grid presence and declared export count before
+starting the ILE jobs. Slurm lacks this check. A small count can still cost a full CIP run.
 Draws can repeat or fall outside the well sampled region. Neither model
 gets a vote on which posterior to report.
 
@@ -27,6 +30,11 @@ integral under placement_ITER_MODEL, outside the primary worker directories.
 Only the matching ILE jobs consume that grid. Those jobs write likelihood
 rows alongside the ordinary rows for consolidation. A failed proposal
 blocks its ILE jobs and thus consolidation.
+
+A literal nonnegative --seed on the ILE command initializes a repeatable
+sequence of separate seeds for the auxiliary ILE jobs and copies.
+Primary jobs retain their configured seeds. Counts include repeated
+draws. Ordinary grid deduplication does not span the auxiliary grids.
 
 The convergence test still compares primary posterior files. Evidence,
 prior normalization and terminal extrinsic jobs keep their original inputs.
