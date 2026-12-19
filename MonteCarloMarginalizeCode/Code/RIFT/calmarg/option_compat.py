@@ -408,3 +408,21 @@ def refuse_incompatible_calibration_options(opts, printer=print):
     if refusals:
         raise ValueError(format_refusals(refusals))
     return notices
+
+
+def validate_analytic_options(opts):
+    """Reject combinations which would bypass the analytic reduction or consume basis columns as draws."""
+    if not opts.calibration_envelope_directory:
+        raise ValueError("analytic calibration needs --calibration-envelope-directory")
+    if opts.calibration_analytic_correction is not None:
+        if opts.calibration_analytic_only or opts.calibration_analytic_correction < 2:
+            raise ValueError("choose analytic-only or at least two correction draws")
+    if opts.internal_ile_inner_product != "fd-diagonal" or opts.calibration_spline_count < 2:
+        raise ValueError("analytic calibration requires fd-diagonal and at least two spline nodes")
+    for name in ("distance_marginalization", "zero_likelihood", "maximize_only",
+                 "export_marginal_distance_grid", "export_distance_slices", "calibration_global_norm",
+                 "calibration_fused_kernel", "calibration_burn_in_neff", "calibration_bank_per_point",
+                 "calibration_dump_responsibilities", "calibration_proposal_breadcrumb",
+                 "calibration_conjugate_phase", "rom_use_basis"):
+        if getattr(opts, name):
+            raise ValueError("analytic calibration is incompatible with --" + name.replace("_", "-"))

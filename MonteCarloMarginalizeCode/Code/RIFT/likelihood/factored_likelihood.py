@@ -637,7 +637,7 @@ def PrecomputeLikelihoodTerms(event_time_geo, t_window, P, data_dict,
         extra_waveform_kwargs={},
         use_gwsignal=False,
         use_gwsignal_approx=None,
-        use_external_EOB=False,nr_lookup=False,nr_lookup_valid_groups=None,no_memory=True,perturbative_extraction=False,perturbative_extraction_full=False,hybrid_use=False,hybrid_method='taper_add',use_provided_strain=False,ROM_group=None,ROM_param=None,ROM_use_basis=False,ROM_limit_basis_size=None,skip_interpolation=False,force_22_mode=False, calibration_realizations=None, calibration_conjugate=False, return_calibration_crossterms=False, calibration_self_term=True, IP_factory=None, td_gs_contexts=None, hlm_transform=None):
+        use_external_EOB=False,nr_lookup=False,nr_lookup_valid_groups=None,no_memory=True,perturbative_extraction=False,perturbative_extraction_full=False,hybrid_use=False,hybrid_method='taper_add',use_provided_strain=False,ROM_group=None,ROM_param=None,ROM_use_basis=False,ROM_limit_basis_size=None,skip_interpolation=False,force_22_mode=False, calibration_realizations=None, calibration_conjugate=False, return_calibration_crossterms=False, calibration_self_term=True, IP_factory=None, td_gs_contexts=None, hlm_transform=None, analytic_calibration=False, cal_correction=None):
     """
     Compute < h_lm(t) | d > and < h_lm | h_l'm' >
 
@@ -672,6 +672,12 @@ def PrecomputeLikelihoodTerms(event_time_geo, t_window, P, data_dict,
         this function is unchanged.  Refused with td_gs_contexts, ROM, NR lookup and external EOB, which build
         their banks on routes the seam has not been validated on.
     """
+    if cal_correction is not None and not analytic_calibration:
+        raise ValueError("conditional correction requires analytic calibration")
+    if analytic_calibration and (not isinstance(calibration_realizations, dict)
+            or not return_calibration_crossterms or not calibration_self_term
+            or td_gs_contexts is not None or IP_factory is not None or calibration_conjugate):
+        raise ValueError("analytic calibration requires FD response bases and full calibration cross terms")
     if hlm_transform is not None and (td_gs_contexts is not None or ROM_use_basis or ROM_group
                                       or nr_lookup or use_external_EOB):
         raise ValueError("hlm_transform (--supplementary-waveform-transform-*) is not supported "
@@ -824,11 +830,19 @@ def PrecomputeLikelihoodTerms(event_time_geo, t_window, P, data_dict,
           # (Skipped entirely for the cheaper global-norm route, so its cost is not paid.)
           _cal_IP = lsu.ComplexIP(P.fmin, fMax, 1./2./P.deltaT, P.deltaF, psd_dict[det],
                 analyticPSD_Q, inv_spec_trunc_Q, T_spec)
-          _cal_basis = BuildCalibrationSelfTermBasis(cal_realization, _cal_IP.weights2side.copy(), verbose=verbose)
-          crossTermsCal[det] = CalibrationSelfTermCrossTermsFromBasis(
-                _cal_IP, hlms, hlms, _cal_basis, prefix="U", same_waveform_Q=internal_fast_precompute)
-          crossTermsCalV[det] = CalibrationSelfTermCrossTermsFromBasis(
-                _cal_IP, hlms_conj, hlms, _cal_basis, prefix="V", same_waveform_Q=internal_fast_precompute)
+          if analytic_calibration:
+              from RIFT.calmarg.analytic import gram_weight_blocks
+              if cal_correction is not None:
+                  cal_correction[det].bind(cal_realization, hlms, data_dict[det], _cal_IP, N_shift, N_window)
+              blocks = gram_weight_blocks(cal_realization, _cal_IP.weights2side)
+          else:
+              blocks = [BuildCalibrationSelfTermBasis(cal_realization, _cal_IP.weights2side.copy(), verbose=verbose)]
+          crossTermsCal[det], crossTermsCalV[det] = [], []
+          for _cal_basis in blocks:
+              crossTermsCal[det].extend(CalibrationSelfTermCrossTermsFromBasis(
+                    _cal_IP, hlms, hlms, _cal_basis, prefix="U", same_waveform_Q=internal_fast_precompute))
+              crossTermsCalV[det].extend(CalibrationSelfTermCrossTermsFromBasis(
+                    _cal_IP, hlms_conj, hlms, _cal_basis, prefix="V", same_waveform_Q=internal_fast_precompute))
         rholms[det] = ComputeModeIPTimeSeries(hlms, data_dict[det],
                 psd_dict[det], P.fmin, fMax, 1./2./P.deltaT, N_shift, N_window,
                 analyticPSD_Q, inv_spec_trunc_Q, T_spec, calibration_realizations=cal_realization,
@@ -3397,7 +3411,7 @@ def _require_time_indexed_supported(time_interp, time_quadrature, explicit_time_
             raise NotImplementedError("an independently spaced Q pregrid (q_deltaT={} vs deltaT={}) is not implemented for time-indexed cross terms or td_subsample > 1".format(q, deltaT))
 
 
-def  DiscreteFactoredLogLikelihoodViaArrayVectorNoLoop(tvals, P_vec, lookupNKDict, rholmsArrayDict, ctUArrayDict,ctVArrayDict,epochDict,Lmax=2,array_output=False,xpy=np, loglikelihood=_factored_lnL_helper,return_lnLt=False,phase_marginalization=False,n_cal=1,cal_method='loop',cal_distmarg=None,cal_log_weights=None,return_cal_components=False,time_interp='nearest',ctUArrayDict_cal=None,ctVArrayDict_cal=None,time_quadrature=None,explicit_time_values=False,return_time_draw=False,time_draw_uniforms=None,q_deltaT=None,td_subsample=1):
+def  DiscreteFactoredLogLikelihoodViaArrayVectorNoLoop(tvals, P_vec, lookupNKDict, rholmsArrayDict, ctUArrayDict,ctVArrayDict,epochDict,Lmax=2,array_output=False,xpy=np, loglikelihood=_factored_lnL_helper,return_lnLt=False,phase_marginalization=False,n_cal=1,cal_method='loop',cal_distmarg=None,cal_log_weights=None,return_cal_components=False,time_interp='nearest',ctUArrayDict_cal=None,ctVArrayDict_cal=None,time_quadrature=None,explicit_time_values=False,return_time_draw=False,time_draw_uniforms=None,q_deltaT=None,td_subsample=1,cal_correction=None,cal_draw_indices=None,cal_draw_rng=None,cal_draw_offsets=None):
     """
     DiscreteFactoredLogLikelihoodViaArray uses the array-ized data structures to compute the log likelihood,
     either as an array vs time *or* marginalized in time.
@@ -3429,6 +3443,15 @@ def  DiscreteFactoredLogLikelihoodViaArrayVectorNoLoop(tvals, P_vec, lookupNKDic
         Z_cal(theta) = (1/n_cal) sum_c  integral dt exp( lnL_t(theta, c) )
     via a streaming log-sum-exp over the n_cal realizations (memory unchanged vs
     the n_cal==1 path; one extra GPU kernel launch per realization).
+
+    cal_method='analytic' (fixed phase and distance) takes n_cal columns
+    from calmarg.analytic.response_basis per detector, with independent priors.
+    PrecomputeLikelihoodTerms(..., analytic_calibration=True,
+    return_calibration_crossterms=True) supplies their upper triangular Gram
+    terms. Pack with PackCalCrossTermsAsArrays as usual. For posterior export,
+    pass cal_draw_rng and either cal_draw_indices (one geocentric bin per row)
+    or cal_draw_offsets (one offset in seconds from tref per row). Returns
+    standardized calibration draws by detector on the selected backend.
 
     cal_method selects the n_cal>1 reduction:
       'loop'  (default, Option B): Python loop over realizations reusing the
@@ -3606,7 +3629,7 @@ def  DiscreteFactoredLogLikelihoodViaArrayVectorNoLoop(tvals, P_vec, lookupNKDic
         # than an unavailable one.  'peak-local' rests on exactly the same argument
         # as 'bandlimited' -- it only moves WHERE the refined grid is placed -- so it
         # inherits the same exclusions rather than getting a parallel set.
-        if n_cal != 1:
+        if n_cal != 1 and not (cal_method == 'analytic' and time_quadrature == 'trapezoid'):
             why = ("it has not been validated with the calibration reduction"
                    if time_quadrature == 'trapezoid' else
                    "the cal reduction sums exp() over realizations, so each "
@@ -3656,6 +3679,39 @@ def  DiscreteFactoredLogLikelihoodViaArrayVectorNoLoop(tvals, P_vec, lookupNKDic
     compressed_UV = {}
     time_indexed_cal = {}
     q_block_lengths = {}
+    analytic = cal_method == 'analytic'
+    drawing = cal_draw_indices is not None or cal_draw_offsets is not None
+    if drawing != (cal_draw_rng is not None) or (drawing and (not analytic or return_lnLt)):
+        raise ValueError("supply one analytic calibration time per row and a draw generator")
+    if drawing:
+        if cal_draw_offsets is not None:
+            offsets = xpy.asarray(cal_draw_offsets)
+            if (cal_draw_indices is not None or offsets.shape != (npts_extrinsic,)
+                    or not xpy.isfinite(offsets).all()):
+                raise ValueError("expected one finite calibration time offset per row")
+        else:
+            bins = xpy.asarray(cal_draw_indices)
+            if (bins.shape != (npts_extrinsic,) or bins.dtype.kind not in 'iu'
+                    or xpy.any(bins < 0) or xpy.any(bins >= npts)):
+                raise ValueError("expected one valid analytic calibration time bin per row")
+        draws = {d: xpy.empty((npts_extrinsic, n_cal-1)) for d in detectors}
+    if cal_correction is not None and not analytic:
+        raise ValueError("conditional correction requires analytic calibration")
+    if analytic:
+        from RIFT.calmarg.analytic import marginal
+        if (phase_marginalization or cal_distmarg is not None
+                or loglikelihood is not _factored_lnL_helper or cal_log_weights is not None
+                or return_cal_components or td_subsample != 1):
+            raise NotImplementedError("analytic calibration requires fixed phase and distance and FD Gram terms")
+        if n_cal < 2 or ctUArrayDict_cal is None or ctVArrayDict_cal is None:
+            raise ValueError("analytic calibration needs response columns and their Gram terms")
+        n_pairs = n_cal * (n_cal + 1) // 2
+        analytic_lnL = xpy.zeros((npts_extrinsic, npts))
+        for det in detectors:
+            shape = (n_pairs, len(lookupNKDict[det]), len(lookupNKDict[det]))
+            if (ctUArrayDict_cal[det].shape != shape or ctVArrayDict_cal[det].shape != shape
+                    or np.ndim(ctUArrayDict[det]) != 2):
+                raise ValueError("expected triangular FD calibration Gram terms for " + det)
     _have_cal_arrays = (ctUArrayDict_cal is not None) and (ctVArrayDict_cal is not None)
     for det in detectors:
         compressed_UV[det] = isinstance(ctUArrayDict[det], TimeIndexedCrossTermsSVD)
@@ -3974,8 +4030,9 @@ def  DiscreteFactoredLogLikelihoodViaArrayVectorNoLoop(tvals, P_vec, lookupNKDic
             # this slice rho_sq_det_cal would be (N_cal, npts) and mismatch the (n_cal, npts)
             # accumulator.  Slicing keeps rho_sq_c consistent with the rholm blocks the n_cal
             # reduction actually reads (realizations 0..n_cal-1).
-            U_cal = ctUArrayDict_cal[det][:n_cal]
-            V_cal = ctVArrayDict_cal[det][:n_cal]
+            count = n_pairs if analytic else n_cal
+            U_cal = ctUArrayDict_cal[det][:count]
+            V_cal = ctVArrayDict_cal[det][:count]
             rho_sq_det_cal = (
                 (F_vec*xpy.conj(F_vec)).real *
                 xpy.einsum("ei,ej,cij->ce", xpy.conj(Ylms_vec), Ylms_vec, U_cal).real
@@ -3985,7 +4042,8 @@ def  DiscreteFactoredLogLikelihoodViaArrayVectorNoLoop(tvals, P_vec, lookupNKDic
                 xpy.einsum("ei,ej,cij->ce", Ylms_vec, Ylms_vec, V_cal)
             ).real
             rho_sq_det_cal *= 0.5 * xpy.square(distMpcRef / distMpc)
-            rho_sq_cal += rho_sq_det_cal   # accumulate over detectors -> (n_cal, npts_extrinsic)
+            if not analytic:
+                rho_sq_cal += rho_sq_det_cal
 
         # If phase_marginalization is turned on, the (2, -2) term should be
         # replaced by its complex conjugate before the absolute value of
@@ -4078,7 +4136,46 @@ def  DiscreteFactoredLogLikelihoodViaArrayVectorNoLoop(tvals, P_vec, lookupNKDic
           npts_full_det = Q.shape[0]
           N_window_block = q_block_lengths[det]
           FY_conj_cal = xpy.conj(F_vec_dummy_lm * Ylms_vec)
-          cal_cache[det] = (Q, FY_conj_cal, ifirst, N_window_block, frac_first)
+          if analytic:
+              if cal_draw_offsets is not None:
+                  ifirst, frac_first, _, _ = _q_sample_positions(
+                      t_det + offsets, [0.], deltaT, q_deltaT, time_interp, False, xpy=xpy)
+              elif drawing:
+                  if _q_per_time:
+                      ix = (xpy.arange(npts_extrinsic), bins)
+                      ifirst = ifirst[ix]
+                      if frac_first is not None:
+                          frac_first = frac_first[ix]
+                  else:
+                      ifirst = ifirst + bins.astype(np.int32)
+              # Cap the basis x time work arrays, including dense export calls.
+              width = 1 if drawing else npts
+              batch = max(1, min(1024, (1 << 21) // (width*n_cal)))
+              blocks = xpy.split(Q, n_cal)
+              product = _q_inner_product_numpy if xpy is np else _q_inner_product_gpu
+              for start in range(0, npts_extrinsic, batch):
+                  rows = slice(start, start + batch)
+                  starts = ifirst[rows]
+                  frac = None if frac_first is None else frac_first[rows]
+                  args = FY_conj_cal[rows], starts, frac
+                  if starts.ndim == 2:
+                      q = xpy.stack([_q_inner_product_explicit_times(
+                          block, *args, time_interp, xpy=xpy).real for block in blocks], axis=1)
+                  else:
+                      q = xpy.stack([product(block, *args, width, time_interp).real
+                                     for block in blocks], axis=1)
+                  q *= invDistMpc[rows, None, None]
+                  correction = None if cal_correction is None else cal_correction[det]
+                  projection = None if correction is None else (
+                      FY_conj_cal[rows] * invDistMpc[rows, None], lookupNKDict[det], starts,
+                      frac, time_interp)
+                  result = marginal(q, rho_sq_det_cal[:, rows], correction, projection, cal_draw_rng, xp=xpy)
+                  if drawing:
+                      draws[det][rows] = result
+                  else:
+                      analytic_lnL[rows] += result
+          else:
+              cal_cache[det] = (Q, FY_conj_cal, ifirst, N_window_block, frac_first)
         # lnL_t_accum += Q_prod_result * (distMpcRef/distMpc)[...,None]
 
         # lnL_t_accum += Q_inner_product.Q_inner_product_cupy(
@@ -4192,6 +4289,15 @@ def  DiscreteFactoredLogLikelihoodViaArrayVectorNoLoop(tvals, P_vec, lookupNKDic
         lnL = lnLmax[..., 0] + xpy.log(L, out=L)
 
         return lnL
+
+    if analytic:
+        if drawing:
+            return draws
+        if return_lnLt:
+            return analytic_lnL
+        peak = analytic_lnL.max(axis=1)
+        weights = _simps_weights(simps, npts, deltaT, xpy)
+        return peak + xpy.log(xpy.exp(analytic_lnL - peak[:, None]) @ weights)
 
     # ---- calibration-marginalization reduction (Option B) ----
     # Monte-Carlo marginalize over the n_cal calibration draws:

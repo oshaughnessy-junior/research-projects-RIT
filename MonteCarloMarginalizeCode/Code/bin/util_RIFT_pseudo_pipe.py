@@ -613,6 +613,10 @@ parser.add_argument("--calmarg-pilot-top-fraction",default=0.05,type=float,help=
 parser.add_argument("--calmarg-pilot-max-points",default=32,type=int,help="Cap on harvested pilot points per iteration. Default 32.")
 parser.add_argument("--calmarg-first-cip-sigma-cut",default=100.0,type=float,help="With --calmarg-pilot: relax the first CIP stage's --sigma-cut to this value, so cold-start (prior-cal) iteration-0 points -- which have large MC error -- are not all stripped by CIP's default 0.6.  Threaded to helper_LDG_Events.py. Default 100 (effectively keep all cold-start points).")
 parser.add_argument("--calmarg-burn-in-neff",default=None,type=float,help="In-loop calmarg: burn the extrinsic sampler in on the cheap zero-cal likelihood to this n_eff before the full cal-marginalized integration (warm start; the extrinsic posterior is ~cal-independent). Threaded to ILE as --calibration-burn-in-neff.")
+parser.add_argument("--calmarg-analytic-only", action="store_true",
+                    help="FD NoLoop with linearized Gaussian calibration. Sample distance explicitly.")
+parser.add_argument("--calmarg-analytic-correction", type=int, default=None, metavar="N",
+                    help="FD NoLoop with N nonlinear correction draws at each time.")
 parser.add_argument("--calmarg-export-posterior",action='store_true',help="In-loop calmarg: at the final fairdraw export, also write the RECOVERED calibration posterior -- for each fair-draw sample, draw one cal realization in proportion to its posterior weight and write a self-contained sibling <output>_<event>_cal.dat with the full draw (intrinsic + extrinsic + cal_<IFO>_amp_<k>/cal_<IFO>_phase_<k> node columns). Threaded to ILE as --calibration-export-posterior (fires only at the extrinsic/fairdraw stage).")
 parser.add_argument("--extrinsic-handoff",action='store_true',help="Extrinsic handoff (GMM sampler only): each iteration's wide ILE jobs write a per-event extrinsic GMM proposal (--extrinsic-proposal-output) of their extrinsic posterior; a per-iteration consolidation picks the most representative one and SEEDS the next iteration's wide ILE jobs via --extrinsic-proposal-breadcrumb, so the extrinsic sampler starts on the answer instead of cold.  Requires --ile-sampler-method GMM.  See RIFT/calmarg/DESIGN_extrinsic_handoff.md.")
 parser.add_argument("--extrinsic-handoff-select",default="lnL",help="Metric the extrinsic consolidation ranks per-event proposals by (lnL|neff|n_samples). Default lnL (most peak-representative).")
@@ -1114,6 +1118,10 @@ if opts.internal_ile_time_marginalization_quadrature is not None:
     _tq_early = ""
     if opts.calmarg_envelope_directory:
         _tq_early += " --calibration-envelope-directory " + str(opts.calmarg_envelope_directory)
+        if opts.calmarg_analytic_only:
+            _tq_early += " --calibration-analytic-only"
+        if opts.calmarg_analytic_correction is not None:
+            _tq_early += " --calibration-analytic-correction " + str(opts.calmarg_analytic_correction)
     if opts.manual_extra_ile_args:
         _tq_early += " " + str(opts.manual_extra_ile_args)
     if _tq_early:
@@ -1191,6 +1199,8 @@ if opts.calibration_reweighting_adaptive:
             f"--adaptive-expected-count {int(opts.n_output_samples_last)}").strip()
 
 if opts.lisa_known_sky:
+    if opts.calmarg_analytic_only or opts.calmarg_analytic_correction is not None:
+        parser.error("analytic calibration is unavailable with --lisa-known-sky")
     run_lisa_known_sky_surface(opts)
     sys.exit(0)
 
@@ -1420,6 +1430,28 @@ if opts.use_production_defaults:
     if opts.use_osg:
         opts.use_nogrid_nonworker = True
         opts.ile_retries=10  # very unstable environment
+
+analytic_cal = opts.calmarg_analytic_only or opts.calmarg_analytic_correction is not None
+if analytic_cal:
+    if not opts.calmarg_envelope_directory:
+        parser.error("analytic calibration needs --calmarg-envelope-directory")
+    if opts.ile_force_gpu and opts.ile_no_gpu:
+        parser.error("analytic calibration cannot combine --ile-force-gpu and --ile-no-gpu")
+    if opts.ile_xpu or opts.internal_ile_inner_product not in (None, "fd-diagonal"):
+        parser.error("analytic calibration requires FD NoLoop workers without --ile-xpu")
+    if opts.internal_marginalize_distance or opts.export_marginal_distance_grid or opts.export_distance_slices:
+        parser.error("analytic calibration requires explicit distance sampling without distance exports")
+    if opts.calmarg_pilot or opts.calmarg_burn_in_neff or opts.calmarg_fused_kernel or opts.calibration_reweighting:
+        parser.error("analytic calibration cannot use a calibration pilot, burn-in, fused kernel or reweighting")
+    if opts.calmarg_export_posterior and not (opts.add_extrinsic and opts.add_extrinsic_time_resampling):
+        parser.error("analytic posterior export needs --add-extrinsic --add-extrinsic-time-resampling")
+    if opts.calmarg_analytic_correction is not None:
+        if opts.calmarg_analytic_only or opts.calmarg_analytic_correction < 2:
+            parser.error("choose analytic-only or at least two correction draws")
+        if opts.internal_ile_interpolate_time is None:
+            opts.internal_ile_interpolate_time = "nearest"
+    if not opts.ile_force_gpu:
+        opts.ile_no_gpu = True
 
 if opts.internal_use_amr:
     # Require subdags!  Makes sure we evaluate all subgrid points
@@ -2349,7 +2381,7 @@ if opts.internal_ile_sky_network_coordinates:
     line += " --internal-sky-network-coordinates "
 if opts.internal_ile_sky_network_coordinates_raw:
     line += " --internal-sky-network-coordinates-raw "
-if opts.ile_no_gpu or opts.ile_sampler_method ==  "AV":  # make sure we are using the standard code path if not using GPUs
+if analytic_cal or opts.ile_no_gpu or opts.ile_sampler_method ==  "AV":  # make sure we are using the standard code path if not using GPUs
     line += " --force-xpy " 
 if opts.internal_ile_force_noreset_adapt:
     line = line.replace(' --force-reset-all ', ' ')
@@ -2389,6 +2421,15 @@ if opts.calmarg_envelope_directory:
         _cal_files = ",".join("{}/{}.txt".format(cal_dir, ifo) for ifo in event_dict["IFOs"])
         opts.ile_additional_files_to_transfer = (opts.ile_additional_files_to_transfer + "," + _cal_files) if opts.ile_additional_files_to_transfer else _cal_files
     line += " --calibration-envelope-directory {} --calibration-n-realizations {} --calibration-spline-count {} ".format(cal_dir_arg, opts.calmarg_n_realizations, opts.calmarg_spline_count)
+    if analytic_cal:
+        if opts.internal_ile_interpolate_time in ("sinc", "cubic"):
+            line += " --time-posterior-export continuous "
+        else:
+            line += " --time-posterior-export grid "
+        if opts.calmarg_analytic_only:
+            line += " --calibration-analytic-only "
+        else:
+            line += " --calibration-analytic-correction {} ".format(opts.calmarg_analytic_correction)
     if opts.calmarg_fused_kernel:
         line += " --calibration-fused-kernel "
     if opts.calmarg_burn_in_neff:

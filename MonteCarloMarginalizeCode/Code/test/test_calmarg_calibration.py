@@ -252,7 +252,7 @@ def test_pipeline_emitter_and_ile_parser_preserve_convention(setting, route):
             return False
     ns = dict(os=os, line="", event_dict={"IFOs":["H1", "V1"]},
               parser=ArgumentParser(),
-              opts=Options(internal_ile_inner_product=route, calmarg_envelope_directory="/unused/envelopes", use_osg_file_transfer=False,
+              analytic_cal=False, opts=Options(internal_ile_inner_product=route, calmarg_envelope_directory="/unused/envelopes", use_osg_file_transfer=False,
                            calmarg_correction_type=setting, calmarg_n_realizations=3, calmarg_spline_count=4))
     if route == "td-gs" and setting is not None:
         with pytest.raises(SystemExit) as exc:

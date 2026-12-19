@@ -44,6 +44,9 @@ OUT = os.path.join(HERE, "lisa_drift_ledger.json")
 # First match wins.
 # ---------------------------------------------------------------------------------------
 RULES = [
+    (r"^FUNC:resample_samples\.evaluate_grid$", "NA",
+     "Reuses the ground-detector time grid to recover calibration nodes at the selected bin. "
+     "The LISA driver has no calibration envelopes."),
     (r"^FUNC:_calibration_envelope_types$", "NA",
      "Ground-detector calibration-envelope handoff between FD prior conversion and "
      "the TDGS template FIR. LISA exposes neither calibration envelopes nor TDGS; "
