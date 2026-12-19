@@ -539,6 +539,9 @@ if opts.av_stop_metric != 'max-weight' and opts.sampler_method != 'AV':
     parser.error('--av-stop-metric kish requires --sampler-method AV')
 if opts.gp_predict_backend != 'sklearn' and not (opts.fit_method == 'gp-matern' or (opts.fit_method == 'gp' and opts.fit_load_gp)):
     parser.error('--gp-predict-backend cupy applies only to --fit-method gp-matern, or --fit-method gp with --fit-load-gp')
+if (opts.fit_method == 'gp-matern' and opts.fit_load_quadratic is not None
+        and (opts.fit_load_gp or opts.gp_predict_backend == 'cupy') and not opts.integrate_prior):
+    parser.error("--fit-load-quadratic would bypass the requested gp-matern model")
 if opts.gp_matern_projection:
     if (opts.fit_method != "gp-matern" or opts.gp_predict_backend != "sklearn"
             or opts.fit_load_gp or opts.fit_load_quadratic is not None):
@@ -1949,6 +1952,8 @@ def fit_gp_matern(x,y,y_errors=None,rho1=None):
         if record.get("feature_names") != list(coord_names):
             raise ValueError("Saved gp-matern feature coordinates differ from this CIP stage")
         prediction_offset = float(record["provenance"]["lnL_shift"]) - lnL_shift
+        if not np.isfinite(prediction_offset):
+            raise ValueError("gp-matern requires a finite lnL shift on reload")
     else:
         bound = opts.gp_matern_max_train_points
         if opts.cap_points > 0:
@@ -1970,6 +1975,9 @@ def fit_gp_matern(x,y,y_errors=None,rho1=None):
             with open(opts.fit_save_gp+".meta.json","w") as stream:
                 json.dump(record,stream,indent=2)
     if opts.fit_load_gp and record.get("recipe") == "projected Matern5/2":
+        if opts.gp_predict_batch_size < 1:
+            raise ValueError("--gp-predict-batch-size must be positive")
+        model.batch_size = opts.gp_predict_batch_size
         model.backend = "cupy" if opts.gp_predict_backend == "cupy" else "numpy"
         model._device_state = None
     elif opts.gp_predict_backend == "cupy":
@@ -1995,6 +2003,8 @@ def fit_gp(x,y,x0=None,symmetry_list=None,y_errors=None,hypercube_rescale=False,
     if opts.fit_load_gp:
         print(" WARNING: Do not re-use fits across architectures or versions : pickling is not transferrable ")
         my_gp=joblib.load(opts.fit_load_gp)
+        if getattr(my_gp, "rift_matern_provenance", {}).get("recipe") == "projected Matern5/2":
+            raise ValueError("Reload projected means with --fit-method gp-matern to restore coordinates and lnL shift")
         if opts.gp_predict_backend == "cupy":
             from RIFT.interpolators.cached_matern_gp import from_sklearn
             my_gp = from_sklearn(my_gp, backend="cupy", batch_size=opts.gp_predict_batch_size)

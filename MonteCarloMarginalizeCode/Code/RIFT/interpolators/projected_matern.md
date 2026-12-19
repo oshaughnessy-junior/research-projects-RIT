@@ -27,3 +27,15 @@ Use `--fit-save-gp NAME` to save the model. To reload, select
 `--gp-predict-backend cupy`. Omit the projection flag on reload.
 Prior normalization explicitly skips training when the pipeline copies
 the final fit options.
+
+Reload uses the current prediction batch size. A saved model contains
+host arrays and rebuilds its device cache on demand. CIP checks coordinate
+order and adjusts for the difference between saved and current likelihood
+shifts. Generic `--fit-method gp` rejects these files.
+
+For iterative use, validate the draws that carry the most posterior
+weight with fresh likelihood evaluations. Check the maximum weight share
+and effective sample count alongside marginal divergences. A few large
+positive errors can dominate the posterior even after optimizer convergence.
+Keep an independent validation set across rounds. A point used to update
+the model no longer tests its accuracy.

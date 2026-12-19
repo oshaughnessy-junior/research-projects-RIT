@@ -48,7 +48,7 @@ def _nlml_and_grad(theta, xs, yn, alpha_diag, xp):
     kmat = k_signal + xp.diag(alpha_diag + white)
     try:
         chol = xp.linalg.cholesky(kmat)
-    except Exception:
+    except np.linalg.LinAlgError:
         return np.inf, np.zeros_like(theta)
     del kmat
     if not bool(xp.all(xp.isfinite(chol))):
@@ -84,10 +84,16 @@ def fit_matern_gp_cupy(x, y, y_errors, *, max_train_points=4800, optimizer_maxit
     x = np.asarray(x, dtype=np.float64)
     y = np.asarray(y, dtype=np.float64)
     errors = np.asarray(y_errors, dtype=np.float64)
-    if x.ndim != 2 or y.shape != (len(x),) or errors.shape != y.shape:
+    if x.ndim != 2 or not x.shape[1] or y.shape != (len(x),) or errors.shape != y.shape:
         raise ValueError("Expected X(n,d), y(n), y_errors(n)")
     if not (np.all(np.isfinite(x)) and np.all(np.isfinite(y)) and np.all(np.isfinite(errors))) or np.any(errors < 0):
         raise ValueError("Training features/targets/errors must be finite; errors nonnegative")
+    if isinstance(optimizer_maxiter, bool) or int(optimizer_maxiter) != optimizer_maxiter or optimizer_maxiter < 1:
+        raise ValueError("optimizer_maxiter must be a positive integer")
+    if isinstance(batch_size, bool) or int(batch_size) != batch_size or batch_size < 1:
+        raise ValueError("batch_size must be a positive integer")
+    if feature_names is not None and len(feature_names) != x.shape[1]:
+        raise ValueError("feature_names must match the actual stage dimensionality")
     indices, selection = select_training_rows(y, max_train_points, seed, rho1)
     xt, yt = x[indices], y[indices]
     fmean, fscale = xt.mean(0), xt.std(0)

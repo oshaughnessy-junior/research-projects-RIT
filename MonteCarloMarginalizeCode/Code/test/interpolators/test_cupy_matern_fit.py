@@ -115,3 +115,79 @@ def test_projected_cuda_duplicate_rows_and_partial_blocks():
     q = _interior_data(137, seed=9)[0]
     np.testing.assert_allclose(models[1].predict(q), models[0].predict(q),
                                rtol=0, atol=1e-6)
+
+
+def test_projected_reload_after_prediction(tmp_path):
+    """The cache is process-local. Saving a warm model must not serialize CUDA."""
+    import joblib
+    from RIFT.interpolators.cupy_matern_fit import fit_projected_matern
+    x, y, e = _data(65)
+    model, _ = fit_projected_matern(x, y, e, rank=17, xp=np)
+    expected = model.predict(x)
+    path = tmp_path / "warm.pkl"
+    joblib.dump(model, path)
+    loaded = joblib.load(path)
+    assert loaded._device_state is None
+    np.testing.assert_allclose(loaded.predict(x), expected)
+
+
+@pytest.mark.parametrize("options", [
+    {"optimizer_maxiter": 0}, {"feature_names": ["only_one"]}, {"batch_size": -1}
+])
+def test_invalid_pilot_options(options):
+    with pytest.raises(ValueError):
+        fit_matern_gp_cupy(*_data(25), xp=np, **options)
+
+
+def test_projected_cip_reload_contract(tmp_path):
+    import ast
+    import joblib
+    from pathlib import Path
+    from types import SimpleNamespace
+    from RIFT.interpolators.cupy_matern_fit import fit_projected_matern
+    cli = Path(__file__).resolve().parents[2] / "bin/util_ConstructIntrinsicPosterior_GenericCoordinates.py"
+    hooks = [n for n in ast.parse(cli.read_text()).body
+             if isinstance(n, ast.FunctionDef) and n.name in ("fit_gp", "fit_gp_matern")]
+    x, y, e = _data(65)
+    names = ["mc", "q", "chi_eff"]
+    model, _ = fit_projected_matern(x, y, e, rank=17, xp=np, feature_names=names,
+                                    provenance={"lnL_shift": 90.}, batch_size=19)
+    path = tmp_path / "projected.pkl"
+    joblib.dump(model, path)
+    opts = SimpleNamespace(gp_predict_backend="sklearn", fit_load_gp=path,
+                           fit_uncertainty_added=False, protect_coordinate_conversions=False,
+                           gp_predict_batch_size=5, fit_method="gp-matern")
+    saved = joblib.load(path)
+    ns = dict(opts=opts, joblib=SimpleNamespace(load=lambda p: saved), np=np,
+              lnL_shift=85., coord_names=names)
+    exec(compile(ast.Module(body=hooks, type_ignores=[]), str(cli), "exec"), ns)
+    predict = ns["fit_gp_matern"](x, y)
+    assert saved.batch_size == 5
+    np.testing.assert_allclose(predict(x), model.predict(x) + 5.)
+    opts.gp_predict_backend = "cupy"
+    ns["fit_gp_matern"](x, y)
+    assert saved.backend == "cupy" and saved._device_state is None
+    opts.gp_predict_batch_size = 0
+    with pytest.raises(ValueError, match="batch"):
+        ns["fit_gp_matern"](x, y)
+    opts.gp_predict_batch_size = 5
+    saved.rift_matern_provenance["provenance"]["lnL_shift"] = np.nan
+    with pytest.raises(ValueError, match="finite lnL shift"):
+        ns["fit_gp_matern"](x, y)
+    saved.rift_matern_provenance["provenance"]["lnL_shift"] = 90.
+    ns["coord_names"] = names[::-1]
+    with pytest.raises(ValueError, match="coordinates"):
+        ns["fit_gp_matern"](x, y)
+    opts.fit_method = "gp"
+    opts.gp_predict_backend = "sklearn"
+    with pytest.raises(ValueError, match="gp-matern"):
+        ns["fit_gp"](x, y)
+
+
+def test_pilot_propagates_device_failures(monkeypatch):
+    def out_of_memory(*args):
+        raise MemoryError("device allocation")
+
+    monkeypatch.setattr(np.linalg, "cholesky", out_of_memory)
+    with pytest.raises(MemoryError, match="device allocation"):
+        _nlml_and_grad(np.zeros(5), *_data(12), np)

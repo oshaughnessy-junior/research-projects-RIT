@@ -74,6 +74,8 @@ def test_cip_projection_dispatch_and_av_backend():
     tree = ast.parse(path.read_text())
     guard = next(n for n in tree.body if isinstance(n, ast.If)
                  and ast.unparse(n.test) == 'opts.gp_matern_projection')
+    quadratic = next(n for n in tree.body if isinstance(n, ast.If)
+                     and 'would bypass the requested gp-matern model' in ast.unparse(n))
     gate = next(n for n in ast.walk(tree) if isinstance(n, ast.Call)
                 and ast.unparse(n.func) == 'needs_host_av')
     def reject(message):
@@ -85,13 +87,15 @@ def test_cip_projection_dispatch_and_av_backend():
         config.update(changes)
         env = dict(opts=SimpleNamespace(**config), parser=SimpleNamespace(error=reject),
                    needs_host_av=mod.needs_host_av)
-        exec(compile(ast.Module(body=[guard], type_ignores=[]), str(path), 'exec'), env)
+        exec(compile(ast.Module(body=[quadratic, guard], type_ignores=[]), str(path), 'exec'), env)
         return eval(compile(ast.Expression(gate), str(path), 'eval'), env)
     assert check()
     assert not check(gp_matern_projection='numpy')
     assert not check(integrate_prior=True)
     for conflict in [dict(fit_method='gp-periodic'), dict(fit_load_gp='fit'),
                      dict(fit_load_quadratic='fit'),
+                     dict(gp_matern_projection=None, fit_load_gp='gp', fit_load_quadratic='quad'),
+                     dict(gp_matern_projection=None, gp_predict_backend='cupy', fit_load_quadratic='quad'),
                      dict(gp_predict_backend='cupy')]:
         with pytest.raises(SystemExit):
             check(**conflict)
