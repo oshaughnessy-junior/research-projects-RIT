@@ -18,6 +18,28 @@ time resampling select `--time-posterior-export grid`. Existing Monte Carlo
 runs keep their original settings. Neither analytic mode uses the ordinary
 realization count, adaptive bank growth or its error probe.
 
+## Recover calibration posteriors
+
+Add these options to a CPU pseudo-pipe run with explicit distance and phase.
+
+    --calmarg-envelope-directory /path/to/envelopes --calmarg-analytic-only \
+    --calmarg-export-posterior --add-extrinsic --batch-extrinsic \
+    --add-extrinsic-time-resampling
+
+For the nonlinear correction replace `--calmarg-analytic-only` with
+`--calmarg-analytic-correction N`. The pipeline selects grid time export
+for both modes and nearest interpolation for the correction. Direct ILE
+runs need `--calibration-export-posterior --save-samples` with
+`--fairdraw-extrinsic-output --resample-time-marginalization` and
+`--time-posterior-export grid`. Use the native time grid without upsampling.
+
+Each row of the final `_cal.dat` contains the source parameters and one
+draw of the amplitude and phase nodes per detector, conditional on the
+arrival time bin selected for that XML row. The analytic mode samples the
+Gaussian conditional directly. The corrected mode resamples the finite
+proposal bank with the nonlinear likelihood weights. Concentrated weights
+can yield repeated draws. Check convergence across seeds and bank sizes.
+
 ## Python interface
 
 See test/test_analytic_calmarg.py. For each detector,

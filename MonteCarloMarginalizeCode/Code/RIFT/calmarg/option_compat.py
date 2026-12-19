@@ -423,6 +423,6 @@ def validate_analytic_options(opts):
                  "export_marginal_distance_grid", "export_distance_slices", "calibration_global_norm",
                  "calibration_fused_kernel", "calibration_burn_in_neff", "calibration_bank_per_point",
                  "calibration_dump_responsibilities", "calibration_proposal_breadcrumb",
-                 "calibration_export_posterior", "calibration_conjugate_phase", "rom_use_basis"):
+                 "calibration_conjugate_phase", "rom_use_basis"):
         if getattr(opts, name):
             raise ValueError("analytic calibration is incompatible with --" + name.replace("_", "-"))

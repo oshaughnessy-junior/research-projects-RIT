@@ -472,7 +472,7 @@ optp.add_option("--calibration-n-realizations-max",default=0,type=int, help="Cap
 optp.add_option("--calibration-burn-in-neff",default=None,type=float, help="Opt-in: before the production cal-marginalized integration, BURN IN the extrinsic sampler on the cheap ZERO-CAL (n_cal=1) likelihood until this effective sample count, then switch to the full cal-marginalized likelihood. The extrinsic posterior is ~cal-independent. CAVEAT: the AV sampler RESETS between integrate() calls (no seedable AV yet), so this gives AV no speedup (correctness-safe only). It can warm-start GMM/portfolio (model reuse). Awaiting a seedable / boundary-shifting AV; see DESIGN_adaptive_driver.md. No effect unless calmarg is active.")
 optp.add_option("--calibration-burn-in-nmax",default=None,type=int, help="Cap on the number of samples drawn during the zero-cal burn-in (default: the run's --n-max). Keeps the burn-in bounded if it cannot reach --calibration-burn-in-neff.")
 optp.add_option("--calibration-bank-per-point",action='store_true',default=False, help="Opt-in (calmarg active): draw a fresh calibration bank for EACH intrinsic point, instead of one bank per job shared by every point.  The draw stream is derived from --seed and the point's grid index (--event plus its offset in this job) only, so with the same --seed a grid index gets the same random draws whichever job analyzes it, and also in every iteration and every grid run with that --seed: the draws depend on the row number, not on the point, and give the same bank whenever the source (prior, or breadcrumb) and the calibration settings are unchanged.  Only the starting bank is independent of how points are split into jobs: the cal error probe and adaptive growth still draw from job-wide streams.  Unseeded runs take fresh entropy.  Same source as the shared bank (prior, or --calibration-proposal-breadcrumb), at the starting --calibration-n-realizations.  Not with --calibration-dump-responsibilities.")
-optp.add_option("--calibration-export-posterior",action='store_true',default=False, help="Opt-in (final fairdraw export, calmarg active): for each fair-draw output sample, draw ONE calibration realization in proportion to its posterior weight (L_c * w_c, from the per-realization likelihood components) and write a SELF-CONTAINED sibling <output>_<event>_cal.dat with the FULL draw -- intrinsic + extrinsic + the drawn realization's spline-node values as labeled columns cal_<IFO>_amp_<k>/cal_<IFO>_phase_<k>.  The recovered cal posterior is then those columns, plottable with the standard tooling.  Requires --calibration-envelope-directory; retains the cal node vectors.")
+optp.add_option("--calibration-export-posterior",action='store_true',default=False, help="Opt-in (final fairdraw export, calmarg active): for each fair-draw output sample, draw ONE calibration realization in proportion to its posterior weight (L_c * w_c, from the per-realization likelihood components) and write a SELF-CONTAINED sibling <output>_<event>_cal.dat with the FULL draw -- intrinsic + extrinsic + the drawn realization's spline-node values as labeled columns cal_<IFO>_amp_<k>/cal_<IFO>_phase_<k>.  The recovered cal posterior is then those columns, plottable with the standard tooling.  Analytic modes draw conditional on the exported time bin. Requires --calibration-envelope-directory.")
 optp.add_option("--extrinsic-proposal-breadcrumb",default=None, help="Opt-in (GMM sampler): SEED the extrinsic GMM sampler from a learned proposal breadcrumb (RIFT.calmarg.extrinsic_handoff): the per-group GMMs from a previous iteration's posterior pre-fill gmm_dict, so the sampler starts on the posterior instead of cold.  The extrinsic posterior barely moves iteration-to-iteration.  Groups matched by parameter name; missing groups fall back to the default.")
 optp.add_option("--extrinsic-proposal-output",default=None, help="Opt-in (GMM sampler): after the integration, fit the run's extrinsic posterior samples to a per-group GMM and WRITE it as a proposal breadcrumb (to seed a later iteration via --extrinsic-proposal-breadcrumb).")
 optp.add_option("--extrinsic-proposal-adapt",action='store_true',default=False, help="With --extrinsic-proposal-breadcrumb: let the SEEDED extrinsic GMM groups keep adapting (re-fit each iteration).  Default OFF = the seeded groups are FROZEN: a handed-off proposal (especially from a different, better-converged sampler) is trusted as-is, since the GMM's own adaptation is fragile on sharp ILE peaks (a bad batch re-fit triggers _reset and discards the seed).  Freeze keeps the good seed; enable adapt only if the source posterior may have drifted.")
@@ -3700,6 +3700,9 @@ if opts.sampler_method == 'adaptive_cartesian_gpu' and opts.skymap_file:
   sampler.setup()
 
 
+from RIFT.calmarg.analytic import store_nodes as _store_calibration_nodes
+from RIFT.calmarg.analytic import write_samples as _write_calibration_samples
+
 def resample_samples(my_samples,
                      lookupNKDict=None, rholmArrayDict=None, ctUArrayDict=None, ctVArrayDict=None,epochDict=None, n_cal=1, cal_log_weights=None, ctUArrayDict_cal=None, ctVArrayDict_cal=None, *, P): # uses LOTS of global variables, don't pass them all
   # P: the CURRENT intrinsic point's params object.  The drawn extrinsic arrays are written
@@ -3713,6 +3716,9 @@ def resample_samples(my_samples,
   if opts.distance_marginalization:
     raise Exception( ' resample_samples currently only final extrinsic samples; you should NOT have distance marginalization on ')
 
+  export_analytic = analytic_cal and opts.calibration_export_posterior
+  if export_analytic and (opts.srate_resample_time_marginalization or 0) > fSample:
+      raise ValueError("analytic calibration export requires the native time grid")
   n_samples = len(my_samples['longitude'])
   print(" Time resampling size : {} ".format(n_samples))
 
@@ -3761,12 +3767,16 @@ def resample_samples(my_samples,
     # cal-marginalized lnL(t) timeseries (weighted log-sum-exp over realizations
     # per time bin), so the legacy/spline resampling below operates on the
     # marginalized likelihood.
-    lnLt = factored_likelihood.DiscreteFactoredLogLikelihoodViaArrayVectorNoLoop(tvals,
-                          P, lookupNKDict, rholmArrayDict, ctUArrayDict, ctVArrayDict,epochDict,Lmax=opts.l_max,xpy=xpy_default,return_lnLt=True,n_cal=n_cal,cal_log_weights=cal_log_weights,
+    def evaluate_grid(indices=None):
+        return factored_likelihood.DiscreteFactoredLogLikelihoodViaArrayVectorNoLoop(tvals,
+                          P, lookupNKDict, rholmArrayDict, ctUArrayDict, ctVArrayDict,epochDict,Lmax=opts.l_max,xpy=xpy_default,return_lnLt=indices is None,n_cal=n_cal,cal_log_weights=cal_log_weights,
+                          cal_draw_indices=indices,
+                          cal_draw_rng=None if indices is None else _cal_rng("analytic.export"),
                           cal_method='analytic' if analytic_cal else 'loop', cal_correction=cal_correction,
                           time_interp=opts._noloop_time_interp, td_subsample=td_subsample_for_likelihood,
                           ctUArrayDict_cal=ctUArrayDict_cal, ctVArrayDict_cal=ctVArrayDict_cal)
 
+    lnLt = evaluate_grid()
     if opts._time_posterior_export == "continuous":
       # NoLoop's historical window gather consumes only tvals[0] and len(tvals),
       # stepping by P.deltaT. Its explicit-time mode instead evaluates the chosen
@@ -3859,13 +3869,23 @@ def resample_samples(my_samples,
       tvals = tvals_denser; lnLt= lnLt_new
       lnLt_norm = scipy.special.logsumexp(lnLt,axis=-1)
     if opts._time_posterior_export == "grid":
+      if export_analytic:
+          chosen = np.empty(n_samples, dtype=np.intp)
       indx_list =np.arange(len(tvals))
       for indx in np.arange(n_samples):
         indx_choose = np.random.choice(indx_list, p=np.exp(lnLt[indx] - lnLt_norm[indx]))
+        if export_analytic:
+            chosen[indx] = indx_choose
         t_out[indx] = tvals[indx_choose]
         lnL_out[indx] = lnLt[indx][indx_choose]
 #    print(' Resampled time offset {} '.format(t_out[indx])) #, lnLt[indx]-lnLt_norm[indx])
     
+  if export_analytic:
+      # Use integer bins before converting offsets to absolute GPS times.
+      from RIFT.calmarg.analytic import physical_nodes
+      nodes = physical_nodes(evaluate_grid(chosen), calibration_current_prior)
+      _store_calibration_nodes(my_samples, nodes, calibration_current_prior["dets"],
+                               calibration_current_prior["n_nodes_amp"])
   my_samples['t_ref'] = fiducial_epoch+t_out
   if opts._time_posterior_export == "continuous":
     # Keep the historical float compatibility view above, but serialize a
@@ -7322,19 +7342,13 @@ def analyze_event(P_list, indx_event, data_dict, psd_dict, fmax, opts,inv_spec_t
             _wp = np.exp(_logp); _ns = _comp.shape[0]
             _idx = np.array([np.random.choice(n_cal_for_likelihood, p=_wp[_i]) for _i in range(_ns)])
             _nodes_drawn = np.asarray(_cal_nodes)[_idx]                     # (n_samples, 2*namp*ndet)
-            for _i_det, _ifo in enumerate(_cal_dets):
-                _base = _i_det * 2 * _cal_namp
-                for _k in range(_cal_namp):
-                    samples["cal_%s_amp_%d"   % (_ifo, _k)] = _nodes_drawn[:, _base + _k]
-                    samples["cal_%s_phase_%d" % (_ifo, _k)] = _nodes_drawn[:, _base + _cal_namp + _k]
-            _ekeys = sorted(k for k in samples if isinstance(k, str) and np.ndim(samples[k]) == 1 and np.size(samples[k]) == _ns)
-            _mat = np.column_stack([np.asarray(samples[k], dtype=float) for k in _ekeys])
-            _fn_cal = opts.output_file + "_" + str(indx_event) + "_cal.dat"
-            np.savetxt(_fn_cal, _mat, header=" ".join(_ekeys))
-            print(" Calibration posterior (full fair draws + cal nodes) -> {} ; {} samples x {} cols ({} cal cols over {})".format(
-                  _fn_cal, _ns, len(_ekeys), 2*_cal_namp*len(_cal_dets), _cal_dets))
+            _store_calibration_nodes(samples, _nodes_drawn, _cal_dets, _cal_namp)
+            _write_calibration_samples(opts.output_file, samples, _ns, _cal_dets, _cal_namp, indx_event)
           except Exception as _e_cep:
             print(" WARNING: --calibration-export-posterior failed ({}); skipping cal-posterior export.".format(_e_cep))
+        elif opts.calibration_export_posterior and analytic_cal:
+            _write_calibration_samples(opts.output_file, samples, len(samples["t_ref"]), calibration_current_prior["dets"],
+                                       calibration_current_prior["n_nodes_amp"], indx_event)
       xmlutils.append_samples_to_xmldoc(xmldoc, samples)
         # Extra metadata
       dict_out={"mass1": m1, "mass2": m2, "spin1z": P.s1z, "spin2z": P.s2z, "alpha4": P.eccentricity, "alpha": P.meanPerAno, "alpha5":P.lambda1, "alpha6":P.lambda2, "event_duration": sqrt_var_over_res, "ttotal": sampler.ntotal, "psi0": P.a6c, "psi3": P.E0, "beta": P.p_phi0}

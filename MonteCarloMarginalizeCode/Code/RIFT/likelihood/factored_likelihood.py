@@ -3411,7 +3411,7 @@ def _require_time_indexed_supported(time_interp, time_quadrature, explicit_time_
             raise NotImplementedError("an independently spaced Q pregrid (q_deltaT={} vs deltaT={}) is not implemented for time-indexed cross terms or td_subsample > 1".format(q, deltaT))
 
 
-def  DiscreteFactoredLogLikelihoodViaArrayVectorNoLoop(tvals, P_vec, lookupNKDict, rholmsArrayDict, ctUArrayDict,ctVArrayDict,epochDict,Lmax=2,array_output=False,xpy=np, loglikelihood=_factored_lnL_helper,return_lnLt=False,phase_marginalization=False,n_cal=1,cal_method='loop',cal_distmarg=None,cal_log_weights=None,return_cal_components=False,time_interp='nearest',ctUArrayDict_cal=None,ctVArrayDict_cal=None,time_quadrature=None,explicit_time_values=False,return_time_draw=False,time_draw_uniforms=None,q_deltaT=None,td_subsample=1,cal_correction=None):
+def  DiscreteFactoredLogLikelihoodViaArrayVectorNoLoop(tvals, P_vec, lookupNKDict, rholmsArrayDict, ctUArrayDict,ctVArrayDict,epochDict,Lmax=2,array_output=False,xpy=np, loglikelihood=_factored_lnL_helper,return_lnLt=False,phase_marginalization=False,n_cal=1,cal_method='loop',cal_distmarg=None,cal_log_weights=None,return_cal_components=False,time_interp='nearest',ctUArrayDict_cal=None,ctVArrayDict_cal=None,time_quadrature=None,explicit_time_values=False,return_time_draw=False,time_draw_uniforms=None,q_deltaT=None,td_subsample=1,cal_correction=None,cal_draw_indices=None,cal_draw_rng=None):
     """
     DiscreteFactoredLogLikelihoodViaArray uses the array-ized data structures to compute the log likelihood,
     either as an array vs time *or* marginalized in time.
@@ -3448,7 +3448,9 @@ def  DiscreteFactoredLogLikelihoodViaArrayVectorNoLoop(tvals, P_vec, lookupNKDic
     from calmarg.analytic.response_basis per detector, with independent priors.
     PrecomputeLikelihoodTerms(..., analytic_calibration=True,
     return_calibration_crossterms=True) supplies their upper triangular Gram
-    terms. Pack with PackCalCrossTermsAsArrays as usual.
+    terms. Pack with PackCalCrossTermsAsArrays as usual. For posterior export,
+    pass cal_draw_indices (one geocentric time bin per row) and cal_draw_rng
+    to return standardized calibration draws by detector instead of lnL.
 
     cal_method selects the n_cal>1 reduction:
       'loop'  (default, Option B): Python loop over realizations reusing the
@@ -3677,6 +3679,15 @@ def  DiscreteFactoredLogLikelihoodViaArrayVectorNoLoop(tvals, P_vec, lookupNKDic
     time_indexed_cal = {}
     q_block_lengths = {}
     analytic = cal_method == 'analytic'
+    drawing = cal_draw_indices is not None
+    if drawing != (cal_draw_rng is not None):
+        raise ValueError("supply both calibration time indices and a draw generator")
+    if drawing:
+        bins = np.asarray(cal_draw_indices)
+        if (not analytic or return_lnLt or bins.shape != (npts_extrinsic,)
+                or bins.dtype.kind not in 'iu' or np.any(bins < 0) or np.any(bins >= npts)):
+            raise ValueError("expected one valid analytic calibration time bin per row")
+        draws = {d: np.empty((npts_extrinsic, n_cal-1)) for d in detectors}
     if cal_correction is not None and (not analytic or time_interp != 'nearest'):
         raise ValueError("conditional correction requires analytic calibration and nearest time interpolation")
     if analytic:
@@ -4122,15 +4133,23 @@ def  DiscreteFactoredLogLikelihoodViaArrayVectorNoLoop(tvals, P_vec, lookupNKDic
               # Bound temporary space for the score and multiple time RHS.
               for start in range(0, npts_extrinsic, 256):
                   rows = slice(start, start + 256)
+                  starts = ifirst[rows].astype(np.int32)
+                  if drawing:
+                      starts += bins[rows].astype(np.int32)
                   q = np.stack([
-                      _q_inner_product_numpy(block, FY_conj_cal[rows], ifirst[rows].astype(np.int32),
-                                             None if frac_first is None else frac_first[rows], npts, time_interp).real
+                      _q_inner_product_numpy(block, FY_conj_cal[rows], starts,
+                                             None if frac_first is None else frac_first[rows],
+                                             1 if drawing else npts, time_interp).real
                       for block in np.split(Q, n_cal)], axis=1)
                   q *= invDistMpc[rows, None, None]
                   correction = None if cal_correction is None else cal_correction[det]
                   projection = None if correction is None else (
-                      FY_conj_cal[rows] * invDistMpc[rows, None], lookupNKDict[det], ifirst[rows])
-                  analytic_lnL[rows] += marginal(q, rho_sq_det_cal[:, rows], correction, projection)
+                      FY_conj_cal[rows] * invDistMpc[rows, None], lookupNKDict[det], starts)
+                  result = marginal(q, rho_sq_det_cal[:, rows], correction, projection, cal_draw_rng)
+                  if drawing:
+                      draws[det][rows] = result
+                  else:
+                      analytic_lnL[rows] += result
           else:
               cal_cache[det] = (Q, FY_conj_cal, ifirst, N_window_block, frac_first)
         # lnL_t_accum += Q_prod_result * (distMpcRef/distMpc)[...,None]
@@ -4248,6 +4267,8 @@ def  DiscreteFactoredLogLikelihoodViaArrayVectorNoLoop(tvals, P_vec, lookupNKDic
         return lnL
 
     if analytic:
+        if drawing:
+            return draws
         if return_lnLt:
             return analytic_lnL
         peak = analytic_lnL.max(axis=1)

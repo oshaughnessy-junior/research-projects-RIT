@@ -167,7 +167,7 @@ def test_defensive_phase_tails():
     assert max(np.abs(errors)) < .05, errors
 
 
-@pytest.mark.parametrize("bad", ["calibration_bank_per_point", "calibration_export_posterior",
+@pytest.mark.parametrize("bad", ["calibration_bank_per_point",
                                   "calibration_global_norm", "distance_marginalization",
                                   "calibration_fused_kernel", "zero_likelihood"])
 def test_incompatible_options(bad):
@@ -218,3 +218,64 @@ def test_mixed_term_and_proposal_density():
     got = marginal((B.T @ d)[None, :, None], H[np.triu_indices(5)][:, None],
                    c, (np.ones((1, 1)), [(2, 2)], [0]))
     np.testing.assert_allclose(got.item(), ref, atol=1e-12, rtol=0)
+    # The exported draw uses the same full likelihood and proposal as the integral.
+    rng = np.random.default_rng(92)
+    ref_rng = np.random.default_rng(92)
+    prob = np.exp(log_full + lp - mix - logsumexp(log_full + lp - mix))
+    for _ in range(20):
+        selected = marginal((B.T @ d)[None, :, None], H[np.triu_indices(5)][:, None],
+                            c, (np.ones((1, 1)), [(2, 2)], [0]), draw_rng=rng)
+        np.testing.assert_allclose(selected[0], samples[:, ref_rng.choice(32, p=prob)], atol=1e-12)
+
+
+@pytest.mark.parametrize("correct", [False, True])
+def test_analytic_export(tmp_path, correct):
+    from test_calexport_multievent import _make_fixture, _run_driver, _check_exports
+    d = _make_fixture(tmp_path)
+    flags = (["--calibration-analytic-correction", "16"] if correct
+             else ["--calibration-analytic-only"])
+    proc = _run_driver(d, *flags, "--n-max", "128", "--n-chunk", "128",
+                       "--data-integration-window-half", ".002", "--time-posterior-export", "grid",
+                       "--interpolate-time", "nearest" if correct else "cubic")
+    assert proc.returncode == 0, proc.stdout[-3500:]
+    _check_exports(tmp_path, proc)
+
+
+@pytest.mark.parametrize('interp', ['nearest', 'cubic', 'sinc'])
+def test_draw_at_selected_bin(interp):
+    """Recover the scalar conditional by differencing three single-response likelihoods."""
+    prior = dict(node_log_f=np.linspace(np.log10(30), np.log10(900), 3),
+                 mean=np.array([1., .99, 1., .01, 0., .02]),
+                 sigma=np.array([0., 0., 0., 0., .035, 0.]))
+    basis = response_basis(prior, 4, 1/2048, 30, 900)
+    prepare = fixture()
+    bins = np.array([0, 7])
+    def evaluate(z):
+        return prepare(basis[:, :1]+z*basis[:, 5:6], False)(return_lnLt=True, time_interp=interp)
+    lower, middle, upper = map(evaluate, (-1., 0., 1.))
+    score = (upper-lower)/2
+    precision = 1 + 2*middle - upper - lower
+    assert np.max(abs(score[:, 0]-score[:, 7])) > .01
+    run = prepare(basis, True)
+    rng = np.random.default_rng(73)
+    ref = np.random.default_rng(73)
+    for selection in (bins, bins[::-1]):
+        z = run(cal_draw_indices=selection, cal_draw_rng=rng, time_interp=interp)['H1']
+        noise = ref.standard_normal((2, 6))
+        entry = (np.arange(2), selection)
+        noise[:, 4] = score[entry]/precision[entry] + noise[:, 4]/np.sqrt(precision[entry])
+        np.testing.assert_allclose(z, noise, atol=1e-10, rtol=0)
+    with pytest.raises(ValueError):
+        run(cal_draw_indices=[0, 9], cal_draw_rng=rng)
+
+
+def test_physical_node_order_and_fixed_widths():
+    from RIFT.calmarg.analytic import physical_nodes, store_nodes
+    prior = dict(dets=['L1', 'H1'], prior_mean=np.array([1., .02, .98, -.01]),
+                 prior_sigma=np.array([.03, 0., 0., .01]))
+    nodes = physical_nodes(dict(H1=np.array([[3., 4.]]), L1=np.array([[1., 2.]])), prior)
+    samples = {}
+    store_nodes(samples, nodes, prior['dets'], 1)
+    np.testing.assert_allclose([samples[key][0] for key in
+                                ['cal_L1_amp_0', 'cal_L1_phase_0', 'cal_H1_amp_0', 'cal_H1_phase_0']],
+                               [1.03, .02, .98, .03])
