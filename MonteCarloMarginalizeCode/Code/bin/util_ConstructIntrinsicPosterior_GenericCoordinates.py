@@ -534,6 +534,11 @@ if not(opts.force_no_adapt):
     opts.force_no_adapt=False  # force explicit boolean false
 
 ok_lnL_methods = ['GMM', 'adaptive_cartesian', 'adaptive_cartesian_gpu', 'AV', 'NFlow', 'portfolio']
+if opts.fit_method == 'gp-periodic':
+    if opts.fit_load_gp or opts.fit_save_gp or opts.fit_save_jax or opts.fit_load_quadratic is not None:
+        parser.error("gp-periodic supports fresh fits only")
+    if opts.fit_uncertainty_added:
+        parser.error("gp-periodic does not support --fit-uncertainty-added")
 if opts.av_stop_metric != 'max-weight' and opts.sampler_method != 'AV':
     parser.error('--av-stop-metric kish requires --sampler-method AV')
 if opts.gp_predict_backend != 'sklearn' and not (opts.fit_method == 'gp-matern' or (opts.fit_method == 'gp' and opts.fit_load_gp)):
@@ -3306,8 +3311,6 @@ elif opts.fit_method in ('rf', 'gp-periodic'):
         periods = lalsimutils.periodic_fit_columns(coord_names)
         if not periods:
             parser.error("gp-periodic needs a periodic fit coordinate, e.g. phi1 or phi2")
-        if opts.fit_load_gp or opts.fit_save_gp or opts.fit_save_jax:
-            parser.error("gp-periodic supports fresh fits only")
         model = PeriodicGP(X, Y, Y_err, periods)
         my_fit = model.predict
         print(" Fitted periodic GP with", len(model.points), "rows",
@@ -3761,6 +3764,11 @@ elif opts.sampler_method == "portfolio":
         # "ValueError: operands could not be broadcast together with shapes (4,) (1,2)".
         sampler = None
         if name =='AV':
+            # A portfolio can construct AV without taking the standalone AV branch.
+            if opts.fit_method == 'gp-periodic' and mcsamplerAdaptiveVolume.xpy_default is not np:
+                from RIFT.misc.av_backend import needs_host_av, configure_host_av
+                if needs_host_av(opts.fit_method):
+                    configure_host_av(mcsamplerAdaptiveVolume)
             sampler = mcsamplerAdaptiveVolume.MCSampler()
         if name =='GMM':
             sampler = mcsamplerEnsemble.MCSampler()

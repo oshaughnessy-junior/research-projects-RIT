@@ -5,7 +5,9 @@ from scipy import special
 
 
 def needs_host_av(fit_method, gp_predict_backend="sklearn", gp_torch_device="auto"):
-    """True only for the opt-in GPU GP predictors; default AV keeps its backend."""
+    """Select host sampling for predictors that require NumPy inputs."""
+    if fit_method == "gp-periodic":
+        return True
     if gp_predict_backend == "cupy" and fit_method in ("gp", "gp-matern"):
         return True
     if fit_method != "gp-torch" or gp_torch_device == "cpu":

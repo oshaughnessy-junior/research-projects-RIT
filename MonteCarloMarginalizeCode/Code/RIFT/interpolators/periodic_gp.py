@@ -1,9 +1,12 @@
 """Periodic local Matérn regression for log likelihoods with periodic coordinates."""
+from collections.abc import Mapping
+
 import numpy as np
 from scipy.linalg import cho_factor, cho_solve
+from scipy.linalg.lapack import dposv
 from scipy.optimize import minimize
 from scipy.spatial import cKDTree
-from scipy.spatial.distance import cdist
+from scipy.spatial.distance import cdist, pdist
 
 
 def _metric(z, y, errors, rng, n_linear):
@@ -12,7 +15,7 @@ def _metric(z, y, errors, rng, n_linear):
     groups.extend(z[:, i:i+2] for i in range(n_linear, z.shape[1], 2))
     blocks = []
     pool = rng.permutation(np.flatnonzero(y >= np.median(y)))
-    for idx in np.array_split(pool[:1200], min(3, max(1, len(pool) // 400))):
+    for idx in np.array_split(pool[:1200], min(3, (len(pool) + 399) // 400)):
         distances = np.stack([cdist(g[idx], g[idx], 'sqeuclidean')
                               for g in groups], axis=-1)
         blocks.append((distances, y[idx] - y[idx].mean(), errors[idx]**2))
@@ -70,13 +73,14 @@ class PeriodicGP:
                 or not all(np.isfinite(a).all() for a in (x, y, errors))):
             raise ValueError("Expected finite aligned training rows and nonnegative errors")
         if isinstance(periods, (int, np.integer)):
-            periods = {int(periods): 2*np.pi}
-        if not periods or any(not isinstance(i, (int, np.integer)) or not 0 <= i < x.shape[1]
-                              for i in periods):
+            periods = {periods: 2*np.pi}
+        if not isinstance(periods, Mapping) or not periods or any(
+                isinstance(i, (bool, np.bool_)) or not isinstance(i, (int, np.integer))
+                or not 0 <= i < x.shape[1] for i in periods):
             raise ValueError("Expected at least one valid periodic fit column")
         self.angles = sorted(periods)
         values = np.array([periods[i] for i in self.angles], dtype=float)
-        if not np.all(np.isfinite(values) & (values > 0)):
+        if values.ndim != 1 or not np.all(np.isfinite(values) & (values > 0)):
             raise ValueError("Periods must be finite and positive")
         self.frequencies = 2*np.pi / values
         self.linear = np.delete(np.arange(x.shape[1]), self.angles)
@@ -95,6 +99,9 @@ class PeriodicGP:
         rng = np.random.default_rng(0)
         self.scales, amplitude, noise = _metric(z, y, errors, rng, len(self.linear))
         self.points = z / self.scales
+        self.distance_limit = np.sqrt(np.finfo(float).max / self.points.shape[1]) / 2
+        if np.any(np.abs(self.points) >= self.distance_limit):
+            raise ValueError("Training coordinates exceed the distance range")
         diagonal = (errors**2 + noise**2) / amplitude**2 + 1e-10
         self.mean = np.median(y)
         self.amplitude = amplitude
@@ -111,6 +118,22 @@ class PeriodicGP:
             columns.extend((np.cos(phi), np.sin(phi), np.cos(2*phi), np.sin(2*phi)))
         return np.column_stack(columns)
 
+    def _neighbors(self, z, k):
+        """Break ties across the cutoff by input order, including seam copies."""
+        if len(self.points) == k:
+            return self.tree.query(z, k=k)
+        d, rows = self.tree.query(z, k=k+1)
+        tol = 1e-12 * np.maximum(1., d[:, k-1])
+        for i in np.flatnonzero(d[:, k] <= d[:, k-1] + tol):
+            radius = d[i, k-1]
+            candidates = np.asarray(self.tree.query_ball_point(z[i], radius + tol[i]))
+            distances = np.linalg.norm(self.points[candidates] - z[i], axis=1)
+            near = distances < radius - tol[i]
+            indices = np.r_[candidates[near], np.sort(candidates[~near])[:k-near.sum()]]
+            rows[i, :k] = indices
+            d[i, :k] = np.linalg.norm(self.points[indices] - z[i], axis=1)
+        return d[:, :k], rows[:, :k]
+
     def predict(self, x, return_std=False):
         """Return capped means and optionally uncapped latent standard deviations."""
 
@@ -121,19 +144,34 @@ class PeriodicGP:
         if return_std:
             std = np.full(len(x), np.inf)
         k = min(48, len(self.points))
-        for start in range(0, len(x), 64):
-            batch = x[start:start+64]
+        upper = np.triu_indices(k, 1)
+        diagonal = np.arange(k)
+        for start in range(0, len(x), 256):
+            batch = x[start:start+256]
             valid = np.flatnonzero(np.isfinite(batch).all(axis=1))
-            z = self._embed(batch[valid]) / self.scales
-            d, rows = self.tree.query(z, k=k)
-            delta = self.points[rows] - z[:, None, :]
-            d2 = d*d
-            # Form relative distances before the Gram product to limit cancellation.
-            dist = d2[:, :, None] + d2[:, None, :] - 2 * delta @ delta.transpose(0, 2, 1)
-            cov = _kernel(np.sqrt(np.maximum(dist, 0))) + 1.
-            cov[:, np.arange(k), np.arange(k)] += self.diagonal[rows]
+            with np.errstate(over='ignore', invalid='ignore'):
+                z = self._embed(batch[valid]) / self.scales
+            # cKDTree returns sentinel indices when squared distances overflow.
+            safe = np.all(np.abs(z) < self.distance_limit, axis=1)
+            valid, z = valid[safe], z[safe]
+            if not len(z):
+                continue
+            d, rows = self._neighbors(z, k)
+            # Compute only the upper triangle. Direct pair distances avoid
+            # cancellation for queries far from a compact training cluster.
+            pairs = np.empty((len(z), len(upper[0])))
+            for i, points in enumerate(self.points[rows]):
+                pdist(points, out=pairs[i])
+            triangle = _kernel(pairs) + 1.
+            cov = np.empty((k, k))
             cross = _kernel(d) + 1.
-            weights = np.linalg.solve(cov, cross[..., None])[..., 0]
+            weights = np.empty_like(cross)
+            for i, neighbors in enumerate(rows):
+                cov[upper] = triangle[i]
+                cov[diagonal, diagonal] = 2. + self.diagonal[neighbors]
+                _, weights[i], info = dposv(cov.T, cross[i], lower=True, overwrite_a=True)
+                if info:
+                    raise np.linalg.LinAlgError("Local GP covariance solve failed")
             if return_std:
                 variance = 2 - np.sum(weights * cross, axis=1)
                 std[start + valid] = self.amplitude * np.sqrt(np.maximum(variance, 0))

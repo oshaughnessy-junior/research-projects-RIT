@@ -75,6 +75,43 @@ def test_spin_azimuths_and_mixed_periods(monkeypatch):
             PeriodicGP(x, y, errors, invalid)
 
 
+def test_periodic_fit_requests_host_av():
+    from RIFT.misc.av_backend import needs_host_av
+
+    assert needs_host_av('gp-periodic')
+    assert not needs_host_av('rf')
+
+
+def test_symmetric_grid_cutoff_and_invalid_batch():
+    x = np.arange(96)[:, None] * (2*np.pi/96)
+    model = PeriodicGP(x, np.sin(7*x[:, 0]), np.ones(len(x)), 0)
+    np.testing.assert_allclose(model.predict(x + 2*np.pi), model.predict(x), atol=1e-10)
+    mean, sd = model.predict(np.full((257, 1), np.nan), return_std=True)
+    assert np.isneginf(mean).all() and np.isposinf(sd).all()
+
+
+def test_local_solve_against_dense_covariance():
+    from sklearn.gaussian_process.kernels import Matern
+
+    rng = np.random.default_rng(205)
+    x, y = sample(rng, 35, 3)
+    q, _ = sample(rng, 301, 3)
+    q[1, 0] = 1e10
+    model = PeriodicGP(x, y, rng.uniform(.02, .3, len(x)), 1)
+    z = model._embed(q) / model.scales
+    kernel = Matern(nu=2.5)
+    cov = kernel(model.points) + 1 + np.diag(model.diagonal)
+    cross = kernel(z, model.points) + 1
+    weights = np.linalg.solve(cov, cross.T).T
+    expected = model.mean + weights @ (y - model.mean)
+    spread = model.amplitude * np.sqrt(2 - np.sum(weights*cross, axis=1))
+    pred, sd = model.predict(q, return_std=True)
+    np.testing.assert_allclose(pred, np.minimum(expected, model.upper.max()), atol=1e-7)
+    np.testing.assert_allclose(sd, spread, atol=1e-7)
+    q[0, 0] = 1e200
+    assert np.isneginf(model.predict(q[:1])[0])
+
+
 if __name__ == '__main__':
     rng = np.random.default_rng(18)
     for size in (4000, 40000):
