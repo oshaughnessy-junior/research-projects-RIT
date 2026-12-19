@@ -1,8 +1,10 @@
 # Design: ledger runs (`RIFT/ledger`, `bin/rift-run`)
 
-Status 2026-11-19: step M0, one host. The evidence and the wider design are in the
-paper repository `RIFT_roboto_paper`, under `analyses/framework_redesign_20261113/`
-(`DESIGN_estimator.md`, `DESIGN_execution.md`, gates G2, G3, G5 and G7).
+Status 2026-12-19: three transports (one host, pilots on a shared filesystem, OSPool
+pilots), the ILE engine and the resident engine, and the final stage. The evidence and
+the wider design are in the paper repository `RIFT_roboto_paper`, under
+`analyses/framework_redesign_20261113/` (`DESIGN_estimator.md`, `DESIGN_execution.md`,
+gates G2, G3 and G5 to G9).
 
 ## Purpose
 
@@ -17,14 +19,16 @@ measured error.
 An intrinsic point has two blocks (`space.py`): block A is chirp mass, mass
 difference and the two aligned spin components; block B is the in-plane spins. A
 proposal acts on block A. Block B is drawn from the prior conditional on block A, so
-its factors cancel in a weight `L p(A) / q(A)`.
+its factors cancel in a weight `L p(A) / q(A)`. With `block_a_coords` "mu" the mixture
+is fitted and drawn in (mu1, delta, mu2, s2z) instead (`mu_coords.py`), for low-mass
+binaries.
 
 | Stage | Rule |
 |---|---|
 | Version 1 | block A from the prior |
 | Learning version | `learn_per_stream` draws on each of `n_streams` streams from the current proposal |
 | Next proposal | tempered weights against the mean density of all earlier versions; a Gaussian mixture of at most four components plus a Student-t (`adapt.py`) |
-| Freeze | the temper reaches 1 on two consecutive fits and the tail index is below 0.7 |
+| Freeze | the temper reaches 1 on two consecutive fits and the tail index is below 0.7; with `freeze_check` "own", also the tail index of the newest learning version's own rows against that version's density, an out-of-sample check |
 | Frozen round | draws from the frozen proposal only; no row of it enters a fit |
 | Stop | n_eff, ln Z error, tail index and stream agreement all pass (`estimator.py`) |
 | Extension | more draws from the measured efficiency, at most `extension_factor` times the round's size per step |
@@ -130,6 +134,19 @@ L and enters the weights. Its bias at that count does not average out: gate G2 m
 ln Z low by 0.06 at 4.0e5 samples. The certificate says so, and its ln Z error does not
 include that term.
 
+`--resident-backend` replaces the ILE process per lease with a worker (`resident.py`)
+that persists across leases and evaluates each point through a backend (`backends/`).
+`cupy-noloop-2dsky` is the NoLoop likelihood in CuPy. Its settings are the
+`--resident-pilot-*`, `--resident-sky-*`, `--resident-cupy-tile`, `--resident-target-*`,
+`--resident-extrinsic-draws` and `--resident-time-quadrature` options of `rift-run`. They
+are written to `engine.json`, defaults included, at the first start. `cupy_settings` in
+`backends/cupy_noloop.py` documents the CuPy ones; `rift-run --help` documents the pilot
+ones. One of them, `--resident-time-quadrature`, sets
+the rule for each draw's time integral. Under the default, Simpson on the 1/srate grid, a
+peak narrower than the grid spacing weights a draw by where its arrival time falls, so
+kept extrinsic draws cluster on grid times. `bandlimited` and `peak-local` remove that.
+The setting changes the rows.
+
 ## Transport
 
 `inproc.py` is the one-host transport: a supervisor on one host that alternates a tick
@@ -142,6 +159,12 @@ left running on the same host.
 |---|---|---|
 | 2 | 1.28 | all |
 | 4 | 1.46 | all |
+
+`--transport spool` makes each process one pilot of several on a run directory their hosts
+share (`DESIGN_spool_transport.md`). `--transport ospool` makes the process a station on
+the OSPool access point; its pilots are OSPool jobs that keep a replica of the run
+directory and exchange files with the station through condor chirp (`ospool.py`, whose
+module docstring is its design). Both run the controller's tick unchanged.
 
 A failed row has weight zero and lowers ln Z, so a point is marked failed only on
 evidence about that point.
@@ -213,6 +236,7 @@ since the last one, because rows do not name the command that made them.
 | `n_streams`, `learn_per_stream`, `frozen_per_stream` | 4, 375, 375 | gate G2 ran 1500 draws per version |
 | `target_n_eff`, `lnz_tol`, `k_max`, `chi2_max` | 1000, 0.05, 0.7, 11.3 | gate G7 |
 | `max_learn_versions`, `max_frozen_per_stream` | 12, 2000 | gate G7 |
+| `freeze_check`, `block_a_coords` | "psi", "mc" | the behaviour before the settings; "own" and "mu" are for low-mass binaries |
 | `min_bin_n_eff` | 10 | GWTC-3 catalog: 11 of 49 certificate-stage runs fall below it, among them the two low-mass runs (5.3, 6.6) whose a1 tail disagreed with the release; 1 of 39 final stages, a failed one |
 | `extension_factor`, `extension_margin`, `min_extension` | 1.5, 1.1, 64 | null worlds, `m0_delivery/null_extension.py` |
 | `n_max_samples` | 400000 | gate G3: the cost of n_eff 40; gate G2: enough near the peak |
@@ -220,14 +244,25 @@ since the last one, because rows do not name the command that made them.
 
 ## Not implemented
 
-- Transports for hosts with no shared filesystem (OSPool).
 - Extrinsic samples from the ILE engine; pseudo_pipe refuses `--add-extrinsic` with
   `--ledger-run`. The resident CuPy backend gives them.
 - Priors other than the one in `space.py`: aligned spin, tides, eccentricity,
   volumetric or tapered spin priors, and extra waveform parameters.
 - Samplers other than AV in the engine.
-- A second precision class for points far below the peak. Every point gets the same
-  sample count.
+- A second precision class for points far below the peak with the ILE engine, where
+  every point gets the same sample count. The CuPy backend's `--resident-target-sigma`,
+  with its depth rule, stops rows far below the peak at a draw floor.
+
+## Tried and rejected
+
+- Surrogate fits to the rows (gate G8, 2026-12-18). Two forests, CIP's Matérn GP and a
+  network ensemble were fitted to the learning rows of five GW150914 ledgers. None
+  reached the efficiency pass line on any of 20 train and test pairs, and every pair read
+  below the kill line. `RESULTS_g8_surrogate_replay_20261218.md`.
+- Placement from a fit (gate G9a, 2026-12-19). Learning versions fitted to p exp(S) in place
+  of p Lhat, with S a concave quadratic plus a GP of the residual, needed 2% and 26% more rows to a
+  certificate than the default, in a synthetic world (a fit used as the likelihood) at two row-noise levels. Branch
+  `rift_O4d_ledger_g9_p1`; `RESULTS_g9_placement_20261219.md`.
 
 ## Tests
 
