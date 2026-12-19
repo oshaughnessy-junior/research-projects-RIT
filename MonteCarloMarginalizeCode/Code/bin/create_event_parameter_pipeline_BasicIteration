@@ -72,20 +72,20 @@ import json
 from RIFT.misc.dag_utils_generic import pipeline
 
 import RIFT.misc.dag_utils_generic as dag_utils
-from RIFT.misc import cip_pipeline
+from RIFT.misc import cip_pipeline, cip_placement
 from RIFT.misc import extrinsic_stage
 from RIFT.misc.dag_utils_generic import mkdir
 from RIFT.misc.dag_utils_generic import which
 
 
-def add_batch_ILE_nodes_to_dag(my_dag,my_ile_job,my_parent_node, my_child_node, n_max, n_group, it, n_retries=3,it_start=0,convert_psd_node_list=[],node_list_dict={},extra_parent_nodes=None):
+def add_batch_ILE_nodes_to_dag(my_dag,my_ile_job,my_parent_node, my_child_node, n_max, n_group, it, n_retries=3,it_start=0,convert_psd_node_list=[],node_list_dict={},extra_parent_nodes=None,n_points=None):
     if extra_parent_nodes is None:
         extra_parent_nodes = []
     for event in np.arange(n_max): 
         ile_node = pipeline.CondorDAGNode(my_ile_job)
         ile_node.set_retry(n_retries)
         ile_node.add_macro("macroevent", event*n_group)
-        ile_node.add_macro("macrongroup", n_group)
+        ile_node.add_macro("macrongroup", n_group if n_points is None else min(n_group, n_points - event*n_group))
         ile_node.add_macro("macroiteration", it)
         ile_node.add_macro("macroiterationprev", it-1)   # Option C cal-pilot seed path
         if not(my_parent_node is None):
@@ -239,6 +239,8 @@ parser.add_argument("--working-directory",default="./")
 parser.add_argument("--input-grid",default="overlap-grid.xml.gz")
 parser.add_argument("--cip-args",default=None,help="filename of args_cip.txt file  which holds CIP arguments.  Should NOT conflict with arguments auto-set by this DAG ... in particular, i/o arguments will be modified. ")
 parser.add_argument("--cip-args-list",default=None,help="filename of args_cip_list.file, which holds CIP arguments.  Overrides cip-args if present. One CIP_n.sub file is created for each line in the file, which is used for an integer m iterations, where m is the first item of each line (normally 'X' in CIP)")
+parser.add_argument("--cip-placement", action="append", default=[],
+                    metavar="ITER:MODEL:COUNT[:RANK]", help=cip_placement.HELP)
 parser.add_argument("--cip-explode-jobs",default=None,type=int,help="Number of CIP jobs to use to use in parallel to produce posterior samples for each iteration. Code will generate a fit first, save it, use this number of workers in parallel to generate samples, and then consolidates the samples together. Note that --n-output-samples and --n-eff are NOT adjusted ... if the user wants to adaptively fix the resolution, that needs to be controlled at a higher level")
 parser.add_argument("--cip-explode-jobs-last",default=None,type=int,help="Like cip_explode_jobs, but ONLY for last batch. Only applies if using --cip-args-list. Note does NOT adjust control settinggs like n-eff, n-max, so you will need to do this in outside control tools")
 parser.add_argument("--cip-n-eff-last",default=None,type=int,help="If set, the --n-eff of the final-iteration CIP workers when --last-iteration-extrinsic is set. Replaces the default, last_iteration_extrinsic_nsamples/cip_explode_jobs_last; --n-output-samples per worker keeps that default. pseudo_pipe passes --internal-cip-neff-internal-last here. Default unset (no change).")
@@ -567,6 +569,12 @@ ile_args = ' '.join(ile_args.split(' ')[1:])
 ile_args=ile_args.rstrip()
 if opts.request_gpu_ILE or opts.request_xpu_ILE:
     ile_args+=" --vectorized --gpu "  # append this
+if opts.cip_placement:
+    # Keep both sets of likelihoods on the same NoLoop implementation
+    # even on workers where CuPy cannot load.
+    flags = shlex.split(ile_args)
+    if "--gpu" in flags and "--force-xpy" not in flags:
+        ile_args += " --force-xpy "
 if opts.ile_n_events_to_analyze > 1:
     ile_args+= " --n-events-to-analyze  $(macrongroup) " # + str(opts.ile_n_events_to_analyze)
 #ile_args += ' --soft-fail-event-range '  #important in case event is out of range. Simply exit NO ...not backwards compatible
@@ -1629,6 +1637,71 @@ else:
             cip_stage_for_iteration += [int(indx)]
 print(" ===> Iteration size ", len(cip_job_list), opts.n_iterations)
 
+
+try:
+    if opts.cip_placement and opts.ile_post_exe:
+        parser.error("--cip-placement cannot share adaptive ILE postscript counts")
+    placements = cip_placement.schedule(opts.cip_placement, it_start, opts.n_iterations)
+except ValueError as exc:
+    parser.error(str(exc))
+
+
+def write_placement_jobs(lane):
+    source = lane.iteration - 1
+    if (source >= len(cip_args_for_iteration) or cip_args_for_iteration[source] is None
+            or (cip_args_lines is not None and cip_stage_for_iteration[source] in creating_G_list)):
+        parser.error("--cip-placement needs a preceding ordinary CIP stage")
+    try:
+        args = cip_placement.arguments(cip_args_for_iteration[source], lane)
+    except ValueError as exc:
+        parser.error(str(exc))
+
+    # Keep annotations, samples and even incidental files outside all worker
+    # joins, evidence collectors and overlap-grid/posterior globs.
+    directory = os.path.join(opts.working_directory, lane.name)
+    os.makedirs(directory, exist_ok=True)
+    gpus = max(int(lane.model.endswith("-cupy")), opts.request_gpus_CIP)
+    fit, _ = dag_utils.write_CIP_sub(
+        tag="CIP_" + lane.name, log_dir=None, arg_str=args, exe=cip_exe,
+        input_net=working_dir_inside_cip + "/all.net", transfer_files=["../all.net"],
+        output=lane.name, out_dir="." if working_dir_inside_cip == "./" else directory,
+        request_memory=opts.request_memory_CIP, request_gpus=gpus,
+        require_gpus=opts.require_gpus_CIP, universe=local_worker_universe_cip,
+        no_grid=cip_no_grid, use_osg=opts.use_osg_cip,
+        use_singularity=opts.use_osg_cip and opts.use_singularity,
+        singularity_image=cip_singularity_image, use_simple_osg_requirements=opts.use_osg_cip,
+        use_oauth_files=opts.use_oauth_files)
+    fit.add_condor_cmd("request_disk", cip_request_disk)
+    grid = os.path.join(directory, lane.name + "." + grid_suffix)
+    grid_arg = os.path.basename(grid) if opts.use_osg or opts.use_singularity else grid
+    measure, _ = dag_utils.write_ILE_sub_simple(
+        tag="ILE_" + lane.name, log_dir=None,
+        arg_str=f"{ile_args_orig} {sim_grid_flag} {grid_arg} ",
+        output_file="CME_" + lane.name + "_out.xml", ncopies=opts.n_copies, exe=ile_exe,
+        transfer_files=list(transfer_file_names_ile_base) + [grid],
+        request_memory=opts.request_memory_ILE, request_disk=request_disk,
+        request_gpu=opts.request_gpu_ILE, request_cross_platform=opts.request_xpu_ILE,
+        use_singularity=opts.use_singularity, singularity_image=singularity_image,
+        use_osg=opts.use_osg, simple_osg_requirements=opts.use_osg_simple_requirements,
+        frames_dir=opts.frames_dir, cache_file=opts.cache_file,
+        use_cvmfs_frames=opts.use_cvmfs_frames, use_oauth_files=opts.use_oauth_files,
+        max_runtime_minutes=opts.ile_runtime_max_minutes,
+        condor_commands=ile_condor_commands, ile_profiles=True)
+    ile_dir = opts.working_directory + "/iteration_$(macroiteration)_ile"
+    for job, cwd, log in [(fit, directory, directory + "/cip"),
+                          (measure, ile_dir, ile_dir + "/logs/" + lane.name + "-$(macroevent)")]:
+        job.add_condor_cmd("initialdir", cwd)
+        prefix = log + "-$(cluster)-$(process)"
+        job.set_log_file(prefix + ".log")
+        job.set_stderr_file(prefix + ".err")
+        job.set_stdout_file(prefix + ".out")
+        if opts.use_full_submit_paths:
+            job.set_sub_file(os.path.join(opts.working_directory, job.get_sub_file()))
+        _add_hpip_condor_env(job)
+        job.write_sub_file()
+    return fit, measure
+
+
 # Dedicated terminal prior-normalization job.  It reuses the final iteration's
 # physical CIP arguments but runs independently with L=1.  Only the terminal
 # node is scheduled below; intermediate evidence summaries remain unchanged.
@@ -2186,6 +2259,27 @@ for it in np.arange(it_start,opts.n_iterations):
         #     dag.add_node(ile_node)
         #     ile_node_list_per_iteration[it].append(ile_node)
         
+    # Run only after the previous convergence barrier. Unify cannot
+    # overwrite all.net until every placement ILE has joined consolidation.
+    for lane in placements.get(it, ()):
+        fit, measure = write_placement_jobs(lane)
+        proposal = pipeline.CondorDAGNode(fit)
+        proposal.add_parent(parent_fit_node)
+        proposal.add_macro("macroiteration", it - 1)
+        proposal.add_macro("macroiterationnext", it)
+        proposal.set_retry(opts.general_retries)
+        dag.add_node(proposal)
+        barriers = []
+        if calpilot_job:
+            barriers.append(calpilot_node_per_iteration.get(it - 1))
+        if extrconsolidate_job:
+            barriers.append(extrconsolidate_node_per_iteration.get(it - 1))
+        batches = cip_pipeline.worker_partition(lane.count, n_group_here)
+        add_batch_ILE_nodes_to_dag(
+            dag, measure, proposal, con_node, len(batches), n_group_here, it,
+            n_retries=opts.ile_retries, node_list_dict=ile_node_list_per_iteration,
+            extra_parent_nodes=barriers, n_points=lane.count)
+
     if fetch_args:
       if not(it==it_start and opts.first_iteration_jumpstart):   # if on first iteration ,don't do this for jumpstart 
         print(" Fetching active for iteration ", it)  # must fetch before we can do the job
