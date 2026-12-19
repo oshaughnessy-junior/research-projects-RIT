@@ -79,3 +79,21 @@ def test_ripple_matches_lalsim_raw_inner_product():
     a = HP.data.data[int(20 / df):int(20 / df) + len(f)]
     r = np.vdot(a, np.asarray(hp)) / np.vdot(a, a)
     assert abs(r - 1) < 1e-3, r
+
+
+def test_rotate_after_reduction_wraparound():
+    from RIFT.likelihood.jax_ile.ripple_modes import reduce_rotated_qvu
+    rng = np.random.default_rng(811)
+    def draws(*shape):
+        return jnp.asarray(rng.normal(size=shape) + 1j * rng.normal(size=shape))
+    h, r, d = draws(5, 128), draws(3, 5), draws(128)
+    w = np.zeros(128)
+    w[44:85] = rng.uniform(0.1, 1, size=41)
+    args = (d, jnp.asarray(w), 0.125, 120, 24)
+    expected = reduce_qvu(r @ h, *args)
+    actual = reduce_rotated_qvu(h, r, *args, radius=20)
+    for x, y in zip(actual, expected):
+        assert np.linalg.norm(y) > 1
+        np.testing.assert_allclose(x, y, atol=1e-10, rtol=1e-10)
+    with pytest.raises(ValueError):
+        reduce_rotated_qvu(h, r, *args, radius=64)
