@@ -415,6 +415,19 @@ periodic_params = {'phi1':2*np.pi, 'phi2':2*np.pi, 'phi12':2*np.pi, 'phiref':2*n
 # Derived only, for joint fits with explicit orientation columns.
 projected_psi_names = ('psiJ_projected', 'cos_2psiJ_projected', 'sin_2psiJ_projected')
 periodic_params['psiJ_projected'] = np.pi
+
+
+# Signed derived angles use atan2 in [-pi, pi]. Keep them out of the
+# [0, period) remapping used by puffball, plots and convergence tests.
+derived_periodic_params = {'rf_total_azimuth': 2*np.pi}
+
+
+def periodic_fit_columns(names):
+    """Map final fit column indices to periods, independent of sampling order."""
+    periods = {**derived_periodic_params, **periodic_params}
+    return {i: periods[name] for i, name in enumerate(names) if name in periods}
+
+
 rf_transverse_param_names = ('rf_total_perp','rf_total_azimuth','rf_residual_parallel','rf_residual_perpendicular','rf_phase_excess')
 tex_dictionary  = {
  "mtot": r'$M$',

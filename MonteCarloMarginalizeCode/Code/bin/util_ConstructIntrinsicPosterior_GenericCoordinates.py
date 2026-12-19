@@ -280,7 +280,7 @@ parser.add_argument("--contingency-unevolved-neff",default=None,help="Contingenc
 parser.add_argument("--not-worker",action='store_true',help="Nonworker jobs, IF we have workers present, don't have the 'fail unless' statement active")
 parser.add_argument("--fail-unless-n-eff",default=None,type=float,help="If nonzero, places a minimum requirement on n_eff. Code will exit if not achieved, with no sample generation")
 parser.add_argument("--rf-transverse-spin-coordinates", choices=["physics3","geometric4","geometric4-phase-excess"], help="DEPRECATED alias: replaces the implied s1x,s1y,s2x,s2y with the geometric4 names (rf_total_perp, ...). Name those with --parameter-implied instead. physics3 is retired and refused")
-parser.add_argument("--fit-method",default="rf",help="rf (default) : rf|gp|gp-matern|gp-torch|quadratic|polynomial|gp_hyper|gp_lazy|cov|kde|gp-jax-svgp|gp-jax-rff|gp-jax-exact.  Note 'polynomial' with --fit-order 0  will fit a constant. The gp-jax-* methods use the optional JAX interpolators (RIFT.interpolators.jax_gp) and support a differentiable export via --fit-save-jax.")
+parser.add_argument("--fit-method",default="rf",help="rf (default) : rf|gp-periodic|gp|gp-matern|gp-torch|quadratic|polynomial|gp_hyper|gp_lazy|cov|kde|gp-jax-svgp|gp-jax-rff|gp-jax-exact.  Note 'polynomial' with --fit-order 0  will fit a constant. The gp-jax-* methods use the optional JAX interpolators (RIFT.interpolators.jax_gp) and support a differentiable export via --fit-save-jax.")
 from RIFT.misc import eccentric_phase_models
 eccentric_phase_models.add_arguments(parser)
 parser.add_argument("--eccentric-phase-sampling", action="store_true", help="Sample one periodic sheared angle internally, preserving native physical priors and exports; implies --eccentric-phase-coordinates")
@@ -534,6 +534,11 @@ if not(opts.force_no_adapt):
     opts.force_no_adapt=False  # force explicit boolean false
 
 ok_lnL_methods = ['GMM', 'adaptive_cartesian', 'adaptive_cartesian_gpu', 'AV', 'NFlow', 'portfolio']
+if opts.fit_method == 'gp-periodic':
+    if opts.fit_load_gp or opts.fit_save_gp or opts.fit_save_jax or opts.fit_load_quadratic is not None:
+        parser.error("gp-periodic supports fresh fits only")
+    if opts.fit_uncertainty_added:
+        parser.error("gp-periodic does not support --fit-uncertainty-added")
 if opts.av_stop_metric != 'max-weight' and opts.sampler_method != 'AV':
     parser.error('--av-stop-metric kish requires --sampler-method AV')
 if opts.gp_predict_backend != 'sklearn' and not (opts.fit_method == 'gp-matern' or (opts.fit_method == 'gp' and opts.fit_load_gp)):
@@ -1014,7 +1019,7 @@ if opts.rf_transverse_spin_coordinates:
     print(" DEPRECATED: --rf-transverse-spin-coordinates; use --parameter-implied with the geometric4 names")
     coord_names = [p for p in coord_names if p not in rf_transverse_spin.TRANSVERSE] + list(rf_transverse_spin.geometric_names(opts.rf_transverse_spin_coordinates))
 rf_chart_names = set(rf_transverse_spin.GEOMETRIC4_NAMES + rf_transverse_spin.PHASE_EXCESS_NAMES)
-if rf_chart_names.intersection(coord_names) and opts.fit_method != 'rf':
+if rf_chart_names.intersection(coord_names) and opts.fit_method not in ('rf', 'gp-periodic'):
     print(" WARNING: rf_total_azimuth wraps at +/-pi; fit method {} may not fit across that seam (rf does)".format(opts.fit_method))
 if set(eccentric_phase.FEATURE_NAMES).intersection(coord_names + low_level_coord_names):
     raise ValueError('Eccentric phase fitting features are enabled only through the opt-in flag')
@@ -3284,9 +3289,9 @@ elif opts.fit_method == 'nn':
         dat_out_low_level_coord_names = dat_out_low_level_coord_names[indx]
         indx_P_in = indx_P_in[indx]
     my_fit = fit_nn(X,Y,y_errors=Y_err)
-elif opts.fit_method == 'rf':
-    print( " FIT METHOD ", opts.fit_method, " IS RF ")
-    # NO data truncation for NN needed?  To be *consistent*, have the code function the same way as the others
+elif opts.fit_method in ('rf', 'gp-periodic'):
+    print(" FIT METHOD ", opts.fit_method, " IS RF " if opts.fit_method == "rf" else " IS periodic GP")
+    # Share the forest training selection and likelihood shift.
     X=X[indx_ok]
     Y=Y[indx_ok] - lnL_shift
     Y_err = Y_err[indx_ok]
@@ -3301,7 +3306,17 @@ elif opts.fit_method == 'rf':
         Y_err=Y_err[indx]
         dat_out_low_level_coord_names = dat_out_low_level_coord_names[indx]
         indx_P_in = indx_P_in[indx]
-    my_fit = fit_rf(X,Y,y_errors=Y_err)
+    if opts.fit_method == 'gp-periodic':
+        from RIFT.interpolators.periodic_gp import PeriodicGP
+        periods = lalsimutils.periodic_fit_columns(coord_names)
+        if not periods:
+            parser.error("gp-periodic needs a periodic fit coordinate, e.g. phi1 or phi2")
+        model = PeriodicGP(X, Y, Y_err, periods)
+        my_fit = model.predict
+        print(" Fitted periodic GP with", len(model.points), "rows",
+              [(coord_names[i], period) for i, period in periods.items()])
+    else:
+        my_fit = fit_rf(X,Y,y_errors=Y_err)
 elif opts.fit_method == 'rf_pca':
     print( " FIT METHOD ", opts.fit_method, " IS RF-pca ")
     X=X[indx_ok]
@@ -3749,6 +3764,11 @@ elif opts.sampler_method == "portfolio":
         # "ValueError: operands could not be broadcast together with shapes (4,) (1,2)".
         sampler = None
         if name =='AV':
+            # A portfolio can construct AV without taking the standalone AV branch.
+            if opts.fit_method == 'gp-periodic' and mcsamplerAdaptiveVolume.xpy_default is not np:
+                from RIFT.misc.av_backend import needs_host_av, configure_host_av
+                if needs_host_av(opts.fit_method):
+                    configure_host_av(mcsamplerAdaptiveVolume)
             sampler = mcsamplerAdaptiveVolume.MCSampler()
         if name =='GMM':
             sampler = mcsamplerEnsemble.MCSampler()
