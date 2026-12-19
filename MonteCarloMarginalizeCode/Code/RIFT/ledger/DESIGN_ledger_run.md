@@ -136,9 +136,12 @@ include that term.
 
 `--resident-backend` replaces the ILE process per lease with a worker (`resident.py`)
 that persists across leases and evaluates each point through a backend (`backends/`).
-`cupy-noloop-2dsky` is the NoLoop likelihood in CuPy. Its settings are the `--resident-*`
-options of `rift-run`, fixed in `engine.json` at the first start; `cupy_settings` in
-`backends/cupy_noloop.py` documents each. One of them, `--resident-time-quadrature`, sets
+`cupy-noloop-2dsky` is the NoLoop likelihood in CuPy. Its settings are the
+`--resident-pilot-*`, `--resident-sky-*`, `--resident-cupy-tile`, `--resident-target-*`,
+`--resident-extrinsic-draws` and `--resident-time-quadrature` options of `rift-run`. They
+are written to `engine.json`, defaults included, at the first start. `cupy_settings` in
+`backends/cupy_noloop.py` documents the CuPy ones; `rift-run --help` documents the pilot
+ones. One of them, `--resident-time-quadrature`, sets
 the rule for each draw's time integral. Under the default, Simpson on the 1/srate grid, a
 peak narrower than the grid spacing weights a draw by where its arrival time falls, so
 kept extrinsic draws cluster on grid times. `bandlimited` and `peak-local` remove that.
@@ -246,8 +249,9 @@ since the last one, because rows do not name the command that made them.
 - Priors other than the one in `space.py`: aligned spin, tides, eccentricity,
   volumetric or tapered spin priors, and extra waveform parameters.
 - Samplers other than AV in the engine.
-- A second precision class for points far below the peak. Every point gets the same
-  sample count.
+- A second precision class for points far below the peak with the ILE engine, where
+  every point gets the same sample count. The CuPy backend's `--resident-target-sigma`,
+  with its depth rule, stops rows far below the peak at a draw floor.
 
 ## Tried and rejected
 
@@ -255,9 +259,9 @@ since the last one, because rows do not name the command that made them.
   network ensemble were fitted to the learning rows of five GW150914 ledgers. None
   reached the efficiency pass line on any of 20 train and test pairs, and every pair read
   below the kill line. `RESULTS_g8_surrogate_replay_20261218.md`.
-- Placement from a fit (gate G9a, 2026-12-19). Learning versions drawn from p exp(S), with
-  S a concave quadratic plus a GP of the residual, needed 2% and 26% more rows to a
-  certificate than the default, on a known-answer world at two row-noise levels. Branch
+- Placement from a fit (gate G9a, 2026-12-19). Learning versions fitted to p exp(S) in place
+  of p Lhat, with S a concave quadratic plus a GP of the residual, needed 2% and 26% more rows to a
+  certificate than the default, in a synthetic world (a fit used as the likelihood) at two row-noise levels. Branch
   `rift_O4d_ledger_g9_p1`; `RESULTS_g9_placement_20261219.md`.
 
 ## Tests
