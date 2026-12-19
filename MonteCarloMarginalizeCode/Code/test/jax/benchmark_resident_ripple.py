@@ -24,6 +24,11 @@ from RIFT.likelihood import gpu_precompute as gp
 parser = argparse.ArgumentParser(description=__doc__)
 parser.add_argument("--seconds", type=int, choices=[8, 16], default=8)
 parser.add_argument("--batch", type=int, default=12)
+parser.add_argument(
+    "--dense-reference",
+    action="store_true",
+    help="Separately gate against LAL without multibanding, retaining native injections and reporting native residuals",
+)
 opts = parser.parse_args()
 count = opts.batch
 if (
@@ -341,7 +346,23 @@ def likelihood(template, stencil):
     return make(True, False), make(False, False), make(False, True)
 
 
+def dense_reference(p):
+    choose = ls.SimInspiralChooseFDModes
+
+    def dense(*args):
+        options = args[-2] if args[-2] is not None else lal.CreateDict()
+        ls.SimInspiralWaveformParamsInsertPhenomXHMThresholdMband(options, 0.0)
+        ls.SimInspiralWaveformParamsInsertPhenomXPHMThresholdMband(options, 0.0)
+        return choose(*args[:-2], options, args[-1])
+
+    with patch.object(ls, "SimInspiralChooseFDModes", side_effect=dense) as hook:
+        result = reference(p)
+        assert hook.call_count == 1
+        return result
+
+
 def run(h, z):
+    dense_refs = []
     refs = []
     signals = []
     draws = []
@@ -353,6 +374,8 @@ def run(h, z):
         D, d = inject(H)
         signals.append(np.array(list(D.values())))
         refs.append(prepare(H, C, D))
+        if opts.dense_reference:
+            dense_refs.append(prepare(*dense_reference(p), D))
         fixed_rows.append(rows(d))
         draws.append(rows(d, 411))
     template = core.build_likelihood_data(
@@ -412,7 +435,14 @@ def run(h, z):
         anchors = np.stack([errors(ref, i) for i, ref in enumerate(refs)])
         print("cpu", stencil, *cpu.max(0))
         print("lal", stencil, *anchors.max(0))
-        assert cpu.max() < 1e-7 and np.all(anchors.max(0) < [0.05, 0.05, 0.01])
+        assert np.isfinite(anchors).all()
+        target = anchors
+        if opts.dense_reference:
+            target = np.stack([errors(ref, i) for i, ref in enumerate(dense_refs)])
+            print("dense-lal", stencil, *target.max(0))
+            for i in range(3):
+                print("anchor", stencil, i, *anchors[i], *target[i])
+        assert cpu.max() < 1e-7 and np.all(target.max(0) < [0.05, 0.05, 0.01])
     print("gate-pass", calls, clock() - start)
     del pilot, h, z
     for rep in range(7):

@@ -41,3 +41,19 @@ compilation are outside warm timing. Divide batch size by median total seconds.
 The PID sample maximum (MiB sampled every 100 ms, zero means unavailable)
 and JAX allocator high water (bytes) cover both routes and validation together.
 This experiment has no driver option and changes no production default.
+
+## Diagnostic after a native reference failure
+
+At 16 s the initial default LAL run stopped on the sinc fixed gate
+(0.05216 nat vs 0.05). The optional diagnostic below retains those same
+default injections and extrinsic draws. It changes only the reference
+templates by setting both LAL XHM and XPHM multibanding thresholds to zero.
+
+```sh
+python -u test/jax/benchmark_resident_ripple.py --seconds 16 --batch 12 --dense-reference
+```
+
+This separate experiment prints both reference residuals and gates timing on
+the non-multibanded reference and the CPU comparison. A diagnostic pass
+cannot qualify the default run. The route label "dense" always describes
+where RIFT applies its mode rotation, independently of this LAL option.
