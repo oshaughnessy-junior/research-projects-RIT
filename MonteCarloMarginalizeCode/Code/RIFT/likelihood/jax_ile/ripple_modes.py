@@ -91,7 +91,11 @@ class RippleXPHMModes:
 
     def modes_at(self, fpos, m1, m2, chi1, chi2):
         """(h_lm(+f), h_lm(-f)) at positive frequencies fpos, each (K, len(fpos))."""
-        X = self._X
+        seeds = self.coprecessing_seeds(fpos, m1, m2, chi1, chi2)
+        return self.twist_seeds(fpos, m1, m2, chi1, chi2, seeds)
+
+    def coprecessing_seeds(self, fpos, m1, m2, chi1, chi2):
+        """Positive-frequency co-precessing seeds in Ripple twistup order."""
         Mf = fpos * self._msec(m1, m2)
         Mtot = m1 + m2
         amp0 = Mtot * self._MRSUN * Mtot * self._MTSUN / (self.dist_mpc * self._MPC)
@@ -102,7 +106,12 @@ class RippleXPHMModes:
         pwf = self._pwf22(m1, m2, chi1[2], chi2[2], self.fref, msa_SAv2=msa[15],
                           msa_S1L_pav=msa[32], msa_S2L_pav=msa[33])
         hd = self._gethlm(Mf, pwf, phi0=0.0, ell_mm_pairs=pairs)
-        seeds = jnp.stack([(-1 if l % 2 else 1) * hd[(l, m)] for (l, m) in pairs]) * amp0
+        return jnp.stack([(-1 if l % 2 else 1) * hd[(l, m)] for (l, m) in pairs]) * amp0
+
+    def twist_seeds(self, fpos, m1, m2, chi1, chi2, seeds):
+        """Inertial modes from resident seeds, including the native view rotation."""
+        X = self._X
+        Mf = fpos * self._msec(m1, m2)
         # One-hot harmonics keyed on a traced mode index J, vmapped over J: the
         # precession angles do not depend on J, so they are computed once.
         code = {lm: k for k, lm in enumerate(self.lms)}

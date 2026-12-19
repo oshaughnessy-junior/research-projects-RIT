@@ -280,3 +280,44 @@ def test_cupy_matches_numpy(precessing_case):
     for got, want in ((hp, precessing_case["hp"]), (hc, precessing_case["hc"])):
         s = np.max(np.abs(want), axis=-1, keepdims=True)
         assert np.max(np.abs(cp.asnumpy(got) - want) / s) < 1e-11
+
+
+def test_xphm_nnlo_full_modes():
+    """Exercise all five seeds, phase offsets and both frequency signs."""
+    from RIFT.likelihood import gpu_waveform_xphm_hm as hm
+
+    c, d = np.array([.4, .1, .2]), np.array([0., .1, -.1])
+    opts = _dict()
+    lalsim.SimInspiralWaveformParamsInsertPhenomXHMThresholdMband(opts, 0.)
+    lalsim.SimInspiralWaveformParamsInsertPhenomXPHMThresholdMband(opts, 0.)
+    obj = lalsim.SimInspiralChooseFDModes(
+        30 * lal.MSUN_SI, 20 * lal.MSUN_SI, *c, *d, .25, 20., 1024., 20.,
+        .2, DIST, .3, opts, lalsim.IMRPhenomXPHM)
+    expected = np.stack([lalsim.SphHarmFrequencySeriesGetMode(obj, *lm).data.data
+                         for lm in hm.LMS])
+    args = ([30., 20.], [20., 30.], np.stack([c, d]), np.stack([d, c]),
+            DIST, .2, 20., 20., .25, 4097)
+    modes = hm.imrphenomxphm_nnlo_modes(*args, inclination=.3, f_max=1024.)
+    assert modes.shape == (2, 21, 8193)
+    np.testing.assert_array_equal(modes[0], modes[1])
+    for side in [slice(0, 4096), slice(4097, None)]:
+        ref = expected[:, side]
+        norms = np.linalg.norm(ref, axis=1)
+        assert np.all(norms > 0.)
+        assert np.max(np.linalg.norm(modes[0, :, side] - ref, axis=1) / norms) < 1e-3
+
+
+def test_asymmetric_mode_pairing():
+    """Reflect f within each mode, without assuming a relation to its -m partner."""
+    from RIFT.likelihood.lal_precessing_modes import paired_arrays, lal_modes
+
+    rng = np.random.default_rng(23)
+    x = rng.normal(size=(3, 128)) + 1j * rng.normal(size=(3, 128))
+    h = np.fft.fftshift(np.fft.fft(x), axes=-1)
+    y, z = paired_arrays(h)
+    np.testing.assert_array_equal(y, h)
+    np.testing.assert_allclose(z, np.fft.fftshift(np.fft.fft(x.conj()), axes=-1), atol=1e-12)
+    with pytest.raises(ValueError):
+        paired_arrays(h[:, :-1])
+    with pytest.raises(ValueError):
+        lal_modes("unspecified", 30., 20., [0.] * 3, [0.] * 3, DIST, .2, .3, 20., 20., .25, 4097)
