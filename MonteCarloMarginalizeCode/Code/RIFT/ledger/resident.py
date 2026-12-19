@@ -230,6 +230,8 @@ def execute_lease(
                 t_int=float(res.get("t_int", 0.0)),
                 t_like=float(res.get("t_like", 0.0)),
             )
+            if res.get("anchor") is not None:
+                row["anchor"] = res["anchor"]
             if res.get("sky") is not None:
                 row["sky"] = str(res["sky"])      # the sky proposal the row divided by (its file's sha256, 16 digits)
             if "target_ref" in res and res.get("target_ref") is not None:

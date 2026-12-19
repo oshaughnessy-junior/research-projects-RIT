@@ -51,19 +51,34 @@ def draw_anchor(evaluate, *, n, seed):
     Uses 32 temperatures with five Metropolis steps each. The caller can
     batch callback evaluations internally. Resampling uses the full cloud.
     """
+    return _draw(evaluate, n, seed, _physical, [0.005, 0.014, 0.032, 0.006, 0.006, 0.016])
+
+
+def draw_angular_anchor(evaluate, *, n, seed):
+    """Five prior quantiles for distance-marginalized callbacks.
+
+    In order: RA, sin(dec), cos(inclination), polarization modulo pi,
+    orbital phase. The distance integral already includes its prior.
+    """
+    return _draw(evaluate, n, seed, lambda x: (x.copy(), 1.0),
+                 [0.005, 0.014, 0.032, 0.012, 0.006])
+
+
+def _draw(evaluate, n, seed, transform, widths):
     if not isinstance(n, (int, np.integer)) or n < 2:
         raise ValueError("need at least two particles")
 
     def target(x):
-        a, w = _physical(x)
+        a, w = transform(x)
         return _vector(evaluate(a), n) + np.log(w)
 
     rng = np.random.default_rng(seed)
-    x = rng.random((n, 6))
+    x = rng.random((n, len(widths)))
     y = target(x)
     logz = 0.0
     min_ess = float(n)
-    scales = np.array([0.005, 0.014, 0.032, 0.006, 0.006, 0.016])
+    scales = np.array(widths)
+    bounded = [1, 2, 5] if len(widths) == 6 else [1, 2]
     beta = 0.0
     for j in range(1, 33):
         prev = beta
@@ -80,11 +95,11 @@ def draw_anchor(evaluate, *, n, seed):
         for step in (1.0, 0.35, 2.0, 0.7, 0.2):
             z = x + rng.normal(size=x.shape) * scales * step / np.sqrt(beta)
             z[:, [0, 3, 4]] %= 1.0
-            z[:, [1, 2, 5]] = 1 - np.abs(z[:, [1, 2, 5]] % 2 - 1)
+            z[:, bounded] = 1 - np.abs(z[:, bounded] % 2 - 1)
             v = target(z)
             accept = np.log(rng.random(n)) < beta * (v - y)
             x[accept], y[accept] = z[accept], v[accept]
-    samples, _ = _physical(x)
+    samples, _ = transform(x)
     samples.setflags(write=False)
     likelihood = _vector(evaluate(samples), n).copy()
     likelihood.setflags(write=False)
@@ -95,7 +110,7 @@ def _delta(anchor, evaluate):
     n = len(anchor.samples)
     if (
         n < 2
-        or anchor.samples.shape != (n, 6)
+        or anchor.samples.shape not in ((n, 5), (n, 6))
         or not np.isfinite(anchor.log_normalizer)
     ):
         raise ValueError("invalid anchor")
