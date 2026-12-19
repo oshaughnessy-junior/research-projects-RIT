@@ -4,38 +4,53 @@
 
 ## Batchmode ILE
 
-With an envelope directory and CPU NoLoop, choose one option.
+With an envelope directory and CPU or GPU NoLoop, choose one option.
 
 - `--calibration-analytic-only` integrates the linear response with no draws.
-- `--calibration-analytic-correction N --interpolate-time nearest` also
+- `--calibration-analytic-correction N` also
   estimates the nonlinear correction with N draws per detector at each
   arrival time. This reference path revisits the frequency bins. Use small
   batches to measure the cost before scaling up.
 
 Both modes require `--time-marginalization --vectorized --gpu --force-xpy`
-on a CPU installation. Sample distance and orbital phase explicitly. For
-time resampling select `--time-posterior-export grid`. Existing Monte Carlo
+with explicit distance and orbital phase. Add `--force-gpu-only` to require
+CuPy. The device evaluates the Q products, Gram contractions, Gaussian
+solves and nonlinear spectral sums. The correction still loops on the host
+and synchronizes for diagnostics. Use analytic-only for throughput.
+
+Both paths support nearest, cubic and Lanczos sinc interpolation. For the
+nonlinear remainder we apply the same interpolation weights to the complex
+frequency shifts before contracting against the response. This respects the
+zero padding at both ends of each detector window.
+
+Use Simpson or trapezoid for time integration. Continuous export refines
+the likelihood separately, so it cannot fix an under-resolved integral.
+The quadratic score term can have twice the bandwidth of Q. The existing
+bandlimited and peak-local rules assume the bandwidth of the original
+linear term and remain disabled. Existing Monte Carlo
 runs keep their original settings. Neither analytic mode uses the ordinary
 realization count, adaptive bank growth or its error probe.
 
 ## Recover calibration posteriors
 
-Add these options to a CPU pseudo-pipe run with explicit distance and phase.
+Add these options to a pseudo-pipe run with explicit distance and phase.
 
     --calmarg-envelope-directory /path/to/envelopes --calmarg-analytic-only \
     --calmarg-export-posterior --add-extrinsic --batch-extrinsic \
     --add-extrinsic-time-resampling
 
 For the nonlinear correction replace `--calmarg-analytic-only` with
-`--calmarg-analytic-correction N`. The pipeline selects grid time export
-for both modes and nearest interpolation for the correction. Direct ILE
-runs need `--calibration-export-posterior --save-samples` with
-`--fairdraw-extrinsic-output --resample-time-marginalization` and
-`--time-posterior-export grid`. Use the native time grid without upsampling.
+`--calmarg-analytic-correction N`. Add `--ile-force-gpu` for GPU workers.
+Use `--internal-ile-interpolate-time cubic` or `sinc` for continuous
+time export. Otherwise the workflow uses grid export. Direct ILE runs need
+`--calibration-export-posterior --save-samples` with
+`--fairdraw-extrinsic-output --resample-time-marginalization`. Pair
+`--interpolate-time cubic` or `sinc` with `--time-posterior-export continuous`.
+Grid export requires the native time spacing.
 
 Each row of the final `_cal.dat` contains the source parameters and one
 draw of the amplitude and phase nodes per detector, conditional on the
-arrival time bin selected for that XML row. The analytic mode samples the
+arrival time selected for that XML row. The analytic mode samples the
 Gaussian conditional directly. The corrected mode resamples the finite
 proposal bank with the nonlinear likelihood weights. Concentrated weights
 can yield repeated draws. Check convergence across seeds and bank sizes.
@@ -66,7 +81,7 @@ to the median log likelihood. Products use the noise metric. Unlike a fixed
 additive glitch basis, B depends on the template. For stationary FD noise
 each detector can share one factorization across arrival times. Sum the
 independent detector log likelihoods before integrating over common time.
-The CPU implementation stores the upper triangle of the Gram matrix.
+Precompute stores the upper triangle of the Gram matrix.
 Precompute forms the frequency weights in blocks to limit peak memory.
 
 [Alvey et al., Appendix B](https://arxiv.org/pdf/2612.28780) apply this
@@ -95,12 +110,16 @@ Repeat with independent seeds and compare to full bank integration when
 the correction is large or weights concentrate. The driver never switches
 methods automatically.
 
-## CPU checks
+## Checks
 
 From MonteCarloMarginalizeCode/Code run
 
     PYTHONPATH=. python3 -m pytest -q test/test_analytic_calmarg.py
     PYTHONPATH=. python3 test/study_analytic_calmarg.py
+
+On a CUDA worker, require GPU parity and forced-device ILE export with
+
+    RIFT_TEST_CUDA=1 PYTHONPATH=. python3 -m pytest -q test/test_analytic_calmarg.py -k 'device_parity or continuous_calibration_export'
 
 On COS-MATH2519 the H1 synthetic binary test used 512 points (two repeated
 geometries), 65 times and ten nodes each for amplitude and phase. Seven

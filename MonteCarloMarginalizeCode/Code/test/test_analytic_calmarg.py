@@ -64,11 +64,15 @@ def fixture(half_window=4, copies=1):
             keys, None, q['H1'], u['H1'], v['H1'])
         A, B = fl.PackCalCrossTermsAsArrays(keys, kn, uc['H1'], vc['H1'])
 
-        def run(**kwargs):
+        def run(xpy=np, times=None, **kwargs):
+            params = SimpleNamespace(**{key: xpy.asarray(v) if isinstance(v, np.ndarray) else v
+                                        for key, v in vars(vec).items()})
+            if times is None:
+                times = np.arange(-half_window, half_window+1)*dt
             return fl.DiscreteFactoredLogLikelihoodViaArrayVectorNoLoop(
-                np.arange(-half_window, half_window+1)*dt, vec, *[{'H1': x} for x in (nk, Q, U, V, epoch)],
+                xpy.asarray(times), params, *[{'H1': xpy.asarray(x)} for x in (nk, Q, U, V, epoch)], xpy=xpy,
                 n_cal=columns.shape[1], cal_method='analytic' if analytic else 'loop',
-                cal_correction=correction, ctUArrayDict_cal={'H1': A}, ctVArrayDict_cal={'H1': B}, **kwargs)
+                cal_correction=correction, ctUArrayDict_cal={'H1': xpy.asarray(A)}, ctVArrayDict_cal={'H1': xpy.asarray(B)}, **kwargs)
         return run
 
     return prepare
@@ -92,11 +96,20 @@ def test_noloop():
             opts = dict(return_lnLt=series, time_interp=interp)
             ref = direct(cal_log_weights=np.log(weights*weights.size), **opts)
             np.testing.assert_allclose(analytic(**opts), ref, atol=1e-7, rtol=0)
+    series = analytic(return_lnLt=True, time_interp="sinc")
+    from scipy.integrate import trapezoid
+    peak = series.max(axis=1)
+    expected = peak + np.log(trapezoid(np.exp(series-peak[:, None]), dx=dt, axis=1))
+    np.testing.assert_allclose(analytic(time_interp="sinc", time_quadrature="trapezoid"), expected,
+                               atol=1e-10, rtol=0)
+    with pytest.raises(NotImplementedError):
+        analytic(time_quadrature="bandlimited")
     with pytest.raises(NotImplementedError):
         analytic(phase_marginalization=True)
 
 
-def test_conditional_correction():
+@pytest.mark.parametrize("interp", ["nearest", "cubic", "sinc"])
+def test_conditional_correction(interp):
     from RIFT.calmarg.analytic import ExponentialCorrection
     from scipy.special import ndtri
     from scipy.stats import qmc
@@ -109,16 +122,16 @@ def test_conditional_correction():
     correction = ExponentialCorrection(*args, 256, np.random.default_rng(93))
     correction.normals[[0, 4]] = ndtri(qmc.Sobol(2, seed=41).random_base2(8)).T
     run = prepare(basis, True, {'H1': correction})
-    actual = run(return_lnLt=True)
-    np.testing.assert_array_equal(actual, run(return_lnLt=True))
+    actual = run(return_lnLt=True, time_interp=interp)
+    np.testing.assert_array_equal(actual, run(return_lnLt=True, time_interp=interp))
     z, w = roots_hermitenorm(14)
     draws = np.array(np.meshgrid(z, z)).reshape(2, -1)
     x = np.repeat(prior['mean'][:, None], draws.shape[1], axis=1)
     x[[0, 4]] += prior['sigma'][[0, 4], None] * draws
     full = build_realizations_from_nodes(x[:3], x[3:], 4, 1/2048, 30, 900, nodes)
     weights = np.outer(w, w).ravel() / (2*np.pi)
-    ref = prepare(full, False)(cal_log_weights=np.log(weights*weights.size), return_lnLt=True)
-    base = prepare(basis, True)(return_lnLt=True)
+    ref = prepare(full, False)(cal_log_weights=np.log(weights*weights.size), return_lnLt=True, time_interp=interp)
+    base = prepare(basis, True)(return_lnLt=True, time_interp=interp)
     print('tangent',base-ref,'corrected',actual-ref)
     assert np.max(abs(base-ref)) > 1.e-3
     assert np.max(abs(actual-ref)) < np.max(abs(base-ref)) * .1
@@ -242,7 +255,8 @@ def test_analytic_export(tmp_path, correct):
 
 
 @pytest.mark.parametrize('interp', ['nearest', 'cubic', 'sinc'])
-def test_draw_at_selected_bin(interp):
+@pytest.mark.parametrize("continuous", [False, True])
+def test_draw_at_selected_bin(interp, continuous):
     """Recover the scalar conditional by differencing three single-response likelihoods."""
     prior = dict(node_log_f=np.linspace(np.log10(30), np.log10(900), 3),
                  mean=np.array([1., .99, 1., .01, 0., .02]),
@@ -250,8 +264,10 @@ def test_draw_at_selected_bin(interp):
     basis = response_basis(prior, 4, 1/2048, 30, 900)
     prepare = fixture()
     bins = np.array([0, 7])
+    times = (np.arange(-4, 5)+.37)/2048
+    opts = dict(times=times, explicit_time_values=True) if continuous else {}
     def evaluate(z):
-        return prepare(basis[:, :1]+z*basis[:, 5:6], False)(return_lnLt=True, time_interp=interp)
+        return prepare(basis[:, :1]+z*basis[:, 5:6], False)(return_lnLt=True, time_interp=interp, **opts)
     lower, middle, upper = map(evaluate, (-1., 0., 1.))
     score = (upper-lower)/2
     precision = 1 + 2*middle - upper - lower
@@ -260,7 +276,8 @@ def test_draw_at_selected_bin(interp):
     rng = np.random.default_rng(73)
     ref = np.random.default_rng(73)
     for selection in (bins, bins[::-1]):
-        z = run(cal_draw_indices=selection, cal_draw_rng=rng, time_interp=interp)['H1']
+        draw = dict(cal_draw_offsets=times[selection]) if continuous else dict(cal_draw_indices=selection)
+        z = run(**draw, cal_draw_rng=rng, time_interp=interp)['H1']
         noise = ref.standard_normal((2, 6))
         entry = (np.arange(2), selection)
         noise[:, 4] = score[entry]/precision[entry] + noise[:, 4]/np.sqrt(precision[entry])
@@ -279,3 +296,43 @@ def test_physical_node_order_and_fixed_widths():
     np.testing.assert_allclose([samples[key][0] for key in
                                 ['cal_L1_amp_0', 'cal_L1_phase_0', 'cal_H1_amp_0', 'cal_H1_phase_0']],
                                [1.03, .02, .98, .03])
+
+
+@pytest.mark.parametrize("correct", [False, True])
+@pytest.mark.parametrize("interp", ["nearest", "cubic", "sinc"])
+def test_device_parity(correct, interp):
+    import os
+    from RIFT.calmarg.analytic import ExponentialCorrection
+    if not os.getenv("RIFT_TEST_CUDA"):
+        pytest.skip("set RIFT_TEST_CUDA=1 on a GPU worker")
+    import cupy as cp
+    prior = dict(node_log_f=np.linspace(np.log10(30), np.log10(900), 3),
+                 mean=np.array([1., .99, 1., .01, 0., .02]), sigma=np.full(6, .02))
+    args = prior, 4, 1/2048, 30, 900
+    corr = {"H1": ExponentialCorrection(*args, 8, np.random.default_rng(123))} if correct else None
+    run = fixture(half_window=2)(response_basis(*args), True, corr)
+    for kw in ({}, dict(time_quadrature="trapezoid"), dict(return_lnLt=True), dict(return_lnLt=True, explicit_time_values=True,
+                                                times=np.array([-.6, .1, .8])/2048),
+               dict(cal_draw_indices=[1, 3]), dict(cal_draw_offsets=np.array([-.6, .8])/2048)):
+        def evaluate(xp):
+            rng = np.random.default_rng(12) if any(k.startswith("cal_draw") for k in kw) else None
+            out = run(xpy=xp, time_interp=interp, cal_draw_rng=rng, **kw)
+            return out["H1"] if rng else out
+        ref = evaluate(np)
+        gpu = evaluate(cp)
+        assert isinstance(gpu, cp.ndarray)
+        np.testing.assert_allclose(cp.asnumpy(gpu), ref, rtol=2e-9, atol=2e-8)
+
+
+@pytest.mark.parametrize("correct", [False, True])
+def test_continuous_calibration_export(tmp_path, correct):
+    import os
+    from test_calexport_multievent import _make_fixture, _run_driver, _check_exports
+    flags = ["--calibration-analytic-correction", "4"] if correct else ["--calibration-analytic-only"]
+    if os.getenv("RIFT_TEST_CUDA"):
+        flags.append("--force-gpu-only")
+    proc = _run_driver(_make_fixture(tmp_path), *flags, "--n-max", "32", "--n-chunk", "32",
+                       "--data-integration-window-half", ".002", "--time-posterior-export", "continuous",
+                       "--interpolate-time", "cubic", "--time-marginalization-quadrature", "trapezoid")
+    assert proc.returncode == 0, proc.stdout[-3500:]
+    _check_exports(tmp_path, proc)

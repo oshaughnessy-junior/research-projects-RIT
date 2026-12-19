@@ -450,9 +450,9 @@ optp.add_option("-l", "--distance-marginalization-lookup-table", default=None, h
 optp.add_option("--calibration-envelope-directory",default=None, help="Name of directory")
 optp.add_option("--calibration-n-realizations", default=100, type=int, help="Number of realizations to use for calmarg, recommend 100")
 optp.add_option("--calibration-analytic-only", action="store_true", default=False,
-    help="CPU FD NoLoop: integrate the tangent response exactly. No calibration draws.")
+    help="FD NoLoop: integrate the tangent response exactly. No calibration draws.")
 optp.add_option("--calibration-analytic-correction", type=int, default=None, metavar="N",
-    help="CPU FD reference: correct the analytic likelihood with N conditional draws per detector and time. Expensive. Requires --interpolate-time nearest. Reported sigma excludes conditional MC error.")
+    help="FD reference: correct the analytic likelihood with N conditional draws per detector and time. Expensive. Reported sigma excludes conditional MC error.")
 optp.add_option("--calibration-spline-count", default=10,type=int)
 optp.add_option("--calibration-fused-kernel", action="store_true", default=False, help="Opt-in: use the fused GPU kernel (Option C) for in-loop calibration marginalization. GPU only, no phase marginalization; with distance marginalization it uses the fused distmarg kernel. Falls back to the loop method (Option B) otherwise.")
 optp.add_option("--calibration-conjugate-phase", action="store_true", default=False, help="FD routes: deprecated and ignored, since conjugation reverses the calibration phase in RIFT's FFT packing. TDGS: retain the explicit conjugation of the template response.")
@@ -551,7 +551,7 @@ integration_params.add_option("--internal-gmm-inflate",type=float,default=1.0,he
 integration_params.add_option("--interpolate-time", default=None,help="Sub-sample stencil for evaluating Q_lm at fractional detector times, instead of snapping to the nearest sample bin. Accepts 'nearest', 'cubic', 'sinc', or a legacy truthy value (True/1/yes) meaning 'cubic'. DEFAULT CHANGED 2026-09-02 from 'nearest' to %r (issue #233); the value is time_interp_choice.TIME_INTERP_DEFAULT, shared with the jax driver's --interp so the two cannot ship opposite defaults again. THIS CHANGES RESULTS for anyone who did not pass --interpolate-time; pass '--interpolate-time nearest' to reproduce a pre-2026-09-02 run. WHICH TO USE is set by the bandwidth of Q(t), which is NOT fmax -- Q is band-limited by whichever is lower, fmax or the template's own cutoff, so it depends on the MASSES and on FMIN. MEASURED with SEOBNRv4 (an IMR model): %s. fmin matters as much as mass -- cubic degrades from fmin 20 to 150 at fixed mass (endpoint ratios 6.5x at M=9 and 9.6x at M=20, and NOT monotone in between) while sinc stays flat, which is why the crossover rises. NEAREST is never competitive (200-443 nats) and reaches 1 nat of error by SNR 2-6. Do not trust inspiral-only (TaylorT4) numbers for this: no merger-ringdown, understates the band by 2-3.7x. Error grows as SNR^2. COST of sinc vs cubic: ~4.2-4.5x on CPU, ~1.6-3.0x on GPU. All three stencils have CPU and GPU implementations. Requires the maintained NoLoop likelihood: an EXPLICIT request is REFUSED, not ignored, if the configuration cannot honour it, while the DEFAULT falls back to 'nearest' with a printed reason rather than turning a working configuration into a startup error. Measured tables and limitations: RIFT/likelihood/DESIGN_q_window_stencil.md. (Default=%s)" % (TIME_INTERP_DEFAULT, _CROSSOVER_GUIDANCE, TIME_INTERP_DEFAULT))
 integration_params.add_option("--q-time-pregrid-factor", default=1, type=int,
   help="OPT-IN ordinary-NoLoop Q pregrid.  Value 8 reflects each finite cut Q window, FFT-interpolates it onto an 8x finer grid once after packing, and uses four-tap cubic interpolation for detector arrival times while leaving the geocentric time-integration grid at the data deltaT.  Default 1 preserves current behavior and memory.  Other factors are refused until separately validated.")
-integration_params.add_option("--time-marginalization-quadrature", default="simpson", type=str, help="Rule for the TIME integral of the marginalized likelihood: 'simpson' (default, historical), 'trapezoid', 'bandlimited', or 'peak-local'. 'simpson' integrates exp(lnL(t)) with Simpson's rule at the FIXED spacing deltaT=1/srate. That spacing is a property of the DATA; the integrand's width is a property of the SIGNAL -- after angle marginalization exp(lnL(t)) is a near-Gaussian peak of width sigma_t = 1/(2 pi rho sigma_f) -- so resolving it needs srate >~ 2 pi sigma_f rho, a requirement that GROWS LINEARLY WITH SNR and that production does not meet. MEASURED on a 35+30 Msun SEOBNRv4 H1L1V1 injection at rho=40 (sigma_t = 61.2 us): rigidly scanning the grid phase over 2*deltaT moves the reported lnL by 1.649 / 0.385 / 0.0095 nats at srate 4096 / 8192 / 16384. Simpson makes an under-resolved peak WORSE than trapezoid, not better: (4T_h - T_2h)/3 carries the coarser T_2h and inherits its 2h alias. 'bandlimited' costs no extra likelihood evaluations and no extra precompute: kappa(t) is band-limited below Nyquist by construction and rho_sq is time-independent on this path, so the samples already computed determine the continuous integrand exactly, and one zero-padded FFT per row recovers it. Against a converged dense reference at srate 4096, rho=40: -0.007 nats, versus +0.745 for Simpson at the same grid phase. THERE IS DELIBERATELY NO RESOLUTION OPTION: the refinement factor is derived from the measured peak width and re-asserted on the refined grid. Cost scales with that factor and is paid only where the integrand actually demands it (a well-resolved peak derives a factor of 1 and costs nothing). Requires --time-marginalization --vectorized --gpu (--force-xpy is accepted), excludes --rotation-slow / --freqresponse / calibration marginalization, and is REFUSED, not ignored, if the configuration cannot honour it. Rationale, measured tables and exclusions: RIFT/likelihood/time_marginalization_quadrature.py. 'peak-local' is the same argument with the refined grid placed only where the integrand has support, because the dense rule refines the WHOLE window to a peak whose width shrinks as 1/rho -- it works hardest exactly where the peak occupies least of the domain. kappa's extrema are ENUMERATED on a small, SNR-INDEPENDENT upsample (kappa is band-limited at Nyquist, so enumerating it is not a function of SNR); an interval of a few sigma_t is built around each; overlapping intervals are MERGED into disjoint ones (without which the shared region is double-counted, measured +1.6 nats at rho~6); and each merged interval is integrated at its own derived spacing. The mass left OUTSIDE the intervals is bounded per row and CHECKED, so the truncation is not an assumption -- a row whose bound is not small enough, or whose local grid would cost more than the dense one, is given the 'bandlimited' value rather than an approximation with a caveat. Accuracy is that of 'bandlimited' by construction and is measured against it (max 1.9e-11 nats over 4000 extrinsic rows). COST: measured through this code path on CPU at n_extrinsic 4000, npts 614, it is NOT the prototype's headline figure -- that was measured with an analytic kappa in hand, where evaluating the interpolant at an arbitrary time was free, and here it is not. See RIFT/likelihood/DESIGN_time_marginalization_peak_local.md for the measured table. Same prerequisites and same exclusions as 'bandlimited', PLUS: 'peak-local' REFUSES phase marginalization. That is a deliberate scope cut -- production marginalizes over distance, not phase, and under phase marginalization the time peak's Laplace width picks up an (I1/I0)(|kappa|/D) factor that does not reduce, so the local spacing is no longer derivable from rho_sq and the curvature alone. 'bandlimited' still supports it. 'trapezoid' is the trapezoidal rule on the same fixed deltaT grid: no refinement and no extra cost. For a peak well inside the window it converges exponentially in sigma_t/deltaT and is more accurate than Simpson; like Simpson it does not fix under-resolution. Each choice is the same rule on CPU and GPU. Same prerequisites and exclusions as 'bandlimited'. (Default=simpson)")
+integration_params.add_option("--time-marginalization-quadrature", default="simpson", type=str, help="Rule for the TIME integral of the marginalized likelihood: 'simpson' (default, historical), 'trapezoid', 'bandlimited', or 'peak-local'. 'simpson' integrates exp(lnL(t)) with Simpson's rule at the FIXED spacing deltaT=1/srate. That spacing is a property of the DATA; the integrand's width is a property of the SIGNAL -- after angle marginalization exp(lnL(t)) is a near-Gaussian peak of width sigma_t = 1/(2 pi rho sigma_f) -- so resolving it needs srate >~ 2 pi sigma_f rho, a requirement that GROWS LINEARLY WITH SNR and that production does not meet. MEASURED on a 35+30 Msun SEOBNRv4 H1L1V1 injection at rho=40 (sigma_t = 61.2 us): rigidly scanning the grid phase over 2*deltaT moves the reported lnL by 1.649 / 0.385 / 0.0095 nats at srate 4096 / 8192 / 16384. Simpson makes an under-resolved peak WORSE than trapezoid, not better: (4T_h - T_2h)/3 carries the coarser T_2h and inherits its 2h alias. 'bandlimited' costs no extra likelihood evaluations and no extra precompute: kappa(t) is band-limited below Nyquist by construction and rho_sq is time-independent on this path, so the samples already computed determine the continuous integrand exactly, and one zero-padded FFT per row recovers it. Against a converged dense reference at srate 4096, rho=40: -0.007 nats, versus +0.745 for Simpson at the same grid phase. THERE IS DELIBERATELY NO RESOLUTION OPTION: the refinement factor is derived from the measured peak width and re-asserted on the refined grid. Cost scales with that factor and is paid only where the integrand actually demands it (a well-resolved peak derives a factor of 1 and costs nothing). Requires --time-marginalization --vectorized --gpu (--force-xpy is accepted), excludes --rotation-slow / --freqresponse / calibration marginalization, and is REFUSED, not ignored, if the configuration cannot honour it. Rationale, measured tables and exclusions: RIFT/likelihood/time_marginalization_quadrature.py. 'peak-local' is the same argument with the refined grid placed only where the integrand has support, because the dense rule refines the WHOLE window to a peak whose width shrinks as 1/rho -- it works hardest exactly where the peak occupies least of the domain. kappa's extrema are ENUMERATED on a small, SNR-INDEPENDENT upsample (kappa is band-limited at Nyquist, so enumerating it is not a function of SNR); an interval of a few sigma_t is built around each; overlapping intervals are MERGED into disjoint ones (without which the shared region is double-counted, measured +1.6 nats at rho~6); and each merged interval is integrated at its own derived spacing. The mass left OUTSIDE the intervals is bounded per row and CHECKED, so the truncation is not an assumption -- a row whose bound is not small enough, or whose local grid would cost more than the dense one, is given the 'bandlimited' value rather than an approximation with a caveat. Accuracy is that of 'bandlimited' by construction and is measured against it (max 1.9e-11 nats over 4000 extrinsic rows). COST: measured through this code path on CPU at n_extrinsic 4000, npts 614, it is NOT the prototype's headline figure -- that was measured with an analytic kappa in hand, where evaluating the interpolant at an arbitrary time was free, and here it is not. See RIFT/likelihood/DESIGN_time_marginalization_peak_local.md for the measured table. Same prerequisites and same exclusions as 'bandlimited', PLUS: 'peak-local' REFUSES phase marginalization. That is a deliberate scope cut -- production marginalizes over distance, not phase, and under phase marginalization the time peak's Laplace width picks up an (I1/I0)(|kappa|/D) factor that does not reduce, so the local spacing is no longer derivable from rho_sq and the curvature alone. 'bandlimited' still supports it. 'trapezoid' is the trapezoidal rule on the same fixed deltaT grid: no refinement and no extra cost. For a peak well inside the window it converges exponentially in sigma_t/deltaT and is more accurate than Simpson; like Simpson it does not fix under-resolution. Each choice is the same rule on CPU and GPU. Also supports analytic FD calibration. (Default=simpson)")
 integration_params.add_option("--d-prior",default='Euclidean' ,type=str,help="Distance prior for dL.  Options are dL^2 (Euclidean), 'pseudo_cosmo', and 'cosmo'  and 'cosmo_sourceframe' .")
 integration_params.add_option("--d-prior-redshift", action='store_true', help="If true, distance prior is computed in redshift. This option MAY be enforced for 'cosmo' sampling")
 integration_params.add_option("--d-max", default=10000,type=float,help="Maximum distance in volume integral. Used to SET THE PRIOR; changing this value changes the numerical answer.")
@@ -1428,7 +1428,7 @@ _tq_prereqs = (
     ('not --freqresponse (separate likelihood, not audited for this)',
      not bool(opts.freqresponse)),
     ('no calibration marginalization (--calibration-envelope-directory)',
-     not bool(opts.calibration_envelope_directory)),
+     not bool(opts.calibration_envelope_directory) or (analytic_cal and opts._time_quadrature == "trapezoid")),
     ('not --internal-ile-inner-product td-gs (time-indexed rho_sq; only the historical '
      'Simpson rule has been checked for it)', not _time_indexed_uv_requested),
 )
@@ -1656,13 +1656,8 @@ if opts.resample_time_marginalization:
 import RIFT.calmarg.option_compat as calibration_option_compat
 calibration_option_compat.refuse_incompatible_calibration_options(opts)
 if analytic_cal:
-    if xpy_default is not numpy or not (opts.vectorized and opts.gpu and opts.time_marginalization):
-        optp.error("analytic calibration requires CPU NoLoop")
-    if opts.calibration_analytic_correction and opts._noloop_time_interp != 'nearest':
-        optp.error("conditional correction requires --interpolate-time nearest")
-    if opts.resample_time_marginalization and opts._time_posterior_export == "continuous":
-        optp.error("analytic calibration requires --time-posterior-export grid for time resampling")
-
+    if not (opts.vectorized and opts.gpu and opts.time_marginalization):
+        optp.error("analytic calibration requires NoLoop")
 
 
 manual_avoid_overflow_logarithm=opts.manual_logarithm_offset
@@ -2511,7 +2506,7 @@ if opts.calibration_envelope_directory:
          if cal_correction is not None:
              cal_correction[ifo] = ExponentialCorrection(
                  *_basis_args, opts.calibration_analytic_correction, _cal_rng("analytic." + ifo))
-     print("[calmarg analytic] CPU NoLoop, conditional draws per detector:",
+     print("[calmarg analytic] NoLoop, conditional draws per detector:",
            opts.calibration_analytic_correction or 0, "sigma excludes approximation and conditional MC error")
   elif opts.calibration_dump_responsibilities:
      # PILOT (Option C): KEEP the cal node vectors so the per-realization responsibilities
@@ -3767,11 +3762,12 @@ def resample_samples(my_samples,
     # cal-marginalized lnL(t) timeseries (weighted log-sum-exp over realizations
     # per time bin), so the legacy/spline resampling below operates on the
     # marginalized likelihood.
-    def evaluate_grid(indices=None):
-        return factored_likelihood.DiscreteFactoredLogLikelihoodViaArrayVectorNoLoop(tvals,
-                          P, lookupNKDict, rholmArrayDict, ctUArrayDict, ctVArrayDict,epochDict,Lmax=opts.l_max,xpy=xpy_default,return_lnLt=indices is None,n_cal=n_cal,cal_log_weights=cal_log_weights,
-                          cal_draw_indices=indices,
-                          cal_draw_rng=None if indices is None else _cal_rng("analytic.export"),
+    native_times = tvals
+    def evaluate_grid(indices=None, offsets=None):
+        return factored_likelihood.DiscreteFactoredLogLikelihoodViaArrayVectorNoLoop(native_times,
+                          P, lookupNKDict, rholmArrayDict, ctUArrayDict, ctVArrayDict,epochDict,Lmax=opts.l_max,xpy=xpy_default,return_lnLt=indices is None and offsets is None,n_cal=n_cal,cal_log_weights=cal_log_weights,
+                          cal_draw_indices=indices, cal_draw_offsets=offsets,
+                          cal_draw_rng=None if indices is None and offsets is None else _cal_rng("analytic.export"),
                           cal_method='analytic' if analytic_cal else 'loop', cal_correction=cal_correction,
                           time_interp=opts._noloop_time_interp, td_subsample=td_subsample_for_likelihood,
                           ctUArrayDict_cal=ctUArrayDict_cal, ctVArrayDict_cal=ctVArrayDict_cal)
@@ -3808,6 +3804,7 @@ def resample_samples(my_samples,
                             time_interp=opts._noloop_time_interp, td_subsample=td_subsample_for_likelihood,
                             ctUArrayDict_cal=ctUArrayDict_cal,
                             ctVArrayDict_cal=ctVArrayDict_cal,
+                            cal_method="analytic" if analytic_cal else "loop", cal_correction=cal_correction,
                             explicit_time_values=True)
         sigma_dense, _, measurable_dense = _tm_export.peak_width_from_lnL(
             lnLt_dense, P.deltaT / time_export_refinement, xpy=xpy_default)
@@ -3883,7 +3880,9 @@ def resample_samples(my_samples,
   if export_analytic:
       # Use integer bins before converting offsets to absolute GPS times.
       from RIFT.calmarg.analytic import physical_nodes
-      nodes = physical_nodes(evaluate_grid(chosen), calibration_current_prior)
+      z = (evaluate_grid(offsets=t_out) if opts._time_posterior_export == "continuous"
+           else evaluate_grid(chosen))
+      nodes = physical_nodes({d: identity_convert(v) for d, v in z.items()}, calibration_current_prior)
       _store_calibration_nodes(my_samples, nodes, calibration_current_prior["dets"],
                                calibration_current_prior["n_nodes_amp"])
   my_samples['t_ref'] = fiducial_epoch+t_out

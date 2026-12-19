@@ -112,7 +112,9 @@ def _run_driver(d, *extra, driver=BIN, export=True):
         "--fairdraw-extrinsic-output", "--fairdraw-extrinsic-output-n-max", "7",
         "--seed", "11", "--output-file", "out.xml",
     ] + list(extra)
-    env = dict(os.environ, CUDA_VISIBLE_DEVICES="", OMP_NUM_THREADS="1")
+    env = dict(os.environ, OMP_NUM_THREADS="1")
+    if "--force-gpu-only" not in extra:
+        env["CUDA_VISIBLE_DEVICES"] = ""
     env.pop("RIFT_HYPERPIPELINE_FORMAT", None)   # callers read the legacy .dat layout
     return subprocess.run(cmd, cwd=str(out), env=env, stdout=subprocess.PIPE,
                           stderr=subprocess.STDOUT, universal_newlines=True, timeout=1200)

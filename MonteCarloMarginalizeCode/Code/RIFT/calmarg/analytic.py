@@ -51,7 +51,7 @@ def gram_weight_blocks(response, weights):
         yield dict(weights2side=w, alpha=np.eye(count), rank=count, n_cal=count)
 
 
-def marginal(q, upper, correction=None, projection=None, draw_rng=None):
+def marginal(q, upper, correction=None, projection=None, draw_rng=None, xp=np):
     """q[point, basis, time], upper[triangular pair, point] in physical units.
 
     With H the template Gram matrix, the linear score is q_i - H_i0
@@ -61,25 +61,25 @@ def marginal(q, upper, correction=None, projection=None, draw_rng=None):
     """
     points, n, _ = q.shape
     i, j = np.triu_indices(n)
-    H = np.empty((points, n, n))
+    H = xp.empty((points, n, n))
     H[:, i, j] = H[:, j, i] = upper.T
-    L = np.linalg.cholesky(H[:, 1:, 1:] + np.eye(n - 1))
+    L = xp.linalg.cholesky(H[:, 1:, 1:] + xp.eye(n - 1))
     score = q[:, 1:] - H[:, 1:, :1]
-    y = np.linalg.solve(L, score)
+    y = xp.linalg.solve(L, score)
     if draw_rng is not None:
         if q.shape[-1] != 1:
             raise ValueError("posterior draws require one selected time per row")
         if correction is None or correction.linear:
-            rhs = y + draw_rng.standard_normal(y.shape)
-            return np.linalg.solve(L.swapaxes(1, 2), rhs)[..., 0]
+            rhs = y + xp.asarray(draw_rng.standard_normal(y.shape))
+            return xp.linalg.solve(L.swapaxes(1, 2), rhs)[..., 0]
         k = (n-1)//2
-        return correction.apply(L, y, H[:, k+1:, k+1:], *projection, draw_rng=draw_rng)
-    penalty = np.log(L.diagonal(axis1=1, axis2=2)).sum(axis=1)
+        return correction.apply(L, y, H[:, k+1:, k+1:], *projection, draw_rng=draw_rng, xp=xp)
+    penalty = xp.log(L.diagonal(axis1=1, axis2=2)).sum(axis=1)
     value = (q[:, 0] - 0.5 * H[:, 0, :1] - penalty[:, None]
-            + 0.5 * np.einsum("bit,bit->bt", y, y))
+            + 0.5 * xp.einsum("bit,bit->bt", y, y))
     if correction is not None:
         k = (n-1)//2
-        value += correction.apply(L, y, H[:, k+1:, k+1:], *projection)
+        value += correction.apply(L, y, H[:, k+1:, k+1:], *projection, xp=xp)
     return value
 
 
@@ -126,27 +126,36 @@ class ExponentialCorrection:
         common = 2 * data.deltaF * data.data.data[self.band] * ip.weights2side[self.band]
         self.spectra = {lm: h.data.data[self.band].conj() * common for lm, h in modes.items()}
 
-    def apply(self, L, y, phase_gram, coefficients, modes, starts, draw_rng=None):
+    def apply(self, L, y, phase_gram, coefficients, modes, starts, fractions=None, interp="nearest", draw_rng=None, xp=np):
         """Evaluate the correction or resample the same weighted bank at a chosen time."""
-        from scipy.special import logsumexp
-        result = np.empty((len(starts), y.shape[-1]))
+        if xp is np:
+            from scipy.special import logsumexp
+        else:
+            from cupyx.scipy.special import logsumexp
+            modes, starts = xp.asnumpy(modes), xp.asnumpy(starts)
+            if fractions is not None:
+                fractions = xp.asnumpy(fractions)
+        starts = np.asarray(starts)
+        omega, phase, normals = map(xp.asarray, (self.omega, self.phase, self.normals))
+        amplitude = None
+        result = xp.empty((len(starts), y.shape[-1]))
         if self.linear:
             self.evaluations += result.size
-            return np.zeros_like(result)
-        spectra = np.stack([self.spectra[tuple(lm)] for lm in modes])
-        k = self.normals.shape[0] // 2
+            return xp.zeros_like(result)
+        spectra = xp.asarray(np.stack([self.spectra[tuple(lm)] for lm in modes]))
+        k = normals.shape[0] // 2
         if draw_rng is not None:
-            result = np.empty((len(starts), 2*k))
-        fraction = self.n_prior / self.normals.shape[1]
+            result = xp.empty((len(starts), 2*k))
+        fraction = self.n_prior / normals.shape[1]
         for e, start in enumerate(starts):
             projection = coefficients[e] @ spectra
-            has_data = np.any(projection)
+            has_data = bool(xp.any(projection))
             # M = LL^T and y = L^-1 g. Thus z = L^-T (y + normal).
-            solved = np.linalg.solve(L[e].T, np.column_stack((y[e], self.normals)))
-            logdet = np.log(L[e].diagonal()).sum()
+            solved = xp.linalg.solve(L[e].T, xp.column_stack((y[e], normals)))
+            logdet = xp.log(L[e].diagonal()).sum()
             for t in range(y.shape[-1]):
                 z = solved[:, t:t+1] + solved[:, y.shape[-1]:]
-                z[:, :self.n_prior] = self.normals[:, :self.n_prior]
+                z[:, :self.n_prior] = normals[:, :self.n_prior]
                 # Balance heuristic: q(z)/[(1-f) q(z) + f prior(z)].
                 # q is the normalized conditional tangent posterior.
                 centered = L[e].T @ z - y[e, :, t:t+1]
@@ -154,32 +163,57 @@ class ExponentialCorrection:
                 p = z[k:]
                 # Exact squared response is amplitude squared. The tangent
                 # norm has one additional phase-only quadratic term.
-                diff = .5 * np.einsum('id,ij,jd->d', p, phase_gram[e], p)
-                if 0 <= start+t < self.window and has_data:
-                    cross = projection * np.exp(self.omega * (self.shift + start + t))
+                diff = .5 * xp.einsum('id,ij,jd->d', p, phase_gram[e], p)
+                if has_data:
+                    if amplitude is None:
+                        amplitude = xp.asarray(self.amplitude)
+                    idx = start[t] if starts.ndim == 2 else start + t
+                    u = None if fractions is None else fractions[e, t] if starts.ndim == 2 else fractions[e]
+                    # Interpolate the nonlinear data term with precisely the
+                    # same zero-extended stencil as the tangent Q columns.
+                    transfer = xp.zeros_like(omega)
+                    for off, weight in _time_taps(interp, u):
+                        if 0 <= idx + off < self.window:
+                            transfer += weight * xp.exp(omega * (self.shift + idx + off))
+                    cross = projection * transfer
                     # Bound temporary frequency x draw matrices.
                     block = max(1, (1 << 18) // p.shape[1])
                     for i in range(0, len(cross), block):
                         sl = slice(i, i+block)
-                        angle = self.phase[sl] @ p
-                        da = self.amplitude[sl, 1:] @ z[:k]
-                        delta = np.expm1(1j * angle)
-                        rem = self.amplitude[sl, :1] * (delta - 1j * angle) + da * delta
+                        angle = phase[sl] @ p
+                        da = amplitude[sl, 1:] @ z[:k]
+                        delta = xp.expm1(1j * angle)
+                        rem = amplitude[sl, :1] * (delta - 1j * angle) + da * delta
                         diff += (cross[sl] @ rem).real
-                diff -= np.logaddexp(np.log1p(-fraction), np.log(fraction) - log_q_over_prior)
-                if not np.isfinite(diff).all():
+                diff -= xp.logaddexp(np.log1p(-fraction), np.log(fraction) - log_q_over_prior)
+                if not xp.isfinite(diff).all():
                     raise FloatingPointError("nonfinite calibration importance ratio")
                 norm = logsumexp(diff)
                 if draw_rng is not None:
-                    weights = np.exp(diff - norm)
+                    weights = xp.exp(diff - norm)
+                    if xp is not np:
+                        weights = xp.asnumpy(weights)
                     result[e] = z[:, draw_rng.choice(diff.size, p=weights/weights.sum())]
                     continue
                 result[e, t] = norm - np.log(diff.size)
-                ess = 1 / np.sum(np.exp(diff - norm)**2)
-                self.min_ess = min(self.min_ess, ess)
-                self.max_abs_change = max(self.max_abs_change, abs(result[e, t]))
+                ess = 1 / xp.sum(xp.exp(diff - norm)**2)
+                self.min_ess = min(self.min_ess, float(ess))
+                self.max_abs_change = max(self.max_abs_change, abs(float(result[e, t])))
                 self.evaluations += 1
         return result
+
+
+def _time_taps(interp, u):
+    if interp == "nearest":
+        return [(0, 1.)]
+    if interp == "sinc":
+        from RIFT.likelihood.factored_likelihood import _sinc_lanczos_weights
+        return zip(*_sinc_lanczos_weights(u))
+    if interp == "cubic":
+        return zip(range(-1, 3), (-u*(u-1)*(u-2)/6, (u+1)*(u-1)*(u-2)/2,
+                                  -(u+1)*u*(u-2)/2, (u+1)*u*(u-1)/6))
+    raise ValueError("unknown time interpolation")
+
 
 def physical_nodes(draws, prior):
     """Convert standardized detector draws to template-response spline nodes."""

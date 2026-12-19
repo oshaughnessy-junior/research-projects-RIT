@@ -233,7 +233,7 @@ def test_b_driver_gating_expressions():
               "cal_distmarg %s"
               % (lineno, "gated on nearest" if cd_expr is not None else "(not passed)"))
 
-    assert sorted(analytic_sites) == [False, True], "need analytic integration and time export"
+    assert sorted(analytic_sites) == [False, True, True], "need analytic integration, native and dense time export"
 
     # There must be no route by which a non-nearest stencil reaches the fused kernel.
     for lineno, kws, cm_expr in conditional:

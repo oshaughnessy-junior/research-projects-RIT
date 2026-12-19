@@ -338,12 +338,15 @@ def test_inloop_instrument_conventions_reach_every_ile_stage(tmp_path):
 
 
 @pytest.mark.parametrize("mode", ["analytic-only", "analytic-correction"])
-def test_analytic_calibration_workflow(tmp_path, mode):
+@pytest.mark.parametrize("gpu", [False, True])
+def test_analytic_calibration_workflow(tmp_path, mode, gpu):
     from test_q_time_pregrid_dag import _fast_ini
 
     def explicit_distance(path):
         ini = _fast_ini(path)
-        text = ini.read_text().replace("ile-force-gpu=True", "ile-force-gpu=False")
+        text = ini.read_text()
+        if not gpu:
+            text = text.replace("ile-force-gpu=True", "ile-force-gpu=False")
         ini.write_text(text.replace("internal-marginalize-distance=True", "internal-marginalize-distance=False"))
         return ini
 
@@ -351,16 +354,23 @@ def test_analytic_calibration_workflow(tmp_path, mode):
              "--calmarg-" + mode]
     if mode == "analytic-correction":
         flags.append("16")
+    if gpu:
+        flags.extend(["--internal-ile-interpolate-time", "sinc"])
     proc, run = _build(tmp_path, "analytic", flags, ini_fn=explicit_distance)
-    assert proc.returncode == 0, _failure_text(proc.stdout)
+    assert proc.returncode == 0, proc.stdout[-3000:]
     for name in ("ILE.sub", "ILE_extr.sub", "ILE_puff.sub"):
         args = _sub_text(run, name)
         for flag in ("--time-marginalization", "--gpu", "--vectorized", "--force-xpy",
-                     "--calibration-" + mode, "--time-posterior-export grid",
+                     "--calibration-" + mode, "--time-posterior-export " + ("continuous" if gpu else "grid"),
                      "--calibration-export-posterior"):
             assert flag in args, (name, flag, args)
-        assert "--distance-marginalization" not in args and "--force-gpu-only" not in args
+        assert "--distance-marginalization" not in args
+        assert ("--force-gpu-only" in args) == gpu
+        if gpu:
+            assert "--interpolate-time sinc" in args
         if mode == "analytic-correction":
-            assert "--interpolate-time nearest" in args and "--calibration-analytic-correction 16" in args
+            assert "--calibration-analytic-correction 16" in args
+            if not gpu:
+                assert "--interpolate-time nearest" in args
         if name == "ILE_extr.sub":
             assert "--save-samples" in args and "--resample-time-marginalization" in args
