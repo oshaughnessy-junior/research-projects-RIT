@@ -65,3 +65,32 @@ def test_cip_rejects_cupy_backend_for_other_fit_methods():
     with pytest.raises(SystemExit):
         run('gp')
     run('gp', load='fit.pkl'); run('gp-matern'); run('rf', backend='sklearn')
+
+
+def test_cip_projection_dispatch_and_av_backend():
+    import ast
+    import pytest
+    path = Path(__file__).parents[1]/'bin/util_ConstructIntrinsicPosterior_GenericCoordinates.py'
+    tree = ast.parse(path.read_text())
+    guard = next(n for n in tree.body if isinstance(n, ast.If)
+                 and ast.unparse(n.test) == 'opts.gp_matern_projection')
+    gate = next(n for n in ast.walk(tree) if isinstance(n, ast.Call)
+                and ast.unparse(n.func) == 'needs_host_av')
+    def reject(message):
+        raise SystemExit(message)
+    def check(**changes):
+        config = dict(gp_matern_projection='cupy', fit_method='gp-matern',
+                      gp_predict_backend='sklearn', gp_torch_device='auto',
+                      fit_load_gp=None, fit_load_quadratic=None, integrate_prior=False)
+        config.update(changes)
+        env = dict(opts=SimpleNamespace(**config), parser=SimpleNamespace(error=reject),
+                   needs_host_av=mod.needs_host_av)
+        exec(compile(ast.Module(body=[guard], type_ignores=[]), str(path), 'exec'), env)
+        return eval(compile(ast.Expression(gate), str(path), 'eval'), env)
+    assert check()
+    assert not check(gp_matern_projection='numpy')
+    for conflict in [dict(fit_method='gp-periodic'), dict(fit_load_gp='fit'),
+                     dict(fit_load_quadratic='fit'), dict(integrate_prior=True),
+                     dict(gp_predict_backend='cupy')]:
+        with pytest.raises(SystemExit):
+            check(**conflict)

@@ -537,10 +537,12 @@ if not(opts.force_no_adapt):
 ok_lnL_methods = ['GMM', 'adaptive_cartesian', 'adaptive_cartesian_gpu', 'AV', 'NFlow', 'portfolio']
 if opts.av_stop_metric != 'max-weight' and opts.sampler_method != 'AV':
     parser.error('--av-stop-metric kish requires --sampler-method AV')
-if opts.gp_matern_projection and (opts.fit_method != "gp-matern" or opts.gp_predict_backend != "sklearn" or opts.fit_load_gp):
-    parser.error("--gp-matern-projection selects both backends for a fresh gp-matern fit")
 if opts.gp_predict_backend != 'sklearn' and not (opts.fit_method == 'gp-matern' or (opts.fit_method == 'gp' and opts.fit_load_gp)):
     parser.error('--gp-predict-backend cupy applies only to --fit-method gp-matern, or --fit-method gp with --fit-load-gp')
+if opts.gp_matern_projection:
+    if (opts.fit_method != "gp-matern" or opts.gp_predict_backend != "sklearn"
+            or opts.fit_load_gp or opts.fit_load_quadratic is not None or opts.integrate_prior):
+        parser.error("--gp-matern-projection selects both backends for a fresh gp-matern fit")
 bad_lnL_methods = ['default']
 if opts.internal_use_lnL and (opts.sampler_method  in bad_lnL_methods ):
   print(" OPTION MISMATCH : --internal-use-lnL not compatible with", opts.sampler_method, " can only use ", ok_lnL_methods)
@@ -3733,7 +3735,7 @@ elif opts.sampler_method == "GMM":
     sampler = mcsamplerEnsemble.MCSampler()
 elif opts.sampler_method == "AV":
     from RIFT.misc.av_backend import needs_host_av, configure_host_av
-    if needs_host_av(opts.fit_method, opts.gp_predict_backend, opts.gp_torch_device):
+    if needs_host_av(opts.fit_method, opts.gp_matern_projection or opts.gp_predict_backend, opts.gp_torch_device):
         configure_host_av(mcsamplerAdaptiveVolume)
     sampler = mcsamplerAdaptiveVolume.MCSampler()
     opts.internal_use_lnL= True  # required!
