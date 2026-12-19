@@ -43,6 +43,38 @@ def test_observation_noise_and_invalid_input():
         PeriodicGP(x, y, -errors, 0)
 
 
+def test_spin_azimuths_and_mixed_periods(monkeypatch):
+    from RIFT import lalsimutils as lu
+
+    names = ['phi2', 'cos_theta1', 'psi', 'phi1', 'theta2']
+    periods = lu.periodic_fit_columns(names)
+    assert periods == {0: 2*np.pi, 2: np.pi, 3: 2*np.pi}
+    assert lu.periodic_fit_columns(['rf_total_azimuth']) == {0: 2*np.pi}
+    monkeypatch.setitem(lu.periodic_params, 'custom', 5.)
+    assert lu.periodic_fit_columns(['chi1', 'custom']) == {1: 5.}
+
+    rng = np.random.default_rng(37)
+    x = rng.normal(size=(400, len(names)))
+    x[:, [0, 2, 3]] *= 2
+    y = np.cos(x[:, 0]) + np.sin(2*x[:, 2]) - 2*np.cos(x[:, 3]) + x[:, 1]
+    errors = np.full(len(y), .04)
+    q = rng.normal(size=(20, len(names)))
+    model = PeriodicGP(x, y, errors, periods)
+    pred, sd = model.predict(q, return_std=True)
+    for column, period in periods.items():
+        shifted = q.copy()
+        shifted[:, column] += period
+        np.testing.assert_allclose(model.predict(shifted, True), (pred, sd), atol=1e-7)
+        shifted[:, column] -= period/2
+        assert np.max(abs(model.predict(shifted) - pred)) > .5
+    shift = np.array([.71, 0, -.45, 1.1, 0])
+    moved = PeriodicGP(x + shift, y, errors, periods)
+    np.testing.assert_allclose(moved.predict(q + shift), pred, atol=1e-5)
+    for invalid in ({}, {0: 0}, {2: np.inf}, {-1: 1}, {5: 1}):
+        with np.testing.assert_raises(ValueError):
+            PeriodicGP(x, y, errors, invalid)
+
+
 if __name__ == '__main__':
     rng = np.random.default_rng(18)
     for size in (4000, 40000):

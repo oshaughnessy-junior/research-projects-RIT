@@ -1,10 +1,17 @@
 # Experimental periodic fit for CIP
 
-Use `--fit-method gp-periodic` with `--parameter-implied rf_total_azimuth`
-in the existing geometric spin chart. Supply the same sampling coordinates,
-limits and priors as for the forest. CIP identifies the angle by name.
-All other fit coordinates enter as linear variables. This CPU fit supports
-one angle in radians and fresh fits only.
+Select `--fit-method gp-periodic` for a fresh CPU fit. CIP looks up
+every final fit column in `lalsimutils.periodic_fit_columns`. This uses
+`periodic_params` and includes the signed geometric azimuth without
+changing how other tools wrap samples. At least one fit column must
+be periodic. Sampling coordinates alone do not determine the fit.
+
+For polar spins, include `--parameter phi1 --parameter phi2` alongside
+the other parameters. Both azimuths wrap independently at 2π. The
+polar tilts and their cosines remain linear. The geometric chart can
+instead use `--parameter-implied rf_total_azimuth`. A π-periodic
+coordinate such as `psi` completes its first harmonic in π radians.
+Keep the original sampling limits and priors.
 
 The first harmonic distinguishes opposite directions. The second resolves
 two lobes per turn. Each sine and cosine pair shares a length scale, so a

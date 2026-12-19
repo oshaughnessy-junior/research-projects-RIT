@@ -1,4 +1,4 @@
-"""Periodic local Matérn regression for single-angle log likelihoods."""
+"""Periodic local Matérn regression for log likelihoods with periodic coordinates."""
 import numpy as np
 from scipy.linalg import cho_factor, cho_solve
 from scipy.optimize import minimize
@@ -6,10 +6,10 @@ from scipy.spatial import cKDTree
 from scipy.spatial.distance import cdist
 
 
-def _metric(z, y, errors, rng):
+def _metric(z, y, errors, rng, n_linear):
     """Maximize subset marginal likelihood with a shared scale per harmonic."""
-    groups = [z[:, i:i+1] for i in range(z.shape[1] - 4)]
-    groups.extend([z[:, -4:-2], z[:, -2:]])
+    groups = [z[:, i:i+1] for i in range(n_linear)]
+    groups.extend(z[:, i:i+2] for i in range(n_linear, z.shape[1], 2))
     blocks = []
     pool = rng.permutation(np.flatnonzero(y >= np.median(y)))
     for idx in np.array_split(pool[:1200], min(3, max(1, len(pool) // 400))):
@@ -45,7 +45,7 @@ def _metric(z, y, errors, rng):
     if not result.success:
         raise RuntimeError(result.message)
     scales = np.exp(result.x)
-    return np.r_[scales[:-4], np.repeat(scales[-4:-2], 2)], scales[-2], scales[-1]
+    return np.r_[scales[:n_linear], np.repeat(scales[n_linear:-2], 2)], scales[-2], scales[-1]
 
 
 def _kernel(distance):
@@ -57,19 +57,29 @@ class PeriodicGP:
     """Fit a local Matérn-5/2 GP with a constant kernel component.
 
     Neighbor sets change at query time and the mean can jump at boundaries.
-    The azimuth is in radians. Other columns are treated as linear.
+    Pass a mapping from column indices to periods. A single integer
+    selects one angle in radians. Unlisted columns are linear.
     """
 
-    def __init__(self, x, y, errors, angle):
+    def __init__(self, x, y, errors, periods):
         x = np.asarray(x, dtype=float)
         y = np.asarray(y, dtype=float).reshape(-1)
         errors = np.asarray(errors, dtype=float).reshape(-1)
         if (x.ndim != 2 or len(x) < 2 or len(y) != len(x) or len(errors) != len(x)
-                or not 0 <= angle < x.shape[1] or np.any(errors < 0)
+                or np.any(errors < 0)
                 or not all(np.isfinite(a).all() for a in (x, y, errors))):
             raise ValueError("Expected finite aligned training rows and nonnegative errors")
-        self.angle = angle
-        self.linear = np.delete(np.arange(x.shape[1]), angle)
+        if isinstance(periods, (int, np.integer)):
+            periods = {int(periods): 2*np.pi}
+        if not periods or any(not isinstance(i, (int, np.integer)) or not 0 <= i < x.shape[1]
+                              for i in periods):
+            raise ValueError("Expected at least one valid periodic fit column")
+        self.angles = sorted(periods)
+        values = np.array([periods[i] for i in self.angles], dtype=float)
+        if not np.all(np.isfinite(values) & (values > 0)):
+            raise ValueError("Periods must be finite and positive")
+        self.frequencies = 2*np.pi / values
+        self.linear = np.delete(np.arange(x.shape[1]), self.angles)
         # Whiten near the peak without mixing the angular pairs into the chart.
         ref = x[y >= np.quantile(y, .67)][:, self.linear]
         if len(ref) <= len(self.linear):
@@ -83,7 +93,7 @@ class PeriodicGP:
             corr + 1e-8 * np.eye(len(scale))).T) / scale[:, None]
         z = self._embed(x)
         rng = np.random.default_rng(0)
-        self.scales, amplitude, noise = _metric(z, y, errors, rng)
+        self.scales, amplitude, noise = _metric(z, y, errors, rng, len(self.linear))
         self.points = z / self.scales
         diagonal = (errors**2 + noise**2) / amplitude**2 + 1e-10
         self.mean = np.median(y)
@@ -95,15 +105,17 @@ class PeriodicGP:
         self.diagonal = diagonal
 
     def _embed(self, x):
-        phi = x[:, self.angle]
-        return np.column_stack(((x[:, self.linear] - self.center) @ self.transform,
-                                np.cos(phi), np.sin(phi), np.cos(2*phi), np.sin(2*phi)))
+        columns = [(x[:, self.linear] - self.center) @ self.transform]
+        for index, frequency in zip(self.angles, self.frequencies):
+            phi = x[:, index] * frequency
+            columns.extend((np.cos(phi), np.sin(phi), np.cos(2*phi), np.sin(2*phi)))
+        return np.column_stack(columns)
 
     def predict(self, x, return_std=False):
         """Return capped means and optionally uncapped latent standard deviations."""
 
         x = np.asarray(x, dtype=float)
-        if x.ndim != 2 or x.shape[1] != len(self.linear) + 1:
+        if x.ndim != 2 or x.shape[1] != len(self.linear) + len(self.angles):
             raise ValueError("Query columns must match training coordinates")
         out = np.full(len(x), -np.inf)
         if return_std:

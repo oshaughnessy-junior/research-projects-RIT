@@ -3303,13 +3303,15 @@ elif opts.fit_method in ('rf', 'gp-periodic'):
         indx_P_in = indx_P_in[indx]
     if opts.fit_method == 'gp-periodic':
         from RIFT.interpolators.periodic_gp import PeriodicGP
-        if coord_names.count('rf_total_azimuth') != 1:
-            parser.error("gp-periodic requires one rf_total_azimuth fit coordinate")
+        periods = lalsimutils.periodic_fit_columns(coord_names)
+        if not periods:
+            parser.error("gp-periodic needs a periodic fit coordinate, e.g. phi1 or phi2")
         if opts.fit_load_gp or opts.fit_save_gp or opts.fit_save_jax:
             parser.error("gp-periodic supports fresh fits only")
-        model = PeriodicGP(X, Y, Y_err, coord_names.index('rf_total_azimuth'))
+        model = PeriodicGP(X, Y, Y_err, periods)
         my_fit = model.predict
-        print(" Fitted periodic GP with", len(model.points), "rows")
+        print(" Fitted periodic GP with", len(model.points), "rows",
+              [(coord_names[i], period) for i, period in periods.items()])
     else:
         my_fit = fit_rf(X,Y,y_errors=Y_err)
 elif opts.fit_method == 'rf_pca':
