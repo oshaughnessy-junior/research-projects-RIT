@@ -97,3 +97,21 @@ def test_projected_mean_matches_dense_low_rank_conditioning():
     np.testing.assert_allclose(model.predict(q), ref, atol=1e-7, rtol=0)
     shifted, _ = fit_projected_matern(x, y - 100, e, rank=23, batch_size=33, xp=np)
     np.testing.assert_allclose(shifted.predict(q) + 100, ref, atol=1e-6, rtol=0)
+
+
+def test_projected_cuda_duplicate_rows_and_partial_blocks():
+    from RIFT.interpolators.cupy_matern_fit import fit_projected_matern
+    try:
+        import cupy as cp
+        cp.zeros(1) + 1
+    except Exception as exc:
+        pytest.skip("no usable CUDA device: %s" % exc)
+    x, y, e = _interior_data(131)
+    x[30:] = x[np.arange(101) % 30]
+    y[30:] = y[np.arange(101) % 30]
+    e *= np.linspace(.2, 4, len(e))
+    models = [fit_projected_matern(x, y, e, rank=64, xp=xp, batch_size=17,
+                                   optimizer_maxiter=6)[0] for xp in (np, cp)]
+    q = _interior_data(137, seed=9)[0]
+    np.testing.assert_allclose(models[1].predict(q), models[0].predict(q),
+                               rtol=0, atol=1e-6)
