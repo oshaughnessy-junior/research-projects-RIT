@@ -136,6 +136,7 @@ FILES=(
   "$C/test/test_av_retained_density.py"
   "$C/test/test_av_coverage_diagnostic.py"
   "$C/test/test_matern_gp.py"
+  "$C/test/interpolators/test_periodic_gp.py"
   "$C/test/integrators/test_seeding_public_paths.py"
   "$C/test/integrators/test_seeding_reproducibility.py"
   "$C/test/test_mc_error.py"
