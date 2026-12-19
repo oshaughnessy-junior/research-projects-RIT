@@ -150,3 +150,27 @@ def reduce_qvu(h, data_fd, weights, delta_f, n_shift, n_window):
     u = 2.0 * delta_f * (jnp.conj(h) @ hw.T)
     v = 2.0 * delta_f * (jnp.conj(conj_modes(h)) @ hw.T)
     return q.T, u, v
+
+def reduce_rotated_qvu(h, rotation, data_fd, weights, delta_f, n_shift, n_window, radius):
+    """Rotate reduced quantities on an even, centered grid with compact PSD support.
+
+    radius (static bins) defines the inclusive band around DC. Weights outside
+    this interval must be zero. The caller supplies a frequency-independent
+    linear mode map including any complex scale. Q has shape (n_window, K).
+    """
+    n = h.shape[-1]
+    if n % 2 or not 0 <= radius < n // 2 or not 0 < n_window <= n:
+        raise ValueError("need even FFT length, interior radius and valid window")
+    mid = n // 2
+    band = slice(mid - radius, mid + radius + 1)
+    rows = h[:, band]
+    weighted = rows * weights[None, band]
+    u = rows.conj() @ weighted.T
+    # V uses the frequency reflection without conjugation. DC is its own partner.
+    v = rows[:, ::-1] @ weighted.T
+    full = jnp.fft.ifft(2.0 * h.conj() * data_fd * weights, axis=-1)
+    idx = (n_shift + jnp.arange(n_window)) % n
+    q = full[:, idx].T * ((1 - 2 * (idx & 1)) * (n * delta_f))[:, None]
+    return (q @ rotation.conj().T,
+            (2.0 * delta_f) * rotation.conj() @ u @ rotation.T,
+            (2.0 * delta_f) * rotation @ v @ rotation.T)
