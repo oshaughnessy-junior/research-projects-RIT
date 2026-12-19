@@ -75,3 +75,25 @@ def test_cupy_backend_agrees_with_numpy():
     b, _ = fit_matern_gp_cupy(x, y, e, max_train_points=300)
     q = np.random.default_rng(1).uniform(-1, 1, (300, 3))
     assert np.max(np.abs(a.predict(q) - b.predict(q))) < 1e-6
+
+
+def test_projected_mean_matches_dense_low_rank_conditioning():
+    from sklearn.gaussian_process.kernels import Matern
+    from RIFT.interpolators.cupy_matern_fit import fit_projected_matern
+
+    x, y, e = _interior_data(83)
+    e *= np.linspace(0, 4, len(x))
+    model, info = fit_projected_matern(x, y, e, rank=23, batch_size=11, xp=np)
+    assert info["training_rows"] == len(x) and len(model.alpha) == 23
+    q = _interior_data(29, seed=7)[0]
+    kernel = model.constant * Matern(model.length_scale, nu=2.5)
+    u = model.x_train
+    k = kernel((x - model.feature_mean) / model.feature_scale, u)
+    kq = kernel((q - model.feature_mean) / model.feature_scale, u)
+    proj = np.linalg.solve(kernel(u) + info["jitter"] * np.eye(len(u)), k.T)
+    noise = np.maximum((e / model.target_scale)**2, 1e-10) + info["pilot"]["white"]
+    ref = model.target_mean + kq @ proj @ np.linalg.solve(
+        k @ proj + np.diag(noise), y - model.target_mean)
+    np.testing.assert_allclose(model.predict(q), ref, atol=1e-7, rtol=0)
+    shifted, _ = fit_projected_matern(x, y - 100, e, rank=23, batch_size=33, xp=np)
+    np.testing.assert_allclose(shifted.predict(q) + 100, ref, atol=1e-6, rtol=0)

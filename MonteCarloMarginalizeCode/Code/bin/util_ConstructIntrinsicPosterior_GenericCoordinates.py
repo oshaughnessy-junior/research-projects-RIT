@@ -293,9 +293,10 @@ parser.add_argument("--pool-size",default=3,type=int,help="Integer. Number of GP
 parser.add_argument("--fit-load-gp",default=None,type=str,help="Filename of GP fit to load. Overrides fitting process, but user MUST correctly specify coordinate system to interpret the fit with.  Does not override loading and converting the data.")
 parser.add_argument("--fit-save-gp",default=None,type=str,help="Filename base of GP fit to save (.pkl for sklearn; .pt for gp-torch, preserving an existing .pt suffix).")
 parser.add_argument("--gp-predict-backend",default="sklearn",choices=["sklearn","cupy"],help="For loaded --fit-method gp or fresh/loaded gp-matern: opt into exact cached float64 CUDA means for a fitted StandardScaler/Matérn-5/2 sklearn model. Accelerates deterministic means after CPU training without changing the sampler; other kernels are rejected.")
-parser.add_argument("--gp-predict-batch-size",default=4096,type=int,help="Maximum queries per cached CuPy GP prediction block. Used only with --gp-predict-backend cupy.")
+parser.add_argument("--gp-predict-batch-size",default=4096,type=int,help="Maximum queries per cached CuPy GP prediction block. Also bounds projected training blocks.")
 parser.add_argument("--gp-matern-max-train-points",default=4800,type=int,help="Opt-in gp-matern: deterministic balanced training bound; rho1/lnL strata when available, otherwise lnL strata. Fresh exact float64 fit on CPU.")
 parser.add_argument("--gp-matern-optimizer-maxiter",default=25,type=int,help="gp-matern: bounded single L-BFGS-B start; numerical convergence is not interpolation validation.")
+parser.add_argument("--gp-matern-projection", choices=["numpy","cupy"], help="Experimental gp-matern fit and prediction. Use --gp-matern-max-train-points as inducing rank and --gp-predict-batch-size for both stages. All retained rows contribute.")
 parser.add_argument("--gp-matern-seed",default=25062842,type=int,help="gp-matern: deterministic row selection and sklearn seed, independent of sampler randomness.")
 parser.add_argument("--gp-torch-device",default="auto",help="gp-torch device: auto chooses CUDA when available, otherwise CPU; cpu or cuda[:index] selects explicitly.")
 parser.add_argument("--gp-torch-epochs",default=60,type=int,help="Number of exact gp-torch marginal-likelihood optimization steps.")
@@ -536,6 +537,8 @@ if not(opts.force_no_adapt):
 ok_lnL_methods = ['GMM', 'adaptive_cartesian', 'adaptive_cartesian_gpu', 'AV', 'NFlow', 'portfolio']
 if opts.av_stop_metric != 'max-weight' and opts.sampler_method != 'AV':
     parser.error('--av-stop-metric kish requires --sampler-method AV')
+if opts.gp_matern_projection and (opts.fit_method != "gp-matern" or opts.gp_predict_backend != "sklearn" or opts.fit_load_gp):
+    parser.error("--gp-matern-projection selects both backends for a fresh gp-matern fit")
 if opts.gp_predict_backend != 'sklearn' and not (opts.fit_method == 'gp-matern' or (opts.fit_method == 'gp' and opts.fit_load_gp)):
     parser.error('--gp-predict-backend cupy applies only to --fit-method gp-matern, or --fit-method gp with --fit-load-gp')
 bad_lnL_methods = ['default']
@@ -1944,8 +1947,15 @@ def fit_gp_matern(x,y,y_errors=None,rho1=None):
         bound = opts.gp_matern_max_train_points
         if opts.cap_points > 0:
             bound = min(bound,opts.cap_points)
-        model,record = fit_matern_gp(x,y,y_errors,
-            max_train_points=bound,optimizer_maxiter=opts.gp_matern_optimizer_maxiter,
+        fit = fit_matern_gp
+        options = dict(max_train_points=bound)
+        if opts.gp_matern_projection:
+            from RIFT.interpolators.cupy_matern_fit import fit_projected_matern
+            fit = fit_projected_matern
+            options = dict(rank=bound, batch_size=opts.gp_predict_batch_size,
+                           xp=np if opts.gp_matern_projection == "numpy" else None)
+        model,record = fit(x,y,y_errors,**options,
+            optimizer_maxiter=opts.gp_matern_optimizer_maxiter,
             seed=opts.gp_matern_seed,rho1=rho1,feature_names=coord_names,
             provenance={"lnL_shift":float(lnL_shift),"fit_method":"gp-matern"})
         print("GP-MATERN-RECORD",json.dumps(record))
@@ -1953,7 +1963,10 @@ def fit_gp_matern(x,y,y_errors=None,rho1=None):
             joblib.dump(model,opts.fit_save_gp+".pkl")
             with open(opts.fit_save_gp+".meta.json","w") as stream:
                 json.dump(record,stream,indent=2)
-    if opts.gp_predict_backend == "cupy":
+    if opts.fit_load_gp and record.get("recipe") == "projected Matern5/2":
+        model.backend = "cupy" if opts.gp_predict_backend == "cupy" else "numpy"
+        model._device_state = None
+    elif opts.gp_predict_backend == "cupy":
         from RIFT.interpolators.cached_matern_gp import from_sklearn
         model = from_sklearn(model,backend="cupy",batch_size=opts.gp_predict_batch_size)
         print("Fresh/loaded cached CUDA Matérn means: float64")
