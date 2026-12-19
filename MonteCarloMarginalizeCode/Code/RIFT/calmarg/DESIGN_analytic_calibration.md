@@ -46,7 +46,10 @@ time export. Otherwise the workflow uses grid export. Direct ILE runs need
 `--calibration-export-posterior --save-samples` with
 `--fairdraw-extrinsic-output --resample-time-marginalization`. Pair
 `--interpolate-time cubic` or `sinc` with `--time-posterior-export continuous`.
-Grid export requires the native time spacing.
+Grid draws use the same Simpson or trapezoid weights as the integral at
+the native time spacing. Nearest interpolation is discontinuous and only
+supports grid draws. ILE stops on analytic evaluation or export failures
+so a missing event cannot look like a successful run.
 
 Each row of the final `_cal.dat` contains the source parameters and one
 draw of the amplitude and phase nodes per detector, conditional on the

@@ -1658,6 +1658,16 @@ calibration_option_compat.refuse_incompatible_calibration_options(opts)
 if analytic_cal:
     if not (opts.vectorized and opts.gpu and opts.time_marginalization):
         optp.error("analytic calibration requires NoLoop")
+    if (opts.calibration_export_posterior and (opts.save_samples or opts.fairdraw_extrinsic_output)
+            and not (opts.save_samples and opts.output_file and opts.fairdraw_extrinsic_output
+                     and opts.resample_time_marginalization)):
+        optp.error("analytic calibration export requires saved fair draws, an output file and --resample-time-marginalization")
+    if (opts.resample_time_marginalization and opts._time_posterior_export == "grid"
+            and (opts.srate_resample_time_marginalization or 0) > (opts.srate_internal or opts.srate)):
+        optp.error("analytic calibration export requires the native time grid")
+    if (opts.resample_time_marginalization and opts._time_posterior_export == "continuous"
+            and opts._noloop_time_interp == "nearest"):
+        optp.error("continuous analytic time export requires cubic or sinc interpolation")
 
 
 manual_avoid_overflow_logarithm=opts.manual_logarithm_offset
@@ -3712,8 +3722,6 @@ def resample_samples(my_samples,
     raise Exception( ' resample_samples currently only final extrinsic samples; you should NOT have distance marginalization on ')
 
   export_analytic = analytic_cal and opts.calibration_export_posterior
-  if export_analytic and (opts.srate_resample_time_marginalization or 0) > fSample:
-      raise ValueError("analytic calibration export requires the native time grid")
   n_samples = len(my_samples['longitude'])
   print(" Time resampling size : {} ".format(n_samples))
 
@@ -3868,9 +3876,13 @@ def resample_samples(my_samples,
     if opts._time_posterior_export == "grid":
       if export_analytic:
           chosen = np.empty(n_samples, dtype=np.intp)
+      if analytic_cal:
+          from RIFT.calmarg.analytic import grid_probabilities
+          grid_mass = grid_probabilities(lnLt, P.deltaT, opts._time_quadrature)
       indx_list =np.arange(len(tvals))
       for indx in np.arange(n_samples):
-        indx_choose = np.random.choice(indx_list, p=np.exp(lnLt[indx] - lnLt_norm[indx]))
+        probabilities = grid_mass[indx] if analytic_cal else np.exp(lnLt[indx] - lnLt_norm[indx])
+        indx_choose = np.random.choice(indx_list, p=probabilities)
         if export_analytic:
             chosen[indx] = indx_choose
         t_out[indx] = tvals[indx_choose]
@@ -7228,6 +7240,10 @@ def analyze_event(P_list, indx_event, data_dict, psd_dict, fmax, opts,inv_spec_t
         samples["inclination"] = numpy.arccos(samples["inclination"].astype(numpy.float64))
       if opts.declination_cosine_sampler:
         samples["declination"] = numpy.pi/2 - numpy.arccos(samples["declination"].astype(numpy.float64))
+      if analytic_cal and opts.internal_reparam_dl_incl:
+        # The sampler retained D_eff. Both time recovery and the output
+        # columns need the physical luminosity distance, after cos(i) inversion.
+        samples["distance"] = samples["distance"] * _reparam_A_of_incl(samples["inclination"])
       if opts.d_prior_redshift:
         samples['redshift'] = samples['distance'] # new field
         samples['distance']  = redshift_to_distance(samples['distance'])
@@ -7652,6 +7668,9 @@ for indx in numpy.arange(len(P_list)):
   if factored_likelihood.time_quadrature_module.is_gpu_resource_error(exception_failure):
     # A broken GPU context must never become a skipped intrinsic point or a
     # successful empty product, including under legacy soft-failure options.
+    raise
+  if analytic_cal:
+    # Do not return success with a missing posterior or failed factorization.
     raise
   print( "  ===> FAILED ANALYSIS <==== ")
   print( exception_failure)

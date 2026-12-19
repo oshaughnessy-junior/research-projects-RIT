@@ -336,3 +336,65 @@ def test_continuous_calibration_export(tmp_path, correct):
                        "--interpolate-time", "cubic", "--time-marginalization-quadrature", "trapezoid")
     assert proc.returncode == 0, proc.stdout[-3500:]
     _check_exports(tmp_path, proc)
+
+
+@pytest.mark.parametrize("rule,weights", [("simpson", [1, 4, 1]), ("trapezoid", [1, 2, 1])])
+def test_grid_draw_measure(rule, weights):
+    from RIFT.calmarg.analytic import grid_probabilities
+    values = np.array([[1., 1., 1.], [10., 2., 1.]])
+    raw = np.log(values) + 1000.
+    mass = grid_probabilities(raw, 1/2048, rule)
+    expected = values * weights
+    np.testing.assert_allclose(mass, expected/expected.sum(axis=1, keepdims=True))
+    np.testing.assert_array_equal(raw, np.log(values) + 1000.)
+
+
+def test_refuse_nearest_continuous(tmp_path):
+    from test_calexport_multievent import _make_fixture, _run_driver
+    proc = _run_driver(_make_fixture(tmp_path), "--calibration-analytic-only",
+                       "--interpolate-time", "nearest", "--time-posterior-export", "continuous")
+    assert proc.returncode != 0 and "requires cubic or sinc" in proc.stdout, proc.stdout[-2000:]
+
+
+def test_device_parity_batch_and_invalid_precision():
+    import os
+    if not os.getenv("RIFT_TEST_CUDA"):
+        pytest.skip("set RIFT_TEST_CUDA=1 on a GPU worker")
+    import cupy as cp
+    prior = dict(node_log_f=np.linspace(np.log10(30), np.log10(900), 3),
+                 mean=np.array([1., .99, 1., .01, 0., .02]), sigma=np.full(6, .02))
+    run = fixture(half_window=3, copies=513)(response_basis(prior, 4, 1/2048, 30, 900), True)
+    actual = run(xpy=cp, time_interp="cubic")
+    assert actual.shape == (1026,)
+    np.testing.assert_allclose(cp.asnumpy(actual), run(time_interp="cubic"), rtol=2e-9, atol=2e-8)
+    with pytest.raises(np.linalg.LinAlgError):
+        marginal(cp.zeros((1, 2, 1)), cp.asarray([[1.], [0.], [-2.]]), xp=cp)
+
+
+def test_grid_upsampling_refused_before_integration(tmp_path):
+    from test_calexport_multievent import _make_fixture, _run_driver
+    proc = _run_driver(_make_fixture(tmp_path), "--calibration-analytic-only",
+                       "--time-posterior-export", "grid", "--srate-resample-time-marginalization", "4096")
+    assert proc.returncode != 0 and "requires the native time grid" in proc.stdout, proc.stdout[-2000:]
+
+
+def test_failed_analytic_export_is_fatal(tmp_path):
+    from test_calexport_multievent import _make_fixture, _run_driver
+    d = _make_fixture(tmp_path)
+    (tmp_path/"out.xml_0_cal.dat").mkdir()
+    proc = _run_driver(d, "--calibration-analytic-only", "--time-posterior-export", "grid",
+                       "--n-max", "128", "--n-chunk", "128", "--data-integration-window-half", ".002")
+    assert proc.returncode != 0 and "IsADirectoryError" in proc.stdout, proc.stdout[-2000:]
+
+
+def test_reparam_export_uses_physical_distance(tmp_path):
+    from test_calexport_multievent import _make_fixture, _run_driver, _check_exports
+    proc = _run_driver(_make_fixture(tmp_path), "--calibration-analytic-only",
+                       "--internal-reparam-dl-incl", "--d-min", "100", "--d-max", "300",
+                       "--time-posterior-export", "grid", "--n-max", "256", "--n-chunk", "256",
+                       "--data-integration-window-half", ".002")
+    assert proc.returncode == 0, proc.stdout[-2000:]
+    _check_exports(tmp_path, proc)
+    for i in range(2):
+        data = np.genfromtxt(tmp_path/("out.xml_%d_cal.dat" % i), names=True)
+        assert np.all((data["distance"] >= 100) & (data["distance"] <= 300))

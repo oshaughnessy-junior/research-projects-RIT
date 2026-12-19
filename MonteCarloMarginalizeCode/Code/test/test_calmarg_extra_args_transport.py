@@ -355,7 +355,8 @@ def test_analytic_calibration_workflow(tmp_path, mode, gpu):
     if mode == "analytic-correction":
         flags.append("16")
     if gpu:
-        flags.extend(["--internal-ile-interpolate-time", "sinc"])
+        flags.extend(["--internal-ile-interpolate-time", "sinc",
+                      "--internal-ile-time-marginalization-quadrature", "trapezoid"])
     proc, run = _build(tmp_path, "analytic", flags, ini_fn=explicit_distance)
     assert proc.returncode == 0, proc.stdout[-3000:]
     for name in ("ILE.sub", "ILE_extr.sub", "ILE_puff.sub"):
@@ -368,9 +369,21 @@ def test_analytic_calibration_workflow(tmp_path, mode, gpu):
         assert ("--force-gpu-only" in args) == gpu
         if gpu:
             assert "--interpolate-time sinc" in args
+            assert "--time-marginalization-quadrature trapezoid" in args
         if mode == "analytic-correction":
             assert "--calibration-analytic-correction 16" in args
             if not gpu:
                 assert "--interpolate-time nearest" in args
         if name == "ILE_extr.sub":
             assert "--save-samples" in args and "--resample-time-marginalization" in args
+
+
+@pytest.mark.parametrize("flag,diagnostic", [
+    ("--lisa-known-sky", "unavailable with --lisa-known-sky"),
+    ("--ile-no-gpu", "cannot combine --ile-force-gpu and --ile-no-gpu"),
+])
+def test_incompatible_analytic_workflows(tmp_path, flag, diagnostic):
+    args = ["--calmarg-envelope-directory", str(tmp_path), "--calmarg-analytic-only",
+            "--ile-force-gpu", flag]
+    proc, _ = _build(tmp_path, "unsupported", args)
+    assert proc.returncode and diagnostic in proc.stdout, proc.stdout[-2000:]

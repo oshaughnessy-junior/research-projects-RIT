@@ -1118,6 +1118,10 @@ if opts.internal_ile_time_marginalization_quadrature is not None:
     _tq_early = ""
     if opts.calmarg_envelope_directory:
         _tq_early += " --calibration-envelope-directory " + str(opts.calmarg_envelope_directory)
+        if opts.calmarg_analytic_only:
+            _tq_early += " --calibration-analytic-only"
+        if opts.calmarg_analytic_correction is not None:
+            _tq_early += " --calibration-analytic-correction " + str(opts.calmarg_analytic_correction)
     if opts.manual_extra_ile_args:
         _tq_early += " " + str(opts.manual_extra_ile_args)
     if _tq_early:
@@ -1195,6 +1199,8 @@ if opts.calibration_reweighting_adaptive:
             f"--adaptive-expected-count {int(opts.n_output_samples_last)}").strip()
 
 if opts.lisa_known_sky:
+    if opts.calmarg_analytic_only or opts.calmarg_analytic_correction is not None:
+        parser.error("analytic calibration is unavailable with --lisa-known-sky")
     run_lisa_known_sky_surface(opts)
     sys.exit(0)
 
@@ -1429,6 +1435,8 @@ analytic_cal = opts.calmarg_analytic_only or opts.calmarg_analytic_correction is
 if analytic_cal:
     if not opts.calmarg_envelope_directory:
         parser.error("analytic calibration needs --calmarg-envelope-directory")
+    if opts.ile_force_gpu and opts.ile_no_gpu:
+        parser.error("analytic calibration cannot combine --ile-force-gpu and --ile-no-gpu")
     if opts.ile_xpu or opts.internal_ile_inner_product not in (None, "fd-diagonal"):
         parser.error("analytic calibration requires FD NoLoop workers without --ile-xpu")
     if opts.internal_marginalize_distance or opts.export_marginal_distance_grid or opts.export_distance_slices:

@@ -59,6 +59,15 @@ def marginal(q, upper, correction=None, projection=None, draw_rng=None, xp=np):
     arrival times with one Cholesky factor per point. With draw_rng, pass
     only the selected bin of each row and return one standardized draw.
     """
+    if xp is np:
+        return _reduce(q, upper, correction, projection, draw_rng, xp)
+    # CuPy otherwise permits a failed factorization to return invalid data.
+    import cupyx
+    with cupyx.errstate(linalg="raise"):
+        return _reduce(q, upper, correction, projection, draw_rng, xp)
+
+
+def _reduce(q, upper, correction, projection, draw_rng, xp):
     points, n, _ = q.shape
     i, j = np.triu_indices(n)
     H = xp.empty((points, n, n))
@@ -213,6 +222,17 @@ def _time_taps(interp, u):
         return zip(range(-1, 3), (-u*(u-1)*(u-2)/6, (u+1)*(u-1)*(u-2)/2,
                                   -(u+1)*u*(u-2)/2, (u+1)*u*(u-1)/6))
     raise ValueError("unknown time interpolation")
+
+
+def grid_probabilities(lnLt, dt, quadrature):
+    """Use the integration measure for time draws, leaving the reported lnL untouched."""
+    from RIFT.likelihood.factored_likelihood import time_quadrature_rule, _simps_weights
+    weights = _simps_weights(time_quadrature_rule(quadrature), lnLt.shape[1], dt, np)
+    mass = lnLt - lnLt.max(axis=1, keepdims=True)
+    np.exp(mass, out=mass)
+    mass *= weights
+    mass /= mass.sum(axis=1, keepdims=True)
+    return mass
 
 
 def physical_nodes(draws, prior):
