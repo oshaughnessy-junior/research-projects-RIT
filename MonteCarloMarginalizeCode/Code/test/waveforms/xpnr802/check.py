@@ -1,6 +1,6 @@
 """Independent dense LAL signed-mode and conditioned likelihood gates."""
 
-import sys
+import os
 from unittest.mock import patch
 import numpy as np
 import cupy as cp
@@ -16,10 +16,12 @@ cases = list(zip(*points()))[:3] + [
 ]
 
 
-def modes(p, t):
+def modes(p, t, cuda_evolution):
     a, b, u, v = p
     mid = t * 2048
-    packet = device.prepare(*p, dist, 0.2, 0.3, 20.0, 20.0, 1 / t, mid + 1)
+    packet = device.prepare(
+        *p, dist, 0.2, 0.3, 20.0, 20.0, 1 / t, mid + 1, cuda_evolution=cuda_evolution
+    )
     idx = np.arange(20 * t, 800 * t)
     cols = mid + np.r_[-idx, idx]
 
@@ -72,7 +74,7 @@ def modes(p, t):
         assert np.isfinite(e).all() and e.max() < 1e-3
 
 
-def likelihood(p, t):
+def likelihood(p, t, cuda_evolution):
     import check_resident_lframe as c
 
     if c.fl.cupy is not cp or c.fl.distMpcRef != 1000:
@@ -80,17 +82,19 @@ def likelihood(p, t):
 
     def generate(model, *args, xp):
         assert model == "XPNR" and xp is cp
-        return device.twist(device.prepare(*args), 1 / t, verify=True)
+        return device.twist(
+            device.prepare(*args, cuda_evolution=cuda_evolution), 1 / t, verify=True
+        )
 
     # Only replace the candidate generator. CPU std_and_conj_hlmoff still
-    # calls the untouched LAL dispatcher. Keep the stricter hybrid gates.
+    # calls the untouched LAL dispatcher. Use native tolerances only with GPU evolution.
     with patch.object(bridge, "lal_modes", side_effect=generate) as hook:
-        assert c.check(p, t, "XPNR")
+        assert c.check(p, t, "XPNR", native=cuda_evolution)
         assert hook.call_count == 1
     print("path", c.nl.__name__, t, p[0])
 
 
-def profile():
+def profile(cuda_evolution):
     from time import perf_counter
 
     # Every output crosses back to host, even if the next stage could use it
@@ -103,7 +107,7 @@ def profile():
                     cp.cuda.get_current_stream().synchronize()
                     start = perf_counter()
                     if native:
-                        packet = device.prepare(*args)
+                        packet = device.prepare(*args, cuda_evolution=cuda_evolution)
                         ready = perf_counter()
                         arr = device.twist(packet, 1 / t)
                     else:
@@ -138,13 +142,25 @@ if __name__ == "__main__":
         ls.__version__,
         cp.__version__,
     )
-    for t in [8, 16]:
-        for p in cases:
-            modes(p, t)
+    import argparse
+
+    parser = argparse.ArgumentParser()
+    parser.add_argument("--cuda-evolution", action="store_true")
+    parser.add_argument("--profile", action="store_true")
+    args = parser.parse_args()
+    print("evolution", "CUDA" if args.cuda_evolution else "LAL")
+    if "RIFT_CHECK_XPNR_SEEDS" in os.environ:
+        raise RuntimeError("seed comparison is enabled internally only for mode checks")
+    with patch.dict(
+        os.environ, {"RIFT_CHECK_XPNR_SEEDS": "1"} if args.cuda_evolution else {}
+    ):
+        for t in [8, 16]:
+            for p in cases:
+                modes(p, t, args.cuda_evolution)
     print("signed modes passed")
     for t in [8, 16]:
         for p in cases:
-            likelihood(p, t)
+            likelihood(p, t, args.cuda_evolution)
     print("NoLoop passed")
-    if sys.argv[1:] == ["--profile"]:
-        profile()
+    if args.profile:
+        profile(args.cuda_evolution)

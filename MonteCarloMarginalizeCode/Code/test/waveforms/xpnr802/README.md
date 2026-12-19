@@ -57,3 +57,7 @@ The optional profile runs only after both checks. Each timing row gives
 duration, repetition, case index, route and seconds for host preparation,
 device work including upload, full return and total. Discard repetition
 zero for warm statistics.
+
+For the separate CUDA spin evolution and coprecessing seed experiment,
+see [cuda802](cuda802/README.md). Run the default command above to retain
+the original host-evolution control and its original tolerances.

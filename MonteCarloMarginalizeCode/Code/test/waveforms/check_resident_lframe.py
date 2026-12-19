@@ -115,7 +115,7 @@ def likelihood(H, C, D, distance, xp):
     return x, y, logsumexp(y) - np.log(len(y) * (times[-1] - times[0]))
 
 
-def compare(P, opts, H, C, reference, model):
+def compare(P, opts, H, C, reference, model, *, native=False):
     global w, df
     df = P.deltaF
     n = H.shape[-1]
@@ -147,10 +147,12 @@ def compare(P, opts, H, C, reference, model):
         control = difference(likelihood(*stack(other), D, distance, np))
         print("symmetric", int(1 / df), P.m1 / lal.MSUN_SI, *control)
         assert np.isfinite(control).all() and control[0] > 1e-4
-    return np.all(delta < ([0.05, 0.05, 0.01] if model == "NNLO102" else 1e-7))
+    return np.all(
+        delta < ([0.05, 0.05, 0.01] if native or model == "NNLO102" else 1e-7)
+    )
 
 
-def check(p, T, model):
+def check(p, T, model, *, native=False):
     a, b, c, d = p
     P = lsu.ChooseWaveformParams()
     P.m1, P.m2 = a * lal.MSUN_SI, b * lal.MSUN_SI
@@ -178,8 +180,8 @@ def check(p, T, model):
             )
         )
     print("paired", T, model, a, *errors)
-    return compare(P, opts, H, C, reference, model) and np.all(
-        np.array(errors) < (1e-3 if model == "NNLO102" else 1e-10)
+    return compare(P, opts, H, C, reference, model, native=native) and np.all(
+        np.array(errors) < (1e-3 if native or model == "NNLO102" else 1e-10)
     )
 
 

@@ -18,6 +18,14 @@ extern LALDict *IMRPhenomXPHM_setup_mode_array(LALDict *);
 #define OK(x) CHECK((x) == XLAL_SUCCESS)
 #define PARAM(key, val) OK(XLALSimInspiralWaveformParamsInsertPhenom##key(opts, val))
 
+#ifdef XPNR_CUDA
+extern int spin_calls;
+static int seed_calls;
+static int verify_seeds;
+extern void cuda_seed(IMRPhenomXWaveformStruct *,LALDict *,int,int,int,int,
+                      double *,double *,size_t);
+#endif
+
 static void emit(const double *x, size_t n) {
     CHECK(fwrite(x, sizeof(double), n, stdout) == n);
 }
@@ -25,7 +33,7 @@ static void emit(const double *x, size_t n) {
 /* 8.0.2 antisymmetric connection constants and the intrinsic alpha.
  * The latter is evaluated directly, not through the twist interpolant. */
 static void asym(IMRPhenomXWaveformStruct *w, IMRPhenomXPrecessionStruct *p,
-                 LALDict *opts, size_t first, size_t n) {
+                 LALDict *opts, size_t first, size_t n, const double *seed_phase) {
     IMRPhenomXPhaseCoefficients ph = {0};
     OK(IMRPhenomXGetPhaseCoefficients(w, &ph));
     IMRPhenomX_Phase_22_ConnectionCoefficients(w, &ph);
@@ -37,6 +45,10 @@ static void asym(IMRPhenomXWaveformStruct *w, IMRPhenomXPrecessionStruct *p,
     emit(meta, 8);
     REAL8Sequence *f = XLALCreateREAL8Sequence(n), *alpha = XLALCreateREAL8Sequence(n);
     CHECK(f && alpha);
+    if (seed_phase) {
+        emit(seed_phase,n);
+        for(size_t i=0;i<n;i++) f->data[i]=(i+first)*w->deltaF;
+    } else {
     IMRPhenomX_UsefulPowers u;
     OK(IMRPhenomX_Initialize_Powers(&u, w->MfRef));
     double ref = 2*w->phi0 + LAL_PI_4 - b*w->MfRef -
@@ -47,6 +59,7 @@ static void asym(IMRPhenomXWaveformStruct *w, IMRPhenomXPrecessionStruct *p,
         OK(IMRPhenomX_Initialize_Powers(&u, mf));
         double phase = IMRPhenomX_Phase_22(mf, &u, &ph, w)/w->eta + b*mf + ref;
         emit(&phase, 1);
+    }
     }
     OK(IMRPhenomX_PNR_GeneratePNRAlphaForAntisymmetry(alpha, f, w, p, opts));
     emit(alpha->data, n);
@@ -75,7 +88,13 @@ static void packet(double *x, int l, int min_m) {
     OK(IMRPhenomXSetWaveformVariables(w,x[0],x[1],x[4],x[7],df,20,x[9],20,2048,x[8],x[10],opts,0));
     p->M_MIN = min_m;
     p->M_MAX = p->L_MAX_PNR = l;
+#ifdef XPNR_CUDA
+    int before=spin_calls;
+#endif
     OK(IMRPhenomXGetAndSetPrecessionVariables(w,p,x[0],x[1],x[2],x[3],x[4],x[5],x[6],x[7],opts,0));
+#ifdef XPNR_CUDA
+    CHECK(spin_calls>before && p->IMRPhenomXPrecVersion==330);
+#endif
     CHECK(p->precessing_tag == 3 && p->IMRPhenomXPNRUseTunedAngles && p->IMRPhenomXAntisymmetricWaveform);
     OK(IMRPhenomX_Initialize_Euler_Angles(w,p,opts));
     CHECK(IMRPhenomXPHM_setup_mode_array(opts) == opts);
@@ -98,19 +117,48 @@ static void packet(double *x, int l, int min_m) {
     for (int k=(l==4?4:l-1); k<=l; ++k) {
         COMPLEX16FrequencySeries *h=NULL;
         double map[]={0,0,0};
-        if (l==2 && k==2) {
-            OK(IMRPhenomXASGenerateFD(&h,&range,w,opts));
-            asym(w,p,opts,first,n);
-        } else {
-            OK(IMRPhenomXHMGenerateFDOneMode(&h,&range,w,l,k,opts));
+        const int quad=l==2 && k==2;
+        double *phase=NULL, *seed=NULL;
+#ifdef XPNR_CUDA
+        phase=malloc(n*sizeof(*phase));
+        seed=malloc(2*n*sizeof(*seed));
+        CHECK(seed && phase);
+        IMRPhenomXWaveformStruct ref=*w;
+        cuda_seed(w,opts,l,k,first,n,seed,phase,sizeof(*w));
+        ++seed_calls;
+        if (verify_seeds) {
+            if (quad) OK(IMRPhenomXASGenerateFD(&h,&range,&ref,opts));
+            else OK(IMRPhenomXHMGenerateFDOneMode(&h,&range,&ref,l,k,opts));
+            CHECK(h && h->data->length>=first+n);
+            double err=0, norm=0;
+            for(size_t j=0;j<n;j++) {
+                double complex z=h->data->data[first+j];
+                double e=cabs(z-(seed[2*j]+I*seed[2*j+1]));
+                err+=e*e;
+                norm+=creal(z*conj(z));
+            }
+            fprintf(stderr,"seed %d %d %d %.12g\n",l,k,min_m,sqrt(err/norm));
+            CHECK(norm>0 && err<1e-16*norm);
+        }
+#else
+        if (quad) OK(IMRPhenomXASGenerateFD(&h,&range,w,opts));
+        else OK(IMRPhenomXHMGenerateFDOneMode(&h,&range,w,l,k,opts));
+        CHECK(h && h->data->length>=first+n);
+        seed=(double *)(h->data->data+first);
+#endif
+        if (quad) asym(w,p,opts,first,n,phase);
+        else {
             map[2]=IMRPhenomXHM_GenerateRingdownFrequency(l,k,w);
             OK(IMRPhenomX_PNR_LinearFrequencyMapTransitionFrequencies(
                 map,map+1,k,head[3],map[2],p));
         }
-        CHECK(h && h->data->length>=first+n);
         emit(map,3);
-        emit((double *)(h->data->data+first),2*n);
-        XLALDestroyCOMPLEX16FrequencySeries(h);
+        emit(seed,2*n);
+#ifdef XPNR_CUDA
+        free(seed);
+        free(phase);
+#endif
+        if(h) XLALDestroyCOMPLEX16FrequencySeries(h);
     }
     gsl_spline_free(s.alpha_spline);
     gsl_spline_free(s.beta_spline);
@@ -130,10 +178,17 @@ static void packet(double *x, int l, int min_m) {
 }
 
 int main(void) {
+#ifdef XPNR_CUDA
+    verify_seeds=getenv("RIFT_CHECK_XPNR_SEEDS")!=NULL;
+#endif
     double x[12];
     CHECK(fread(x,sizeof(double),12,stdin)==12);
     CHECK(x[11]==0.125 || x[11]==0.0625);
     for (int l=2;l<=4;++l)
         for (int m=1;m<=l;++m) packet(x,l,m);
+#ifdef XPNR_CUDA
+    CHECK(seed_calls==14 && spin_calls>=9);
+    fprintf(stderr,"cuda_calls %d %d\n",spin_calls,seed_calls);
+#endif
     return fflush(stdout)!=0;
 }

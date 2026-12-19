@@ -1,0 +1,102 @@
+// GPL-2.0-or-later. Host fits and device evaluation of the dense XPNR seeds.
+#include <lal/LALSimIMR.h>
+#include "LALSimIMRPhenomXPHM.h"
+#include "LALSimIMRPhenomX_PNR.h"
+#include <thrust/complex.h>
+#include <cuda_runtime.h>
+
+using Complex=thrust::complex<double>;
+template<class V>
+__device__ Complex zload(const V& value) {
+    using T=typename std::conditional<sizeof(V)==16,double,float>::type;
+    auto xy=reinterpret_cast<const T*>(&value);
+    return Complex(xy[0],xy[1]);
+}
+#define I Complex(0.,1.)
+#define cabs thrust::abs
+#define carg thrust::arg
+#define cexp thrust::exp
+#define conj thrust::conj
+__device__ __constant__ IMRPhenomX_UsefulPowers pi_powers;
+#include "seeds.inc"
+
+struct Fits {
+    IMRPhenomXWaveformStruct w;
+    IMRPhenomXAmpCoefficients a;
+    IMRPhenomXPhaseCoefficients p;
+    IMRPhenomXHMWaveformStruct hm;
+    IMRPhenomXHMAmpCoefficients ha;
+    IMRPhenomXHMPhaseCoefficients hp;
+    double shift,ref;
+};
+
+__global__ void evaluate(Fits *f,int l,int k,int start,int n,double2 *out,double *unwrapped){
+    int i=blockIdx.x*blockDim.x+threadIdx.x;
+    if(i>=n)return;
+    auto *w=&f->w;
+    double mf=w->M_sec*((i+start)*w->deltaF);
+    IMRPhenomX_UsefulPowers u;
+    dev_IMRPhenomX_Initialize_Powers(&u,mf);
+    double amp,phi;
+    if(l==2 && k==2){
+        amp=dev_IMRPhenomX_Amplitude_22(mf,&u,&f->a,w);
+        phi=dev_IMRPhenomX_Phase_22(mf,&u,&f->p,w)/w->eta+f->shift*mf+f->ref;
+        unwrapped[i]=phi;
+    }else if(f->hm.MixingOn){
+        amp=dev_IMRPhenomXHM_Amplitude_ModeMixing(&u,&f->ha,&f->hp,&f->hm,&f->a,&f->p,w);
+        phi=dev_IMRPhenomXHM_Phase_ModeMixing(&u,&f->ha,&f->hp,&f->hm,&f->a,&f->p,w);
+    }else{
+        amp=dev_IMRPhenomXHM_Amplitude_noModeMixing(&u,&f->ha,&f->hm);
+        phi=dev_IMRPhenomXHM_Phase_noModeMixing(&u,&f->hp,&f->hm,w);
+    }
+    amp*=l%2?-w->amp0:w->amp0;
+    out[i]=make_double2(amp*cos(phi),amp*sin(phi));
+}
+
+#define CUDA(call) do {cudaError_t e=(call); if(e!=cudaSuccess){ \
+    fprintf(stderr,"%s: %s\n",#call,cudaGetErrorString(e)); abort();}}while(0)
+
+extern "C" void cuda_seed(IMRPhenomXWaveformStruct *w,LALDict *opts,int l,int k,
+                          int first,int n,double *h,double *phase,size_t wfbytes) {
+    if(wfbytes!=sizeof(*w) || w->IMRPhenomXPNRForceXHMAlignment)abort();
+    Fits f{};
+    if(l==2 && k==2){
+        if(IMRPhenomXGetAmplitudeCoefficients(w,&f.a) || IMRPhenomXGetPhaseCoefficients(w,&f.p))abort();
+        IMRPhenomX_Phase_22_ConnectionCoefficients(w,&f.p);
+        f.shift=IMRPhenomX_TimeShift_22(&f.p,w);
+        IMRPhenomX_UsefulPowers u;
+        IMRPhenomX_Initialize_Powers(&u,w->MfRef);
+        f.ref=2*w->phi0+LAL_PI_4-f.shift*w->MfRef-IMRPhenomX_Phase_22(w->MfRef,&u,&f.p,w)/w->eta;
+    }else{
+        QNMFits q{};
+        IMRPhenomXHM_Initialize_QNMs(&q);
+        IMRPhenomXHM_SetHMWaveformVariables(l,k,&f.hm,w,&q,opts);
+        if(f.hm.Ampzero || f.hm.IMRPhenomXHMReleaseVersion!=122019)abort();
+        if(IMRPhenomXGetPhaseCoefficients(w,&f.p))abort();
+        IMRPhenomXHM_FillAmpFitsArray(&f.ha);
+        IMRPhenomXHM_FillPhaseFitsArray(&f.hp);
+        if(f.hm.MixingOn){
+            GetSpheroidalCoefficients(&f.hp,&f.p,&f.hm,w);
+            if(IMRPhenomXGetAmplitudeCoefficients(w,&f.a))abort();
+        }
+        IMRPhenomXHM_GetAmplitudeCoefficients(&f.ha,&f.hp,&f.a,&f.p,&f.hm,w);
+        IMRPhenomXHM_GetPhaseCoefficients(&f.ha,&f.hp,&f.a,&f.p,&f.hm,w,opts);
+        if(f.hm.AmpEMR==1)abort(); // alternate polynomial mutates its coefficients
+    }
+    f.w=*w;
+    Fits *d;
+    double2 *out;
+    double *unwrapped;
+    CUDA(cudaMemcpyToSymbol(pi_powers,&powers_of_lalpi,sizeof(pi_powers)));
+    CUDA(cudaMalloc(&d,sizeof(f)));
+    CUDA(cudaMemcpy(d,&f,sizeof(f),cudaMemcpyHostToDevice));
+    CUDA(cudaMalloc(&out,n*sizeof(double2)));
+    CUDA(cudaMalloc(&unwrapped,n*sizeof(double)));
+    evaluate<<<(n+127)/128,128>>>(d,l,k,first,n,out,unwrapped);
+    CUDA(cudaGetLastError());
+    CUDA(cudaMemcpy(h,out,n*sizeof(double2),cudaMemcpyDeviceToHost));
+    if(l==2 && k==2)CUDA(cudaMemcpy(phase,unwrapped,n*sizeof(double),cudaMemcpyDeviceToHost));
+    CUDA(cudaFree(unwrapped));
+    CUDA(cudaFree(out));
+    CUDA(cudaFree(d));
+}
