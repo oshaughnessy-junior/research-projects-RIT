@@ -27,9 +27,10 @@ Three things are checked.
     when it was written.)
 
 (b) DRIVER-LEVEL GATING (executed, on the driver's own source expressions).
-    bin/integrate_likelihood_extrinsic_batchmode chooses, at three NoLoop call sites,
+    Analytic mode selects the analytic method for integration and grid time export.
+    With this mode off the three integration sites (including the glitch wrapper) use
         cal_method = ('fused' if <cond> and opts._noloop_time_interp == 'nearest' else 'loop')
-    and, at two of them,
+    and two also use
         cal_distmarg = (cal_distmarg_dict if opts._noloop_time_interp == 'nearest' else None).
     Rather than restate those expressions (which would test nothing), this test PARSES the
     driver with `ast`, extracts the actual keyword-argument expressions from the actual
@@ -158,7 +159,7 @@ def _noloop_call_sites():
             continue
         fn = node.func
         name = fn.attr if isinstance(fn, ast.Attribute) else getattr(fn, 'id', None)
-        if name != _NOLOOP_NAME:
+        if name not in (_NOLOOP_NAME, '_noloop_glitch'):
             continue
         kws = dict((kw.arg, kw.value) for kw in node.keywords if kw.arg)
         sites.append((node.lineno, kws))
@@ -202,15 +203,23 @@ def test_b_driver_gating_expressions():
         "no conditional cal_method expression found -- the fused/loop gate has disappeared"
     print("(b) conditional cal_method gates at lines %s" % [ln for ln, _, _ in conditional])
 
+    analytic_sites = []
     for lineno, kws, cm_expr in conditional:
+        if 'cal_correction' in kws:
+            # Integrated likelihood and grid time export must agree. The
+            # export cannot use a fused kernel even on the nearest grid.
+            analytic_sites.append('return_lnLt' in kws)
+            for interp in fl.TIME_INTERP_CHOICES:
+                assert _eval_expr(cm_expr, dict(analytic_cal=True, use_fused_calmarg=False,
+                                               opts=_Opts(interp))) == 'analytic'
         cd_expr = kws.get('cal_distmarg')
         for gate in (True, False):
             for interp in fl.TIME_INTERP_CHOICES:
-                ns = {'use_fused_calmarg': gate,
+                ns = {'use_fused_calmarg': gate, 'analytic_cal': False,
                       'cal_distmarg_dict': (sentinel if gate else None),
                       'opts': _Opts(interp)}
                 got = _eval_expr(cm_expr, ns)
-                want = 'fused' if (gate and interp == 'nearest') else 'loop'
+                want = 'fused' if (gate and interp == 'nearest' and 'return_lnLt' not in kws) else 'loop'
                 assert got == want, \
                     "driver line %d: cal_method evaluated to %r for gate=%s, stencil=%r; " \
                     "expected %r" % (lineno, got, gate, interp, want)
@@ -220,15 +229,17 @@ def test_b_driver_gating_expressions():
                     assert got_cd == want_cd, \
                         "driver line %d: cal_distmarg evaluated to %r for gate=%s, " \
                         "stencil=%r; expected %r" % (lineno, got_cd, gate, interp, want_cd)
-        print("(b)   line %-5d cal_method -> fused iff (gate and nearest); "
+        print("(b)   line %-5d cal_method -> fused only for nearest integration; "
               "cal_distmarg %s"
               % (lineno, "gated on nearest" if cd_expr is not None else "(not passed)"))
+
+    assert sorted(analytic_sites) == [False, True], "need analytic integration and time export"
 
     # There must be no route by which a non-nearest stencil reaches the fused kernel.
     for lineno, kws, cm_expr in conditional:
         for interp in ('cubic', 'sinc'):
             for gate in (True, False):
-                ns = {'use_fused_calmarg': gate,
+                ns = {'use_fused_calmarg': gate, 'analytic_cal': False,
                       'cal_distmarg_dict': (sentinel if gate else None),
                       'opts': _Opts(interp)}
                 assert _eval_expr(cm_expr, ns) == 'loop', \
