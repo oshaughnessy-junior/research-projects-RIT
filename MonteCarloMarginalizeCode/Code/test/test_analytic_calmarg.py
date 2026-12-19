@@ -54,11 +54,11 @@ def fixture(half_window=4, copies=1):
     for name in ('phi', 'theta', 'psi', 'incl', 'phiref', 'dist'):
         setattr(vec, name, np.tile(getattr(vec, name), copies))
 
-    def prepare(columns, analytic):
+    def prepare(columns, analytic, correction=None):
         _, u, v, q, _, _, uc, vc = fl.PrecomputeLikelihoodTerms(
             t, .1, P, data, psd, 2, 900, analyticPSD_Q=True, verbose=False,
             quiet=True, skip_interpolation=True, calibration_realizations={'H1': columns},
-            return_calibration_crossterms=True, analytic_calibration=analytic)
+            return_calibration_crossterms=True, analytic_calibration=analytic, cal_correction=correction)
         keys = list(q['H1'])
         nk, kn, _, U, V, Q, _, epoch = fl.PackLikelihoodDataStructuresAsArrays(
             keys, None, q['H1'], u['H1'], v['H1'])
@@ -68,7 +68,7 @@ def fixture(half_window=4, copies=1):
             return fl.DiscreteFactoredLogLikelihoodViaArrayVectorNoLoop(
                 np.arange(-half_window, half_window+1)*dt, vec, *[{'H1': x} for x in (nk, Q, U, V, epoch)],
                 n_cal=columns.shape[1], cal_method='analytic' if analytic else 'loop',
-                ctUArrayDict_cal={'H1': A}, ctVArrayDict_cal={'H1': B}, **kwargs)
+                cal_correction=correction, ctUArrayDict_cal={'H1': A}, ctVArrayDict_cal={'H1': B}, **kwargs)
         return run
 
     return prepare
@@ -94,3 +94,127 @@ def test_noloop():
             np.testing.assert_allclose(analytic(**opts), ref, atol=1e-7, rtol=0)
     with pytest.raises(NotImplementedError):
         analytic(phase_marginalization=True)
+
+
+def test_conditional_correction():
+    from RIFT.calmarg.analytic import ExponentialCorrection
+    from scipy.special import ndtri
+    from scipy.stats import qmc
+    prepare = fixture(half_window=1)
+    nodes = np.linspace(np.log10(30), np.log10(900), 3)
+    prior = dict(node_log_f=nodes, mean=np.array([1., .99, 1., .01, 0., .02]),
+                 sigma=np.array([.02, 0., 0., 0., .035, 0.]))
+    args = prior, 4, 1/2048, 30, 900
+    basis = response_basis(*args)
+    correction = ExponentialCorrection(*args, 256, np.random.default_rng(93))
+    correction.normals[[0, 4]] = ndtri(qmc.Sobol(2, seed=41).random_base2(8)).T
+    run = prepare(basis, True, {'H1': correction})
+    actual = run(return_lnLt=True)
+    np.testing.assert_array_equal(actual, run(return_lnLt=True))
+    z, w = roots_hermitenorm(14)
+    draws = np.array(np.meshgrid(z, z)).reshape(2, -1)
+    x = np.repeat(prior['mean'][:, None], draws.shape[1], axis=1)
+    x[[0, 4]] += prior['sigma'][[0, 4], None] * draws
+    full = build_realizations_from_nodes(x[:3], x[3:], 4, 1/2048, 30, 900, nodes)
+    weights = np.outer(w, w).ravel() / (2*np.pi)
+    ref = prepare(full, False)(cal_log_weights=np.log(weights*weights.size), return_lnLt=True)
+    base = prepare(basis, True)(return_lnLt=True)
+    print('tangent',base-ref,'corrected',actual-ref)
+    assert np.max(abs(base-ref)) > 1.e-3
+    assert np.max(abs(actual-ref)) < np.max(abs(base-ref)) * .1
+    assert correction.evaluations == 12
+
+
+@pytest.mark.parametrize("correct", [False, True])
+def test_driver(tmp_path, correct):
+    from test_calexport_multievent import _make_fixture, _run_driver
+    d = _make_fixture(tmp_path)
+    flags = (["--calibration-analytic-correction", "8"] if correct
+             else ["--calibration-analytic-only"])
+    proc = _run_driver(d, *flags, "--n-events-to-analyze", "1", "--n-max", "128",
+                       "--n-chunk", "128", "--data-integration-window-half", ".002",
+                       "--time-posterior-export", "grid", "--interpolate-time", "nearest",
+                       export=False)
+    assert proc.returncode == 0, proc.stdout[-3500:]
+    assert "[calmarg analytic]" in proc.stdout
+    assert ("[calmarg conditional]" in proc.stdout) == correct
+    assert "[calmarg adapt]" not in proc.stdout and "[calmarg error]" not in proc.stdout
+    assert "NOT APPLIED" not in proc.stdout
+    files = list(tmp_path.glob("out*.dat"))
+    assert files, proc.stdout[-2000:]
+    assert np.isfinite(np.loadtxt(files[0])).all()
+    assert (tmp_path / "out.xml_0_.xml.gz").exists()
+
+
+def test_defensive_phase_tails():
+    """With zero data the full norm ignores phase, even for a loud template."""
+    from RIFT.calmarg.analytic import ExponentialCorrection
+    prior = dict(node_log_f=np.log10([1., 3.]), sigma=np.array([0., 0., .1, .1]))
+    # One active phase direction with rho*sigma = 20. The conditional
+    # posterior alone misses most of the true unit-normal phase mass.
+    gram = np.diag([40000., 0., 0., 400., 0.])
+    q = np.zeros((1, 5, 1))
+    upper = gram[np.triu_indices(5)][:, None]
+    assert marginal(q, upper).item() < -20002
+    errors = []
+    for seed in range(4):
+        c = ExponentialCorrection(prior, 1., .125, 1., 3., 8192, np.random.default_rng(seed))
+        c.spectra = {(2, 2): np.zeros(6)}
+        c.window = 1
+        projection = (np.ones((1, 1)), [(2, 2)], [0])
+        errors.append(marginal(q, upper, c, projection).item() + 20000.)
+        assert c.min_ess > 500
+    assert max(np.abs(errors)) < .05, errors
+
+
+@pytest.mark.parametrize("bad", ["calibration_bank_per_point", "calibration_export_posterior",
+                                  "calibration_global_norm", "distance_marginalization",
+                                  "calibration_fused_kernel", "zero_likelihood"])
+def test_incompatible_options(bad):
+    from RIFT.calmarg.option_compat import validate_analytic_options
+    class Options:
+        def __getattr__(self, name):
+            return False
+    opts = Options()
+    opts.calibration_envelope_directory = "cal"
+    opts.calibration_analytic_correction = None
+    opts.calibration_analytic_only = True
+    opts.internal_ile_inner_product = "fd-diagonal"
+    opts.calibration_spline_count = 10
+    setattr(opts, bad, True)
+    with pytest.raises(ValueError, match=bad.replace("_", "-")):
+        validate_analytic_options(opts)
+
+
+def test_mixed_term_and_proposal_density():
+    """One active frequency, both perturbations large, independent density calculation."""
+    from RIFT.calmarg.analytic import ExponentialCorrection
+    from scipy.stats import multivariate_normal
+    from scipy.special import logsumexp
+    prior = dict(node_log_f=np.log10([1., 3.]), sigma=np.array([.12, 0., .18, 0.]))
+    c = ExponentialCorrection(prior, 1., .125, 1., 3., 32, np.random.default_rng(12))
+    c.window, c.shift = 1, 0
+    c.spectra = {(2, 2): np.zeros(6, dtype=complex)}
+    idx = 2  # packed frequency +1
+    cross = 40 + 20j
+    c.spectra[(2, 2)][idx] = cross
+    c.amplitude = np.zeros((6, 3), dtype=complex)
+    c.amplitude[idx] = [1., .12, 0.]
+    # h=5, data=8-4i. Project in the real two-dimensional noise metric.
+    B = np.array([[5., .6, 0., 0., 0.], [0., 0., 0., .9, 0.]])
+    d = np.array([8., -4.])
+    H = B.T @ B
+    score = B[:, 1:].T @ (d-B[:, 0])
+    cov = np.linalg.inv(np.eye(4)+H[1:, 1:])
+    mu = cov @ score
+    samples = mu[:, None] + np.sqrt(cov.diagonal())[:, None]*c.normals
+    samples[:, :4] = c.normals[:, :4]
+    response = (1 + .12*samples[0])*np.exp(1j*.18*samples[2])
+    log_full = (cross*response).real - 12.5*abs(response)**2
+    lp = multivariate_normal.logpdf(samples.T, np.zeros(4), np.eye(4))
+    lq = multivariate_normal.logpdf(samples.T, mu, cov)
+    mix = np.logaddexp(np.log(.125)+lp, np.log(.875)+lq)
+    ref = logsumexp(log_full+lp-mix) - np.log(32)
+    got = marginal((B.T @ d)[None, :, None], H[np.triu_indices(5)][:, None],
+                   c, (np.ones((1, 1)), [(2, 2)], [0]))
+    np.testing.assert_allclose(got.item(), ref, atol=1e-12, rtol=0)

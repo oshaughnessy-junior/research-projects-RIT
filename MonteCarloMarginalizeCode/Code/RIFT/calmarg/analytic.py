@@ -36,17 +36,22 @@ def response_basis(prior, T_segment, dT, fmin, fmax):
     return result
 
 
-def gram_weights(response, weights):
+def gram_weight_blocks(response, weights):
     """Upper triangle of Re(C_i* C_j)/PSD for the U and V contractions."""
     n = response.shape[1]
-    count = n * (n + 1) // 2
-    w = np.empty((count, len(weights)))
-    for k, (i, j) in enumerate(zip(*np.triu_indices(n))):
-        w[k] = weights * (response[:, i].conj() * response[:, j]).real
-    return dict(weights2side=w, alpha=np.eye(count), rank=count, n_cal=count)
+    pairs = list(zip(*np.triu_indices(n)))
+    # Do not retain a full frequency grid for every pair on long segments.
+    size = max(1, (32 << 20) // weights.nbytes)
+    for start in range(0, len(pairs), size):
+        block = pairs[start:start+size]
+        count = len(block)
+        w = np.empty((count, len(weights)))
+        for k, (i, j) in enumerate(block):
+            w[k] = weights * (response[:, i].conj() * response[:, j]).real
+        yield dict(weights2side=w, alpha=np.eye(count), rank=count, n_cal=count)
 
 
-def marginal(q, upper):
+def marginal(q, upper, correction=None, projection=None):
     """q[point, basis, time], upper[triangular pair, point] in physical units.
 
     With H the template Gram matrix, the linear score is q_i - H_i0
@@ -61,5 +66,102 @@ def marginal(q, upper):
     score = q[:, 1:] - H[:, 1:, :1]
     y = np.linalg.solve(L, score)
     penalty = np.log(L.diagonal(axis1=1, axis2=2)).sum(axis=1)
-    return (q[:, 0] - 0.5 * H[:, 0, :1] - penalty[:, None]
+    value = (q[:, 0] - 0.5 * H[:, 0, :1] - penalty[:, None]
             + 0.5 * np.einsum("bit,bit->bt", y, y))
+    if correction is not None:
+        k = (n-1)//2
+        value += correction.apply(L, y, H[:, k+1:, k+1:], *projection)
+    return value
+
+
+class ExponentialCorrection:
+    """Conditional importance correction for one detector and intrinsic point.
+
+    Use a fixed bank of standard normals for repeatable likelihood and time
+    export calls. Each point and time transports that bank through its own
+    posterior. Draws must be independent between detectors.
+    """
+
+    def __init__(self, prior, T_segment, dT, fmin, fmax, draws, rng):
+        if draws < 2:
+            raise ValueError("need at least two conditional draws")
+        n = int(T_segment / dT)
+        f = (n / 2 - np.arange(n)) / T_segment
+        self.band = (abs(f) >= fmin) & (abs(f) <= fmax)
+        self.omega = -2j * np.pi * f[self.band] * dT
+        nodes = prior["node_log_f"]
+        S = CubicSpline(nodes, np.eye(len(nodes)))(np.log10(abs(f[self.band])))
+        self.phase = S * np.sign(f[self.band, None]) * prior["sigma"][len(nodes):]
+        # Stratified defensive mixture. The full phase response is periodic
+        # and bounded, while the tangent posterior can have much thinner tails.
+        self.n_prior = max(1, draws // 8)
+        self.linear = not np.any(self.phase)
+        self.normals = rng.standard_normal((2 * len(nodes), draws))
+        self.reset_statistics()
+
+    def reset_statistics(self):
+        self.min_ess = float(self.normals.shape[1])
+        self.max_abs_change = 0.
+        self.evaluations = 0
+
+    def bind(self, basis, modes, data, ip, shift, window):
+        """Retain only the in-band integrands for the nonlinear remainder."""
+        if basis.shape != (len(self.band), 1 + self.normals.shape[0]):
+            raise ValueError("conditional draw dimension does not match response basis")
+        k = self.normals.shape[0] // 2
+        if not np.allclose(basis[self.band, k+1:], 1j * self.phase * basis[self.band, :1],
+                           atol=1e-14, rtol=1e-12):
+            raise ValueError("conditional phase prior differs from the tangent basis")
+        self.shift, self.window = shift, window
+        self.amplitude = basis[self.band, :k+1]
+        common = 2 * data.deltaF * data.data.data[self.band] * ip.weights2side[self.band]
+        self.spectra = {lm: h.data.data[self.band].conj() * common for lm, h in modes.items()}
+
+    def apply(self, L, y, phase_gram, coefficients, modes, starts):
+        """Return log mean exp(full minus tangent) at each time and point."""
+        from scipy.special import logsumexp
+        result = np.empty((len(starts), y.shape[-1]))
+        if self.linear:
+            self.evaluations += result.size
+            return np.zeros_like(result)
+        spectra = np.stack([self.spectra[tuple(lm)] for lm in modes])
+        k = self.normals.shape[0] // 2
+        fraction = self.n_prior / self.normals.shape[1]
+        for e, start in enumerate(starts):
+            projection = coefficients[e] @ spectra
+            has_data = np.any(projection)
+            # M = LL^T and y = L^-1 g. Thus z = L^-T (y + normal).
+            solved = np.linalg.solve(L[e].T, np.column_stack((y[e], self.normals)))
+            logdet = np.log(L[e].diagonal()).sum()
+            for t in range(y.shape[-1]):
+                z = solved[:, t:t+1] + solved[:, y.shape[-1]:]
+                z[:, :self.n_prior] = self.normals[:, :self.n_prior]
+                # Balance heuristic: q(z)/[(1-f) q(z) + f prior(z)].
+                # q is the normalized conditional tangent posterior.
+                centered = L[e].T @ z - y[e, :, t:t+1]
+                log_q_over_prior = logdet + .5 * ((z*z).sum(0) - (centered*centered).sum(0))
+                p = z[k:]
+                # Exact squared response is amplitude squared. The tangent
+                # norm has one additional phase-only quadratic term.
+                diff = .5 * np.einsum('id,ij,jd->d', p, phase_gram[e], p)
+                if 0 <= start+t < self.window and has_data:
+                    cross = projection * np.exp(self.omega * (self.shift + start + t))
+                    # Bound temporary frequency x draw matrices.
+                    block = max(1, (1 << 18) // p.shape[1])
+                    for i in range(0, len(cross), block):
+                        sl = slice(i, i+block)
+                        angle = self.phase[sl] @ p
+                        da = self.amplitude[sl, 1:] @ z[:k]
+                        delta = np.expm1(1j * angle)
+                        rem = self.amplitude[sl, :1] * (delta - 1j * angle) + da * delta
+                        diff += (cross[sl] @ rem).real
+                diff -= np.logaddexp(np.log1p(-fraction), np.log(fraction) - log_q_over_prior)
+                if not np.isfinite(diff).all():
+                    raise FloatingPointError("nonfinite calibration importance ratio")
+                norm = logsumexp(diff)
+                result[e, t] = norm - np.log(diff.size)
+                ess = 1 / np.sum(np.exp(diff - norm)**2)
+                self.min_ess = min(self.min_ess, ess)
+                self.max_abs_change = max(self.max_abs_change, abs(result[e, t]))
+                self.evaluations += 1
+        return result

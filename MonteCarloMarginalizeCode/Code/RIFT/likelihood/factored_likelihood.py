@@ -637,7 +637,7 @@ def PrecomputeLikelihoodTerms(event_time_geo, t_window, P, data_dict,
         extra_waveform_kwargs={},
         use_gwsignal=False,
         use_gwsignal_approx=None,
-        use_external_EOB=False,nr_lookup=False,nr_lookup_valid_groups=None,no_memory=True,perturbative_extraction=False,perturbative_extraction_full=False,hybrid_use=False,hybrid_method='taper_add',use_provided_strain=False,ROM_group=None,ROM_param=None,ROM_use_basis=False,ROM_limit_basis_size=None,skip_interpolation=False,force_22_mode=False, calibration_realizations=None, calibration_conjugate=False, return_calibration_crossterms=False, calibration_self_term=True, IP_factory=None, td_gs_contexts=None, hlm_transform=None, analytic_calibration=False):
+        use_external_EOB=False,nr_lookup=False,nr_lookup_valid_groups=None,no_memory=True,perturbative_extraction=False,perturbative_extraction_full=False,hybrid_use=False,hybrid_method='taper_add',use_provided_strain=False,ROM_group=None,ROM_param=None,ROM_use_basis=False,ROM_limit_basis_size=None,skip_interpolation=False,force_22_mode=False, calibration_realizations=None, calibration_conjugate=False, return_calibration_crossterms=False, calibration_self_term=True, IP_factory=None, td_gs_contexts=None, hlm_transform=None, analytic_calibration=False, cal_correction=None):
     """
     Compute < h_lm(t) | d > and < h_lm | h_l'm' >
 
@@ -672,6 +672,8 @@ def PrecomputeLikelihoodTerms(event_time_geo, t_window, P, data_dict,
         this function is unchanged.  Refused with td_gs_contexts, ROM, NR lookup and external EOB, which build
         their banks on routes the seam has not been validated on.
     """
+    if cal_correction is not None and not analytic_calibration:
+        raise ValueError("conditional correction requires analytic calibration")
     if analytic_calibration and (not isinstance(calibration_realizations, dict)
             or not return_calibration_crossterms or not calibration_self_term
             or td_gs_contexts is not None or IP_factory is not None or calibration_conjugate):
@@ -829,14 +831,18 @@ def PrecomputeLikelihoodTerms(event_time_geo, t_window, P, data_dict,
           _cal_IP = lsu.ComplexIP(P.fmin, fMax, 1./2./P.deltaT, P.deltaF, psd_dict[det],
                 analyticPSD_Q, inv_spec_trunc_Q, T_spec)
           if analytic_calibration:
-              from RIFT.calmarg.analytic import gram_weights
-              _cal_basis = gram_weights(cal_realization, _cal_IP.weights2side)
+              from RIFT.calmarg.analytic import gram_weight_blocks
+              if cal_correction is not None:
+                  cal_correction[det].bind(cal_realization, hlms, data_dict[det], _cal_IP, N_shift, N_window)
+              blocks = gram_weight_blocks(cal_realization, _cal_IP.weights2side)
           else:
-              _cal_basis = BuildCalibrationSelfTermBasis(cal_realization, _cal_IP.weights2side.copy(), verbose=verbose)
-          crossTermsCal[det] = CalibrationSelfTermCrossTermsFromBasis(
-                _cal_IP, hlms, hlms, _cal_basis, prefix="U", same_waveform_Q=internal_fast_precompute)
-          crossTermsCalV[det] = CalibrationSelfTermCrossTermsFromBasis(
-                _cal_IP, hlms_conj, hlms, _cal_basis, prefix="V", same_waveform_Q=internal_fast_precompute)
+              blocks = [BuildCalibrationSelfTermBasis(cal_realization, _cal_IP.weights2side.copy(), verbose=verbose)]
+          crossTermsCal[det], crossTermsCalV[det] = [], []
+          for _cal_basis in blocks:
+              crossTermsCal[det].extend(CalibrationSelfTermCrossTermsFromBasis(
+                    _cal_IP, hlms, hlms, _cal_basis, prefix="U", same_waveform_Q=internal_fast_precompute))
+              crossTermsCalV[det].extend(CalibrationSelfTermCrossTermsFromBasis(
+                    _cal_IP, hlms_conj, hlms, _cal_basis, prefix="V", same_waveform_Q=internal_fast_precompute))
         rholms[det] = ComputeModeIPTimeSeries(hlms, data_dict[det],
                 psd_dict[det], P.fmin, fMax, 1./2./P.deltaT, N_shift, N_window,
                 analyticPSD_Q, inv_spec_trunc_Q, T_spec, calibration_realizations=cal_realization,
@@ -3405,7 +3411,7 @@ def _require_time_indexed_supported(time_interp, time_quadrature, explicit_time_
             raise NotImplementedError("an independently spaced Q pregrid (q_deltaT={} vs deltaT={}) is not implemented for time-indexed cross terms or td_subsample > 1".format(q, deltaT))
 
 
-def  DiscreteFactoredLogLikelihoodViaArrayVectorNoLoop(tvals, P_vec, lookupNKDict, rholmsArrayDict, ctUArrayDict,ctVArrayDict,epochDict,Lmax=2,array_output=False,xpy=np, loglikelihood=_factored_lnL_helper,return_lnLt=False,phase_marginalization=False,n_cal=1,cal_method='loop',cal_distmarg=None,cal_log_weights=None,return_cal_components=False,time_interp='nearest',ctUArrayDict_cal=None,ctVArrayDict_cal=None,time_quadrature=None,explicit_time_values=False,return_time_draw=False,time_draw_uniforms=None,q_deltaT=None,td_subsample=1):
+def  DiscreteFactoredLogLikelihoodViaArrayVectorNoLoop(tvals, P_vec, lookupNKDict, rholmsArrayDict, ctUArrayDict,ctVArrayDict,epochDict,Lmax=2,array_output=False,xpy=np, loglikelihood=_factored_lnL_helper,return_lnLt=False,phase_marginalization=False,n_cal=1,cal_method='loop',cal_distmarg=None,cal_log_weights=None,return_cal_components=False,time_interp='nearest',ctUArrayDict_cal=None,ctVArrayDict_cal=None,time_quadrature=None,explicit_time_values=False,return_time_draw=False,time_draw_uniforms=None,q_deltaT=None,td_subsample=1,cal_correction=None):
     """
     DiscreteFactoredLogLikelihoodViaArray uses the array-ized data structures to compute the log likelihood,
     either as an array vs time *or* marginalized in time.
@@ -3671,6 +3677,8 @@ def  DiscreteFactoredLogLikelihoodViaArrayVectorNoLoop(tvals, P_vec, lookupNKDic
     time_indexed_cal = {}
     q_block_lengths = {}
     analytic = cal_method == 'analytic'
+    if cal_correction is not None and (not analytic or time_interp != 'nearest'):
+        raise ValueError("conditional correction requires analytic calibration and nearest time interpolation")
     if analytic:
         from RIFT.calmarg.analytic import marginal
         if (xpy is not np or phase_marginalization or cal_distmarg is not None
@@ -4119,7 +4127,10 @@ def  DiscreteFactoredLogLikelihoodViaArrayVectorNoLoop(tvals, P_vec, lookupNKDic
                                              None if frac_first is None else frac_first[rows], npts, time_interp).real
                       for block in np.split(Q, n_cal)], axis=1)
                   q *= invDistMpc[rows, None, None]
-                  analytic_lnL[rows] += marginal(q, rho_sq_det_cal[:, rows])
+                  correction = None if cal_correction is None else cal_correction[det]
+                  projection = None if correction is None else (
+                      FY_conj_cal[rows] * invDistMpc[rows, None], lookupNKDict[det], ifirst[rows])
+                  analytic_lnL[rows] += marginal(q, rho_sq_det_cal[:, rows], correction, projection)
           else:
               cal_cache[det] = (Q, FY_conj_cal, ifirst, N_window_block, frac_first)
         # lnL_t_accum += Q_prod_result * (distMpcRef/distMpc)[...,None]

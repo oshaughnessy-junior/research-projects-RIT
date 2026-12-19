@@ -681,6 +681,9 @@ jobs:
           python -m pip install --editable . --break-system-packages
           # the Asimov-template leg of the GWSignal option-transport tests renders rift.ini
           python -m pip install liquidpy --break-system-packages
+      - name: Check analytic calibration and conditional correction
+        working-directory: MonteCarloMarginalizeCode/Code
+        run: OMP_NUM_THREADS=1 python -m pytest -q test/test_analytic_calmarg.py
       - name: Run calibration-marginalization regression gate
         run: bash .travis/test-calmarg.sh
 

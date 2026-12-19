@@ -449,6 +449,10 @@ optp.add_option("-d", "--distance-marginalization", action="store_true", help="P
 optp.add_option("-l", "--distance-marginalization-lookup-table", default=None, help="Look-up table for distance marginalization.")
 optp.add_option("--calibration-envelope-directory",default=None, help="Name of directory")
 optp.add_option("--calibration-n-realizations", default=100, type=int, help="Number of realizations to use for calmarg, recommend 100")
+optp.add_option("--calibration-analytic-only", action="store_true", default=False,
+    help="CPU FD NoLoop: integrate the tangent response exactly. No calibration draws.")
+optp.add_option("--calibration-analytic-correction", type=int, default=None, metavar="N",
+    help="CPU FD reference: correct the analytic likelihood with N conditional draws per detector and time. Expensive. Requires --interpolate-time nearest. Reported sigma excludes conditional MC error.")
 optp.add_option("--calibration-spline-count", default=10,type=int)
 optp.add_option("--calibration-fused-kernel", action="store_true", default=False, help="Opt-in: use the fused GPU kernel (Option C) for in-loop calibration marginalization. GPU only, no phase marginalization; with distance marginalization it uses the fused distmarg kernel. Falls back to the loop method (Option B) otherwise.")
 optp.add_option("--calibration-conjugate-phase", action="store_true", default=False, help="FD routes: deprecated and ignored, since conjugation reverses the calibration phase in RIFT's FFT packing. TDGS: retain the explicit conjugation of the template response.")
@@ -695,6 +699,15 @@ def _normalize_interpolate_time_argv(argv):
     return out
 
 opts, args = optp.parse_args(_normalize_interpolate_time_argv(sys.argv[1:]))
+
+analytic_cal = opts.calibration_analytic_only or opts.calibration_analytic_correction is not None
+cal_correction = None
+if analytic_cal:
+    from RIFT.calmarg.option_compat import validate_analytic_options
+    validate_analytic_options(opts)
+    # Basis columns are not draws. Never probe, grow or assign MC error to them.
+    opts.calibration_mc_error_extrinsic = 0
+    opts.calibration_neff_cal_target = 0
 
 # Command-line sky pins are equatorial angles, even for direct ILE calls.
 # A network rotation couples both angles, so a single pin rules it out.
@@ -1642,6 +1655,14 @@ if opts.resample_time_marginalization:
 # This gate only REFUSES.  It never changes what an accepted configuration computes.
 import RIFT.calmarg.option_compat as calibration_option_compat
 calibration_option_compat.refuse_incompatible_calibration_options(opts)
+if analytic_cal:
+    if xpy_default is not numpy or not (opts.vectorized and opts.gpu and opts.time_marginalization):
+        optp.error("analytic calibration requires CPU NoLoop")
+    if opts.calibration_analytic_correction and opts._noloop_time_interp != 'nearest':
+        optp.error("conditional correction requires --interpolate-time nearest")
+    if opts.resample_time_marginalization and opts._time_posterior_export == "continuous":
+        optp.error("analytic calibration requires --time-posterior-export grid for time resampling")
+
 
 
 manual_avoid_overflow_logarithm=opts.manual_logarithm_offset
@@ -2477,7 +2498,22 @@ if opts.calibration_envelope_directory:
      if not (os.path.exists(_bc_path) and os.path.getsize(_bc_path) > 0):
         print(" Calibration proposal breadcrumb {} missing or empty (iteration-0 placeholder); falling back to PRIOR cal draws.".format(_bc_path))
         opts.calibration_proposal_breadcrumb = None
-  if opts.calibration_dump_responsibilities:
+  if analytic_cal:
+     from RIFT.calmarg.analytic import response_basis, ExponentialCorrection
+     if opts.calibration_analytic_correction:
+         cal_correction = {}
+     for ifo in psd_dict:
+         _prior = RIFT.calmarg.generate_realizations.node_prior(
+             os.path.join(opts.calibration_envelope_directory, ifo + ".txt"),
+             cal_fmin_ifo[ifo], fmax, opts.calibration_spline_count, calibration_correction_types[ifo])
+         _basis_args = (_prior, 1./P.deltaF, P.deltaT, cal_fmin_ifo[ifo], fmax)
+         calibration_realization_dict[ifo] = response_basis(*_basis_args)
+         if cal_correction is not None:
+             cal_correction[ifo] = ExponentialCorrection(
+                 *_basis_args, opts.calibration_analytic_correction, _cal_rng("analytic." + ifo))
+     print("[calmarg analytic] CPU NoLoop, conditional draws per detector:",
+           opts.calibration_analytic_correction or 0, "sigma excludes approximation and conditional MC error")
+  elif opts.calibration_dump_responsibilities:
      # PILOT (Option C): KEEP the cal node vectors so the per-realization responsibilities
      # accumulated below can be fitted into a proposal (util_CalPilotFit.py).  Deterministic
      # (seeded) so node draws are identical across intrinsic points and the accumulation
@@ -3727,6 +3763,7 @@ def resample_samples(my_samples,
     # marginalized likelihood.
     lnLt = factored_likelihood.DiscreteFactoredLogLikelihoodViaArrayVectorNoLoop(tvals,
                           P, lookupNKDict, rholmArrayDict, ctUArrayDict, ctVArrayDict,epochDict,Lmax=opts.l_max,xpy=xpy_default,return_lnLt=True,n_cal=n_cal,cal_log_weights=cal_log_weights,
+                          cal_method='analytic' if analytic_cal else 'loop', cal_correction=cal_correction,
                           time_interp=opts._noloop_time_interp, td_subsample=td_subsample_for_likelihood,
                           ctUArrayDict_cal=ctUArrayDict_cal, ctVArrayDict_cal=ctVArrayDict_cal)
 
@@ -4710,6 +4747,12 @@ def analyze_event(P_list, indx_event, data_dict, psd_dict, fmax, opts,inv_spec_t
       # per-realization self-term cross terms (and their SVD-basis precompute) entirely.
       extra_kwargs['calibration_self_term'] = not bool(opts.calibration_global_norm)
       n_cal_for_likelihood = opts.calibration_n_realizations
+      if analytic_cal:
+          extra_kwargs.update(analytic_calibration=True, cal_correction=cal_correction)
+          n_cal_for_likelihood = 1 + 2 * opts.calibration_spline_count
+          if cal_correction is not None:
+              for context in cal_correction.values():
+                  context.reset_statistics()
     if ile_ip_factory is not None:
       extra_kwargs['IP_factory'] = ile_ip_factory
     if ile_td_gs_contexts is not None:
@@ -5564,7 +5607,7 @@ def analyze_event(P_list, indx_event, data_dict, psd_dict, fmax, opts,inv_spec_t
                 else:
                   lnL = _noloop_glitch(tvals,
                         P, rholmArrayDict, ctUArrayDict, ctVArrayDict,Lmax=opts.l_max,xpy=xpy_default,n_cal=n_cal_for_likelihood,
-                        cal_method=('fused' if use_fused_calmarg and opts._noloop_time_interp == 'nearest' else 'loop'), cal_log_weights=calibration_log_weights,
+                        cal_correction=cal_correction, cal_method=('analytic' if analytic_cal else 'fused' if use_fused_calmarg and opts._noloop_time_interp == 'nearest' else 'loop'), cal_log_weights=calibration_log_weights,
                         time_interp=opts._noloop_time_interp, td_subsample=td_subsample_for_likelihood,
                         ctUArrayDict_cal=ctUArrayDict_cal, ctVArrayDict_cal=ctVArrayDict_cal)  # non-distmarg: default-helper fused kernel (cal_distmarg=None)
 #                nEvals +=len(right_ascension)
@@ -6497,6 +6540,12 @@ def analyze_event(P_list, indx_event, data_dict, psd_dict, fmax, opts,inv_spec_t
     if not numpy.isfinite(res) or not numpy.isfinite(log_res):
       raise ValueError("Nonfinite combined likelihood; skipping this event")
 
+    if cal_correction is not None:
+        for ifo, context in cal_correction.items():
+            if not context.evaluations:
+                raise RuntimeError("conditional calibration did not run")
+            print("[calmarg conditional]", ifo, "evaluations", context.evaluations,
+                  "min ESS", context.min_ess, "max absolute delta lnL", context.max_abs_change)
     # Calibration MC error budget.  The sampler's `var` is the EXTRINSIC sampling
     # variance with the cal draw set held FIXED -- it is structurally blind to the
     # Monte-Carlo error of the (1/n_cal) sum over realizations, which dominates
