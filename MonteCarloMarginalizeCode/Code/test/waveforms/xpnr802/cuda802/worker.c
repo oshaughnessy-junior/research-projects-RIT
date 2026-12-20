@@ -86,8 +86,12 @@ static void request(int count,double x[][12]) {
             break;
         }
 #endif
+#ifdef COMPACT_ANGLES
+        for(int l=2;l<=4;l++)init_task(&tasks[total++],x[i],l,1);
+#else
         for(int l=2;l<=4;l++)for(int m=1;m<=l;m++)
             init_task(&tasks[total++],x[i],l,m);
+#endif
     }
     CHECK(total==GROUPS*count);
     for(;;) {
@@ -115,7 +119,7 @@ static void request(int count,double x[][12]) {
 #ifdef SHARE_ORBITS
     release_cache(count);
 #endif
-    CHECK(solves==spin_calls && seed_calls==14*count && peak==total);
+    CHECK(solves==spin_calls && seed_calls==(GROUPS==3?5:14)*count && peak==total);
     uint64_t header[]={count,solves,seed_calls,rounds,peak};
     CHECK(fwrite(header,sizeof(header),1,stdout)==1);
     for(int i=0;i<total;i++){

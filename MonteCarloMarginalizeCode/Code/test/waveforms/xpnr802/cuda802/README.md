@@ -282,3 +282,53 @@ rotation, host return and total seconds. The reuse counts are charged
 to the first instance of each physical point. Outputs and angle
 interpolants remain grid-specific. This checks a prerequisite for
 multibanding. It does not validate sparse frequency interpolation.
+
+## Shared GPU angle tables and multibanding
+
+Use the optional worker build above. In its scratch directory run
+
+```bash
+"$E/bin/python" -u check_angles.py --profile
+"$E/bin/python" -u check_angle_defaults.py
+```
+
+This is a fixture-specific optimization. The compact worker uses
+one host setup per ell with min_m=1. It assumes identical packets
+within each ell. The gate expands the three packets back to nine and
+checks every byte against the original worker for every input before
+timing. Recheck this assumption for any new binary, mode set, LAL
+release or grid. The timed path does not regenerate the other packets.
+
+With Worker(compact=True) pass the three-group packets to
+wide.twist with policy="shared" or policy="banded". Never mix packet
+formats or frequency spacings. Identical x, alpha and beta arrays
+share natural cubic coefficients and the GPU minimal-rotation integral.
+The original mode metadata still supplies offsets and mapping bounds.
+The GPU maps each of (2,1), (2,2), (3,2), (3,3), (4,4) once per
+sample and reuses the Euler angles across both signs and all output m.
+
+The banded policy thins only the mapped angles. It uses every bin
+below 48 Hz, every second bin to 128 Hz and every fourth bin above,
+with dense guards of 12 bins at map junctions and band boundaries.
+It restores unwrapped angles by four-point cubic interpolation.
+Seeds and asymmetric corrections remain dense. Q uses the original
+4096 Hz grid. The gate fills unsampled slots with NaNs to expose
+uninitialized reads. Edge errors use the norm of the error in the
+five bins around each boundary on both signs divided by the full
+channel norm. Angle sample counts exclude the guard verification pass
+from timing.
+
+The original policy is the nine-group worker with spin sharing.
+The shared and banded policies use the same compact worker.
+Each warm timing row covers 32 fresh binaries and gives preparation,
+GPU work, full host return and total seconds. Rotate the three routes,
+discard repetition zero, and report the next three. Timing excludes
+likelihood, setup of persistent workers and compilation.
+
+The primary gates use dense LALSuite 8.0.2. The separate defaults
+diagnostic leaves both LAL thresholds unset and tests the five
+anchors per grid against those modes and conditioned NoLoop references.
+Its last two default_check fields report paired-plus-likelihood and
+raw mode passes. A failed tolerance exits nonzero after all anchors.
+LAL's internal multibanding and the GPU angle approximation are
+different algorithms.

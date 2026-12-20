@@ -13,10 +13,13 @@ import device
 class Worker:
     """One client and one synchronous request at a time. No cached waveforms."""
 
-    def __init__(self, *, shared=False, paired=False):
-        if shared and paired:
+    def __init__(self, *, shared=False, paired=False, compact=False):
+        if sum((shared, paired, compact)) > 1:
             raise ValueError("choose one worker")
         name = "paired802" if paired else "shared802" if shared else "worker802"
+        self.groups = 3 if compact else 9
+        if compact:
+            name = "angles802"
         self.child = subprocess.Popen(
             [str(Path(__file__).with_name(name))],
             stdin=subprocess.PIPE,
@@ -71,16 +74,16 @@ class Worker:
         size, orbits, seeds, launches, peak = header
         if (
             size != count
-            or peak != 9 * count
+            or peak != self.groups * count
             or orbits < peak
-            or seeds != 14 * count
+            or seeds != (5 if self.groups == 3 else 14) * count
             or not 0 < launches < orbits
         ):
             raise RuntimeError(f"unexpected CUDA counts {header}")
         packets = []
         for i in range(count):
             parts = []
-            for j in range(9):
+            for j in range(self.groups):
                 (n,) = struct.unpack("=Q", self._read(8, deadline))
                 if n % 8 or not 0 < n <= 64 * 1024**2:
                     raise RuntimeError(f"invalid group size {n}")

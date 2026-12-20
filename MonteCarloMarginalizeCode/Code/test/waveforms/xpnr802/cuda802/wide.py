@@ -45,7 +45,7 @@ extern "C" __global__ void prepare(const double *data,const int *meta,double *wo
     spline(x,g,zg,tmp,n);
 }
 extern "C" __global__ void ratio(const double *data,const int *meta,double *work,int first){
-    int j=blockIdx.x*2+blockIdx.y;
+    if(blockIdx.y && meta[54*blockIdx.x]==meta[54*blockIdx.x+6])return;
     const int *p=meta+6*(9*blockIdx.x+blockIdx.y);
     const double *head=data+p[0], *q=data+p[3];
     int n=head[0];
@@ -75,8 +75,68 @@ __device__ double2 mul(double2 a,double2 b){
     return make_double2(a.x*b.x-a.y*b.y,a.x*b.y+a.y*b.x);
 }
 __device__ double2 cis(double x){return make_double2(cos(x),sin(x));}
+__device__ double3 mapped_angles(const double *head,const double *map,const double *za,
+    double mf,int k,bool quad){
+    int nk=head[1];
+    const double *x=head+7,*zb=za+nk,*zg=zb+nk,*g=zg+nk;
+    double rd=head[3];
+    double lo=map[0],hi=map[1],shift=map[2]-rd;
+    double f=2*mf/k;
+    if(!quad && !head[6] && mf>lo)
+        f=mf>hi?mf-shift:2*lo/k+(mf-lo)*(hi-shift-2*lo/k)/(hi-lo);
+    f/=head[2];
+    if(f<x[0] || f>x[nk-1])return make_double3(nan(""),nan(""),nan(""));
+    int left=0,right=nk-1;
+    while(right-left>1){
+        int midx=(left+right)/2;
+        if(x[midx]<f)left=midx;else right=midx;
+    }
+    double h=x[left+1]-x[left], d=f-x[left];
+    double al=value(x+nk+left,za+left,h,d)-head[4];
+    double be=value(x+2*nk+left,zb+left,h,d);
+    double ga=value(g+left,zg+left,h,d)+head[5];
+    return make_double3(al,be,ga);
+}
+// One mapped table per coprecessing harmonic. Euler angles are unwrapped.
+// Keep both map junctions, band edges and the last partial interval dense.
+__device__ int spacing(int i,int first,int n,const double *head,const double *map){
+    int t=first/20, f=first+i;
+    double scale=t/head[2];
+    if(i<12 || n-i<=12 || abs(f-48*t)<=12 || abs(f-128*t)<=12 ||
+       fabs(f-map[0]*scale)<=12 || fabs(f-map[1]*scale)<=12)return 1;
+    return f<48*t?1:(f<128*t?2:4);
+}
+extern "C" __global__ void sample_angles(const double *data,const int *meta,
+    const double *work,int first,int mid,double3 *angles,int sparse){
+    int i=blockIdx.x*blockDim.x+threadIdx.x, id=blockIdx.y,pt=blockIdx.z;
+    int l=id<2?2:(id<4?3:4), k=id<2?id+1:id;
+    const int *p=meta+6*(pt*9+(l==2?0:(l==3?2:5)));
+    const double *head=data+p[0];
+    int n=head[0];
+    if(i>=n)return;
+    const double *map=data+p[5+k-l];
+    if(sparse && i%spacing(i,first,n,head,map))return;
+    const double *za=work+p[1];
+    double mf=(first+i)*(head[2]*(20./first));
+    bool quad=l==2 && k==2;
+    double3 *dest=angles+(pt*5+id)*mid+i;
+    *dest=mapped_angles(head,map,za,mf,k,quad);
+}
+__device__ double cubic4(double a,double b,double c,double d,double r){
+    return b+r*((-2*a-3*b+6*c-d)/6+r*((a-2*b+c)/2+r*(-a+3*b-3*c+d)/6));
+}
+__device__ double3 interpolate(const double3 *table,int i,int step){
+    int rem=i%step;
+    if(!rem)return table[i];
+    int j=i-rem;
+    double3 a=table[j-step], b=table[j], c=table[j+step], d=table[j+2*step];
+    double r=rem/(double)step;
+    return make_double3(cubic4(a.x,b.x,c.x,d.x,r),cubic4(a.y,b.y,c.y,d.y,r),
+                        cubic4(a.z,b.z,c.z,d.z,r));
+}
+
 extern "C" __global__ void rotate(const double *data,const int *meta,const double *work,
-    const int *rows,const double *weights,int first,int mid,double2 *out,int sym){
+    const int *rows,const double *weights,int first,int mid,double2 *out,int sym,const double3 *angles,int policy){
     int i=blockIdx.x*blockDim.x+threadIdx.x, r=blockIdx.y, pt=blockIdx.z;
     int l=rows[3*r],m=rows[3*r+1];
     const int *p=meta+6*(pt*9+rows[3*r+2]);
@@ -89,21 +149,13 @@ extern "C" __global__ void rotate(const double *data,const int *meta,const doubl
     for(int k=l==4?4:l-1;k<=l;k++){
         const double *map=data+p[5+k-l];
         bool quad=l==2 && k==2;
-        double lo=map[0],hi=map[1],shift=map[2]-rd;
-        double f=2*mf/k;
-        if(!quad && !head[6] && mf>lo)
-            f=mf>hi?mf-shift:2*lo/k+(mf-lo)*(hi-shift-2*lo/k)/(hi-lo);
-        f/=head[2];
-        if(f<x[0] || f>x[nk-1]){pos.x=nan("");break;}
-        int left=0,right=nk-1;
-        while(right-left>1){
-            int midx=(left+right)/2;
-            if(x[midx]<f)left=midx;else right=midx;
-        }
-        double h=x[left+1]-x[left], d=f-x[left];
-        double al=value(x+nk+left,za+left,h,d)-head[4];
-        double be=value(x+2*nk+left,zb+left,h,d);
-        double ga=value(g+left,zg+left,h,d)+head[5];
+        double3 v;
+        if(policy){
+            int id=l==2?k-1:k;
+            int step=policy==2?spacing(i,first,n,head,map):1;
+            v=interpolate(angles+(pt*5+id)*mid,i,step);
+        }else v=mapped_angles(head,map,za,mf,k,quad);
+        double al=v.x,be=v.y,ga=v.z;
         double c=fabs(cos(be/2)),s=fabs(sin(be/2)),cp[9],sp[9];
         cp[0]=sp[0]=1;
         for(int a=1;a<=2*l;a++){cp[a]=cp[a-1]*c;sp[a]=sp[a-1]*s;}
@@ -142,25 +194,34 @@ for r, (l, m) in enumerate(LMS):
             weights[r, l - k, j] = _column(l, m, key, np.ones(9), np.eye(9))
 
 
-def twist(packets, t, *, both=False):
+def twist(packets, t, *, both=False, policy="original", stats=None):
+    mode = ("original", "shared", "banded").index(policy)
     if t not in (8, 16) or not 1 <= len(packets) <= 32:
         raise ValueError("unsupported batch or grid")
     first, mid = 20 * t, 2048 * t
     meta = []
+    unique = []
+    samples = 0
     offset = scratch = longest = 0
     for packet in packets:
         if packet.ndim != 1 or packet.dtype != np.float64:
             raise ValueError("invalid packet")
         pos = 0
+        tables = {}
         for l in (2, 3, 4):
-            for _ in range(l):
+            for _ in range(1 if mode else l):
                 n, nk = map(int, packet[pos : pos + 2])
                 if not (81 < n <= mid - first and 4 <= nk <= 1000000):
                     raise ValueError("bad packet dimensions")
                 longest = max(longest, n)
-                rec = [offset + pos, scratch, scratch + 5 * nk, 0, 0, 0]
+                key = packet[pos + 7 : pos + 7 + 3 * nk].tobytes() if mode else None
+                fresh = not mode or key not in tables
+                if fresh:
+                    tables[key] = scratch
+                    scratch += 5 * nk
+                rec = [offset + pos, tables[key], scratch, 0, 0, 0]
                 pos += 7 + 4 * nk
-                scratch += 5 * nk
+                samples += n * (1 if l == 4 else 2)
                 for k in range(4 if l == 4 else l - 1, l + 1):
                     if l == k == 2:
                         rec[3] = offset + pos
@@ -173,7 +234,9 @@ def twist(packets, t, *, both=False):
                         raise ValueError("degenerate PNR map")
                     rec[5 + k - l] = offset + pos
                     pos += 3 + 2 * n
-                meta.append(rec)
+                if fresh:
+                    unique.append(rec)
+                meta.extend([rec] * (l if mode else 1))
         if pos != packet.size:
             raise ValueError("packet length mismatch")
         offset += pos
@@ -182,7 +245,22 @@ def twist(packets, t, *, both=False):
     index = cp.asarray(meta, dtype=cp.int32)
     work = cp.empty(scratch, dtype=cp.float64)
     args = (data, index, work)
-    mod.get_function("prepare")((len(meta),), (1,), args)
+    if stats is not None:
+        stats.update(tables=len(unique), samples=samples)
+    mod.get_function("prepare")(
+        (len(unique),), (1,), (data, cp.asarray(unique, dtype=cp.int32), work)
+    )
+    angles = cp.empty((count, 5, mid, 3) if mode else (1,), dtype=cp.float64)
+    if mode:
+        if stats is not None:
+            angles.fill(cp.nan)
+        mod.get_function("sample_angles")(
+            ((longest + 127) // 128, 5, count),
+            (128,),
+            (*args, np.int32(first), np.int32(mid), angles, np.int32(mode == 2)),
+        )
+    if mode and stats is not None:
+        stats["evaluated"] = int(cp.isfinite(angles[..., 0]).sum())
     mod.get_function("ratio")((count, 2), (128,), (*args, np.int32(first)))
     args = (
         *args,
@@ -195,7 +273,9 @@ def twist(packets, t, *, both=False):
     def run(sym):
         out = cp.zeros((count, 21, 2 * mid), dtype=cp.complex128)
         mod.get_function("rotate")(
-            ((longest + 127) // 128, 21, count), (128,), (*args, out, np.int32(sym))
+            ((longest + 127) // 128, 21, count),
+            (128,),
+            (*args, out, np.int32(sym), angles, np.int32(mode)),
         )
         if not bool(cp.isfinite(out).all()):
             raise ValueError("nonfinite output or outside angle grid")
