@@ -28,6 +28,7 @@ class PreparedResponse:
     arms: np.ndarray
     transfer: np.ndarray
     tail: np.ndarray
+    adaptive: bool = False
 
     def evaluate(self, observation):
         """Return a packed complex128 template on the observation's device."""
@@ -35,26 +36,31 @@ class PreparedResponse:
         if (obs.dt != DT or obs.samples != N or obs.first_sample != self.first_day*N
                 or len(self.bins) != len(obs.offsets)-1):
             raise ValueError('observation epoch, cadence or duration mismatch')
-        if self.tail.shape not in ((0, 3, N), (7, 3, N)) or self.tail.dtype != np.float64:
-            raise ValueError('expected zero or seven dense AET windows')
+        if self.tail.ndim != 3 or self.tail.shape[1:] != (3, N) or self.tail.dtype != np.float64:
+            raise ValueError('invalid dense AET windows')
         count = len(self.bins)-len(self.tail)
-        if count < 1:
-            raise ValueError('missing sparse windows')
+        if self.adaptive:
+            if count < 0 or len(self.tail) < min(7, len(self.bins)):
+                raise ValueError('invalid adaptive tail length')
+        elif count < 1 or len(self.tail) not in (0, 7):
+            raise ValueError('expected sparse prefix and zero or seven dense windows')
         size = obs.offsets[count]
         if self.arms.shape != (size, 6) or self.transfer.shape != (size, 3, 6):
             raise ValueError('invalid sparse response dimensions')
         xp = obs.xp
-        # Sum the six link responses, then convert normalized STFT to dt*rFFT units.
-        arms = xp.asarray(self.arms, dtype=xp.complex128)
-        transfer = xp.asarray(self.transfer, dtype=xp.complex128)
-        spectrum = xp.sum(transfer*arms[:, None, :], axis=-1).T*DAY
-        packed = obs.whiten_prefix(spectrum, self.bins[:count])
+        parts = []
+        if count:
+            # Sum the six link responses, then convert normalized STFT to dt*rFFT units.
+            arms = xp.asarray(self.arms, dtype=xp.complex128)
+            transfer = xp.asarray(self.transfer, dtype=xp.complex128)
+            spectrum = xp.sum(transfer*arms[:, None, :], axis=-1).T*DAY
+            packed = obs.whiten_prefix(spectrum, self.bins[:count])
+            parts.append(packed)
         if not len(self.tail):
-            return packed
+            return parts[0]
         if any(not np.array_equal(got, expected) for got, expected in
                zip(self.bins[count:], obs.bins[count:])):
             raise ValueError('dense tail support mismatch')
-        parts = [packed]
         for i, window in enumerate(self.tail, count):
             parts.append(obs.project(xp.asarray(window), first_sample=(self.first_day+i)*N))
         return xp.concatenate(parts, axis=1)
@@ -166,8 +172,8 @@ def _check_tail(wave, modes, stop, days):
         raise ValueError('retained Kerr carrier reaches Nyquist in padded tail')
 
 
-def prepare_tfwaves(source, modes, orbit, observation, *, dense_tail_days=0):
-    """Prepare sparse arms on CPU. Use dense_tail_days=7 for a dense final week.
+def prepare_tfwaves(source, modes, orbit, observation, *, dense_tail_days=0, adaptive=False):
+    """Prepare sparse arms on CPU. Choose a fixed final week or adaptive=True.
 
     A changed carrier union is outside this fixed-support approximation.
     Never silently change the data bins or select a different backend.
@@ -181,20 +187,20 @@ def prepare_tfwaves(source, modes, orbit, observation, *, dense_tail_days=0):
     if (observation.dt != DT or observation.samples != N or remainder
             or first < 1 or stop > 518):
         raise ValueError('expected complete padded mission days')
+    if type(adaptive) is not bool or (adaptive and dense_tail_days):
+        raise ValueError('choose either adaptive or fixed tail')
     if (type(dense_tail_days) is not int or dense_tail_days not in (0, 7)
             or dense_tail_days >= stop-first):
         raise ValueError('choose zero or seven tail days and at least one sparse day')
     orbit = Path(orbit).resolve(strict=True)
     kerr._verify(orbit, kerr.ORBIT_SHA)
     required = [('tfwaves', '1.0.0'), ('fastemriwaveforms', '2.0.0')]
-    if dense_tail_days:
+    if dense_tail_days or adaptive:
         required.extend([('fastlisaresponse', '1.1.17'), ('lisaanalysistools', '1.2.8')])
     for name, wanted in required:
         if version(name) != wanted:
             raise ImportError(f'tfwaves reference requires {name}=={wanted}')
     wave = _trajectory(source, modes, stop)
-    if dense_tail_days:
-        _check_tail(wave, lmkn, stop, dense_tail_days)
     mid = (np.arange(first, stop)+.5)*DAY
     centers = np.asarray(wave.compute_frequencies(mid)).reshape(len(modes), len(mid)).T*DAY
     if not np.isfinite(centers).all() or np.any(centers <= 5) or np.any(centers >= N//2-5):
@@ -203,19 +209,26 @@ def prepare_tfwaves(source, modes, orbit, observation, *, dense_tail_days=0):
     for day, (band, keep) in enumerate(zip(bands, observation.bins), first):
         if not np.array_equal(np.unique(band), keep):
             raise ValueError(f'carrier support changed on day {day}')
+    if adaptive:
+        dense_tail_days = adaptive_tail_days(centers)
+    if dense_tail_days:
+        _check_tail(wave, lmkn, stop, dense_tail_days)
     arms, matrices = [], []
     for j in range(len(mid)-dense_tail_days):
         a, m = _window(wave, source, orbit, mid[j], bands[j], observation.bins[j])
         arms.append(a)
         matrices.append(m)
-    tail = np.empty((0, 3, N))
-    if dense_tail_days:
-        start = (stop-dense_tail_days)*N-PAD
-        times = (start+np.arange(dense_tail_days*N+2*PAD))*DT
+    tail = np.empty((dense_tail_days, 3, N))
+    for offset in range(0, dense_tail_days, 8):
+        count = min(8, dense_tail_days-offset)
+        start = (stop-dense_tail_days+offset)*N-PAD
+        times = (start+np.arange(count*N+2*PAD))*DT
         # tfplugins returns hp-i hc. FLR takes hp+i hc at absolute mission times.
         strain = np.conj(wave.compute_strain(times, ssb=True))
         if strain.shape != times.shape or not np.isfinite(strain).all():
             raise ValueError('invalid dense tail strain')
-        tail = kerr._response(strain, start, dense_tail_days, orbit, source)
-    return PreparedResponse(first, observation.bins, np.concatenate(arms),
-                            np.concatenate(matrices), tail)
+        tail[offset:offset+count] = kerr._response(strain, start, count, orbit, source)
+    return PreparedResponse(first, observation.bins,
+                            np.concatenate(arms) if arms else np.empty((0, 6), complex),
+                            np.concatenate(matrices) if matrices else np.empty((0, 3, 6), complex),
+                            tail, adaptive)

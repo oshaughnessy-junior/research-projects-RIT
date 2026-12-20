@@ -13,8 +13,13 @@ template = prepared.evaluate(obs)
 log_l = obs.log_likelihood(whitened_data, template)
 ```
 
-Omit `dense_tail_days` for a fully sparse response. The only other choice
-is seven complete dense days after at least one sparse day. Generate a new
+Omit both switches for a fully sparse response. Use `dense_tail_days=7`
+after at least one sparse day or pass `adaptive=True` alone. The latter
+keeps at least the last seven days dense (all days for shorter records).
+It also includes the earlier day of the first consecutive pair where
+any one harmonic moves at least eight unrounded midpoint Fourier bins
+and every remaining day. This uses only the predicted tracks, before
+evaluating the likelihood. Generate a new
 response when the source, modes, orbit or time interval changes. Changing
 distance alone permits reuse of the distance moments from the dense API.
 All comparisons assume the same fixed diagonal PSD and rectangular windows.
@@ -54,7 +59,7 @@ rejects incomplete coverage or a bound reaching Nyquist before sampling
 the strain. This can reject a marginal interval outside the precise
 endpoint and does not guarantee that response sidebands are resolved.
 
-The hybrid evaluates the final week at full cadence from the same
+The hybrid evaluates the dense tail in blocks of up to eight days at full cadence from the same
 trajectory, conjugates the plugin strain to hp+i hc and applies the
 padded TDI-2 response. It never substitutes reference bins. The device
 stage contracts six arms, converts normalized STFT coefficients to
@@ -102,4 +107,32 @@ The pooled distance scores must match within 0.000001 and the daily
 failures must remain 497, 515 and 517 for sparse and 497 for hybrid.
 This is a conditional synthetic comparison with no additive noise.
 The final-week rule misses one early window. Joint inference, evidence,
-adaptive switching and harmonic truncation remain unvalidated.
+and harmonic truncation remain unvalidated.
+
+## Adaptive comparison
+
+See [the frozen protocol](../../test/emri/ADAPTIVE_PROTOCOL.md) for the
+calibration and gates. From an empty directory with the same full
+`psd.npy` as above and the Code directory on PYTHONPATH, run for each
+of n=1,2,5. Use the dense, sparse and scoring interpreters as indicated.
+
+```sh
+runner="$CODE/test/emri/adaptive.py"
+mkdir "s$n"
+"$DENSE" "$runner" "$n" dense --orbit "$ORBIT"
+for step in tracks sparse adaptive hybrid; do
+    "$SPARSE" "$runner" "$n" "$step" --orbit "$ORBIT"
+done
+for device in cpu gpu; do
+    "$SCORE" "$runner" "$n" "$device"
+done
+```
+
+The calibration replay reused the prior source 1 dense, sparse and
+hybrid arrays and saved `reference.npz` field `cent` as `s1/centers.npy`.
+When the adaptive length equals seven, the fixed comparison uses
+the same prepared response and the hybrid generation step is optional.
+Inspect each device JSON for pooled scores and failed days. Daily text
+columns are the log likelihood difference at truth, centered absolute
+error p99 and signed distance mean shift in dense posterior SD.
+A successful exit checks numerical consistency, not scientific acceptance.

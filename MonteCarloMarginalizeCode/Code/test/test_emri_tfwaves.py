@@ -201,3 +201,50 @@ def test_adaptive_drift_boundary_and_floor():
     centers[1, 0] = np.nan
     with pytest.raises(ValueError):
         tf.adaptive_tail_days(centers)
+
+
+@pytest.mark.parametrize('jump,expected_blocks', [
+    (0, [(1, 8), (9, 4)]), (2, [(3, 8), (11, 2)]), (10, [(6, 7)])])
+def test_adaptive_blocks_and_support(monkeypatch, tmp_path, jump, expected_blocks):
+    source = tf.kerr.KerrSource(1e6, 10., .8, 7., .1, 1., 1., 2., 1., 2., 0., 0.)
+    centers = np.full(12, 100.)
+    centers[jump+1:] += 8.
+    bins = [np.arange(int(v)-5, int(v)+6) for v in centers]
+    obs = AETObservation(dt=tf.DT, samples=tf.N, first_sample=tf.N, bins=bins,
+                         psd=np.ones((3, 132)))
+    versions = {'tfwaves': '1.0.0', 'fastemriwaveforms': '2.0.0',
+                'fastlisaresponse': '1.1.17', 'lisaanalysistools': '1.2.8'}
+    monkeypatch.setattr(tf, 'version', versions.__getitem__)
+    monkeypatch.setattr(tf.kerr, '_verify', lambda *args: None)
+    wave = SimpleNamespace(compute_frequencies=lambda mid: centers[None, :]/tf.DAY,
+                           integrator_spline_t=np.array([0., 14*tf.DAY]),
+                           integrator_spline_phase_coeff=np.zeros((1, 3, 8)),
+                           compute_strain=lambda t, ssb: np.ones_like(t, complex))
+    monkeypatch.setattr(tf, '_trajectory', lambda *args: wave)
+    sparse, dense = [], []
+
+    def window(w, src, orbit, mid, strips, keep):
+        sparse.append(int(mid/tf.DAY))
+        return np.ones((11, 6)), np.ones((11, 3, 6))
+
+    def response(strain, start, count, path, src):
+        day, rem = divmod(start+tf.PAD, tf.N)
+        assert rem == 0 and len(strain) == count*tf.N+2*tf.PAD
+        dense.append((day, count))
+        y = np.zeros((count, 3, tf.N))
+        y[:, :, 0] = np.arange(day, day+count)[:, None]
+        return y
+
+    monkeypatch.setattr(tf, '_window', window)
+    monkeypatch.setattr(tf.kerr, '_response', response)
+    args = source, [(2, 2, 0, 0)], tmp_path, obs
+    with pytest.raises(ValueError, match='either'):
+        tf.prepare_tfwaves(*args, adaptive=True, dense_tail_days=7)
+    model = tf.prepare_tfwaves(*args, adaptive=True)
+    assert dense == expected_blocks
+    first = dense[0][0]
+    assert sparse == list(range(1, first))
+    output = model.evaluate(obs)
+    assert output.shape == obs.shape
+    np.testing.assert_allclose(output[0, (first-1)*11::11],
+                               np.arange(first, 13)*tf.DT*np.sqrt(4/tf.DAY))
