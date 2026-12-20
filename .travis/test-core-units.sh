@@ -202,6 +202,7 @@ FILES=(
   "$C/test/test_cip_format_decision.py"
   "$C/test/test_container_exe_paths.py"
   "$C/test/test_convergence_exit_codes.py"
+  "$C/test/test_terminal_fit_check.py"
   "$C/test/test_eos_posterior_header.py"
   "$C/test/test_external_grid_fetch.py"
   "$C/test/test_extrinsic_stage_shared.py"
