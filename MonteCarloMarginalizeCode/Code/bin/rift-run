@@ -76,7 +76,8 @@ def parse():
                     "before it stops its engines and exits 3 (default 8 h)")
     og.add_argument("--request-memory", default="16GB", help="ospool-submit")
     og.add_argument("--request-disk", default="8GB", help="ospool-submit")
-    og.add_argument("--request-cpus", type=int, default=4, help="ospool-submit")
+    og.add_argument("--request-cpus", type=int, default=4, help="ospool-submit: each pilot is pinned to this many cores "
+                    "(taskset), and its precompute pool is sized from them")
     og.add_argument("--require-gpus", default="(GlobalMemoryMb >= 15000) && (Capability >= 7.0)",
                     help="ospool-submit: condor require_gpus expression")
     og.add_argument("--project", help="ospool-submit: +ProjectName")

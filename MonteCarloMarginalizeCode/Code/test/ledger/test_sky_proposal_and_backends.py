@@ -916,6 +916,21 @@ def test_spawn_precompute_pool_bounded_prefetch_and_clean_close():
         pool.close(timeout=5.0)
 
 
+def test_spawn_precompute_pool_default_size_counts_only_the_cores_it_may_use(monkeypatch):
+    """Protects: with no worker count given, the precompute pool starts no more workers than
+    the cores the process may run on, so a job pinned to its slot on a large shared node does
+    not exceed its CPU request (OSPool holds such jobs).  Oracle: the affinity set given."""
+    monkeypatch.delenv("RIFT_RESIDENT_PRECOMPUTE_WORKERS", raising=False)
+    monkeypatch.setattr(os, "cpu_count", lambda: 64)
+    monkeypatch.setattr(os, "sched_getaffinity", lambda pid: {5}, raising=False)
+    cfg = parse_ile_event_config(["--event-time", "1126259462.4", "--srate", "4096"])
+    pool = SpawnPrecomputePool(cfg, worker_init_fn=_pool_test_init, worker_fn=_pool_test_worker)
+    try:
+        assert pool.n_workers == 1
+    finally:
+        pool.close(timeout=5.0)
+
+
 # ---------------------------------------------------------------------------
 # Test 8: Lease parsing & sky_proposal.json atomic artifact replay
 # ---------------------------------------------------------------------------
