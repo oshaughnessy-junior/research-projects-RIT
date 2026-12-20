@@ -49,9 +49,11 @@ def main():
     parser.add_argument(
         "--parents", required=True, help="vacuum BBH sim_inspiral XML[.gz]"
     )
-    parser.add_argument(
+    source = parser.add_mutually_exclusive_group(required=True)
+    source.add_argument("--frozen-export", action="append",
+                        help="CIP grid with its bound .puff.npz predictions. Repeat for workers.")
+    source.add_argument(
         "--fit-log-likelihood",
-        required=True,
         help="single column of frozen fit values in exact XML row order",
     )
     parser.add_argument("--ile", required=True, help="complete 13-column ILE table")
@@ -64,13 +66,19 @@ def main():
     args = parser.parse_args()
     try:
         doc, stream, lines, x = load_grid(args.parents)
-        fit = np.loadtxt(args.fit_log_likelihood, ndmin=2)
-        if fit.shape[1] != 1:
-            raise ValueError("expected a single fitted log likelihood column")
+        if args.frozen_export:
+            from pathlib import Path
+            from RIFT.misc.puff_batch import frozen_values
+            fit = frozen_values(list(map(Path, args.frozen_export)), np.asarray(x))
+        else:
+            fit = np.loadtxt(args.fit_log_likelihood, ndmin=2)
+            if fit.shape[1] != 1:
+                raise ValueError("expected a single fitted log likelihood column")
+            fit = fit[:, 0]
         ile = np.loadtxt(args.ile, ndmin=2)
         ids = select_parents(
             x,
-            fit[:, 0],
+            fit,
             ile,
             args.count,
             args.seed,

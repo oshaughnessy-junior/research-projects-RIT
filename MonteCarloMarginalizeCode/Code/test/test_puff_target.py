@@ -84,6 +84,10 @@ class TargetTest(unittest.TestCase):
                 rows[0, column] += .002
             with self.assertRaises(ValueError, msg=str(column)):
                 select_parents(x, fit, rows, 2, 17)
+        invalid = ile.copy()
+        invalid[3, 10] = -1
+        with self.assertRaises(ValueError):
+            select_parents(x, fit, invalid, 1, 17)
         x[1] = x[0]
         ile[1] = ile[0]
         with self.assertRaises(ValueError):
@@ -130,6 +134,13 @@ class TargetTest(unittest.TestCase):
                     '--output', 'selected.xml.gz', '--count', '10', '--seed', '42']
             cli(*args)
             selected = read('selected.xml.gz')
+            from RIFT.misc.puff_batch import freeze
+            freeze(root / "parents.xml.gz", fit, 0., 1.)
+            bound = args.copy()
+            bound[3:5] = ["--frozen-export", "parents.xml.gz"]
+            bound[8] = "keyed.xml.gz"
+            cli(*bound)
+            np.testing.assert_array_equal(selected, read("keyed.xml.gz"))
             order = np.argsort(selected[:, -1])
             np.testing.assert_allclose(selected[order], read('parents.xml.gz')[-10:], rtol=2e-7)
             cli('util_ParameterPuffball.py', '--inj-file', 'selected.xml.gz',
@@ -147,6 +158,159 @@ class TargetTest(unittest.TestCase):
             args[8] = 'bad.xml.gz'
             cli(*args, success=False)
             self.assertFalse((root / 'bad.xml.gz').exists())
+
+
+def test_measured_support_and_repeated_copies():
+    import pytest
+    from RIFT.misc.puff_batch import targets
+    x, fit, ile = fixture()
+    # A spike must survive every repeat and have supporting neighbors.
+    data = ile[:, 1:11].copy()
+    data[:, 8] = fit - 1
+    data[:, 9] = .2
+    data[0, 8] = fit[0] + 40
+    pool, info = targets(x, fit, data, 1)
+    assert info["fallback"] and len(pool) == len(x)
+    data[:, 8] = fit + 2
+    repeat = data.copy()
+    repeat[0, 8] = fit[0] - 2
+    both = np.vstack((repeat, data))
+    pool, info = targets(x, fit, both[::-1], 2)
+    assert not info["fallback"] and 0 not in pool
+    np.testing.assert_equal(pool, targets(x, fit, both, 2)[0])
+    for rows in (both[:-1], np.vstack([both, data[0]]), np.vstack([both[1:], data[1]])):
+        with pytest.raises(ValueError, match="incomplete"):
+            targets(x, fit, rows, 2)
+    both[0, 9] = -1
+    with pytest.raises(ValueError, match="uncertainty"):
+        targets(x, fit, both, 2)
+
+
+def test_frozen_worker_identity(tmp_path):
+    import pytest
+    from RIFT.misc import hyperpipeline_io as hp
+    from RIFT.misc.puff_batch import freeze, frozen_values
+    x, fit, _ = fixture()
+    workers = []
+    for i, ids in enumerate((np.arange(0, len(x), 2), np.arange(1, len(x), 2))):
+        p = tmp_path / f"parents-{i}.dat"
+        hp.write_table(str(p), hp.build_column_list(),
+                       np.column_stack((fit[ids], np.zeros(len(ids)), x[ids])))
+        freeze(p, .5 * fit[ids] - 90., 90, .5)
+        workers.append(p)
+    np.testing.assert_allclose(frozen_values(workers[::-1], x[::-1]), fit[::-1])
+    with pytest.raises(ValueError, match="missing"):
+        frozen_values(workers[:1], x)
+    with pytest.raises(ValueError, match="invalid frozen"):
+        freeze(workers[0], fit, 0, 1)
+    with pytest.raises(ValueError, match="scale"):
+        freeze(workers[0], fit[::2], 0, np.inf)
+    workers[0].write_bytes(workers[0].read_bytes() + b"\n")
+    with pytest.raises(ValueError, match="stale"):
+        frozen_values(workers, x)
+
+
+def test_native_dag_batch(tmp_path):
+    import json
+    import lal
+    from RIFT import lalsimutils as ls
+    from RIFT.misc.puff_batch import freeze, grid
+    from test_cip_placement import build
+    import shlex
+
+    for ascii_grid in (True, False):
+        root = tmp_path / str(ascii_grid)
+        build(root, [], ascii_grid=ascii_grid, target=True)
+        assert "--internal-puff-grid 1" in (root / "CIP_worker0.sub").read_text()
+        assert "placement_" not in (root / "test.sub").read_text()
+        assert "placement_" not in (root / "evidence.sub").read_text()
+        dag = [s.split() for s in next(root.glob("*.dag")).read_text().splitlines()]
+        jobs = {line[1]: line[2] for line in dag if line and line[0] == "JOB"}
+        edges = [(line[1], line[3]) for line in dag if line and line[0] == "PARENT"]
+        target, = [key for key in jobs if jobs[key] == "placement_2_puff.sub"]
+        assert [jobs[a] for a, b in edges if b == target] == ["test.sub"]
+        nodes = [b for a, b in edges if a == target]
+        assert len(nodes) == (3 if ascii_grid else 2)
+        for n in nodes:
+            assert jobs[n] == "ILE_placement_2_puff.sub"
+            assert [jobs[b] for a, b in edges if a == n] == ["join.sub"]
+        job = dict(line.split(" = ", 1) for line in (root / jobs[target]).read_text().splitlines()
+                   if " = " in line)
+        sub = [sys.executable, job["executable"], *shlex.split(job["arguments"].strip('"'))]
+        cfg = json.loads(Path(sub[-1]).read_text())
+        assert cfg["copies"] == 2
+        from RIFT.misc import hyperpipeline_io as hp
+        x, fit, ile = fixture()
+        x, fit, ile = x[:10], fit[:10], ile[:8]
+        suffix = cfg["suffix"]
+        def save(path, ids):
+            if ascii_grid:
+                hp.write_table(str(path), hp.build_column_list(),
+                               np.column_stack((fit[ids], np.zeros(len(ids)), x[ids])))
+            else:
+                points = []
+                for row in x[ids]:
+                    p = ls.ChooseWaveformParams()
+                    p.m1, p.m2 = row[:2] * lal.MSUN_SI
+                    p.s1x, p.s1y, p.s1z, p.s2x, p.s2y, p.s2z = row[2:]
+                    points.append(p)
+                ls.ChooseWaveformParams_array_to_xml(points, fname=str(path))
+        for i in (1, 2):
+            save(root / f"overlap-grid-{i}.{suffix}", np.arange(len(x)))
+        for i in range(2):
+            path = root / "iteration_0_cip" / f"overlap-grid-1-{i}.{suffix}"
+            ids = np.arange(i, len(x), 2)
+            save(path, ids)
+            freeze(path, fit[ids], 0, 1)
+        for i in range(2):
+            path = root / "iteration_1_ile" / f"CME_out-0-17-{i}.xml_0_.dat"
+            data = np.column_stack((ile[:, 9:11], x[:len(ile)]))
+            if ascii_grid:
+                hp.write_table(str(path), hp.build_column_list(), data[::-1])
+                hp.write_table(str(root / "all.net"), hp.build_column_list(), data)
+            else:
+                np.savetxt(path, ile[::-1])
+                np.savetxt(root / "all.net", ile)
+        def run():
+            return subprocess.run(sub, cwd=job["initialdir"], timeout=90, text=True,
+                                  env=dict(os.environ, PYTHONPATH=str(CODE),
+                                           RIFT_HYPERPIPELINE_FORMAT=str(int(ascii_grid))),
+                                  stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
+        result = run()
+        assert result.returncode == 0, result.stdout[-2000:]
+        child, _ = grid(Path(cfg["output"]))
+        receipt = json.loads((Path(cfg["output"]).parent / "puff.json").read_text())
+        assert receipt["exported"] == 10 and receipt["scheduled"] == 8
+        assert len(np.unique(child, axis=0)) == 3
+        assert not set(map(tuple, child.round(5))) & set(map(tuple, x.round(5)))
+        path.unlink()
+        bad = run()
+        assert bad.returncode and "incomplete" in bad.stdout
+
+
+def test_puff_schedule_rejects_unmeasured_grids():
+    import pytest
+    from RIFT.misc.cip_placement import puff_schedule
+    for specs in (["1:2:3"], ["2:0:3"], ["4:2:3"], ["2:1:-1"], ["3:2:9", "3:2:10"]):
+        with pytest.raises(ValueError):
+            puff_schedule(specs, 0, 4)
+    with pytest.raises(ValueError):
+        puff_schedule(["2:1:3"], 1, 4)
+
+
+def test_repeated_physical_parent_has_one_vote():
+    import pytest
+    from RIFT.misc.puff_batch import targets
+    x, fit, ile = fixture()
+    data = ile[:, 1:11]
+    A = np.vstack((x, x[5]))
+    y = np.append(fit, fit[5])
+    observed = np.vstack((data, data[5]))
+    _, receipt = targets(A, y, observed, 1)
+    assert len(receipt["parent_rows"]) == len(x)
+    y[-1] += 1
+    with pytest.raises(ValueError, match="conflicting"):
+        targets(A, y, observed, 1)
 
 
 if __name__ == '__main__':

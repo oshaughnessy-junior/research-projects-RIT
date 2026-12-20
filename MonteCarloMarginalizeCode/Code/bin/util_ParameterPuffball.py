@@ -37,7 +37,7 @@ lsctables.use_in(ligolw.LIGOLWContentHandler)
 
 parser = argparse.ArgumentParser()
 parser.add_argument("--inj-file", help="Name of XML file")
-parser.add_argument("--covariance-inj-file", help="Full parent XML for multivariate Gaussian puff covariance "
+parser.add_argument("--covariance-inj-file", help="Full parent grid for multivariate Gaussian puff covariance "
                     "(adds 1%% of its diagonal). Only --inj-file rows seed proposals.")
 parser.add_argument("--inj-file-out", default="output-puffball", help="Name of XML file")
 parser.add_argument("--puff-factor", default=1,type=float)
@@ -169,9 +169,12 @@ if not(opts.no_correlation is None):
 # Named extra columns (lambda) of a Hyperpipe --inj-file: carried beside P (never stored on it),
 # puffed like any coordinate when given with --parameter, else passed through unchanged.
 from RIFT.misc import hyperpipeline_io as _hpio
-if opts.covariance_inj_file is not None and (
-        _hpio.is_active() or _hpio.sniff(opts.inj_file) or _hpio.sniff(opts.covariance_inj_file)):
-    parser.error('--covariance-inj-file requires XML for both inputs')
+if opts.covariance_inj_file is not None:
+    if _hpio.sniff(opts.inj_file) != _hpio.sniff(opts.covariance_inj_file):
+        parser.error("seed and covariance grids must share the same format")
+    if _hpio.sniff(opts.inj_file) and any(tuple(_hpio.read_header(f)) != tuple(_hpio.build_column_list())
+            for f in (opts.inj_file, opts.covariance_inj_file)):
+        parser.error("reference covariance requires vacuum BBH ASCII grids")
 _extra_all = ()
 if opts.inj_file and (_hpio.is_active() or _hpio.sniff(opts.inj_file)):
     _extra_all = _hpio.extra_column_names(_hpio.read_header(opts.inj_file), known=lalsimutils.valid_params)
@@ -316,7 +319,12 @@ if opts.puff_coordinate_system:
 # Keep P_list unchanged so only the selected centers reach the output loop.
 covariance_points = []
 if opts.covariance_inj_file is not None:
-    covariance_points = lalsimutils.xml_to_ChooseWaveformParams_array(opts.covariance_inj_file)
+    if _hpip_in:
+        covariance_points, _ = _hpio.read_grid_to_P_list(
+            opts.covariance_inj_file, lalsimutils.ChooseWaveformParams,
+            lal_module=lal, valid_params=lalsimutils.valid_params)
+    else:
+        covariance_points = lalsimutils.xml_to_ChooseWaveformParams_array(opts.covariance_inj_file)
     if len(P_list) == 0 or len(covariance_points) < 2:
         parser.error('--covariance-inj-file needs at least two reference rows and one seed')
 dat_out = []

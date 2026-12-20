@@ -12,7 +12,7 @@ from RIFT.misc import cip_placement
 CODE = Path(__file__).resolve().parents[1]
 
 
-def build(root, specs, staged=False, ascii_grid=False, select=None, single=False):
+def build(root, specs, staged=False, ascii_grid=False, select=None, single=False, target=False):
     lal = pytest.importorskip("lal")
     from RIFT import lalsimutils
     root.mkdir()
@@ -40,12 +40,17 @@ def build(root, specs, staged=False, ascii_grid=False, select=None, single=False
            "--last-iteration-extrinsic", "--last-iteration-extrinsic-nsamples", "2"]
     env["RIFT_HYPERPIPELINE_FORMAT"] = "1" if ascii_grid else "0"
     if ascii_grid:
-        cmd.append("--cip-placement-training-box")
+        if specs:
+            cmd.append("--cip-placement-training-box")
         from RIFT.misc import hyperpipeline_io
         hyperpipeline_io.write_grid_from_P_list(str(root / "input.dat"), [p],
                                                  hyperpipeline_io.build_column_list())
         cmd[cmd.index("--input-grid")+1] = str(root / "input.dat")
         cmd[cmd.index("--ile-n-events-to-analyze")+1] = "1"
+    if target:
+        (root / "puff").write_text("X --parameter mc --parameter eta --parameter s1z --parameter s2z --puff-factor 0.35\n")
+        cmd += ["--cip-placement-puff", "2:3:801", "--puff-args", str(root / "puff"),
+                "--puff-cadence", "1", "--puff-max-it", "2"]
     if single:
         cmd[cmd.index("--ile-n-events-to-analyze")+1] = "1"
         cmd += ["--ile-n-events-to-analyze-first", "3"]
@@ -135,7 +140,7 @@ def test_generated(tmp_path, staged):
 def test_js_uses_only_primary_posteriors(tmp_path):
     pytest.importorskip("lal")
     root = tmp_path / "js"
-    build(root, ["2:rf:5", "2:gp-matern-numpy:6:128"], select="2:3")
+    build(root, ["2:rf:5", "2:gp-matern-numpy:6:128"], select="2:3", target=True)
     job = dict(line.split(" = ", 1) for line in (root / "test.sub").read_text().splitlines()
                if " = " in line)
     args = job["arguments"].strip('"').replace("$(macroiteration)", "3").replace(
@@ -231,9 +236,11 @@ def test_reference_pipeline(tmp_path):
     ini.write_text(REF_INI.read_text().replace(
         "internal-truncate-files-for-osg-file-transfer=True",
         "internal-truncate-files-for-osg-file-transfer=False").replace(
-        "[rift-pseudo-pipe]", '[rift-pseudo-pipe]\ncip-placement=["2:rf:64","2:gp-matern-cupy:64:256"]\ncip-placement-select=["2:16"]'))
+        "[rift-pseudo-pipe]", '[rift-pseudo-pipe]\ncip-placement=["2:rf:64","2:gp-matern-cupy:64:256"]\ncip-placement-select=["2:16"]\ncip-placement-puff=["2:8:801"]'))
     proc, root = _build(tmp_path, ini)
     assert proc.returncode == 0, proc.stdout[-2000:]
+    assert "--internal-puff-grid 1" in (root / "CIP_worker0.sub").read_text()
+    assert "placement_2_puff.xml.gz" in (root / "ILE_placement_2_puff.sub").read_text()
     for model in ("rf", "gp_matern_cupy"):
         fit = (root / f"CIP_placement_2_{model}.sub").read_text()
         assert "--internal-placement-training-box" in fit

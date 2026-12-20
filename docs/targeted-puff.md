@@ -1,13 +1,93 @@
-# Targeted puff after a completed ILE batch
+# Residual-targeted puff in classic RIFT
+
+## Add a supplementary batch
+
+Add `--cip-placement-puff 2:128:801` to an ordinary puff configuration on
+`util_RIFT_pseudo_pipe.py` or `create_event_parameter_pipeline_BasicIteration`.
+This requests 128 additional ILE points in iteration 2 with proposal seed
+801. Iterations start at zero. Repeat the option for later iterations.
+The first possible target is two iterations after the start.
+The option defaults off and can run alongside RF and GP placement.
+
+CIP in iteration 0 records predictions for grid 1 at export. ILE in
+iteration 1 measures that grid. After the normal convergence barrier, the
+new job reads those measurements and creates children for iteration 2.
+Only fresh ILE rows from the children enter consolidation. The usual
+puff cadence, primary posterior, evidence inputs and convergence test
+stay separate. Later fits see more measurements. An early stop can skip
+the new job.
+
+Use a fresh run directory with raw ILE files accessible to the workflow
+host. Install the updated CIP on all workers, including container images.
+Install `util_TargetPuffBatch.py` and `util_ParameterPuffball.py` on the
+shared filesystem. Supply ordinary puff arguments and cadence.
+The proposal uses the target iteration's puff settings and physical cuts.
+Each child receives the usual ILE copies. The seed controls center
+selection and jitter. ILE keeps the placement seed policy.
+
+### Association and scoring
+
+The worker writes a numeric `.puff.npz` beside the requested grid. It
+records the exact output hash, serialized masses, Cartesian spins and
+frozen predictions. It takes only the exported draws and restores any
+CIP shift and likelihood scaling. This avoids assigning an uncapped
+likelihood list to a shuffled worker join.
+
+ILE can evaluate just a prefix of an interleaved grid. Match the
+scheduled prefix to the workers and raw primary ILE rows by both masses
+and all six spin components at serialization precision. Require the
+expected multiplicity including copies. A repeated physical parent gets
+one vote. Missing, ambiguous or conflicting associations stop the job.
+Resolve duplicate retry files before restarting. Check that the physical
+model, reference frequency and likelihood settings agree across stages.
+
+Subtract the reported uncertainty from each measured log likelihood.
+For each parent take the lowest such estimate across copies and subtract
+the frozen prediction. Use the positive part of this excess and the mean
+positive part over up to 32 nearest other parents. Rank by their
+geometric mean. Discount points below the top tenth in conservative
+measured log likelihood by the exponential of their difference from
+that cutoff. A single unsupported spike gets zero score. This heuristic
+uses existing copies and does not schedule confirmation repeats.
+
+Draw centers with replacement from the highest scoring tenth of unique
+parents, excluding zero scores. If none qualify, draw uniformly from
+all distinct measured parents. Estimate jitter covariance from the entire
+preceding grid. Generate four trials per slot, at least 32 in total,
+then sample distinct physical children after cuts. Exclude the previous
+grid, current primary grid and all.net at the configured intrinsic
+precision. Other simultaneous auxiliary batches can overlap.
+Insufficient distinct children stop the job before ILE fan-out.
+
+Inspect `placement_2_puff/puff.json` for the parent and output hashes,
+row indices, scores and fallback decision. Scores never weight a
+posterior. Preserve broad exploration for modes outside the sampled
+support.
+
+### Scope
+
+The DAG accepts quasicircular vacuum BBH XML and standard ten-column
+Hyperpipe ASCII grids. Use ordinary multivariate puff coordinates with
+varying components. The workflow excludes separate ILE grid
+deduplication, adaptive ILE counts, extra likelihood factors and
+nonstandard intrinsic columns. A custom puff executable must support
+the same arguments and file formats.
+
+## Standalone selection
+
+For new exports replace `--fit-log-likelihood paired_lnL.dat` with
+`--frozen-export worker.xml.gz` for each worker. The selector verifies
+the grid hash and matches the physical rows to its companion snapshot.
+The example below uses legacy inputs.
 
 Use this optional two-command refinement step for a quasicircular vacuum BBH
 batch with matching frozen CIP predictions and ILE evaluations. It produces
 an additional XML grid for the next likelihood evaluation. The regular
 BasicIteration puff job runs on a newly proposed grid *before* its ILE
 measurements exist. Run this step separately after the measurements arrive.
-No DAG scheduling or default puff behavior changes.
+These standalone commands do not schedule jobs.
 
-## Input contract
+### Input contract
 
 * `parents.xml.gz` is a native sim_inspiral grid with one row per parent.
   Keep the same detector-frame mass order, Cartesian spin convention and
@@ -24,10 +104,9 @@ No DAG scheduling or default puff behavior changes.
   spins, marginal log likelihood, uncertainty and two diagnostics. Row order
   may differ. Matching uses both masses and all spin components. Missing,
   duplicate or ambiguous matches fail. Resolve retries and partial returns
-  upstream. Tidal, eccentric and Hyperpipe ASCII inputs are outside this
-  workflow.
+  upstream. Use XML and legacy ILE tables with the standalone selector.
 
-## Example
+### Example
 
 With 2,048 evaluated parents and a budget of 512 additional evaluations,
 reserve 384 for ordinary exploration and try 128 targeted children. Use

@@ -24,8 +24,7 @@ def _log_psis(residual):
     return logw
 
 
-def _local_score(x, residual, neighbors):
-    """Log geometric mean of each smoothed weight and its neighbors' mean."""
+def _neighbors(x, neighbors):
     if not isinstance(neighbors, (int, np.integer)) or not 0 < neighbors < len(x):
         raise ValueError("neighbors must be positive and smaller than the parent count")
     m, n, a, b, c, d, e, f = x.T
@@ -42,8 +41,13 @@ def _local_score(x, residual, neighbors):
     idx = cKDTree(z).query(z, k=neighbors + 1)[1]
     if not np.array_equal(idx[:, 0], np.arange(len(x))):
         raise ValueError("ambiguous local coordinates")
+    return idx[:, 1:]
+
+
+def _local_score(x, residual, neighbors):
+    idx = _neighbors(x, neighbors)
     logw = _log_psis(residual)
-    return 0.5 * (logw + logsumexp(logw[idx[:, 1:]], axis=1) - np.log(neighbors))
+    return 0.5 * (logw + logsumexp(logw[idx], axis=1) - np.log(neighbors))
 
 
 def select_parents(
@@ -62,6 +66,8 @@ def select_parents(
         raise ValueError("need one fitted value and one 13-column ILE row per parent")
     if not all(np.isfinite(v).all() for v in (x, fit, ile)):
         raise ValueError("non-finite input")
+    if np.any(ile[:, 10] <= 0):
+        raise ValueError("invalid ILE uncertainty")
     if np.any(x[:, :2] <= 0):
         raise ValueError("non-positive mass")
     if np.any(x[:, 0] < x[:, 1]):
