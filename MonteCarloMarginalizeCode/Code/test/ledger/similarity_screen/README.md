@@ -34,3 +34,23 @@ probes before taking square-root overlap. It includes both the detector
 network response and the observed data. The waveform comparison uses real
 normalized complex mode overlap without time or phase maximization or PSD
 weighting. Both are offline selectors. Neither is registered for certification.
+
+## Adaptive detector allocation
+
+Use a new independent scratch directory as above. The original six-arm
+screen stays available without the flag. For the [allocation screen](allocation_protocol.md)
+run the following from scratch.
+
+    for arm in fresh adaptive quarter detector reference
+    do
+        python "$CODE/test/ledger/similarity_screen/held.py" "$arm" --allocation
+    done
+    (cd out && python "$CODE/test/ledger/similarity_screen/score_allocation.py")
+
+The 8192 probes use a different seed from integration. The adaptive arm
+takes the native fresh path below 0.25 maximum affinity. Otherwise it
+requests a quarter or half bank before sampling. Sizes are separate cache
+entries. Within a stream the two sizes use the same source seed and should
+not be treated as independent replicates. The scorer requires identical
+likelihoods for each adaptive row and its corresponding fixed control.
+Only this offline harness overrides the default 50% allocation.
