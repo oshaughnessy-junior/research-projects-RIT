@@ -13,13 +13,17 @@ import device
 class Worker:
     """One client and one synchronous request at a time. No cached waveforms."""
 
-    def __init__(self, *, shared=False, paired=False, compact=False):
+    def __init__(self, *, shared=False, paired=False, compact=False, resident=False):
+        self.resident = resident
+        self.pointer = 0
+        self.current = None
+        compact = compact or resident
         if sum((shared, paired, compact)) > 1:
             raise ValueError("choose one worker")
         name = "paired802" if paired else "shared802" if shared else "worker802"
         self.groups = 3 if compact else 9
         if compact:
-            name = "angles802"
+            name = "ipc802" if resident else "angles802"
         self.child = subprocess.Popen(
             [str(Path(__file__).with_name(name))],
             stdin=subprocess.PIPE,
@@ -31,6 +35,12 @@ class Worker:
         return self
 
     def __exit__(self, exc, *_):
+        if self.pointer:
+            import cupy as cp
+
+            cp.cuda.runtime.deviceSynchronize()
+            cp.cuda.runtime.ipcCloseMemHandle(self.pointer)
+            self.pointer = 0
         self.child.stdin.close()
         try:
             code = self.child.wait(timeout=5)
@@ -62,11 +72,22 @@ class Worker:
         return data
 
     def prepare(self, points, *, verify=False):
+        self.current = None
         count = len(points)
         if not 1 <= count <= 32:
             raise ValueError("one to 32 binaries required")
         params = np.stack([device.parameters(*p) for p in points])
         deadline = time.monotonic() + 120
+        if self.resident:
+            import cupy as cp
+
+            if verify:
+                raise ValueError("compare resident outputs instead")
+            if not self.pointer:
+                cp.cuda.Device().use()
+                handle = bytes(self._read(64, deadline))
+                self.pointer = cp.cuda.runtime.ipcOpenMemHandle(handle, 1)
+            cp.cuda.runtime.deviceSynchronize()
         request = struct.pack("=QQ", count, int(verify)) + params.tobytes()
         if self.child.stdin.write(request) != len(request):
             raise RuntimeError("short XPNR request")
@@ -90,4 +111,6 @@ class Worker:
                 parts.append(self._read(n, deadline))
             packets.append(np.frombuffer(b"".join(parts), dtype=np.float64))
         self.stats = header
+        if self.resident:
+            self.current = tuple(packets)
         return packets

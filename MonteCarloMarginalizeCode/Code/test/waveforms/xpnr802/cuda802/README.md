@@ -340,3 +340,44 @@ A threshold name in an isolate row means that threshold alone was set
 to zero. The last three numbers are absolute fixed, time and joint log
 differences. The diagnostic reports differences without changing the
 acceptance limits in the primary tests.
+
+## CUDA IPC seed transport through detector precompute
+
+Use the same fresh build directory, LALSuite 8.0.2, and one visible
+CUDA device for the parent and both children. Use only a trusted
+local process pair with CUDA IPC support. This path is opt-in.
+
+```bash
+BUILD_XPNR_WORKER=1 BUILD_XPNR_IPC=1 bash "$probe/build.sh"
+"$E/bin/python" -u check_ipc.py --profile
+```
+
+ipc802 owns one dedicated 88 MiB allocation. Each of 32 binary slots
+has five 32768-element complex seed arrays and one real array for
+the unwrapped 22 phase. The child exports a CUDA memory handle over
+its private stdout pipe. Never record this handle. The child finishes
+writes before replying. The parent waits for its own GPU work before
+each new request and closes the mapping before releasing the worker.
+Use one caller and one request at a time. Pass the latest packet list
+unchanged with worker= to wide.twist. The device overwrites slots on
+the next request. A failed IPC operation has no fallback.
+
+Only the five seeds and phase bypass the host. Spin output, fits,
+angle knots, intrinsic alpha and the tuned opening-angle calculation
+still involve host work. Both routes use shared dense angles. They
+batch spin evolution and rotation over 32 binaries. Conditioning and
+two-detector Q/U/V use one binary at a time on the GPU. Equal detector
+weights allow common U/V. Q retains both signs and the original FFT
+length. The tests read arrays back for validation. The timed path
+copies only the final detector banks and small status values back
+from CuPy. Data and weights enter from the host for each binary.
+
+The gates compare both symmetric and full output bit patterns against
+angles802, call dense LAL for all signed modes, and evaluate five
+anchors per grid against independent CPU Q/U/V and NoLoop. Profiling
+uses the first anchor's injection per grid across all binaries and
+checks equality of every returned bank after timing. Rows give duration,
+repetition, route, preparation, rotation, conditioning with precompute,
+return, total seconds per 32 binaries and returned bytes. Discard
+repetition zero. Startup, validation and NoLoop are outside timing.
+Do not compare directly with earlier mode-only throughput.

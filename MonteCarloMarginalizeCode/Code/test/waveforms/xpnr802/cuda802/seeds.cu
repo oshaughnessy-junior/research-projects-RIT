@@ -56,6 +56,19 @@ __global__ void evaluate(Fits *f,int l,int k,int start,int n,double2 *out,double
 #define CUDA(call) do {cudaError_t e=(call); if(e!=cudaSuccess){ \
     fprintf(stderr,"%s: %s\n",#call,cudaGetErrorString(e)); abort();}}while(0)
 
+#ifdef RESIDENT_SEEDS
+// Dedicated allocation. No pooled memory is exported.
+static double *slab;
+extern "C" int seed_point(void);
+extern "C" void publish_seeds(void){
+    cudaIpcMemHandle_t handle;
+    static_assert(sizeof(handle)==64);
+    CUDA(cudaMalloc(&slab,32*11*32768*sizeof(double)));
+    CUDA(cudaIpcGetMemHandle(&handle,slab));
+    if(fwrite(&handle,1,sizeof(handle),stdout)!=sizeof(handle)||fflush(stdout))abort();
+}
+extern "C" void finish_seeds(void){ CUDA(cudaDeviceSynchronize()); }
+#endif
 extern "C" void cuda_seed(IMRPhenomXWaveformStruct *w,LALDict *opts,int l,int k,
                           int first,int n,double *h,double *phase,size_t wfbytes) {
     if(wfbytes!=sizeof(*w) || w->IMRPhenomXPNRForceXHMAlignment)abort();
@@ -93,12 +106,22 @@ extern "C" void cuda_seed(IMRPhenomXWaveformStruct *w,LALDict *opts,int l,int k,
     if(!d){
         CUDA(cudaMemcpyToSymbol(pi_powers,&powers_of_lalpi,sizeof(pi_powers)));
         CUDA(cudaMalloc(&d,sizeof(f)));
+#ifndef RESIDENT_SEEDS
         CUDA(cudaMalloc(&out,32768*sizeof(double2)));
         CUDA(cudaMalloc(&unwrapped,32768*sizeof(double)));
+#endif
     }
+#ifdef RESIDENT_SEEDS
+    const int id=l==2?k-1:k;
+    double *base=slab+seed_point()*11*32768;
+    out=reinterpret_cast<double2 *>(base+2*id*32768);
+    unwrapped=base+10*32768;
+#endif
     CUDA(cudaMemcpy(d,&f,sizeof(f),cudaMemcpyHostToDevice));
     evaluate<<<(n+127)/128,128>>>(d,l,k,first,n,out,unwrapped);
     CUDA(cudaGetLastError());
+#ifndef RESIDENT_SEEDS
     CUDA(cudaMemcpy(h,out,n*sizeof(double2),cudaMemcpyDeviceToHost));
     if(l==2 && k==2)CUDA(cudaMemcpy(phase,unwrapped,n*sizeof(double),cudaMemcpyDeviceToHost));
+#endif
 }

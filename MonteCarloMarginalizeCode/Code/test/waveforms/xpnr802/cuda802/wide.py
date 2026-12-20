@@ -136,7 +136,7 @@ __device__ double3 interpolate(const double3 *table,int i,int step){
 }
 
 extern "C" __global__ void rotate(const double *data,const int *meta,const double *work,
-    const int *rows,const double *weights,int first,int mid,double2 *out,int sym,const double3 *angles,int policy){
+    const int *rows,const double *weights,int first,int mid,double2 *out,int sym,const double3 *angles,int policy,const double *slab){
     int i=blockIdx.x*blockDim.x+threadIdx.x, r=blockIdx.y, pt=blockIdx.z;
     int l=rows[3*r],m=rows[3*r+1];
     const int *p=meta+6*(pt*9+rows[3*r+2]);
@@ -159,10 +159,12 @@ extern "C" __global__ void rotate(const double *data,const int *meta,const doubl
         double c=fabs(cos(be/2)),s=fabs(sin(be/2)),cp[9],sp[9];
         cp[0]=sp[0]=1;
         for(int a=1;a<=2*l;a++){cp[a]=cp[a-1]*c;sp[a]=sp[a-1]*s;}
-        double2 z={map[3+2*i],map[4+2*i]},corr={0,0};
+        int slot=l==2?k-1:k;
+        const double *seed=slab?slab+(pt*11+2*slot)*32768:map+3;
+        double2 z={seed[2*i],seed[2*i+1]},corr={0,0};
         if(quad && !sym){
             const double *q=data+p[3];
-            double phi=q[8+i],alpha=q[8+n+i];
+            double phi=slab?slab[(pt*11+10)*32768+i]:q[8+i],alpha=q[8+(slab?0:n)+i];
             double angle=q[3]+(mf<.85*rd?phi/2+alpha+q[0]*mf+q[1]:phi+q[2]);
             double amp=hypot(z.x,z.y)*work[p[2]+i];
             corr=make_double2(amp*cos(angle),amp*sin(angle));
@@ -194,7 +196,16 @@ for r, (l, m) in enumerate(LMS):
             weights[r, l - k, j] = _column(l, m, key, np.ones(9), np.eye(9))
 
 
-def twist(packets, t, *, both=False, policy="original", stats=None):
+def twist(packets, t, *, both=False, policy="original", stats=None, worker=None):
+    if worker is not None and (
+        not worker.current
+        or len(worker.current) != len(packets)
+        or any(a is not b for a, b in zip(worker.current, packets))
+    ):
+        raise ValueError("stale or reordered seed slots")
+    ptr = 0 if worker is None else worker.pointer
+    if worker is not None and (not ptr or policy == "original"):
+        raise ValueError("need live resident worker and compact packets")
     mode = ("original", "shared", "banded").index(policy)
     if t not in (8, 16) or not 1 <= len(packets) <= 32:
         raise ValueError("unsupported batch or grid")
@@ -225,7 +236,7 @@ def twist(packets, t, *, both=False, policy="original", stats=None):
                 for k in range(4 if l == 4 else l - 1, l + 1):
                     if l == k == 2:
                         rec[3] = offset + pos
-                        pos += 8 + 2 * n
+                        pos += 8 + (n if ptr else 2 * n)
                         scratch += n
                     elif (
                         not packet[rec[0] - offset + 6]
@@ -233,7 +244,7 @@ def twist(packets, t, *, both=False, policy="original", stats=None):
                     ):
                         raise ValueError("degenerate PNR map")
                     rec[5 + k - l] = offset + pos
-                    pos += 3 + 2 * n
+                    pos += 3 + (0 if ptr else 2 * n)
                 if fresh:
                     unique.append(rec)
                 meta.extend([rec] * (l if mode else 1))
@@ -275,7 +286,7 @@ def twist(packets, t, *, both=False, policy="original", stats=None):
         mod.get_function("rotate")(
             ((longest + 127) // 128, 21, count),
             (128,),
-            (*args, out, np.int32(sym), angles, np.int32(mode)),
+            (*args, out, np.int32(sym), angles, np.int32(mode), np.uint64(ptr)),
         )
         if not bool(cp.isfinite(out).all()):
             raise ValueError("nonfinite output or outside angle grid")

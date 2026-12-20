@@ -52,7 +52,9 @@ static void asym(IMRPhenomXWaveformStruct *w, IMRPhenomXPrecessionStruct *p,
     REAL8Sequence *f = XLALCreateREAL8Sequence(n), *alpha = XLALCreateREAL8Sequence(n);
     CHECK(f && alpha);
     if (seed_phase) {
+#ifndef RESIDENT_SEEDS
         emit(seed_phase,n);
+#endif
         for(size_t i=0;i<n;i++) f->data[i]=(i+first)*w->deltaF;
     } else {
     IMRPhenomX_UsefulPowers u;
@@ -159,7 +161,9 @@ static void packet(double *x, int l, int min_m) {
                 map,map+1,k,head[3],map[2],p));
         }
         emit(map,3);
+#ifndef RESIDENT_SEEDS
         emit(seed,2*n);
+#endif
 #ifdef XPNR_CUDA
         free(seed);
         free(phase);

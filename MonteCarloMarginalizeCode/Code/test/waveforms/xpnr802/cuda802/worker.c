@@ -19,6 +19,10 @@ typedef struct {
 } Task;
 
 static Task tasks[MAX_JOBS], *active;
+#ifdef RESIDENT_SEEDS
+extern void publish_seeds(void),finish_seeds(void);
+int seed_point(void){return (active-tasks)/GROUPS;}
+#endif
 static ucontext_t scheduler;
 static Request requests[MAX_JOBS];
 static int queued;
@@ -120,6 +124,9 @@ static void request(int count,double x[][12]) {
     release_cache(count);
 #endif
     CHECK(solves==spin_calls && seed_calls==(GROUPS==3?5:14)*count && peak==total);
+#ifdef RESIDENT_SEEDS
+    finish_seeds();
+#endif
     uint64_t header[]={count,solves,seed_calls,rounds,peak};
     CHECK(fwrite(header,sizeof(header),1,stdout)==1);
     for(int i=0;i<total;i++){
@@ -134,6 +141,9 @@ static void request(int count,double x[][12]) {
 }
 
 int main(void) {
+#ifdef RESIDENT_SEEDS
+    publish_seeds();
+#endif
     double x[MAX_POINTS][12];
     for(;;) {
         uint64_t h[2];
@@ -141,6 +151,9 @@ int main(void) {
         if(!n && feof(stdin))return 0;
         CHECK(n==sizeof(h) && h[0]>=1 && h[0]<=MAX_POINTS && h[1]<=1);
         verify_seeds=(int)h[1];
+#ifdef RESIDENT_SEEDS
+        CHECK(!verify_seeds);
+#endif
         CHECK(fread(x,sizeof(x[0]),h[0],stdin)==h[0]);
         request((int)h[0],x);
     }
