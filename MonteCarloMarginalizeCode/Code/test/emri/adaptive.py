@@ -13,6 +13,8 @@ from compare_tfwaves import check_parity
 
 # Ghosh et al., arXiv:2612.26755v1 Table I, same prograde conventions as source1.
 SOURCES = {
+    # Local identifier for the independent synthetic rapid-inspiral test.
+    90: kerr.KerrSource(2000000., 20., .9, 4., .2, 2., 1.1, 2.2, .7, 1.6, .3, 2.8),
     1: SOURCE,
     2: kerr.KerrSource(3542800., 80.0673, .95, 7.389, .316, 4.8581, 2.042,
                        5.7872, 1.6633, 1.743, 2.4044, .9742),

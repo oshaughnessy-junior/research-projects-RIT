@@ -28,3 +28,15 @@ Require centered absolute error p99 < 0.1 nat and absolute mean shift
 < 0.1 dense posterior SD, pooled and on every day. Report every failure
 and the dense fraction even if the rule selects all days. Check device
 parity using the #597 independent CPU replay. No retuning on holdouts.
+
+## Independent rapid inspiral (local ID 90)
+
+Keep the source 1 rule, modes, dense controls, grid and gates above.
+Use a distinct synthetic Kerr trajectory with M=2000000 and mu=20
+solar masses, spin 0.9, e0=0.2, distance 2 Gpc and angles in the order
+given by KerrSource of (1.1, 2.2, 0.7, 1.6, 0.3, 2.8) radians. We
+screened p0 from 4.0 to 4.8 in steps of 0.2 using trajectories alone.
+We chose the first case, p0=4.0, before scoring. Its 59 complete days
+include a sparse prefix and a predicted 26-day dense tail. Report
+failures without tuning the trigger. Use all four preparations
+including the independent seven-day control.
