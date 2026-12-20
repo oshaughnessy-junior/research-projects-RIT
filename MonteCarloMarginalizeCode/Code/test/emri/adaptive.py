@@ -27,7 +27,7 @@ SOURCES = {
 }
 
 
-def dense(source, root, orbit):
+def dense(source, root, orbit, *, stop_limit=518):
     from few.trajectory.inspiral import EMRIInspiral
     from few.trajectory.ode import KerrEccEqFlux
     from few.utils.constants import YRSID_SI
@@ -36,7 +36,7 @@ def dense(source, root, orbit):
     args = source.few_args()
     t = tr(*args[:6], Phi_phi0=args[11], Phi_theta0=args[12], Phi_r0=args[13],
            T=520*kerr.DAY/YRSID_SI, dt=kerr.DT)[0]
-    stop = min(518, int((t[-1]-kerr.PAD*kerr.DT)//kerr.DAY))
+    stop = min(stop_limit, int((t[-1]-kerr.PAD*kerr.DT)//kerr.DAY))
     print('trajectory days', t[-1]/kerr.DAY, 'exclusive stop', stop, flush=True)
     if stop <= 8:
         raise ValueError('not enough complete windows')
@@ -128,7 +128,7 @@ def models(root, obs, days):
     return dict(sparse=sparse, fixed=fixed, adaptive=adaptive), float(np.max(errors))
 
 
-def evaluate(root, device):
+def evaluate(root, device, *, build=models):
     import json
 
     cpu = observation(root)
@@ -140,7 +140,7 @@ def evaluate(root, device):
     days = np.load(root/'days.npy', mmap_mode='r')
     if days.shape != (len(obs.bins), 3, kerr.N) or days.dtype != np.float64:
         raise ValueError('invalid daily data')
-    candidates, error = models(root, obs, days)
+    candidates, error = build(root, obs, days)
     grid = np.linspace(.6, 1.4, 40001)
     ratios = xp.asarray(grid)
 
@@ -158,7 +158,7 @@ def evaluate(root, device):
     summary = dict(days=len(days), bins=obs.shape[1], snr=float(np.linalg.norm(reference)),
                    max_drift=float(abs(np.diff(np.load(root/'centers.npy'), axis=0)).max()),
                    max_tail_error=error, models={})
-    for name in ('dense', 'sparse', 'fixed', 'adaptive'):
+    for name in ('dense', *candidates):
         timings = []
         for _ in range(4):
             t0 = clock()

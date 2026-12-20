@@ -172,9 +172,12 @@ def _check_tail(wave, modes, stop, days):
         raise ValueError('retained Kerr carrier reaches Nyquist in padded tail')
 
 
-def prepare_tfwaves(source, modes, orbit, observation, *, dense_tail_days=0, adaptive=False):
+def prepare_tfwaves(source, modes, orbit, observation, *, dense_tail_days=0, adaptive=False,
+                     all_modes=False):
     """Prepare sparse arms on CPU. Choose a fixed final week or adaptive=True.
 
+    With all_modes=True and dense_tail_days=7, sum every mode at each
+    unique retained bin before the fixed final week.
     A changed carrier union is outside this fixed-support approximation.
     Never silently change the data bins or select a different backend.
     """
@@ -192,6 +195,8 @@ def prepare_tfwaves(source, modes, orbit, observation, *, dense_tail_days=0, ada
     if (type(dense_tail_days) is not int or dense_tail_days not in (0, 7)
             or dense_tail_days >= stop-first):
         raise ValueError('choose zero or seven tail days and at least one sparse day')
+    if type(all_modes) is not bool or (all_modes and (adaptive or dense_tail_days != 7)):
+        raise ValueError('all_modes requires a fixed seven-day tail')
     orbit = Path(orbit).resolve(strict=True)
     kerr._verify(orbit, kerr.ORBIT_SHA)
     required = [('tfwaves', '1.0.0'), ('fastemriwaveforms', '2.0.0')]
@@ -215,7 +220,9 @@ def prepare_tfwaves(source, modes, orbit, observation, *, dense_tail_days=0, ada
         _check_tail(wave, lmkn, stop, dense_tail_days)
     arms, matrices = [], []
     for j in range(len(mid)-dense_tail_days):
-        a, m = _window(wave, source, orbit, mid[j], bands[j], observation.bins[j])
+        keep = observation.bins[j]
+        strips = np.tile(keep, (len(modes), 1)) if all_modes else bands[j]
+        a, m = _window(wave, source, orbit, mid[j], strips, keep)
         arms.append(a)
         matrices.append(m)
     tail = np.empty((dense_tail_days, 3, N))
