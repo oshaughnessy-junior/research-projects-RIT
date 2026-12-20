@@ -196,7 +196,9 @@ for r, (l, m) in enumerate(LMS):
             weights[r, l - k, j] = _column(l, m, key, np.ones(9), np.eye(9))
 
 
-def twist(packets, t, *, both=False, policy="original", stats=None, worker=None):
+def twist(
+    packets, t, *, both=False, policy="original", stats=None, worker=None, opening=None
+):
     if worker is not None and (
         not worker.current
         or len(worker.current) != len(packets)
@@ -270,6 +272,11 @@ def twist(packets, t, *, both=False, policy="original", stats=None, worker=None)
             (128,),
             (*args, np.int32(first), np.int32(mid), angles, np.int32(mode == 2)),
         )
+    if opening is not None:
+        if not mode or opening.shape != (count,):
+            raise ValueError("need one opening per mapped binary")
+        # (2,2) is slot one. Bin zero is the 20 Hz reference in this fixture.
+        opening[:] = angles[:, 1, 0, 1]
     if mode and stats is not None:
         stats["evaluated"] = int(cp.isfinite(angles[..., 0]).sum())
     mod.get_function("ratio")((count, 2), (128,), (*args, np.int32(first)))

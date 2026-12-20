@@ -381,3 +381,35 @@ repetition, route, preparation, rotation, conditioning with precompute,
 return, total seconds per 32 binaries and returned bytes. Discard
 repetition zero. Startup, validation and NoLoop are outside timing.
 Do not compare directly with earlier mode-only throughput.
+
+### Batch conditioning and detector banks
+
+In fresh scratch use the same IPC prerequisites above and set GPU_ARCH
+to the target (sm_86 for the RTX 3080).
+
+    GPU_ARCH=sm_86 BUILD_XPNR_WORKER=1 BUILD_XPNR_IPC=1 bash "$probe/build.sh"
+    "$E/bin/python" -u check_batch.py --profile
+
+Rebuild the CUDA objects. The generated higher-mode inspiral amplitude
+temporarily sets InspRescaleFactor to one. Sharing that structure across
+frequencies caused large, variable mode errors on Ampere. Each thread
+now works on its own copy. The IPC orbit object uses the same three
+groups per binary as its caller.
+
+This synthetic test keeps the dense modes on device, batches conditioning
+and both correlations in groups of eight, and shares overlaps for the two
+detectors with identical weights. It computes the conjugate spectrum by
+reversing signed bins and conjugating. Only U and V omit zero weights.
+Host code supplies bounds and Wigner matrices. The sampled (2,2) beta at
+20 Hz differs from the public LAL opening angle and is diagnostic only.
+Reuse the exact LAL value only within this fixed configuration, keyed
+by the binary parameters and grid. No mode or detector bank is cached.
+
+Before profiling, check both grids against dense LAL, run NoLoop on
+five anchors per grid, and compare all six returned arrays per binary
+against serial conditioning at chunk sizes eight and seven. The timing
+columns follow check_ipc.py. Serial uses the original per-binary path.
+Miss transfers detector inputs once per group of 32 and fills a fresh
+angle cache. Hit reuses those angles for identical inputs. Each route
+includes worker requests and the full Q/U/V return. Ignore repetition
+zero and compare total wall times within a run.

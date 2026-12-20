@@ -37,16 +37,19 @@ __global__ void evaluate(Fits *f,int l,int k,int start,int n,double2 *out,double
     double mf=w->M_sec*((i+start)*w->deltaF);
     IMRPhenomX_UsefulPowers u;
     dev_IMRPhenomX_Initialize_Powers(&u,mf);
+    // LAL temporarily changes InspRescaleFactor inside the HM ansatz.
+    // Each frequency needs private coefficients even when AmpEMR is zero.
+    auto ha=f->ha;
     double amp,phi;
     if(l==2 && k==2){
         amp=dev_IMRPhenomX_Amplitude_22(mf,&u,&f->a,w);
         phi=dev_IMRPhenomX_Phase_22(mf,&u,&f->p,w)/w->eta+f->shift*mf+f->ref;
         unwrapped[i]=phi;
     }else if(f->hm.MixingOn){
-        amp=dev_IMRPhenomXHM_Amplitude_ModeMixing(&u,&f->ha,&f->hp,&f->hm,&f->a,&f->p,w);
-        phi=dev_IMRPhenomXHM_Phase_ModeMixing(&u,&f->ha,&f->hp,&f->hm,&f->a,&f->p,w);
+        amp=dev_IMRPhenomXHM_Amplitude_ModeMixing(&u,&ha,&f->hp,&f->hm,&f->a,&f->p,w);
+        phi=dev_IMRPhenomXHM_Phase_ModeMixing(&u,&ha,&f->hp,&f->hm,&f->a,&f->p,w);
     }else{
-        amp=dev_IMRPhenomXHM_Amplitude_noModeMixing(&u,&f->ha,&f->hm);
+        amp=dev_IMRPhenomXHM_Amplitude_noModeMixing(&u,&ha,&f->hm);
         phi=dev_IMRPhenomXHM_Phase_noModeMixing(&u,&f->hp,&f->hm,w);
     }
     amp*=l%2?-w->amp0:w->amp0;
