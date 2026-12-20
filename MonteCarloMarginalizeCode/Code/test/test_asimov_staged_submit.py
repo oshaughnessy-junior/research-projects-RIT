@@ -53,6 +53,8 @@ def test_exact_flat_bilby_dependency(staged, tmp_path):
         event.analyses.append(item)
     item._needs = required
     item.meta = staged.production.meta
+    # Asimov 0.5 reads meta["needs"], later resolvers read _needs.
+    item.meta["needs"] = required
     staged.production = item
     ini = tmp_path / (required[0] + ".ini")
     ini.write_text("data-dict={H1:test}\n")
