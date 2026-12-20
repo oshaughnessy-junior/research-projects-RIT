@@ -23,10 +23,51 @@ that extrapolation. It can still include holes, corners and gaps between
 modes. A fit can overpredict there. Always measure the proposed points.
 The worker must have the corresponding CIP option installed.
 
+## Joint selection at a fixed ILE budget
+
+Add `--cip-placement-select 2:16` to the example to measure 16 extra
+points from the combined pool of 128 draws. Both models then apply
+the training box automatically. Use one selection budget per paired
+iteration. Leave it off to measure each grid independently.
+
+The selector reads numeric snapshots of the two fits and scores each
+physical draw under both. The projected mean runs on the CPU for this
+short comparison, including for CuPy proposals. Each snapshot names the
+hashes of its grid and all.net. Missing rows, stale snapshots and
+insufficient distinct draws stop the job. Use a shared filesystem for
+this step and install util_SelectPlacement.py on the workflow host.
+
+A candidate must lie inside both training boxes. The selector skips
+points already in all.net, the primary grid or the eligible pool.
+It compares component masses and all six Cartesian spins at the
+configured intrinsic precision. This can exclude points that differ
+only in other coordinates, such as tides. It does not compare separate
+puff or fetch grids. Use self-contained waveform grids without extra
+fit columns or EOS branch sidecars.
+
+For each eligible point, rank the lower predicted log likelihood,
+the absolute difference between predictions, the standard deviation
+across trees and distance to the nearest retained training point.
+Distances use standardized fit coordinates with periodic wrapping.
+Divide ranks by the pool size. Multiply the first rank by one plus
+the sum of the other three. At each step multiply this score by
+`d / (1 + d)`, where d is the nearest distance to the primary grid or
+an earlier selection. Scale masses and spins by their standard deviations
+in the primary and candidate grids for this distance.
+
+The highest score wins each slot. A single proposer can supply the
+entire batch. Tree spread is a heuristic. Neither it nor disagreement
+estimates a calibrated error. The private selection.json records
+eligible source rows, predictions, scores and selection order. The
+selected grid copies physical rows for ordinary ILE. All likelihood
+predictions stay out of the measurement join.
+
+## Workflow
+
 Each model fits the preceding all.net independently and draws a small
 grid from its fitted posterior. The proposal uses the preceding CIP
-stage's coordinates, priors, tempering and integration budget. The requested
-count fixes the ILE batch sizes. Placement drops
+stage's coordinates, priors, tempering and integration budget. The selection budget or individual
+draw counts fix the ILE batch sizes. Placement drops
 the primary stage's quadpuff contingency and low-effective-size export cap.
 The fit must supply its own draws. HTCondor and the local backend check
 the producer status, grid presence and declared export count before
@@ -38,13 +79,13 @@ gets a vote on which posterior to report.
 The placement jobs wait for the same preceding barrier as ordinary ILE.
 An early convergence stop can skip them. Each writes its own grid and
 integral under placement_ITER_MODEL, outside the primary worker directories.
-Only the matching ILE jobs consume that grid. Those jobs write likelihood
+The selector or matching ILE jobs consume that grid. Those jobs write likelihood
 rows alongside the ordinary rows for consolidation. A failed proposal
 blocks its ILE jobs and thus consolidation.
 
 A literal nonnegative --seed on the ILE command initializes a repeatable
 sequence of separate seeds for the auxiliary ILE jobs and copies.
-Primary jobs retain their configured seeds. Counts include repeated
+Primary jobs retain their configured seeds. Independent counts include repeated
 draws. Ordinary grid deduplication does not span the auxiliary grids.
 
 The convergence test still compares primary posterior files. Evidence,

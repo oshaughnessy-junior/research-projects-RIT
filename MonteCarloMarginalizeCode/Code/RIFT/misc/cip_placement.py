@@ -53,7 +53,7 @@ def arguments(stage, lane, training_box=False):
                     "--fname-output-integral", "--integrate-prior", "--not-worker",
                     "--no-save-samples", "--posterior-unique-draw", "--fit-uncertainty-added",
                     "--using-eos-index", "--save-hyperfile-only", "--output-prior-dictionary-file",
-                    "--check-good-enough", "--internal-placement-training-box"}
+                    "--check-good-enough", "--internal-placement-training-box", "--internal-placement-committee"}
     # shlex validates the values but Condor needs the original quoting.
     # Keep each token's source span, including quoted spaces in e.g. fit paths.
     stream = io.StringIO(stage)
@@ -130,3 +130,16 @@ def limit_to_training_box(predict, training):
         return result
 
     return bounded
+
+
+def selection_schedule(specs, placements):
+    selected = {}
+    for spec in specs:
+        if not re.fullmatch(r"[0-9]+:[0-9]+", spec):
+            raise ValueError(f"invalid --cip-placement-select {spec}")
+        it, count = map(int, spec.split(":"))
+        lanes = placements.get(it, ())
+        if len(lanes) != 2 or it in selected or not 0 < count <= sum(p.count for p in lanes):
+            raise ValueError("--cip-placement-select needs an RF and GP pair and one valid budget per iteration")
+        selected[it] = Placement(it, "selected", count, 0)
+    return selected
