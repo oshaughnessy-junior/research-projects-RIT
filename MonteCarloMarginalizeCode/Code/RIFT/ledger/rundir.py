@@ -274,17 +274,32 @@ def write_basic_ledger_workflow(
             raise SystemExit(
                 "pseudo_pipe: --ledger-run --use-osg does not yet forward %s; pass supported resident options "
                 "or initialize with rift-run ospool-submit directly" % ", ".join(unknown_osg))
-        backend = parsed.get("--resident-backend", ["cupy-noloop-2dsky"])[0]
-        sky = parsed.get("--resident-sky-proposal", ["network-2d"])[0]
+        def _osg_val(opt):
+            vals = parsed.get(opt)
+            if not vals:
+                raise SystemExit("pseudo_pipe: --ledger-run-args option %s requires a value" % opt)
+            return vals[0]
+
+        def _osg_int(opt):
+            raw = _osg_val(opt)
+            try:
+                return int(raw)
+            except ValueError:
+                raise SystemExit("pseudo_pipe: --ledger-run-args option %s expects an integer, got %r" % (opt, raw))
+
+        backend = _osg_val("--resident-backend") if "--resident-backend" in parsed else "cupy-noloop-2dsky"
+        sky = _osg_val("--resident-sky-proposal") if "--resident-sky-proposal" in parsed else "network-2d"
         given = {}
         if "--resident-extrinsic-draws" in parsed:
-            given["extrinsic_draws"] = int(parsed["--resident-extrinsic-draws"][0])
+            given["extrinsic_draws"] = _osg_int("--resident-extrinsic-draws")
         if "--resident-cupy-tile" in parsed:
-            given["cupy_tile"] = int(parsed["--resident-cupy-tile"][0])
+            given["cupy_tile"] = _osg_int("--resident-cupy-tile")
         if "--resident-sky-refit" in parsed:
-            given["sky_refit"] = parsed["--resident-sky-refit"][0]
+            given["sky_refit"] = _osg_val("--resident-sky-refit")
         if "--resident-time-quadrature" in parsed:
-            given["time_quadrature"] = parsed["--resident-time-quadrature"][0]
+            given["time_quadrature"] = _osg_val("--resident-time-quadrature")
+        if backend == "fake" and given:
+            raise SystemExit("pseudo_pipe: %s apply to the GPU backends only" % ", ".join(sorted(given)))
         if backend != "fake":
             unapplied = unapplied_ile_options(ile_tokens)
             if unapplied:
@@ -328,6 +343,8 @@ def write_basic_ledger_workflow(
             "# BasicIteration --ledger-run --use-osg DAG (station + chirp-linked pilots)",
             "JOB ledger_station %s" % out["station"],
             "RETRY ledger_station 100",
+            "ABORT-DAG-ON ledger_station 4 RETURN 4",
+            "ABORT-DAG-ON ledger_station 5 RETURN 5",
             "JOB ledger_pilots %s" % out["submit"],
             "RETRY ledger_pilots %d" % int(retries),
         ]

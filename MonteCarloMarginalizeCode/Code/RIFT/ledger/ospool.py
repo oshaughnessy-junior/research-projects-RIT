@@ -1066,13 +1066,13 @@ def write_submit(run_dir, fleet, image, event_bundle=None, ship_code=False, budg
             if not defer_bundle_if_missing:
                 raise
             # Asimov stages local.cache and XML PSDs in before_submit(), after build_dag().
-            bundle = os.path.join(d, "event.tgz")
+            bundle = os.path.abspath(os.path.join(d, "event.tgz"))
             bundle_pre = os.path.join(d, "make_bundle.sh")
             with open(bundle_pre, "w") as f:
                 f.write("#!/bin/bash\nset -eu\n")
                 f.write("export PYTHONPATH=%s${PYTHONPATH:+:$PYTHONPATH}\n" % shlex.quote(rift_parent))
                 f.write("exec %s -u -m RIFT.ledger.ospool bundle --run-dir %s --dest %s\n"
-                        % (shlex.quote(sys.executable), shlex.quote(run_dir), shlex.quote(bundle)))
+                        % (shlex.quote(sys.executable), shlex.quote(os.path.abspath(run_dir)), shlex.quote(bundle)))
             os.chmod(bundle_pre, 0o755)
     if "://" not in bundle:
         bundle = os.path.abspath(bundle)

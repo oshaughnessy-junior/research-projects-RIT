@@ -4396,7 +4396,8 @@ if opts.pipeline_builder == "Hyperpipe":
         subprocess.run(hyperpipe_cmd, check=True, env=os.environ.copy())
 elif opts.ledger_run:
     from RIFT.ledger import rundir as _ledger_rundir
-    _ile_exe = opts.ile_exe or shutil.which("integrate_likelihood_extrinsic_batchmode") or "integrate_likelihood_extrinsic_batchmode"
+    _ile_name = opts.ile_exe or "integrate_likelihood_extrinsic_batchmode"
+    _ile_exe = shutil.which(_ile_name) or _ile_name
     _ledger_mem = int(opts.internal_ile_request_memory or 4096)
     _ledger_disk = opts.internal_ile_request_disk or opts.internal_general_request_disk or "8G"
     _osg_pools = (os.environ.get("RIFT_LEDGER_OSG_POOLS")

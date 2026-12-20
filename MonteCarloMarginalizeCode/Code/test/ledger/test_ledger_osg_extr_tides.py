@@ -251,6 +251,7 @@ def test_pseudo_pipe_basic_iteration_ledger_with_extrinsic_and_osg(tmp_path):
     assert "rift-cuda128.sif" in pilot_sub and "+POOLS                  = \"IGWN\"" in pilot_sub
     dag = open(run1 / "marginalize_intrinsic_parameters_BasicIterationWorkflow.dag").read()
     assert "JOB ledger_station" in dag and "JOB ledger_pilots" in dag
+    assert "ABORT-DAG-ON ledger_station 4 RETURN 4" in dag and "ABORT-DAG-ON ledger_station 5 RETURN 5" in dag
 
     # 2. Hyperpipe + --add-extrinsic (non-OSG) injects resident extrinsic draws and skips legacy extrinsic stage
     run2 = tmp_path / "hp_extr"
