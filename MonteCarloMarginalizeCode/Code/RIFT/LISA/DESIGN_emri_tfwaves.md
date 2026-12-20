@@ -1,0 +1,86 @@
+# Opt-in sparse Kerr response
+
+This Python backend extends the [dense reference](DESIGN_emri_kerr.md).
+It does not register a CLI option or change ILE defaults. It supports one
+prograde equatorial trajectory at a time. The calling code chooses a fixed
+observation before evaluating models.
+
+```python
+from RIFT.LISA.emri_tfwaves import prepare_tfwaves
+
+prepared = prepare_tfwaves(source, modes, orbit, obs, dense_tail_days=7)
+template = prepared.evaluate(obs)
+log_l = obs.log_likelihood(whitened_data, template)
+```
+
+Omit `dense_tail_days` for a fully sparse response. The only other choice
+is seven complete dense days after at least one sparse day. Generate a new
+response when the source, modes, orbit or time interval changes. Changing
+distance alone permits reuse of the distance moments from the dense API.
+All comparisons assume the same fixed diagonal PSD and rectangular windows.
+
+## Dependencies and conventions
+
+Use an isolated Python 3.12 environment with
+[tfwaves 1.0.0](https://gitlab.in2p3.fr/lisa-apc/tfwaves/-/tree/1.0.0)
+(commit `c0ee8bc7ba6d211923c4fd8d51667cefdc336663`, emriwaveform extra)
+and fastemriwaveforms 2.0.0. Pre-stage the same two model files and orbit
+as for the dense reference. The dense tail also requires the CPU extensions
+fastlisaresponse 1.1.17 and lisaanalysistools 1.2.8. Keep the full dense
+reference in its own environment with FEW 2.2.1.post1. On the test host
+the sparse environment could see the detector packages through a trailing
+site-packages entry after its own FEW installation.
+
+The adapter uses the pinned tfwaves response spline and transfer matrix
+internals. Each daily window has an absolute midpoint and exactly one
+time bin. We restore the singleton amplitude axis and select eleven
+frequency bins per positive-m harmonic, centered on the nearest midpoint
+bin. We check the merged union against the observation on every day.
+A support mismatch raises an error. An inference driver must handle this
+case explicitly, for example with a dense evaluation on the same support.
+Never discard the proposal or redefine the data mask in response to it.
+
+The CPU stage computes level-2 arm responses and AET2 transfer matrices.
+The hybrid evaluates the final week at full cadence from the same
+trajectory, conjugates the plugin strain to hp+i hc and applies the
+padded TDI-2 response. It never substitutes reference bins. The device
+stage contracts six arms, converts normalized STFT coefficients to
+continuous Fourier amplitudes, projects any dense windows, whitens and
+evaluates the residual. GPU mode requires a CuPy observation. Supply
+data on that same device. The GPU path includes explicit host transfers.
+It does not accelerate FEW, orbital splines, arm generation or link delays.
+
+## Source 1 replay
+
+The optional runner uses the archive described in the dense reference.
+Also stage `days.npy` (the chronological 517 dense AET windows) and
+`psd.npy` (the archived 3 by 17279 diagonal Sangria PSD array, saved by
+`np.save("psd.npy", np.load("dense-day.npz")["psd"])`). The runner verifies
+the original predictions, reference and PSD against their SHA-256 digests.
+Use an empty output directory. Prepared files contain arrays only and
+are specific to this source and mask. Keep them outside Git.
+
+From MonteCarloMarginalizeCode/Code, with that directory on PYTHONPATH,
+run the first two commands in the sparse environment. The last two need
+NumPy and the RIFT modules, plus CuPy for the GPU run.
+
+```sh
+python test/emri/compare_tfwaves.py "$ARCHIVE" "$OUT" --orbit "$ORBIT"
+python test/emri/compare_tfwaves.py "$ARCHIVE" "$OUT" --orbit "$ORBIT" --dense-tail-days 7
+python test/emri/compare_tfwaves.py "$ARCHIVE" "$OUT" --device cpu
+python test/emri/compare_tfwaves.py "$ARCHIVE" "$OUT" --device gpu
+```
+
+The prepared response checks include array-level parity against the
+original tfwaves predictions. Device timings cover host input transfer,
+projection or contraction, whitening, moments, the 40001-point distance
+curve and direct likelihood at truth. They exclude file setup, waveform
+preparation and subsequent host scoring. The runner synchronizes CUDA
+around each measurement. Report the first evaluation separately from
+the next three. Do not interpret these numbers as end-to-end speedups.
+
+The pooled distance scores must match within 0.000001 and the daily
+failures must remain 497, 515 and 517 for sparse and 497 for hybrid.
+This is a conditional synthetic comparison with no additive noise.
+The final-week rule misses one early window. Joint inference, evidence,
+adaptive switching and harmonic truncation remain unvalidated.

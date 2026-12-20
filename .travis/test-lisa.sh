@@ -9,6 +9,7 @@ fi
 "${PYTHON_BIN}" -m pytest -q \
   MonteCarloMarginalizeCode/Code/test/test_emri_direct_cli.py \
   MonteCarloMarginalizeCode/Code/test/test_emri_kerr.py \
+  MonteCarloMarginalizeCode/Code/test/test_emri_tfwaves.py \
   MonteCarloMarginalizeCode/Code/test/test_emri_direct_cli_dispatch.py \
   MonteCarloMarginalizeCode/Code/test/test_lisa_direct_likelihood.py \
   MonteCarloMarginalizeCode/Code/test/test_lisa_few_adapter.py \

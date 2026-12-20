@@ -39,6 +39,7 @@ class AETObservation:
                               or row[0] < 1 or row[-1] >= samples//2
                               or np.any(row[1:] <= row[:-1]) for row in indices):
             raise ValueError('expected unique increasing interior bins per window')
+        self.bins = tuple(tuple(map(int, row)) for row in indices)
         self.offsets = tuple(map(int, np.cumsum([0]+[len(row) for row in indices])))
         psd = np.asarray(psd)
         if (psd.shape != self.shape or psd.dtype.kind not in 'fiu'
@@ -74,6 +75,15 @@ class AETObservation:
         sl = slice(self.offsets[window], self.offsets[window+1])
         spectrum = self.dt*self.xp.fft.rfft(aet, axis=-1)
         return spectrum[..., self._bins[sl]] * self._weights[:, sl]
+
+    def whiten_prefix(self, spectrum, bins):
+        """Whiten packed dt*rFFT coefficients on a verified prefix of the support."""
+        self._array(spectrum, np.complex128)
+        n = len(bins)
+        if (not 1 <= n <= len(self.bins) or spectrum.shape != (3, self.offsets[n])
+                or any(not np.array_equal(a, b) for a, b in zip(bins, self.bins))):
+            raise ValueError('sparse prefix support mismatch')
+        return spectrum*self._weights[:, :self.offsets[n]]
 
     def log_likelihood(self, data, model):
         """Return -||data-model||²/2 per model on packed whitened arrays."""

@@ -79,13 +79,7 @@ def _response(strain, first, count, orbit, source):
     return aet[:, PAD:-PAD].reshape(3, count, N).transpose(1, 0, 2)
 
 
-def dense_days(source, modes, orbit, *, first_day, stop_day, block_days=8):
-    """Yield (absolute day, AET) for [first_day, stop_day). Day zero supplies padding."""
-    if not isinstance(source, KerrSource):
-        raise TypeError('expected KerrSource')
-    if not all(type(i) is int for i in (first_day, stop_day, block_days)) or not (
-            1 <= first_day < stop_day <= 518 and 1 <= block_days <= 8):
-        raise ValueError('invalid padded observation interval')
+def _checked_modes(modes):
     modes = [tuple(mode) for mode in modes]
     if not modes or any(len(mode) != 4 or any(type(v) is not int for v in mode)
                         for mode in modes) or len(set(modes)) != len(modes):
@@ -93,6 +87,17 @@ def dense_days(source, modes, orbit, *, first_day, stop_day, block_days=8):
     if any(not (2 <= l <= 10 and 0 < m <= l and k == 0 and abs(n) <= 55)
            for l, m, k, n in modes):
         raise ValueError('expected positive-m equatorial modes')
+    return modes
+
+
+def dense_days(source, modes, orbit, *, first_day, stop_day, block_days=8):
+    """Yield (absolute day, AET) for [first_day, stop_day). Day zero supplies padding."""
+    if not isinstance(source, KerrSource):
+        raise TypeError('expected KerrSource')
+    if not all(type(i) is int for i in (first_day, stop_day, block_days)) or not (
+            1 <= first_day < stop_day <= 518 and 1 <= block_days <= 8):
+        raise ValueError('invalid padded observation interval')
+    modes = _checked_modes(modes)
     orbit = Path(orbit).resolve(strict=True)
     _verify(orbit, ORBIT_SHA)
     for name, wanted in [('fastemriwaveforms', '2.2.1.post1'), ('fastlisaresponse', '1.1.17'),

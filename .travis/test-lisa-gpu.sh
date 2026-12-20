@@ -54,6 +54,7 @@ PY
 RIFT_EMRI_GPU_TEST=1 "$PY" -m pytest -q \
   MonteCarloMarginalizeCode/Code/test/test_lisa_operational_synthetic.py \
   MonteCarloMarginalizeCode/Code/test/test_emri_kerr.py \
+  MonteCarloMarginalizeCode/Code/test/test_emri_tfwaves.py \
   MonteCarloMarginalizeCode/Code/test/test_spherical_harmonics_backend.py
 
 echo "LISA GPU-host gate: PASS"
