@@ -149,6 +149,8 @@ def test_kerr_generation_guards(monkeypatch, tmp_path):
     gen = SimpleNamespace(end_time=end, inspiral_generator=tr)
     gen.ls, gen.ms, gen.ks, gen.ns = zip(*s.MODES)
 
+    hp = np.ones(int(end/kerr.DT))
+
     class Wave:
         waveform_generator = gen
 
@@ -159,8 +161,7 @@ def test_kerr_generation_guards(monkeypatch, tmp_path):
         def __call__(self, *args, **kw):
             assert args[5:7] == (1., 1.8685) and args[12] == 0.
             assert kw['mode_selection'] == s.MODES and kw['include_minus_mkn']
-            n = int(end/kerr.DT)
-            return np.ones(n), np.full(n, 2.)
+            return hp, np.full_like(hp, 2.)
 
     monkeypatch.setattr(kerr, '_verify', lambda *args: None)
     versions = {'fastemriwaveforms': '2.2.1.post1', 'fastlisaresponse': '1.1.17',
@@ -183,10 +184,16 @@ def test_kerr_generation_guards(monkeypatch, tmp_path):
         return list(kerr.dense_days(s.SOURCE, s.MODES, orbit, first_day=1, stop_day=2))
 
     assert [day for day, _ in generate()] == [1]
-    gen.end_time = end-1
-    with pytest.raises(ValueError, match='ends before'):
-        generate()
+    for bad_end in (end-1, np.nan, np.inf):
+        gen.end_time = bad_end
+        with pytest.raises(ValueError, match='ends before'):
+            generate()
     gen.end_time = end
+    for index in (kerr.N-kerr.PAD, kerr.N, -1):
+        hp[index] = np.nan
+        with pytest.raises(ValueError, match='padded Kerr strain'):
+            generate()
+        hp[index] = 1.
     tr.integrator_spline_phase_coeff[0, 0, 1] = 2*np.pi*end
     with pytest.raises(ValueError, match='Nyquist'):
         generate()

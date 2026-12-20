@@ -119,8 +119,9 @@ def dense_days(source, modes, orbit, *, first_day, stop_day, block_days=8):
         raise RuntimeError('FEW changed the retained mode list')
     tr = gen.inspiral_generator
     span = stop_day*DAY + PAD*DT
-    end = min(len(hp)*DT, len(hc)*DT, float(gen.end_time))
-    if not np.isfinite(end) or end < span:
+    # min(finite_length, nan) silently keeps the finite value.
+    end = float(gen.end_time)
+    if not np.isfinite(end) or min(len(hp)*DT, len(hc)*DT, end) < span:
         raise ValueError('trajectory ends before the padded observation')
     bound = _carrier_frequency_bound(tr.integrator_spline_t, tr.integrator_spline_phase_coeff,
                                      modes, span)
@@ -130,5 +131,8 @@ def dense_days(source, modes, orbit, *, first_day, stop_day, block_days=8):
         count = min(block_days, stop_day-day)
         first = day*N-PAD
         sl = slice(first, first+count*N+2*PAD)
-        for i, aet in enumerate(_response(hp[sl]+1j*hc[sl], first, count, orbit, source)):
+        strain = hp[sl]+1j*hc[sl]
+        if strain.shape != (count*N+2*PAD,) or not np.isfinite(strain).all():
+            raise ValueError('invalid padded Kerr strain')
+        for i, aet in enumerate(_response(strain, first, count, orbit, source)):
             yield day+i, aet
