@@ -1451,7 +1451,7 @@ class Rift(Pipeline):
             else:
                 raise PipelineException(
                     f"Unable to find the bootstrapping production for {self.production.name}.",
-                    issue=self.production.event.issue_object,
+                    issue=getattr(self.production.event, "issue_object", None),
                     production=self.production.name,
                 )
 
@@ -1698,7 +1698,7 @@ class Rift(Pipeline):
         else:
             raise PipelineException(
                 "This job was resurrected too many times.",
-                issue=self.production.event.issue_object,
+                issue=getattr(self.production.event, "issue_object", None),
                 production=self.production.name,
             )
 
