@@ -142,7 +142,8 @@ def test_build_dag_without_profile_keeps_builder_call(monkeypatch, tmp_path):
     pipe, _, calls, repo_category = _pipe(monkeypatch, tmp_path, None)
     pipe.build_dag()
     (command, env), = calls
-    assert env is None
+    assert env["LIGO_USER_NAME"] == "rift-ci"
+    assert env.get("RIFT_REQUIRE_GPUS") == os.environ.get("RIFT_REQUIRE_GPUS")
     assert command[command.index("--use-ini") + 1] == str((repo_category / "rift-ci.ini").resolve())
 
 
