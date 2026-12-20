@@ -24,3 +24,16 @@ def test_detector_affinity_and_proposal_correction():
     assert np.allclose(similarities(((), a), [((), a), ((), b)]), [1, np.sqrt(.5)])
     with pytest.raises(ValueError):
         unit(np.zeros(2))
+
+
+def test_allocation_boundaries():
+    from anchor_similarity import allocation
+
+    for score, n in [(0, 0), (.249, 0), (.25, 16384), (.3999, 16384),
+                     (.4, 32768), (1, 32768)]:
+        assert allocation(score, 65536) == n
+    for bad in (np.nan, -1, 1.1):
+        with pytest.raises(ValueError):
+            allocation(bad, 65536)
+    with pytest.raises(ValueError):
+        allocation(.5, 7)

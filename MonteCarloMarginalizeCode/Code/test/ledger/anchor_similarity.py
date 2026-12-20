@@ -33,13 +33,23 @@ def similarities(target, sources):
     return [float(np.vdot(x, target[1]).real) for _, x in sources]
 
 
+def allocation(affinity, total):
+    """Select the bank size before consuming any estimator draws."""
+    if not 0 <= affinity <= 1 + 1e-12 or total < 8 or total % 4:
+        raise ValueError("invalid affinity or draw count")
+    if affinity < .25:
+        return 0
+    return total // (4 if affinity < .40 else 2)
+
+
 class ScreenBackend(CupyLocalAnchorBackend):
     """Reuse the local-bank estimator, changing only the choice of source."""
 
     def __init__(self, selector, refs):
         super().__init__()
-        if selector not in ("waveform", "detector"):
+        if selector not in ("waveform", "detector", "quarter", "adaptive"):
             raise ValueError("unknown selector")
+        self.probe_seed = 20261224
         self.selector = selector
         self.refs = refs
         self.signatures = []
@@ -60,7 +70,7 @@ class ScreenBackend(CupyLocalAnchorBackend):
             return waveform(modes)
         if self.probes is None:
             self.probes = self._draw_2d_sky_tile_cp(
-                8192, self._cp.random.default_rng(20261224))
+                8192, self._cp.random.default_rng(self.probe_seed))
         if packed is None:
             packed, _ = self._pool.precompute_one(
                 point, lease_overrides=self._lease_overrides)
@@ -73,6 +83,13 @@ class ScreenBackend(CupyLocalAnchorBackend):
     def nearest(self, point):
         return self.refs.sources[int(np.argmax(self.scores))]
 
+    def _anchor_count(self, n_tot):
+        if self.selector == "adaptive":
+            return allocation(max(self.scores), n_tot)
+        if self.selector == "quarter":
+            return n_tot // 4
+        return super()._anchor_count(n_tot)
+
     def _integrate_2d_sky_tiled(self, pk, key_seed, n_tot):
         if self._extr_rng is None or self._active_key[0] != 5:
             raise ValueError("screen requires frozen version 5")
@@ -82,6 +99,14 @@ class ScreenBackend(CupyLocalAnchorBackend):
         self.scores = similarities(self.signature(self._point, pk), self.signatures)
         self._references[5] = self
         selection = time.monotonic() - start
-        result = super()._integrate_2d_sky_tiled(pk, key_seed, n_tot)
+        count = self._anchor_count(n_tot)
+        if count == 0:
+            from RIFT.ledger.backends.cupy_noloop import CupyNoLoop2DSkyBackend
+
+            result = CupyNoLoop2DSkyBackend._integrate_2d_sky_tiled(self, pk, key_seed, n_tot)
+            self._diagnostic = dict(fraction=0., setup_s=0.)
+        else:
+            result = super()._integrate_2d_sky_tiled(pk, key_seed, n_tot)
+        self._diagnostic["count"] = count
         self._diagnostic.update(selection_s=selection, scores=self.scores)
         return result

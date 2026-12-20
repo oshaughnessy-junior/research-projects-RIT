@@ -200,13 +200,16 @@ class CupyAnchorBackend(CupyNoLoop2DSkyBackend):
             row["anchor"] = self._diagnostic
         return row
 
+    def _anchor_count(self, n_tot):
+        return n_tot // 2
+
     def _integrate_2d_sky_tiled(self, pk, key_seed, n_tot):
         # Keep learning exactly as in the parent. Frozen rows have a sidecar.
         if self._extr_rng is None:
             return super()._integrate_2d_sky_tiled(pk, key_seed, n_tot)
         cp = self._cp
         version, stream, _ = self._active_key
-        n = n_tot // 2
+        n = self._anchor_count(n_tot)
         start = time.monotonic()
         key, source, cutoff, (bank, fixed, digest) = self._bank(version, stream, n)
         uploaded = self._row_uploaded = self._upload_packed_once(pk)

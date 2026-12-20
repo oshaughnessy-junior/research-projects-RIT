@@ -14,12 +14,16 @@ from RIFT.ledger.engine import derive_key_seed
 
 from anchor_similarity import ScreenBackend
 
-NAMES = dict(waveform="cupy-local-anchor", detector="cupy-local-anchor", fresh="cupy-noloop-2dsky", single="cupy-anchor",
+NAMES = dict(adaptive="cupy-local-anchor", quarter="cupy-local-anchor", waveform="cupy-local-anchor", detector="cupy-local-anchor", fresh="cupy-noloop-2dsky", single="cupy-anchor",
              local="cupy-local-anchor", reference="cupy-noloop-2dsky")
 
 
 def main(arm):
     name = NAMES[arm]
+    adaptive = len(sys.argv) == 3 and sys.argv[2] == "--allocation"
+    if not adaptive and arm in ("adaptive", "quarter"):
+        raise ValueError("use --allocation")
+    lo, size = (20000, 16) if adaptive else (16000, 8)
     out = Path("out")
     if (Path("ledger/HEAD.json").exists() or Path("ledger/certificate.json").exists()
             or list(Path("ledger/ledger").glob("shard-v05-*.jsonl"))):
@@ -30,10 +34,10 @@ def main(arm):
     arts = run.artifacts()
     assert len(arts) == 5 and arts[-1]["kind"] == "frozen"
     prop = controller.proposal_from_json(arts[-1]["proposal"], run.box)
-    plan = controller.draw_plan(prop, run.box, 4, 16000, 16048)
-    selected = np.concatenate([np.flatnonzero(plan["ok"] & (plan["stream"] == s))[:8]
+    plan = controller.draw_plan(prop, run.box, 4, lo, lo+48)
+    selected = np.concatenate([np.flatnonzero(plan["ok"] & (plan["stream"] == s))[:size]
                                for s in range(4)])
-    assert len(selected) == 32
+    assert len(selected) == 4*size
     points = plan["grid"][selected]
     assert np.isfinite(points).all()
     refs = Neighborhoods(run.ledger()[0], 5)
@@ -52,7 +56,11 @@ def main(arm):
     lease = Path("screen.dat")
     header = "\n".join(run.cfg["grid_header"])
     np.savetxt(lease, np.c_[np.zeros((len(points), 2)), points], header=header, comments="")
-    b = ScreenBackend(arm, refs) if arm in ("waveform", "detector") else get_backend(name)
+    b = ScreenBackend(arm, refs) if arm in ("waveform", "detector", "quarter", "adaptive") else get_backend(name)
+    if adaptive:
+        seed += 3
+        if isinstance(b, ScreenBackend):
+            b.probe_seed = 20261227
     started = time.monotonic()
     info = b.initialize(args, meta)
     pilot_seed = b._run_seed
@@ -72,14 +80,17 @@ def main(arm):
             b._run_seed = seed
             rows = []
             for j, point in enumerate(points):
-                key = (5, rep, 16000+j)
+                key = (5, rep, lo+j)
                 r = b.integrate_point(point.tolist(), key, derive_key_seed(seed, *key), 65536)
                 assert r["status"] == "OK" and r["ntotal"] == 65536 and r["sky"]
                 assert "error" not in r["extrinsic"]
-                assert ("anchor" in r) == (arm in ("single", "local", "waveform", "detector"))
-                if arm in ("waveform", "detector"):
+                assert ("anchor" in r) == (arm in ("single", "local", "waveform", "detector", "quarter", "adaptive"))
+                if arm in ("waveform", "detector", "quarter", "adaptive"):
                     src = refs.sources[int(np.argmax(r["anchor"]["scores"]))][0]
-                    assert tuple(r["anchor"]["source"]) == src
+                    if r["anchor"]["count"]:
+                        assert tuple(r["anchor"]["source"]) == src
+                    else:
+                        assert arm == "adaptive" and "bank" not in r["anchor"]
                 if arm == "local":
                     assert tuple(r["anchor"]["source"]) == refs.nearest(point)[0]
                 rows.append({k: r[k] for k in ("lnL", "sigma", "t_pre", "t_int", "t_like", "anchor")
