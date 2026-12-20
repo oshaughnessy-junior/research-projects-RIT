@@ -147,6 +147,22 @@ peak narrower than the grid spacing weights a draw by where its arrival time fal
 kept extrinsic draws cluster on grid times. `bandlimited` and `peak-local` remove that.
 The setting changes the rows.
 
+### Heterodyned precompute (experimental)
+
+`--resident-precompute heterodyne` replaces RIFT's row precompute in the CuPy backend by
+`backends/hetero_precompute.py`. Each mode is written as a reference mode times a ratio
+that is linear between frequency nodes, so the full-grid sums are done once per event.
+`--resident-hetero-ref-row` gives the reference point and `--resident-hetero-n-bins` the
+number of bins. All three are engine settings: they are written to `engine.json` at the
+first start, and a later start that names other values is refused. The certificate
+holds the hash of that file.
+
+It is an approximation whose error grows away from the reference point. It covers
+aligned-spin approximants with the (2, ±2) modes, drops a row's in-plane spin components
+and refuses inverse-spectrum truncation. On a 512 s binary neutron star it cut the
+precompute from 3.7 s to 0.10 s per row and both runs certified (RIFT_roboto_paper
+`analyses/alvey_speedups_20261219`).
+
 ## Transport
 
 `inproc.py` is the one-host transport: a supervisor on one host that alternates a tick

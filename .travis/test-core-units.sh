@@ -189,6 +189,9 @@ FILES=(
   # stand-in backend, and the sky proposal in NumPy.  No GPU, no jax, no cupy.
   "$C/test/ledger/test_resident_engine.py"
   "$C/test/ledger/test_sky_proposal_and_backends.py"
+  # -- heterodyned row precompute (RIFT/ledger/backends/hetero_precompute.py) against RIFT's own
+  # worker on an 8 s synthetic signal held in memory.  CPU, no frames.  14 s on SPORC.
+  "$C/test/ledger/test_hetero_precompute.py"
   # -- hyperpipe pseudo-pipe builder (PR 181).  Every file below was run individually under a
   # runner-like import environment on CIT (IGWN conda python with htcondor/asimov/pesummary
   # blocked via a sys.meta_path finder, glue present -- pip lalsuite's closure carries
