@@ -940,6 +940,7 @@ jobs:
             MonteCarloMarginalizeCode/Code/test/test_rf_transverse_helper_generation.py \
             MonteCarloMarginalizeCode/Code/test/test_sample_psi_j_pipeline.py \
             MonteCarloMarginalizeCode/Code/test/test_rf_transverse_pipeline_build.py \
+            MonteCarloMarginalizeCode/Code/test/test_cip_placement.py \
             MonteCarloMarginalizeCode/Code/test/test_pseudo_pipe_extra_args_helper.py
           python MonteCarloMarginalizeCode/Code/test/rf_transverse_cli_smoke.py
           python MonteCarloMarginalizeCode/Code/test/rf_transverse_cli_smoke.py geometric4
