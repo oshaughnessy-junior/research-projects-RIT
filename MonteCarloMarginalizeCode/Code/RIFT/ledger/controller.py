@@ -73,6 +73,7 @@ def off_noloop(head):
 # The certificate's format.  Raise it when a field is added or a fixed text changes: `verify`
 # compares a certificate of another format on the fields it holds, and not on its texts.
 CERT_FORMAT = 4
+ANCHOR_CERT_FORMAT = 5
 CERT_TEXTS = ("reading", "note")
 TOKEN = os.urandom(3).hex()                        # of this process, for the names of its temporary files
 
@@ -593,6 +594,34 @@ def make_final(parent, child, target_n_eff, overrides=None, engine_update=None):
     return cfg
 
 
+def anchor_summary(rows, version, groups, local=False):
+    """Check stream isolation and estimate total scatter across independent banks."""
+    from .backends.cupy_anchor import Neighborhoods, source_row
+
+    refs = Neighborhoods(rows, version) if local else source_row(rows, version)
+    digests = {}
+    for (v, stream, _), row in rows.items():
+        if v != version or row["status"] != "OK":
+            continue
+        source = refs.nearest(row["point"])[0] if local else refs[0]
+        info = row.get("anchor") or {}
+        if tuple(info.get("source", ())) != source or not info.get("bank"):
+            raise ValueError("missing or inconsistent frozen anchor")
+        if digests.setdefault((stream, source), info["bank"]) != info["bank"]:
+            raise ValueError("inconsistent bank for stream and source")
+    if ({s for s, _ in digests} != set(range(len(groups)))
+            or len(set(digests.values())) != len(digests)):
+        raise ValueError("need distinct banks per stream and source")
+    z = np.array([g["lnZ"] for g in groups])
+    scaled = np.exp(z - z.max())
+    se = float(scaled.std(ddof=1) / (np.sqrt(len(groups)) * scaled.mean()))
+    if local:
+        return dict(banks=[dict(stream=s, source=list(k), bank=digest)
+                           for (s, k), digest in sorted(digests.items())], stream_se=se)
+    return dict(source=list(refs[0]), banks=[digests[s, refs[0]] for s in range(len(groups))],
+                stream_se=se)
+
+
 def certificate(run, hist, rows, stat):
     """The certificate of the frozen round `hist[-1]` and the text of its two tables, from the
     directory's files alone.  `tick` writes them; `verify` builds them again and compares."""
@@ -622,6 +651,19 @@ def certificate(run, hist, rows, stat):
     tables = product_tables(run, cur, rows, v, res)
     # A final stage promises the joint extrinsic posterior: without that table it is not certified.
     res["certified"] = bool(res["stop"] and (not cfg.get("extrinsic_required") or extrinsic.EXTRINSIC_TABLE in tables))
+    backend = json.load(open(engine_file)).get("backend") if os.path.exists(engine_file) else None
+    if backend in ("cupy-anchor", "cupy-local-anchor"):
+        res["format"] = ANCHOR_CERT_FORMAT
+        res["anchor"] = anchor_summary(rows, v, res["groups"], local=backend == "cupy-local-anchor")
+        res["checks"]["anchor_streams"] = res["anchor"]["stream_se"] <= cfg["lnz_tol"]
+        res["certified"] = bool(res["certified"] and res["checks"]["anchor_streams"]
+                                and extrinsic.EXTRINSIC_TABLE in tables)
+        res["reading"] = ("Experimental conditional result. Frozen rows in each stream share one "
+                          "bank. The usual lnZ_err and row sigma omit shared-bank error. The "
+                          "delta-method stream_se uses independent streams including bank variation. "
+                          "Neither estimate bounds missed modes or guarantees coverage.")
+        if backend == "cupy-local-anchor":
+            res["reading"] = res["reading"].replace("share one bank", "share banks by neighborhood")
     return res, tables
 
 
@@ -823,9 +865,11 @@ def verify_certificate(run, inputs=None):
         res = json.loads(canonical(res))
         made, exact, apart, drawn = cert.get("certified_on"), True, 0.0, DRAWN_TABLES
         fmt = cert.get("format", 1)
+        if res["format"] == ANCHOR_CERT_FORMAT and fmt != ANCHOR_CERT_FORMAT:
+            raise ValueError("anchor certificate format mismatch")
         if fmt >= 3 and made is not None and made != here:          # format 3 named the CPU model first
             exact, mine, theirs = False, dict(res, certified_on=made), json.loads(canonical(cert))
-            if fmt != CERT_FORMAT:                                  # fields added since are not compared
+            if fmt != res["format"]:                                  # fields added since are not compared
                 mine, theirs = _cut_to(dict(mine, format=fmt), theirs), _cut_to(theirs, theirs)
             for c in (mine, theirs):
                 for name in drawn:
@@ -835,10 +879,10 @@ def verify_certificate(run, inputs=None):
             differs = sorted(k for k, (same, _) in parts.items() if not same)
             skipped = sorted(k for k in parts if _has_float(mine.get(k)) or _has_float(theirs.get(k))) + [
                 name for name in drawn if name in tables]
-            if fmt != CERT_FORMAT:
+            if fmt != res["format"]:
                 skipped += sorted((set(res) - set(cert)) | (set(cert) & set(CERT_TEXTS)))
             apart = max(d for _, d in parts.values())
-        elif fmt == CERT_FORMAT:
+        elif fmt == res["format"]:
             differs = sorted(k for k in set(res) | set(cert) if canonical(res.get(k)) != canonical(cert.get(k)))
             skipped = []
         else:
@@ -916,7 +960,9 @@ def replay_check(run):
     rows = run.ledger()[0]
     again = [json.loads(x) for x in open(run.p("replay", "rows.jsonl")) if x.strip()]
     fields = ("status", "lnL", "sigma", "ntotal", "point", "key_seed", "collapsed")
-    same = [all(rows[(r["v"], r["s"], r["i"])].get(f) == r.get(f) for f in fields) for r in again]
+    def signature(row):
+        return tuple(row.get(f) for f in fields) + ((row.get("anchor") or {}).get("bank"),)
+    same = [signature(rows[(r["v"], r["s"], r["i"])]) == signature(r) for r in again]
     diff = [abs(rows[(r["v"], r["s"], r["i"])]["lnL"] - r["lnL"]) for r in again if r["lnL"] is not None]
     out = dict(keys=len(again), identical=int(sum(same)), largest_difference=float(max(diff)) if diff else None,
                versions=sorted(set(r["v"] for r in again)))

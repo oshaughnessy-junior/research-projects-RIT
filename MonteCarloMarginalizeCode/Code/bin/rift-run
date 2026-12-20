@@ -114,8 +114,9 @@ def parse():
                     help="engine.json was edited since the last start and gives the same likelihood (a moved run); "
                          "the certificate lists both versions")
     ap.add_argument("--resident-backend", default="none",
-                    choices=["none", "fake", "cupy-noloop-2dsky", "jax-distmarg-2dsky"],
-                    help="opt-in persistent resident engine backend (default: none).  jax-distmarg-2dsky is "
+                    choices=["none", "fake", "cupy-local-anchor", "cupy-anchor", "cupy-noloop-2dsky", "jax-distmarg-2dsky"],
+                    help="opt-in persistent resident engine backend (default: none). Both anchor backends are experimental "
+                         "and share banks only within frozen streams. jax-distmarg-2dsky is "
                          "EXPERIMENTAL: its sinc kernel is slower than cupy-noloop-2dsky (0.45 s against 0.19 s "
                          "per row at 65536 draws, GW150914, one A100) and it refuses cubic time interpolation "
                          "at pregrid factor 1 (reads low by 0.35 nat)")
@@ -251,6 +252,14 @@ def first_start(opts, fence=None):
                 tokens = rundir.replace_option(tokens, "--n-chunk", opts.ile_n_chunk)
         run_abs = os.path.abspath(opts.run_dir)
         engine["mode"] = "resident"
+        if opts.resident_backend in ("cupy-anchor", "cupy-local-anchor"):
+            count = int(overrides.get("n_max_samples", controller.DEFAULTS["n_max_samples"]))
+            streams = int(overrides.get("n_streams", controller.DEFAULTS["n_streams"]))
+            if streams < 2 or not 4 <= count <= (opts.resident_cupy_tile or 4096):
+                raise SystemExit("cupy-anchor requires independent streams and a tile covering n_max_samples")
+            if (opts.resident_sky_proposal != "network-2d" or opts.resident_target_sigma is not None
+                    or not opts.resident_extrinsic_draws or opts.transport != "inproc"):
+                raise SystemExit("cupy-anchor needs inproc, network-2d, fixed counts and --resident-extrinsic-draws")
         engine["backend"] = opts.resident_backend
         engine["sky_proposal"] = opts.resident_sky_proposal
         engine["protocol_version"] = 1
@@ -327,6 +336,8 @@ def load_engine(run_dir):
 
 
 def _resident_run_kwargs(opts, engine):
+    if engine.get("backend") in ("cupy-anchor", "cupy-local-anchor") and opts.transport != "inproc":
+        raise SystemExit("cupy-anchor requires inproc")
     if opts.resident_backend != "none" and (
         engine.get("mode") != "resident" or engine.get("backend") != opts.resident_backend
     ):
