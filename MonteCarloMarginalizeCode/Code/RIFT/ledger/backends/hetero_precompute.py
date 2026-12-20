@@ -58,7 +58,11 @@ class _Bins(object):
 
     def __init__(self, N, deltaF, edges):
         half = N // 2
-        ke = np.unique(np.round(np.asarray(edges) / deltaF).astype(np.int64))
+        ke = np.round(np.asarray(edges) / deltaF).astype(np.int64)
+        # The two-sided grid holds -Nyquist at index 0 and has no +Nyquist sample.  The inner
+        # product gives no weight to the sample at fMax, so a band that reaches Nyquist ends
+        # one sample below it on both sides.
+        ke = np.unique(np.minimum(ke, half - 1))
         self.nodes = np.concatenate([half - ke[::-1], half + ke])   # sorted grid indices
         n1 = len(ke)
         lo_node = np.concatenate([np.arange(0, n1 - 1), np.arange(n1, 2 * n1 - 1)])
@@ -328,10 +332,32 @@ def exact_on_reference_grid(ev, hfull, data_dict, psd_dict):
 # The reference point and the bin count are the run's engine settings hetero_ref_row and
 # hetero_n_bins; the backend passes them in the event configuration.  They change the rows.
 # RIFT_RESIDENT_HETERO_CACHE is a path prefix and changes no value: summary data are built once
-# and shared through <prefix>.<key>.npz, keyed by the waveform settings, reference and bins.
+# and shared through <prefix>.<key>.npz, keyed by the waveform settings, reference, bins and a hash of the strain and PSD arrays.
 
 _EVS = {}       # summary data by waveform-settings key
 _CFG = None
+_INPUTS = None  # (ids of the worker's data and PSD dictionaries, their fingerprint)
+
+
+def _inputs_fingerprint(data_dict, psd_dict):
+    """Hash of the strain and PSD arrays the worker holds, as loaded.
+
+    The summary data are sums over these arrays.  The PSD here already carries the window
+    factor and the per-detector low-frequency cut, so the hash covers those settings too.
+    """
+    global _INPUTS
+    ids = (id(data_dict), id(psd_dict))
+    if _INPUTS is not None and _INPUTS[0] == ids:
+        return _INPUTS[1]
+    h = hashlib.sha256()
+    for det in sorted(data_dict):
+        d, p = data_dict[det], psd_dict[det]
+        h.update(repr((det, int(d.epoch.gpsSeconds), int(d.epoch.gpsNanoSeconds), float(d.f0), float(d.deltaF),
+                       int(d.data.length), float(p.f0), float(p.deltaF), int(p.data.length))).encode())
+        h.update(np.ascontiguousarray(d.data.data).tobytes())
+        h.update(np.ascontiguousarray(p.data.data).tobytes())
+    _INPUTS = (ids, h.hexdigest())
+    return _INPUTS[1]
 
 
 def _aligned(row):
@@ -354,10 +380,11 @@ def _summary_arrays(ev):
 def worker_init(event_cfg):
     """RIFT's worker initialisation (frames, PSDs).  Summary data are built or loaded at the
     first row, for the waveform settings that row is evaluated with."""
-    global _CFG
+    global _CFG, _INPUTS
     import RIFT.ledger.backends._cpu_precompute as cp_
     cp_._worker_init(event_cfg)
     _CFG = dict(event_cfg)
+    _INPUTS = None
 
 
 def _event_for(cfg):
@@ -374,7 +401,8 @@ def _event_for(cfg):
             float(cfg["internal_data_storage_window_half"]))
     sig = (int(P_ref.approx), int(P_ref.ampO), int(P_ref.phaseO), int(P_ref.taper), float(P_ref.fmin), float(P_ref.fref),
            float(P_ref.deltaT), float(P_ref.deltaF), args[3:], json.dumps(kw, sort_keys=True), n_bins, ref,
-           sorted(cp_._W_DATA), float(cfg["data_start_time"]), float(cfg["data_end_time"]))
+           sorted(cp_._W_DATA), float(cfg["data_start_time"]), float(cfg["data_end_time"]),
+           _inputs_fingerprint(cp_._W_DATA, cp_._W_PSD))
     key = hashlib.sha256(repr(sig).encode()).hexdigest()[:12]
     if key in _EVS:
         return _EVS[key]

@@ -78,6 +78,7 @@ def workers(event, monkeypatch):
         monkeypatch.setattr(cpre, name, val)
     monkeypatch.setattr(hetero, "_CFG", dict(CFG))
     monkeypatch.setattr(hetero, "_EVS", {})
+    monkeypatch.setattr(hetero, "_INPUTS", None)
     monkeypatch.delenv("RIFT_RESIDENT_HETERO_CACHE", raising=False)
     return cpre._worker_precompute_row, hetero.worker
 
@@ -132,6 +133,34 @@ def test_heterodyned_worker_summary_cache_round_trip(workers, tmp_path, monkeypa
     monkeypatch.setattr(hetero, "_EVS", {})         # a second process: loads the file
     loaded = het((NEAR_ROW, {}))[0]
     assert _worst_relative_error(built, loaded) == 0.0
+
+
+def test_summary_cache_is_not_reused_for_another_psd(workers, tmp_path, monkeypatch):
+    stock, het = workers
+    monkeypatch.setenv("RIFT_RESIDENT_HETERO_CACHE", str(tmp_path / "summary"))
+    first = het((REF_ROW, {}))[0]
+    psd2 = {}
+    for det, s in cpre._W_PSD.items():
+        c = lal.CreateREAL8FrequencySeries("psd", s.epoch, s.f0, s.deltaF, lal.DimensionlessUnit, s.data.length)
+        c.data.data[:] = 4.0 * s.data.data
+        psd2[det] = c
+    monkeypatch.setattr(cpre, "_W_PSD", psd2)       # same interval and detectors, other PSD
+    monkeypatch.setattr(hetero, "_EVS", {})         # a new process
+    second = het((REF_ROW, {}))[0]
+    assert len(list(tmp_path.glob("summary.*.npz"))) == 2
+    assert _worst_relative_error(stock((REF_ROW, {}))[0], second) < TOL_REFERENCE
+    assert _worst_relative_error(first, second) > 0.5
+
+
+def test_band_reaching_nyquist(workers, monkeypatch):
+    # fMax defaults to Nyquist when --fmax is omitted; the two-sided grid has no +Nyquist sample
+    stock, het = workers
+    monkeypatch.setattr(cpre, "_W_FMAX", SRATE / 2)
+    err = _worst_relative_error(stock((REF_ROW, {}))[0], het((REF_ROW, {}))[0])
+    print("Nyquist band reference relative error %.3e" % err)
+    assert err < TOL_REFERENCE
+    b = hetero._Bins(16384, 1.0 / SEGLEN, hetero.phase_bin_edges(FMIN, SRATE / 2, 100))
+    assert b.nodes.min() >= 0 and b.nodes.max() == 16384 - 1 and b.k.max() == 16384 - 1
 
 
 def test_heterodyned_worker_refuses_inverse_spectrum_truncation(workers):
