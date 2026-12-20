@@ -154,6 +154,34 @@ def _validate_time_quadrature(val):
     return str(val)
 
 
+
+def _precompute_hooks_from_env():
+    """Optional replacements for the row-precompute worker and its initialiser.
+
+    ``RIFT_RESIDENT_PRECOMPUTE_WORKER_FN`` and ``RIFT_RESIDENT_PRECOMPUTE_INIT_FN`` each name
+    an importable ``module:function``.  The worker must keep the contract of
+    ``_cpu_precompute._worker_precompute_row``.  Unset, ``SpawnPrecomputePool`` uses its own
+    defaults.  This is a development hook: the names are logged, not written to the ledger.
+    """
+    import importlib
+
+    out = {}
+    for key, env in (("worker_fn", "RIFT_RESIDENT_PRECOMPUTE_WORKER_FN"),
+                     ("worker_init_fn", "RIFT_RESIDENT_PRECOMPUTE_INIT_FN")):
+        spec = os.environ.get(env)
+        if not spec:
+            continue
+        mod, sep, name = spec.partition(":")
+        if not (mod and sep and name):
+            raise ValueError("%s must be 'module:function', got %r" % (env, spec))
+        fn = getattr(importlib.import_module(mod), name)
+        if not callable(fn):
+            raise ValueError("%s=%r does not name a callable" % (env, spec))
+        out[key] = fn
+        print("[ledger resident] %s=%s" % (env, spec), flush=True)
+    return out
+
+
 class _PVec:
     """Lightweight extrinsic sample container expected by factored_likelihood."""
 
@@ -440,6 +468,7 @@ class CupyNoLoop2DSkyBackend(ResidentBackend):
         self._pool = SpawnPrecomputePool(
             self._event_cfg,
             n_workers=int(n_workers) if n_workers is not None else None,
+            **_precompute_hooks_from_env(),
         )
 
         if gpu is not None:
