@@ -105,7 +105,22 @@ def test_actual_four_main_producer_consumer_calls_receive_resources():
                      or k.arg == "tag" and isinstance(k.value, ast.BinOp) and isinstance(k.value.left, ast.Constant)
                      and k.value.left.value in ("CIP_", "CIP_worker") for k in n.keywords)]
     assert any(isinstance(n,ast.Import) and any(a.name=='RIFT.misc.dag_utils_generic' and a.asname=='dag_utils' for a in n.names) for n in tree.body)
+    placement, = [fn for fn in tree.body if isinstance(fn, ast.FunctionDef)
+                  and fn.name == "write_placement_fit"]
+    auxiliary, = [call for call in calls if call in set(ast.walk(placement))]
+    calls.remove(auxiliary)
     assert len(calls) == 4
+    aux = {k.arg: ast.unparse(k.value) for k in auxiliary.keywords}
+    assert aux["request_gpus"] == "gpus"
+    assert aux["require_gpus"] == "opts.require_gpus_CIP"
+    gpu_expr, = [stmt.value for stmt in placement.body if isinstance(stmt, ast.Assign)
+                 and ast.unparse(stmt.targets[0]) == "gpus"]
+    for model in ("rf", "gp-matern-numpy", "gp-matern-cupy"):
+        for configured in (0, 2):
+            scope = dict(opts=types.SimpleNamespace(request_gpus_CIP=configured),
+                         lane=types.SimpleNamespace(model=model))
+            actual = eval(compile(ast.Expression(gpu_expr), "gpu request", "eval"), scope)
+            assert actual == (configured or int(model == "gp-matern-cupy"))
     for call in calls:
         keywords = {k.arg: k.value for k in call.keywords}
         assert ast.unparse(keywords["request_gpus"]) == "opts.request_gpus_CIP"
@@ -170,7 +185,7 @@ def test_actual_cip_and_ile_calls_use_independent_runtime_images():
             cip.append(ast.unparse(keywords["singularity_image"]))
         elif call.func.attr == "write_ILE_sub_simple":
             ile.append(ast.unparse(keywords["singularity_image"]))
-    assert len(cip) == 4 and set(cip) == {"cip_singularity_image"}
+    assert len(cip) == 5 and set(cip) == {"cip_singularity_image"}
     assert ile and set(ile) == {"singularity_image"}
     source = (CODE / "bin/create_event_parameter_pipeline_BasicIteration").read_text()
     assert "--cip-singularity-image" in source
