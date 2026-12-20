@@ -28,7 +28,8 @@ one DIR that the jobs' hosts share, and they divide the run among themselves
 (RIFT/ledger/spool.py).  A pilot exits with the run's status when the run is over.
 
 With `--transport ospool` the command runs on the OSPool access point beside DIR, as the
-run's station, for --station-for seconds; start it again (cron) until it exits 0 or 4.
+run's station, for --station-for seconds; start it again (cron) until it exits 0 or 4, or
+submit DIR/ospool/station.sub, a local-universe job that starts itself again on status 3.
 `ospool-submit` writes DIR/ospool/pilot.sub for a cluster of --fleet pilots, and
 `ospool-pilot` is what each of those jobs runs, with WORK its sandbox
 (RIFT/ledger/ospool.py).
@@ -102,7 +103,10 @@ def parse():
     ap.add_argument("--ile-n-chunk", type=int, help="replace --n-chunk in the ILE arguments")
     ap.add_argument("--engine-command", help="shell template replacing the ILE engine: any program that reads a lease "
                     "{lease} with keys {keys} and appends rows to {shard}; also {n} {log} {base}")
-    ap.add_argument("--engines", type=int, default=1, help="engine processes run side by side")
+    ap.add_argument("--engines", type=int, help="engine processes run side by side.  The one-host transport records "
+                    "the count in DIR/ctl/engine_count.json at each start and reuses it when a later start omits "
+                    "--engines (default 1 at the first start).  It is not part of the engine identity.  Spool and OSPool "
+                    "pilots: per pilot, default 1, not recorded")
     ap.add_argument("--engine-gpus", help="comma list; engine k gets CUDA_VISIBLE_DEVICES of entry k")
     ap.add_argument("--budget", type=float, default=float("inf"), help="seconds; engines are stopped when it ends")
     ap.add_argument("--engine-idle", type=float, default=3600.0, help="seconds; an engine whose rows, in-flight file and "
@@ -315,6 +319,21 @@ def first_start(opts, fence=None):
     controller.init(opts.run_dir, box, header, fence=fence, **overrides)
 
 
+def inproc_engine_count(opts):
+    """Engine count of a start of the one-host transport: --engines if given, else the count
+    recorded at the run's last start, else 1.  Recorded in ctl/engine_count.json, outside
+    engine.json: rows do not depend on it, so it is no part of the engine identity."""
+    from RIFT.ledger import controller
+    path = os.path.join(opts.run_dir, "ctl", "engine_count.json")
+    recorded = int(json.load(open(path))["engines"]) if os.path.exists(path) else None
+    engines = opts.engines if opts.engines is not None else (recorded or 1)
+    if opts.engines is not None and recorded not in (None, engines):
+        print("rift-run: %d engines, as given; the last start of this run had %d" % (engines, recorded), flush=True)
+    os.makedirs(os.path.dirname(path), exist_ok=True)
+    controller.write_atomic(path, json.dumps(dict(engines=engines)))
+    return engines
+
+
 def load_engine(run_dir):
     path = os.path.join(run_dir, "engine.json")
     if not os.path.exists(path):
@@ -391,6 +410,8 @@ def start_shared(opts):
 def main():
     opts = parse()
     from RIFT.ledger import controller, inproc
+    if opts.command in ("ospool-pilot", "ospool-submit") or opts.transport != "inproc":
+        opts.engines = 1 if opts.engines is None else opts.engines       # per pilot; not recorded
     if opts.command == "ospool-pilot":
         from RIFT.ledger import ospool
         gpus = [g for g in (opts.engine_gpus or "").split(",") if g]
@@ -443,7 +464,8 @@ def main():
         check_resident_settings(opts, engine)
         extra = _resident_run_kwargs(opts, engine)
         controller.engine_history(opts.run_dir, accept_change=opts.accept_engine_change, record=True)
-        return inproc.run(os.path.abspath(opts.run_dir), engine["command"], cwd=engine["cwd"], engines=opts.engines,
+        engines = inproc_engine_count(opts)
+        return inproc.run(os.path.abspath(opts.run_dir), engine["command"], cwd=engine["cwd"], engines=engines,
                           gpus=gpus, budget=opts.budget, chaos=opts.chaos, cleanup=engine.get("cleanup"),
                           engine_idle=opts.engine_idle, **extra)
     run = controller.Run(os.path.abspath(opts.run_dir))

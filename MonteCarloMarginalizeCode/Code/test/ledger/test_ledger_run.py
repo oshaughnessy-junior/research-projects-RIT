@@ -19,7 +19,8 @@ import time
 import numpy as np
 import pytest
 
-from ledger_common import CODE, FINAL_CIP, HERE, ILE, ILE_EXE, RIFT_RUN, _command, _stub_command, run_bounded, verify_as
+from ledger_common import (CODE, FINAL_CIP, HERE, ILE, ILE_EXE, RIFT_RUN, SIZES, _command, _stub_command, run_bounded,
+                           verify_as)
 import fake_engine
 import stub_ile
 from RIFT.ledger import controller, engine, estimator, inproc, proposal, rundir
@@ -262,6 +263,32 @@ def test_an_engine_that_cannot_start_stops_the_run(tmp_path):
     cmd[cmd.index("--engine-command") + 1] = "exit 7"
     assert run_bounded(cmd, env=env).returncode == 6
     assert len(open(os.path.join(run_dir, "ctl", "leases.jsonl")).readlines()) == 12
+
+
+def test_a_resumed_run_keeps_the_engine_count_of_its_last_start(tmp_path):
+    """Protects: a start without --engines runs as many engines as the run's last start, a
+    given --engines replaces that count, and a new run without it runs one engine (73 of 101
+    catalog segments ran one engine after a resume that omitted it).  Oracle: the tick cuts the
+    missing rows of a version into one lease per engine, so the lease files a start writes
+    count its engines; the budget ends each start before any engine runs."""
+    box = fake_engine.BOX
+    env = dict(os.environ, PYTHONPATH=os.pathsep.join([CODE, os.environ.get("PYTHONPATH", "")]), OMP_NUM_THREADS="1")
+
+    def start(run_dir, extra=()):
+        before = len(glob.glob(os.path.join(run_dir, "leases", "*.dat")))
+        cmd = [sys.executable, "-B", RIFT_RUN, "--run-dir", run_dir, "--resident-backend", "fake",
+               "--mc-range", json.dumps(box["mc_range"]), "--eta-range", json.dumps(box["eta_range"]),
+               "--chi-max", str(box["chi_max"]), "--budget", "1"] + SIZES + list(extra)
+        assert run_bounded(cmd, env=env, stdout=subprocess.DEVNULL).returncode == 3
+        return len(glob.glob(os.path.join(run_dir, "leases", "*.dat"))) - before
+
+    run_dir = str(tmp_path / "resumed")
+    assert start(run_dir, ["--engines", "2"]) == 2
+    assert start(run_dir) == 2
+    assert start(run_dir, ["--engines", "3"]) == 3
+    assert start(run_dir) == 3
+    assert start(str(tmp_path / "fresh")) == 1
+    assert "engines" not in json.load(open(os.path.join(run_dir, "engine.json")))
 
 
 def test_draws_differ_between_streams_and_between_versions():

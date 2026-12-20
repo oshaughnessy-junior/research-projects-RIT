@@ -133,8 +133,10 @@ include that term.
 ## Transport
 
 `inproc.py` is the one-host transport: a supervisor on one host that alternates a tick
-with engine processes, one per lease, side by side when `--engines` exceeds 1. It
-stops engines when its time budget ends and exits 3; the next start resumes. It holds a
+with engine processes, one per lease, side by side when `--engines` exceeds 1. Each
+start records the engine count in `ctl/engine_count.json`, and a start without `--engines`
+uses the recorded count (1 for a new run). Rows do not depend on it, so it is not in
+`engine.json`. It stops engines when its time budget ends and exits 3; the next start resumes. It holds a
 lock on the run directory, and on start it kills engines that an earlier supervisor
 left running on the same host.
 
@@ -179,6 +181,14 @@ standard deviations of a count at the limit. A learning version with more than `
 
 See `DESIGN_spool_transport.md`.
 
+## OSPool transport
+
+`ospool.py` runs a ledger run from hosts that share no filesystem with it: pilots on OSPool
+execute nodes and a station beside the run directory on the access point (its module
+docstring). The station exits 3 after `--station-for` seconds. `station.cron` starts it
+again; so does `station.sub`, a local-universe job that restarts on that status for
+about seven days and ends on any other.
+
 ## Hyperpipe stage
 
 `util_RIFT_pseudo_pipe.py --pipeline-builder Hyperpipe --ledger-run` builds a workflow
@@ -220,7 +230,6 @@ since the last one, because rows do not name the command that made them.
 
 ## Not implemented
 
-- Transports for hosts with no shared filesystem (OSPool).
 - Extrinsic samples from the ILE engine; pseudo_pipe refuses `--add-extrinsic` with
   `--ledger-run`. The resident CuPy backend gives them.
 - Priors other than the one in `space.py`: aligned spin, tides, eccentricity,

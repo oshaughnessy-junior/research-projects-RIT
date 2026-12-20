@@ -277,6 +277,34 @@ def test_one_lease_is_out_until_the_sky_proposal_is_in_the_run_directory(tmp_pat
     assert [len(st.holding(p)) for p in ("pa", "pb", "pc")] == [1, 1, 1]
 
 
+def test_the_station_job_starts_again_only_when_its_time_ran_out(tmp_path):
+    """Protects: the station.sub that ospool-submit writes starts the station again when it
+    exits 3 after its --station-for, for a bounded number of starts, and ends it on any other
+    status, on a killed station, and on a 3 that comes at once (another station holds the run).
+    Oracle: condor's rule for on_exit_remove (the job leaves the queue when it is true, and
+    with no such line on any exit), evaluated here by translating the expression to Python; no
+    condor in CI.  The same expression ran on ap41 (HTCondor 26.2.2, local universe)."""
+    ap = tmp_path / "ap"
+    assert _station(ap, ["--fleet", "1", "--station-for", "0.5"]).wait(timeout=60) == 3
+    station_for = 3300.0
+    out = ospool.write_submit(str(ap), 2, "vanilla", event_bundle="osdf:///ospool/x/event.tar.gz",
+                              station_for=station_for, stale_after=600.0, gpus=False)
+    lines = [x for x in open(out["station"]) if x.split("=")[0].strip().lower() == "on_exit_remove"]
+    expr = lines[0].split("=", 1)[1].strip() if lines else "true"
+
+    def removed(exit_code, ran_for, starts):
+        py = expr.replace("=!=", "!=").replace("=?=", "==").replace("||", " or ").replace("&&", " and ")
+        py = py.replace("time()", "now").replace("true", "True")
+        now = 1.8e9
+        return bool(eval(py, {}, dict(ExitCode=exit_code, NumJobStarts=starts, JobCurrentStartDate=now - ran_for, now=now)))
+
+    assert not removed(3, station_for, 1) and not removed(3, station_for + 60, 50)
+    assert removed(3, 1.0, 1)                                    # lock held by another station
+    assert removed(3, station_for, int(np.ceil(8 * 86400 / station_for)))
+    for code in (0, 1, 4, 5, 6, None):                          # None: killed by a signal, no ExitCode
+        assert removed(code, station_for, 1)
+
+
 def test_an_event_bundle_carries_the_files_the_engine_reads(tmp_path):
     """Protects: the bundle holds every file the ILE arguments name at its relative path, and
     the frames of the cache, which after unpacking names frames with the bytes the access
