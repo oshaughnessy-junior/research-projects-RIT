@@ -136,3 +136,37 @@ Inspect each device JSON for pooled scores and failed days. Daily text
 columns are the log likelihood difference at truth, centered absolute
 error p99 and signed distance mean shift in dense posterior SD.
 A successful exit checks numerical consistency, not scientific acceptance.
+
+## Frozen all-mode test
+
+Use `prepare_tfwaves(source, modes, orbit, obs, all_modes=True, dense_tail_days=7)`
+for the [prospective comparison](../../test/emri/UNION_WEEK.md). Keep the
+same union of eleven-bin strips. At every unique retained bin evaluate
+each requested mode once. This includes contributions outside a mode's
+own strip. Work per sparse window now scales with the product of mode
+count and union size. The backend skips sparse evaluation for exactly
+the final seven complete days and generates independent dense TDI there.
+It requires at least one earlier day and rejects adaptive switching in
+this configuration. This option leaves the original sparse path unchanged.
+
+Use the same interpreters, orbit and full PSD as above. Run from a fresh
+directory containing psd.npy. The dense step writes the support centers
+and reference AET series. The union step sees the centers and PSD and
+computes its own strain. The tracks step independently checks mode
+rounding across FEW versions.
+
+```sh
+runner="$CODE/test/emri/union_week.py"
+for n in 101 102 103 104; do
+    mkdir "s$n"
+    "$DENSE" "$runner" "$n" dense --orbit "$ORBIT"
+    "$SPARSE" "$runner" "$n" union --orbit "$ORBIT"
+    "$SPARSE" "$runner" "$n" tracks
+    "$SCORE" "$runner" "$n" cpu
+    "$SCORE" "$runner" "$n" gpu
+done
+```
+
+Apply both distance gates to the union model's daily and pooled outputs.
+A clean exit alone only establishes numerical consistency. Report all
+cases including failures. See Paper 5 PR #402 for the holdout results.

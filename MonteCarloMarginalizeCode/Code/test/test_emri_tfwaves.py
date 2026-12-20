@@ -271,3 +271,38 @@ def test_leakage_diagnostic(device):
     w[0, 0] = xp.nan
     with pytest.raises(ValueError, match='diagnostic'):
         diagnostic(obs, h, w)
+
+def test_all_modes_week_retains_unique_union(monkeypatch, tmp_path):
+    source = tf.kerr.KerrSource(1e6, 10., .8, 7., .1, 1., 1., 2., 1., 2., 0., 0.)
+    keep = np.arange(95, 110)
+    obs = AETObservation(dt=tf.DT, samples=tf.N, first_sample=tf.N,
+                         bins=[keep]*8, psd=np.ones((3, 8*len(keep))))
+    args = source, [(2, 2, 0, 0), (3, 3, 0, 0)], tmp_path, obs
+    for options in ({}, {'adaptive': True}, {'dense_tail_days': 7, 'all_modes': 1}):
+        with pytest.raises(ValueError, match='all_modes'):
+            tf.prepare_tfwaves(*args, **dict({'all_modes': True}, **options))
+    versions = {'tfwaves': '1.0.0', 'fastemriwaveforms': '2.0.0',
+                'fastlisaresponse': '1.1.17', 'lisaanalysistools': '1.2.8'}
+    monkeypatch.setattr(tf, 'version', versions.__getitem__)
+    monkeypatch.setattr(tf.kerr, '_verify', lambda *args: None)
+    wave = SimpleNamespace(
+        compute_frequencies=lambda t: np.tile([[100.], [104.]], (1, len(t)))/tf.DAY,
+        integrator_spline_t=np.array([0., 10*tf.DAY]),
+        integrator_spline_phase_coeff=np.zeros((1, 3, 8)),
+        compute_strain=lambda t, ssb: np.zeros(len(t), complex))
+    monkeypatch.setattr(tf, '_trajectory', lambda *args: wave)
+    calls = []
+
+    def window(wave, source, path, mid, strips, bins):
+        np.testing.assert_array_equal(bins, keep)
+        calls.append(strips)
+        return np.ones((len(bins), 6)), np.ones((len(bins), 3, 6))
+
+    monkeypatch.setattr(tf, '_window', window)
+    monkeypatch.setattr(tf.kerr, '_response', lambda *args: np.zeros((7, 3, tf.N)))
+    tf.prepare_tfwaves(*args, dense_tail_days=7)
+    union = tf.prepare_tfwaves(*args, dense_tail_days=7, all_modes=True)
+    assert len(calls) == 2 and len(union.tail) == 7
+    np.testing.assert_array_equal(calls[0], [keep[:11], keep[-11:]])
+    np.testing.assert_array_equal(calls[1], [keep, keep])
+    assert union.evaluate(obs).shape == obs.shape
