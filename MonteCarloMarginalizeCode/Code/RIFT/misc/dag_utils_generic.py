@@ -5700,6 +5700,13 @@ def _stage_asimov_bilby_ini(source):
     from pathlib import Path
 
     text = Path(source).read_text()
+    # The truncated frame cache only exists after building. Reserve a
+    # single setting for the adapter to bind before the first submission.
+    data_keys = re.findall(r"(?im)^[ \t]*data-dict[ \t]*=", text)
+    if not data_keys:
+        text += "\ndata-dict=None\n"
+    elif len(data_keys) != 1:
+        raise ValueError("Ambiguous Bilby data-dict")
     pattern = re.compile(r"(?im)^[ \t]*spline-calibration-envelope-dict[ \t]*=[ \t]*(\{[^\n]*\})[ \t]*$")
     entries = pattern.findall(text)
     if len(entries) != 1:
@@ -5802,7 +5809,7 @@ def write_bilby_pickle_sub(tag='Bilby_pickle', exe=None, universe='local', log_d
     for name in dict_names:
         if bilby_items[name] == 'None':
             del bilby_items[name]
-    if not('data-dict' in bilby_items):
+    if not staged_ini and 'data-dict' not in bilby_items:
         bilby_data_dict = {}
         if cache_file:
             print(" calmarg: bilby ini file does not have data_dict, attempting to identify data from (host) cache file: {} ".format(cache_file))

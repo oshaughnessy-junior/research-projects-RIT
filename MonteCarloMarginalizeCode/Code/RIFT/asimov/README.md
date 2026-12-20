@@ -112,3 +112,24 @@ ILE n chunk must be pinned (`--n-chunk` in `sampler: ile: manual extra args`,
 `jobs per worker` caps the planned value. The plan is written to
 `resource-plan.json` in the run directory. Rule and schema:
 `RIFT/misc/DESIGN_resource_profile.md`.
+
+IR1 OSG calibration with BasicIteration on O4d
+-----------------------------------------------
+
+Set `scheduler.stage calibration`, `scheduler.osg`,
+`scheduler.pipeline.calibration-reweighting-osg` and
+`sampler.likelihood.calibration.sample` to YAML `true`. Use a single Bilby
+dependency or set `sampler.likelihood.calibration.bilby ini file`. The flat
+INI needs a single-line spline envelope mapping with absolute paths.
+The builder reserves the private INI even if `data-dict` is absent or
+`None`. Asimov binds one staged GWF per detector and rechecks that binding
+and the envelope transfers at submission. Bilby generation runs locally.
+The CPU image needs `calibration_reweighting.py`, `bilby` and `bilby_pipe`.
+
+For O4d bandlimited quadrature, omit
+`scheduler.pipeline.internal-ile-srate-time-resampling` from the IR1 defaults.
+The fixed 32768 Hz export used in the 0.0.17.15 recipe conflicts with
+continuous export. Keep the 4096 Hz data rate and Q-only pregrid factor 2.
+With `--time-marginalization-quadrature bandlimited`, the default
+`--time-posterior-export auto` selects continuous draws. An explicit
+`--time-posterior-export continuous` is also valid.

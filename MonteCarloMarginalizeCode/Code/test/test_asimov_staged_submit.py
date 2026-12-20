@@ -33,7 +33,7 @@ def staged(tmp_path):
                    "spline-calibration-envelope-dict={H1:" + str(tmp_path / "cal_envelopes/H1.txt") + "}\n")
     (tmp_path / "Bilby_pickle.sub").write_text(f'arguments = " {ini} --dump x "\n')
     (tmp_path / "Calib_reweight.sub").write_text(
-        'arguments = " --use_local_cal_files "\nuniverse = container\ncontainer_image = cpu.sif\n'
+        'arguments = " --use_local_cal_files --start_index $(macrostartidx) --end_index $(macroendidx) "\nuniverse = container\ncontainer_image = cpu.sif\n'
         "transfer_input_files = ./cal_envelopes,calmarg_data_dump.pickle,extrinsic_posterior_samples.dat\n"
         "transfer_output_files = weight_files\nshould_transfer_files = YES\n")
     (tmp_path / "CAL_REWEIGHT_COMBINE.sub").write_text('arguments = " weight_files/ "\n')
@@ -99,3 +99,39 @@ def test_no_submit_after_incomplete_staging(staged, tmp_path, monkeypatch, filen
     with pytest.raises(rift.PipelineException):
         staged.submit_dag()
     popen.assert_not_called()
+
+
+@pytest.mark.parametrize("dump", [True, False])
+def test_single_job_outputs(staged, tmp_path, dump):
+    (tmp_path / "CAL_REWEIGHT_COMBINE.sub").unlink()
+    submit = tmp_path / "Calib_reweight.sub"
+    outputs = "weights.dat,reweighted_posterior_samples.dat"
+    if dump:
+        outputs += ",weights.extended_posterior"
+    submit.write_text(submit.read_text().replace(
+        "--start_index $(macrostartidx) --end_index $(macroendidx)",
+        "--dump_cal_realization" if dump else "").replace("weight_files", outputs))
+    staged._check_staged_calibration(bind=True)
+    staged._check_staged_calibration()
+    submit.write_text(submit.read_text().replace(outputs, "weight_files"))
+    with pytest.raises(rift.PipelineException):
+        staged._check_staged_calibration()
+
+
+def test_reject_replaced_envelope_mapping_on_retry(staged, tmp_path, monkeypatch):
+    staged._check_staged_calibration(bind=True)
+    ini = tmp_path / "bilby-calibration.ini"
+    ini.write_text(ini.read_text().replace("cal_envelopes/H1.txt", "cal_envelopes/L1.txt"))
+    popen = Mock()
+    monkeypatch.setattr(rift.subprocess, "Popen", popen)
+    with pytest.raises(rift.PipelineException, match="staged calibration envelopes"):
+        staged.submit_dag()
+    popen.assert_not_called()
+
+
+def test_reject_same_basename_external_envelope_transfer(staged, tmp_path):
+    staged._check_staged_calibration(bind=True)
+    submit = tmp_path / "Calib_reweight.sub"
+    submit.write_text(submit.read_text().replace("./cal_envelopes", "../other/cal_envelopes"))
+    with pytest.raises(rift.PipelineException, match="envelope transfer"):
+        staged._check_staged_calibration()
