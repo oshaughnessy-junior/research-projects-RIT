@@ -156,12 +156,14 @@ def test_projected_cip_reload_contract(tmp_path):
     joblib.dump(model, path)
     opts = SimpleNamespace(gp_predict_backend="sklearn", fit_load_gp=path,
                            fit_uncertainty_added=False, protect_coordinate_conversions=False,
+                           internal_placement_committee=False,
                            gp_predict_batch_size=5, fit_method="gp-matern")
     saved = joblib.load(path)
     ns = dict(opts=opts, joblib=SimpleNamespace(load=lambda p: saved), np=np,
               lnL_shift=85., coord_names=names)
     exec(compile(ast.Module(body=hooks, type_ignores=[]), str(cli), "exec"), ns)
     predict = ns["fit_gp_matern"](x, y)
+    assert not hasattr(predict, "placement_model")
     assert saved.batch_size == 5
     np.testing.assert_allclose(predict(x), model.predict(x) + 5.)
     opts.gp_predict_backend = "cupy"
