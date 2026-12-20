@@ -302,11 +302,11 @@ P.init_via_system_frame(thetaJN=0.1, phiJL=0.1, theta1=0.1, theta2=0.1, phi12=0.
 <dl class="py method">
 <dt class="sig sig-object py" id="RIFT.lalsimutils.ChooseWaveformParams.to_lal_dict_extended">
 <span class="sig-name descname"><span class="pre">to_lal_dict_extended</span></span><span class="sig-paren">(</span><em class="sig-param"><span class="n"><span class="pre">extra_args_dict</span></span><span class="o"><span class="pre">=</span></span><span class="default_value"><span class="pre">None</span></span></em><span class="sig-paren">)</span><a class="headerlink" href="#RIFT.lalsimutils.ChooseWaveformParams.to_lal_dict_extended" title="Link to this definition"></a></dt>
-<dd><dl class="simple">
-<dt>to_lal_dict_extended:</dt><dd><p>Extended implementation, to address massive proliferation of options to control waveform version
-See  <a class="reference external" href="https://git.ligo.org/lscsoft/bilby_pipe/-/merge_requests/371/diffs">https://git.ligo.org/lscsoft/bilby_pipe/-/merge_requests/371/diffs</a></p>
-</dd>
-</dl>
+<dd><p>Build a LALDict with additional LALSimulation waveform options.</p>
+<p>Extra keys are the suffixes of <code class="docutils literal notranslate"><span class="pre">SimInspiralWaveformParamsInsert*</span></code>
+functions. The base keys in <code class="docutils literal notranslate"><span class="pre">_LAL_DICT_PARAMS</span></code> use the values on
+this object. Unknown extra keys warn by default, or raise ValueError
+if <code class="docutils literal notranslate"><span class="pre">RIFT_STRICT_LAL_WAVEFORM_ARGS=1</span></code>.</p>
 </dd></dl>
 
 </dd></dl>
