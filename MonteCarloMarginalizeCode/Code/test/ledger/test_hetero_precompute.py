@@ -34,6 +34,8 @@ CFG = dict(
     event_time=EVENT_TIME, inv_spec_trunc_time=0.0, internal_data_storage_window_half=0.1, l_max=2,
     data_start_time=EVENT_TIME - SEGLEN + 2.0, data_end_time=EVENT_TIME + 2.0,
     hetero_ref_row=list(REF_ROW), hetero_n_bins=1000,
+    # the value parse_ile_event_config sets on every run
+    extra_waveform_kwargs={"fd_alignment_postevent_time": 2},
 )
 
 
@@ -209,8 +211,19 @@ def test_sequence_ratio_uses_the_configured_reference_frequency(workers):
 
 def test_heterodyned_worker_refuses_extra_waveform_arguments(workers):
     _, het = workers
-    packed, _ = het((REF_ROW, {"extra_waveform_kwargs": {"extra_waveform_args": {"PhenomXHMReleaseVersion": 122019}}}))
-    assert "extra waveform arguments" in packed["_error"]
+    extra = dict(CFG["extra_waveform_kwargs"], extra_waveform_args={"PhenomXHMReleaseVersion": 122019})
+    packed, _ = het((REF_ROW, {"extra_waveform_kwargs": extra}))
+    assert "extra LAL waveform arguments" in packed["_error"]
+
+
+def test_parser_default_configuration_is_accepted(workers):
+    # what a rift-run start passes for an ILE line with no waveform options
+    _, het = workers
+    cfg = cpre.parse_ile_event_config("--cache-file c.cache --channel-name H1=FAKE --psd-file H1=p.xml.gz "
+                                      "--event-time 1400000000 --inv-spec-trunc-time 0")
+    assert cfg["extra_waveform_kwargs"], "the parser no longer sets a default: revisit the refusal"
+    packed, _ = het((REF_ROW, {"extra_waveform_kwargs": cfg["extra_waveform_kwargs"]}))
+    assert "_error" not in packed, packed
 
 
 def test_heterodyned_worker_refuses_inverse_spectrum_truncation(workers):

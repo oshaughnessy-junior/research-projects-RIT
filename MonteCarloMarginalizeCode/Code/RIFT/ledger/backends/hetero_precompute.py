@@ -412,8 +412,11 @@ def _event_for(cfg):
     import RIFT.ledger.backends._cpu_precompute as cp_
     if float(cfg.get("inv_spec_trunc_time", 0.0)) != 0.0:
         raise ValueError("heterodyned precompute does not apply inverse-spectrum truncation")
-    if cfg.get("extra_waveform_kwargs"):
-        raise ValueError("heterodyned precompute does not apply extra waveform arguments")
+    # Conditioning settings (the parser always sets fd_alignment_postevent_time) act on the
+    # full-grid reference only.  Extra LAL dictionary entries would change the model, and the
+    # node-frequency waveform does not take them.
+    if (cfg.get("extra_waveform_kwargs") or {}).get("extra_waveform_args"):
+        raise ValueError("heterodyned precompute does not apply extra LAL waveform arguments")
     ref = _aligned(cfg["hetero_ref_row"])
     n_bins = int(cfg["hetero_n_bins"])
     P_ref = cp_._make_waveform_params(ref, cfg, cp_._W_DT, cp_._W_DF)
