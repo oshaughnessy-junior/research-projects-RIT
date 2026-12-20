@@ -8,7 +8,8 @@ from RIFT.lalsimutils import ChooseWaveformParams
 def test_unknown_lal_waveform_args_warn_and_keep_known_values(monkeypatch, capsys):
     monkeypatch.delenv("RIFT_STRICT_LAL_WAVEFORM_ARGS", raising=False)
     params = ChooseWaveformParams(ampO=2)
-    with pytest.warns(RuntimeWarning, match="'BadOption', 'OtherTypo'") as warnings:
+    # Pin the full key list: built-in keys such as ampO must not be reported.
+    with pytest.warns(RuntimeWarning, match=r"arguments 'BadOption', 'OtherTypo'\. ") as warnings:
         lal_dict = params.to_lal_dict_extended({
             "OtherTypo": 0,
             "PhenomXPrecVersion": 320,
