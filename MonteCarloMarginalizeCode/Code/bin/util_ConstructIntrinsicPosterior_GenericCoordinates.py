@@ -280,7 +280,7 @@ parser.add_argument("--contingency-unevolved-neff",default=None,help="Contingenc
 parser.add_argument("--not-worker",action='store_true',help="Nonworker jobs, IF we have workers present, don't have the 'fail unless' statement active")
 parser.add_argument("--fail-unless-n-eff",default=None,type=float,help="If nonzero, places a minimum requirement on n_eff. Code will exit if not achieved, with no sample generation")
 parser.add_argument("--rf-transverse-spin-coordinates", choices=["physics3","geometric4","geometric4-phase-excess"], help="DEPRECATED alias: replaces the implied s1x,s1y,s2x,s2y with the geometric4 names (rf_total_perp, ...). Name those with --parameter-implied instead. physics3 is retired and refused")
-parser.add_argument("--fit-method",default="rf",help="rf (default) : rf|gp|gp-matern|gp-torch|quadratic|polynomial|gp_hyper|gp_lazy|cov|kde|gp-jax-svgp|gp-jax-rff|gp-jax-exact.  Note 'polynomial' with --fit-order 0  will fit a constant. The gp-jax-* methods use the optional JAX interpolators (RIFT.interpolators.jax_gp) and support a differentiable export via --fit-save-jax.")
+parser.add_argument("--fit-method",default="rf",help="rf (default) : rf|gp-periodic|gp|gp-matern|gp-torch|quadratic|polynomial|gp_hyper|gp_lazy|cov|kde|gp-jax-svgp|gp-jax-rff|gp-jax-exact.  Note 'polynomial' with --fit-order 0  will fit a constant. The gp-jax-* methods use the optional JAX interpolators (RIFT.interpolators.jax_gp) and support a differentiable export via --fit-save-jax.")
 from RIFT.misc import eccentric_phase_models
 eccentric_phase_models.add_arguments(parser)
 parser.add_argument("--eccentric-phase-sampling", action="store_true", help="Sample one periodic sheared angle internally, preserving native physical priors and exports; implies --eccentric-phase-coordinates")
@@ -293,9 +293,12 @@ parser.add_argument("--pool-size",default=3,type=int,help="Integer. Number of GP
 parser.add_argument("--fit-load-gp",default=None,type=str,help="Filename of GP fit to load. Overrides fitting process, but user MUST correctly specify coordinate system to interpret the fit with.  Does not override loading and converting the data.")
 parser.add_argument("--fit-save-gp",default=None,type=str,help="Filename base of GP fit to save (.pkl for sklearn; .pt for gp-torch, preserving an existing .pt suffix).")
 parser.add_argument("--gp-predict-backend",default="sklearn",choices=["sklearn","cupy"],help="For loaded --fit-method gp or fresh/loaded gp-matern: opt into exact cached float64 CUDA means for a fitted StandardScaler/Matérn-5/2 sklearn model. Accelerates deterministic means after CPU training without changing the sampler; other kernels are rejected.")
-parser.add_argument("--gp-predict-batch-size",default=4096,type=int,help="Maximum queries per cached CuPy GP prediction block. Used only with --gp-predict-backend cupy.")
+parser.add_argument("--gp-predict-batch-size",default=4096,type=int,help="Maximum queries per cached CuPy GP prediction block. Also bounds projected training blocks.")
 parser.add_argument("--gp-matern-max-train-points",default=4800,type=int,help="Opt-in gp-matern: deterministic balanced training bound; rho1/lnL strata when available, otherwise lnL strata. Fresh exact float64 fit on CPU.")
 parser.add_argument("--gp-matern-optimizer-maxiter",default=25,type=int,help="gp-matern: bounded single L-BFGS-B start; numerical convergence is not interpolation validation.")
+parser.add_argument("--internal-placement-committee", action="store_true", help=argparse.SUPPRESS)
+parser.add_argument("--internal-placement-training-box", action="store_true", help=argparse.SUPPRESS)
+parser.add_argument("--gp-matern-projection", choices=["numpy","cupy"], help="Experimental gp-matern fit and prediction. Use --gp-matern-max-train-points as inducing rank and --gp-predict-batch-size for both stages. All retained rows contribute.")
 parser.add_argument("--gp-matern-seed",default=25062842,type=int,help="gp-matern: deterministic row selection and sklearn seed, independent of sampler randomness.")
 parser.add_argument("--gp-torch-device",default="auto",help="gp-torch device: auto chooses CUDA when available, otherwise CPU; cpu or cuda[:index] selects explicitly.")
 parser.add_argument("--gp-torch-epochs",default=60,type=int,help="Number of exact gp-torch marginal-likelihood optimization steps.")
@@ -534,10 +537,37 @@ if not(opts.force_no_adapt):
     opts.force_no_adapt=False  # force explicit boolean false
 
 ok_lnL_methods = ['GMM', 'adaptive_cartesian', 'adaptive_cartesian_gpu', 'AV', 'NFlow', 'portfolio']
+if opts.fit_method == 'gp-periodic':
+    if opts.fit_load_gp or opts.fit_save_gp or opts.fit_save_jax or opts.fit_load_quadratic is not None:
+        parser.error("gp-periodic supports fresh fits only")
+    if opts.fit_uncertainty_added:
+        parser.error("gp-periodic does not support --fit-uncertainty-added")
 if opts.av_stop_metric != 'max-weight' and opts.sampler_method != 'AV':
     parser.error('--av-stop-metric kish requires --sampler-method AV')
 if opts.gp_predict_backend != 'sklearn' and not (opts.fit_method == 'gp-matern' or (opts.fit_method == 'gp' and opts.fit_load_gp)):
     parser.error('--gp-predict-backend cupy applies only to --fit-method gp-matern, or --fit-method gp with --fit-load-gp')
+if (opts.fit_method == 'gp-matern' and opts.fit_load_quadratic is not None
+        and (opts.fit_load_gp or opts.gp_predict_backend == 'cupy') and not opts.integrate_prior):
+    parser.error("--fit-load-quadratic would bypass the requested gp-matern model")
+if opts.gp_matern_projection:
+    if (opts.fit_method != "gp-matern" or opts.gp_predict_backend != "sklearn"
+            or opts.fit_load_gp or opts.fit_load_quadratic is not None):
+        parser.error("--gp-matern-projection selects both backends for a fresh gp-matern fit")
+    if opts.integrate_prior:
+        # Both DAG builders clone the last CIP arguments for normalization.
+        print("Prior normalization skips --gp-matern-projection")
+        opts.gp_matern_projection = None
+if opts.internal_placement_committee and opts.fit_method == "gp-matern" and not opts.gp_matern_projection:
+    parser.error("placement committee requires a projected GP")
+if opts.internal_placement_committee and not opts.internal_placement_training_box:
+    parser.error("committee requires isolated training-box placement")
+if opts.internal_placement_training_box:
+    # A truncated proposal has no valid posterior or evidence interpretation.
+    if (opts.integrate_prior or opts.fit_load_gp or opts.fit_load_quadratic is not None
+            or opts.fit_save_gp or opts.fit_save_jax or opts.fit_method not in ("rf", "gp-matern")
+            or opts.fname_output_samples != opts.fname_output_integral
+            or not os.path.basename(opts.fname_output_samples).startswith("placement_")):
+        parser.error("training-box restriction is for isolated placement jobs only")
 bad_lnL_methods = ['default']
 if opts.internal_use_lnL and (opts.sampler_method  in bad_lnL_methods ):
   print(" OPTION MISMATCH : --internal-use-lnL not compatible with", opts.sampler_method, " can only use ", ok_lnL_methods)
@@ -1014,7 +1044,7 @@ if opts.rf_transverse_spin_coordinates:
     print(" DEPRECATED: --rf-transverse-spin-coordinates; use --parameter-implied with the geometric4 names")
     coord_names = [p for p in coord_names if p not in rf_transverse_spin.TRANSVERSE] + list(rf_transverse_spin.geometric_names(opts.rf_transverse_spin_coordinates))
 rf_chart_names = set(rf_transverse_spin.GEOMETRIC4_NAMES + rf_transverse_spin.PHASE_EXCESS_NAMES)
-if rf_chart_names.intersection(coord_names) and opts.fit_method != 'rf':
+if rf_chart_names.intersection(coord_names) and opts.fit_method not in ('rf', 'gp-periodic'):
     print(" WARNING: rf_total_azimuth wraps at +/-pi; fit method {} may not fit across that seam (rf does)".format(opts.fit_method))
 if set(eccentric_phase.FEATURE_NAMES).intersection(coord_names + low_level_coord_names):
     raise ValueError('Eccentric phase fitting features are enabled only through the opt-in flag')
@@ -1940,12 +1970,21 @@ def fit_gp_matern(x,y,y_errors=None,rho1=None):
         if record.get("feature_names") != list(coord_names):
             raise ValueError("Saved gp-matern feature coordinates differ from this CIP stage")
         prediction_offset = float(record["provenance"]["lnL_shift"]) - lnL_shift
+        if not np.isfinite(prediction_offset):
+            raise ValueError("gp-matern requires a finite lnL shift on reload")
     else:
         bound = opts.gp_matern_max_train_points
         if opts.cap_points > 0:
             bound = min(bound,opts.cap_points)
-        model,record = fit_matern_gp(x,y,y_errors,
-            max_train_points=bound,optimizer_maxiter=opts.gp_matern_optimizer_maxiter,
+        fit = fit_matern_gp
+        options = dict(max_train_points=bound)
+        if opts.gp_matern_projection:
+            from RIFT.interpolators.cupy_matern_fit import fit_projected_matern
+            fit = fit_projected_matern
+            options = dict(rank=bound, batch_size=opts.gp_predict_batch_size,
+                           xp=np if opts.gp_matern_projection == "numpy" else None)
+        model,record = fit(x,y,y_errors,**options,
+            optimizer_maxiter=opts.gp_matern_optimizer_maxiter,
             seed=opts.gp_matern_seed,rho1=rho1,feature_names=coord_names,
             provenance={"lnL_shift":float(lnL_shift),"fit_method":"gp-matern"})
         print("GP-MATERN-RECORD",json.dumps(record))
@@ -1953,13 +1992,21 @@ def fit_gp_matern(x,y,y_errors=None,rho1=None):
             joblib.dump(model,opts.fit_save_gp+".pkl")
             with open(opts.fit_save_gp+".meta.json","w") as stream:
                 json.dump(record,stream,indent=2)
-    if opts.gp_predict_backend == "cupy":
+    if opts.fit_load_gp and record.get("recipe") == "projected Matern5/2":
+        if opts.gp_predict_batch_size < 1:
+            raise ValueError("--gp-predict-batch-size must be positive")
+        model.batch_size = opts.gp_predict_batch_size
+        model.backend = "cupy" if opts.gp_predict_backend == "cupy" else "numpy"
+        model._device_state = None
+    elif opts.gp_predict_backend == "cupy":
         from RIFT.interpolators.cached_matern_gp import from_sklearn
         model = from_sklearn(model,backend="cupy",batch_size=opts.gp_predict_batch_size)
         print("Fresh/loaded cached CUDA Matérn means: float64")
     predictor = lambda values:model.predict(values)+prediction_offset
     if opts.protect_coordinate_conversions:
-        return lalsimutils.RangeProtectReduce(predictor,-np.inf)
+        predictor = lalsimutils.RangeProtectReduce(predictor,-np.inf)
+    if opts.internal_placement_committee:
+        predictor.placement_model = model
     return predictor
 
 def fit_gp(x,y,x0=None,symmetry_list=None,y_errors=None,hypercube_rescale=False,fname_export="gp_fit"):
@@ -1976,6 +2023,8 @@ def fit_gp(x,y,x0=None,symmetry_list=None,y_errors=None,hypercube_rescale=False,
     if opts.fit_load_gp:
         print(" WARNING: Do not re-use fits across architectures or versions : pickling is not transferrable ")
         my_gp=joblib.load(opts.fit_load_gp)
+        if getattr(my_gp, "rift_matern_provenance", {}).get("recipe") == "projected Matern5/2":
+            raise ValueError("Reload projected means with --fit-method gp-matern to restore coordinates and lnL shift")
         if opts.gp_predict_backend == "cupy":
             from RIFT.interpolators.cached_matern_gp import from_sklearn
             my_gp = from_sklearn(my_gp, backend="cupy", batch_size=opts.gp_predict_batch_size)
@@ -2269,6 +2318,8 @@ def fit_rf(x,y,y_errors=None,fname_export='nn_fit',verbose=False):
     print( " Demonstrating RF")   # debugging
     residuals = rf.predict(x)-y
     print( "    std ", np.std(residuals), np.max(y), np.max(fn_return(x)))
+    if opts.internal_placement_committee:
+        fn_return.placement_model = rf
     return fn_return
 
 def fit_rf_pca(x,y,y_errors=None,fname_export='nn_fit'):
@@ -3284,9 +3335,9 @@ elif opts.fit_method == 'nn':
         dat_out_low_level_coord_names = dat_out_low_level_coord_names[indx]
         indx_P_in = indx_P_in[indx]
     my_fit = fit_nn(X,Y,y_errors=Y_err)
-elif opts.fit_method == 'rf':
-    print( " FIT METHOD ", opts.fit_method, " IS RF ")
-    # NO data truncation for NN needed?  To be *consistent*, have the code function the same way as the others
+elif opts.fit_method in ('rf', 'gp-periodic'):
+    print(" FIT METHOD ", opts.fit_method, " IS RF " if opts.fit_method == "rf" else " IS periodic GP")
+    # Share the forest training selection and likelihood shift.
     X=X[indx_ok]
     Y=Y[indx_ok] - lnL_shift
     Y_err = Y_err[indx_ok]
@@ -3301,7 +3352,17 @@ elif opts.fit_method == 'rf':
         Y_err=Y_err[indx]
         dat_out_low_level_coord_names = dat_out_low_level_coord_names[indx]
         indx_P_in = indx_P_in[indx]
-    my_fit = fit_rf(X,Y,y_errors=Y_err)
+    if opts.fit_method == 'gp-periodic':
+        from RIFT.interpolators.periodic_gp import PeriodicGP
+        periods = lalsimutils.periodic_fit_columns(coord_names)
+        if not periods:
+            parser.error("gp-periodic needs a periodic fit coordinate, e.g. phi1 or phi2")
+        model = PeriodicGP(X, Y, Y_err, periods)
+        my_fit = model.predict
+        print(" Fitted periodic GP with", len(model.points), "rows",
+              [(coord_names[i], period) for i, period in periods.items()])
+    else:
+        my_fit = fit_rf(X,Y,y_errors=Y_err)
 elif opts.fit_method == 'rf_pca':
     print( " FIT METHOD ", opts.fit_method, " IS RF-pca ")
     X=X[indx_ok]
@@ -3435,6 +3496,16 @@ else:
     sys.exit(55)
 
 
+
+if opts.internal_placement_training_box:
+    from RIFT.misc.cip_placement import limit_to_training_box
+    if opts.internal_placement_committee:
+        if _extra_fit_names or eos_affine_central:
+            raise ValueError("committee requires self-contained waveform coordinates")
+        placement_model = my_fit.placement_model
+        placement_training = np.array(X, copy=True)
+    my_fit = limit_to_training_box(my_fit, X)
+    print("Placement only: restricting proposals to observed fit-coordinate ranges")
 
 # Sort for later convenience (scatterplots, etc)
 indx = Y.argsort()#[::-1]
@@ -3698,10 +3769,12 @@ if opts.sampler_method == 'portfolio' and not(opts.sampler_oracle is None):
     
 
 # The phase adapter and fit predictors operate on host arrays, even on GPU hosts.
-if opts.eccentric_phase_sampling and (opts.sampler_method == 'AV' or
+if (opts.sampler_method == 'AV' or
         (opts.sampler_method == 'portfolio' and 'AV' in opts.sampler_portfolio)):
-    from RIFT.misc.av_backend import configure_host_av
-    configure_host_av(mcsamplerAdaptiveVolume)
+    from RIFT.misc.av_backend import needs_host_av, configure_host_av
+    if opts.eccentric_phase_sampling or needs_host_av(
+            opts.fit_method, opts.gp_matern_projection or opts.gp_predict_backend, opts.gp_torch_device):
+        configure_host_av(mcsamplerAdaptiveVolume)
 
 # Sampler
 sampler = mcsampler.MCSampler()
@@ -3719,9 +3792,6 @@ if opts.sampler_method == "adaptive_cartesian_gpu":
 elif opts.sampler_method == "GMM":
     sampler = mcsamplerEnsemble.MCSampler()
 elif opts.sampler_method == "AV":
-    from RIFT.misc.av_backend import needs_host_av, configure_host_av
-    if needs_host_av(opts.fit_method, opts.gp_predict_backend, opts.gp_torch_device):
-        configure_host_av(mcsamplerAdaptiveVolume)
     sampler = mcsamplerAdaptiveVolume.MCSampler()
     opts.internal_use_lnL= True  # required!
 elif opts.sampler_method == "NFlow":
@@ -3749,6 +3819,11 @@ elif opts.sampler_method == "portfolio":
         # "ValueError: operands could not be broadcast together with shapes (4,) (1,2)".
         sampler = None
         if name =='AV':
+            # A portfolio can construct AV without taking the standalone AV branch.
+            if opts.fit_method == 'gp-periodic' and mcsamplerAdaptiveVolume.xpy_default is not np:
+                from RIFT.misc.av_backend import needs_host_av, configure_host_av
+                if needs_host_av(opts.fit_method):
+                    configure_host_av(mcsamplerAdaptiveVolume)
             sampler = mcsamplerAdaptiveVolume.MCSampler()
         if name =='GMM':
             sampler = mcsamplerEnsemble.MCSampler()
@@ -5084,6 +5159,12 @@ if _use_hpip:
                                  extra_columns=_extra_output_columns(_extra_out[:n_output_size]))
 else:
     lalsimutils.ChooseWaveformParams_array_to_xml(P_list[:n_output_size],fname=opts.fname_output_samples,fref=P.fref)
+if opts.internal_placement_committee:
+    from RIFT.misc.placement_selection import snapshot
+    draws = [[extract_fit_param(point, name) / (lal.MSUN_SI if name in ("mc", "mtot", "m1", "m2") else 1)
+              for name in coord_names] for point in P_list[:n_output_size]]
+    snapshot(placement_model, opts.fname_output_samples + (".dat" if _use_hpip else ".xml.gz"),
+             opts.fname, coord_names, placement_training, draws, lnL_shift)
 np.savetxt(opts.fname_output_samples+"_lnL.dat", lnL_list)
 if eos_affine_central:
     # sim_inspiral XML has no branch column: sidecar aligned row-for-row with the XML export.

@@ -207,6 +207,10 @@ def _lu_solve(A, b):
 # ---------------------------------------------------------------------------
 
 def _setup_22(m1, m2, chi1z, chi2z, distance, phi_ref, f_min, f_ref, f_max):
+    return _finish_22(_variables_22(m1, m2, chi1z, chi2z, distance, phi_ref, f_min, f_ref, f_max))
+
+
+def _variables_22(m1, m2, chi1z, chi2z, distance, phi_ref, f_min, f_ref, f_max):
     # LAL receives SI masses and divides by MSUN_SI again.
     m1 = (m1 * X.LAL_MSUN_SI) / X.LAL_MSUN_SI
     m2 = (m2 * X.LAL_MSUN_SI) / X.LAL_MSUN_SI
@@ -216,6 +220,10 @@ def _setup_22(m1, m2, chi1z, chi2z, distance, phi_ref, f_min, f_ref, f_max):
     w.q = np.where(big > small, big / small, small / big)
     w.q = np.where(w.eta == 0.25, 1.0, w.q)
     w.dchi_half = w.dchi * 0.5
+    return w
+
+
+def _finish_22(w):
     a = X._amp_coefficients(w, H)
     c = X._phase_coefficients(w, H)
     c = X._connection_and_shift(w, c, H)
@@ -867,6 +875,10 @@ def imrphenomxhm_setup(m1, m2, chi1z, chi2z, distance, phi_ref, f_min, f_ref, f_
 
 def _setup_all(m1, m2, chi1z, chi2z, distance, phi_ref, f_min, fref, f_max, modes):
     w, a, c = _setup_22(m1, m2, chi1z, chi2z, distance, phi_ref, f_min, fref, f_max)
+    return _setup_higher_modes(w, a, c, modes)
+
+
+def _setup_higher_modes(w, a, c, modes):
     s22 = SimpleNamespace(w=w, c=c, eta=w.eta, fRING=w.fRING, gammaR=a.gamma2 / (a.gamma3 * w.fDAMP),
                           gammaD13=w.fDAMP * a.gamma1 * a.gamma3,
                           gammaD2=(w.fDAMP * a.gamma3) * (w.fDAMP * a.gamma3))
@@ -1045,6 +1057,10 @@ def _modes_chunk(m1, m2, chi1z, chi2z, distance, phi_ref, f_min, f_ref, delta_f,
                  f_max, modes, xp, two_sided):
     w, a, c, per_mode = imrphenomxhm_setup(m1, m2, chi1z, chi2z, distance, phi_ref,
                                            f_min, f_ref, f_max, modes)
+    return _evaluate_modes(w, a, c, per_mode, f_min, delta_f, n_freq, modes, xp, two_sided)
+
+
+def _evaluate_modes(w, a, c, per_mode, f_min, delta_f, n_freq, modes, xp, two_sided):
     wd = X._to_device(w, xp)
     freqs, safe = X._grid(delta_f, n_freq, f_min, xp)
     p = _grid_powers(w.M_sec, safe, xp)

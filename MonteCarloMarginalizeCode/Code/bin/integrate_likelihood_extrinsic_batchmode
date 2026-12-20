@@ -449,6 +449,10 @@ optp.add_option("-d", "--distance-marginalization", action="store_true", help="P
 optp.add_option("-l", "--distance-marginalization-lookup-table", default=None, help="Look-up table for distance marginalization.")
 optp.add_option("--calibration-envelope-directory",default=None, help="Name of directory")
 optp.add_option("--calibration-n-realizations", default=100, type=int, help="Number of realizations to use for calmarg, recommend 100")
+optp.add_option("--calibration-analytic-only", action="store_true", default=False,
+    help="FD NoLoop: integrate the tangent response exactly. No calibration draws.")
+optp.add_option("--calibration-analytic-correction", type=int, default=None, metavar="N",
+    help="FD reference: correct the analytic likelihood with N conditional draws per detector and time. Expensive. Reported sigma excludes conditional MC error.")
 optp.add_option("--calibration-spline-count", default=10,type=int)
 optp.add_option("--calibration-fused-kernel", action="store_true", default=False, help="Opt-in: use the fused GPU kernel (Option C) for in-loop calibration marginalization. GPU only, no phase marginalization; with distance marginalization it uses the fused distmarg kernel. Falls back to the loop method (Option B) otherwise.")
 optp.add_option("--calibration-conjugate-phase", action="store_true", default=False, help="FD routes: deprecated and ignored, since conjugation reverses the calibration phase in RIFT's FFT packing. TDGS: retain the explicit conjugation of the template response.")
@@ -468,7 +472,7 @@ optp.add_option("--calibration-n-realizations-max",default=0,type=int, help="Cap
 optp.add_option("--calibration-burn-in-neff",default=None,type=float, help="Opt-in: before the production cal-marginalized integration, BURN IN the extrinsic sampler on the cheap ZERO-CAL (n_cal=1) likelihood until this effective sample count, then switch to the full cal-marginalized likelihood. The extrinsic posterior is ~cal-independent. CAVEAT: the AV sampler RESETS between integrate() calls (no seedable AV yet), so this gives AV no speedup (correctness-safe only). It can warm-start GMM/portfolio (model reuse). Awaiting a seedable / boundary-shifting AV; see DESIGN_adaptive_driver.md. No effect unless calmarg is active.")
 optp.add_option("--calibration-burn-in-nmax",default=None,type=int, help="Cap on the number of samples drawn during the zero-cal burn-in (default: the run's --n-max). Keeps the burn-in bounded if it cannot reach --calibration-burn-in-neff.")
 optp.add_option("--calibration-bank-per-point",action='store_true',default=False, help="Opt-in (calmarg active): draw a fresh calibration bank for EACH intrinsic point, instead of one bank per job shared by every point.  The draw stream is derived from --seed and the point's grid index (--event plus its offset in this job) only, so with the same --seed a grid index gets the same random draws whichever job analyzes it, and also in every iteration and every grid run with that --seed: the draws depend on the row number, not on the point, and give the same bank whenever the source (prior, or breadcrumb) and the calibration settings are unchanged.  Only the starting bank is independent of how points are split into jobs: the cal error probe and adaptive growth still draw from job-wide streams.  Unseeded runs take fresh entropy.  Same source as the shared bank (prior, or --calibration-proposal-breadcrumb), at the starting --calibration-n-realizations.  Not with --calibration-dump-responsibilities.")
-optp.add_option("--calibration-export-posterior",action='store_true',default=False, help="Opt-in (final fairdraw export, calmarg active): for each fair-draw output sample, draw ONE calibration realization in proportion to its posterior weight (L_c * w_c, from the per-realization likelihood components) and write a SELF-CONTAINED sibling <output>_<event>_cal.dat with the FULL draw -- intrinsic + extrinsic + the drawn realization's spline-node values as labeled columns cal_<IFO>_amp_<k>/cal_<IFO>_phase_<k>.  The recovered cal posterior is then those columns, plottable with the standard tooling.  Requires --calibration-envelope-directory; retains the cal node vectors.")
+optp.add_option("--calibration-export-posterior",action='store_true',default=False, help="Opt-in (final fairdraw export, calmarg active): for each fair-draw output sample, draw ONE calibration realization in proportion to its posterior weight (L_c * w_c, from the per-realization likelihood components) and write a SELF-CONTAINED sibling <output>_<event>_cal.dat with the FULL draw -- intrinsic + extrinsic + the drawn realization's spline-node values as labeled columns cal_<IFO>_amp_<k>/cal_<IFO>_phase_<k>.  The recovered cal posterior is then those columns, plottable with the standard tooling.  Analytic modes draw conditional on the exported time bin. Requires --calibration-envelope-directory.")
 optp.add_option("--extrinsic-proposal-breadcrumb",default=None, help="Opt-in (GMM sampler): SEED the extrinsic GMM sampler from a learned proposal breadcrumb (RIFT.calmarg.extrinsic_handoff): the per-group GMMs from a previous iteration's posterior pre-fill gmm_dict, so the sampler starts on the posterior instead of cold.  The extrinsic posterior barely moves iteration-to-iteration.  Groups matched by parameter name; missing groups fall back to the default.")
 optp.add_option("--extrinsic-proposal-output",default=None, help="Opt-in (GMM sampler): after the integration, fit the run's extrinsic posterior samples to a per-group GMM and WRITE it as a proposal breadcrumb (to seed a later iteration via --extrinsic-proposal-breadcrumb).")
 optp.add_option("--extrinsic-proposal-adapt",action='store_true',default=False, help="With --extrinsic-proposal-breadcrumb: let the SEEDED extrinsic GMM groups keep adapting (re-fit each iteration).  Default OFF = the seeded groups are FROZEN: a handed-off proposal (especially from a different, better-converged sampler) is trusted as-is, since the GMM's own adaptation is fragile on sharp ILE peaks (a bad batch re-fit triggers _reset and discards the seed).  Freeze keeps the good seed; enable adapt only if the source posterior may have drifted.")
@@ -547,7 +551,7 @@ integration_params.add_option("--internal-gmm-inflate",type=float,default=1.0,he
 integration_params.add_option("--interpolate-time", default=None,help="Sub-sample stencil for evaluating Q_lm at fractional detector times, instead of snapping to the nearest sample bin. Accepts 'nearest', 'cubic', 'sinc', or a legacy truthy value (True/1/yes) meaning 'cubic'. DEFAULT CHANGED 2026-09-02 from 'nearest' to %r (issue #233); the value is time_interp_choice.TIME_INTERP_DEFAULT, shared with the jax driver's --interp so the two cannot ship opposite defaults again. THIS CHANGES RESULTS for anyone who did not pass --interpolate-time; pass '--interpolate-time nearest' to reproduce a pre-2026-09-02 run. WHICH TO USE is set by the bandwidth of Q(t), which is NOT fmax -- Q is band-limited by whichever is lower, fmax or the template's own cutoff, so it depends on the MASSES and on FMIN. MEASURED with SEOBNRv4 (an IMR model): %s. fmin matters as much as mass -- cubic degrades from fmin 20 to 150 at fixed mass (endpoint ratios 6.5x at M=9 and 9.6x at M=20, and NOT monotone in between) while sinc stays flat, which is why the crossover rises. NEAREST is never competitive (200-443 nats) and reaches 1 nat of error by SNR 2-6. Do not trust inspiral-only (TaylorT4) numbers for this: no merger-ringdown, understates the band by 2-3.7x. Error grows as SNR^2. COST of sinc vs cubic: ~4.2-4.5x on CPU, ~1.6-3.0x on GPU. All three stencils have CPU and GPU implementations. Requires the maintained NoLoop likelihood: an EXPLICIT request is REFUSED, not ignored, if the configuration cannot honour it, while the DEFAULT falls back to 'nearest' with a printed reason rather than turning a working configuration into a startup error. Measured tables and limitations: RIFT/likelihood/DESIGN_q_window_stencil.md. (Default=%s)" % (TIME_INTERP_DEFAULT, _CROSSOVER_GUIDANCE, TIME_INTERP_DEFAULT))
 integration_params.add_option("--q-time-pregrid-factor", default=1, type=int,
   help="OPT-IN ordinary-NoLoop Q pregrid.  Value 8 reflects each finite cut Q window, FFT-interpolates it onto an 8x finer grid once after packing, and uses four-tap cubic interpolation for detector arrival times while leaving the geocentric time-integration grid at the data deltaT.  Default 1 preserves current behavior and memory.  Other factors are refused until separately validated.")
-integration_params.add_option("--time-marginalization-quadrature", default="simpson", type=str, help="Rule for the TIME integral of the marginalized likelihood: 'simpson' (default, historical), 'trapezoid', 'bandlimited', or 'peak-local'. 'simpson' integrates exp(lnL(t)) with Simpson's rule at the FIXED spacing deltaT=1/srate. That spacing is a property of the DATA; the integrand's width is a property of the SIGNAL -- after angle marginalization exp(lnL(t)) is a near-Gaussian peak of width sigma_t = 1/(2 pi rho sigma_f) -- so resolving it needs srate >~ 2 pi sigma_f rho, a requirement that GROWS LINEARLY WITH SNR and that production does not meet. MEASURED on a 35+30 Msun SEOBNRv4 H1L1V1 injection at rho=40 (sigma_t = 61.2 us): rigidly scanning the grid phase over 2*deltaT moves the reported lnL by 1.649 / 0.385 / 0.0095 nats at srate 4096 / 8192 / 16384. Simpson makes an under-resolved peak WORSE than trapezoid, not better: (4T_h - T_2h)/3 carries the coarser T_2h and inherits its 2h alias. 'bandlimited' costs no extra likelihood evaluations and no extra precompute: kappa(t) is band-limited below Nyquist by construction and rho_sq is time-independent on this path, so the samples already computed determine the continuous integrand exactly, and one zero-padded FFT per row recovers it. Against a converged dense reference at srate 4096, rho=40: -0.007 nats, versus +0.745 for Simpson at the same grid phase. THERE IS DELIBERATELY NO RESOLUTION OPTION: the refinement factor is derived from the measured peak width and re-asserted on the refined grid. Cost scales with that factor and is paid only where the integrand actually demands it (a well-resolved peak derives a factor of 1 and costs nothing). Requires --time-marginalization --vectorized --gpu (--force-xpy is accepted), excludes --rotation-slow / --freqresponse / calibration marginalization, and is REFUSED, not ignored, if the configuration cannot honour it. Rationale, measured tables and exclusions: RIFT/likelihood/time_marginalization_quadrature.py. 'peak-local' is the same argument with the refined grid placed only where the integrand has support, because the dense rule refines the WHOLE window to a peak whose width shrinks as 1/rho -- it works hardest exactly where the peak occupies least of the domain. kappa's extrema are ENUMERATED on a small, SNR-INDEPENDENT upsample (kappa is band-limited at Nyquist, so enumerating it is not a function of SNR); an interval of a few sigma_t is built around each; overlapping intervals are MERGED into disjoint ones (without which the shared region is double-counted, measured +1.6 nats at rho~6); and each merged interval is integrated at its own derived spacing. The mass left OUTSIDE the intervals is bounded per row and CHECKED, so the truncation is not an assumption -- a row whose bound is not small enough, or whose local grid would cost more than the dense one, is given the 'bandlimited' value rather than an approximation with a caveat. Accuracy is that of 'bandlimited' by construction and is measured against it (max 1.9e-11 nats over 4000 extrinsic rows). COST: measured through this code path on CPU at n_extrinsic 4000, npts 614, it is NOT the prototype's headline figure -- that was measured with an analytic kappa in hand, where evaluating the interpolant at an arbitrary time was free, and here it is not. See RIFT/likelihood/DESIGN_time_marginalization_peak_local.md for the measured table. Same prerequisites and same exclusions as 'bandlimited', PLUS: 'peak-local' REFUSES phase marginalization. That is a deliberate scope cut -- production marginalizes over distance, not phase, and under phase marginalization the time peak's Laplace width picks up an (I1/I0)(|kappa|/D) factor that does not reduce, so the local spacing is no longer derivable from rho_sq and the curvature alone. 'bandlimited' still supports it. 'trapezoid' is the trapezoidal rule on the same fixed deltaT grid: no refinement and no extra cost. For a peak well inside the window it converges exponentially in sigma_t/deltaT and is more accurate than Simpson; like Simpson it does not fix under-resolution. Each choice is the same rule on CPU and GPU. Same prerequisites and exclusions as 'bandlimited'. (Default=simpson)")
+integration_params.add_option("--time-marginalization-quadrature", default="simpson", type=str, help="Rule for the TIME integral of the marginalized likelihood: 'simpson' (default, historical), 'trapezoid', 'bandlimited', or 'peak-local'. 'simpson' integrates exp(lnL(t)) with Simpson's rule at the FIXED spacing deltaT=1/srate. That spacing is a property of the DATA; the integrand's width is a property of the SIGNAL -- after angle marginalization exp(lnL(t)) is a near-Gaussian peak of width sigma_t = 1/(2 pi rho sigma_f) -- so resolving it needs srate >~ 2 pi sigma_f rho, a requirement that GROWS LINEARLY WITH SNR and that production does not meet. MEASURED on a 35+30 Msun SEOBNRv4 H1L1V1 injection at rho=40 (sigma_t = 61.2 us): rigidly scanning the grid phase over 2*deltaT moves the reported lnL by 1.649 / 0.385 / 0.0095 nats at srate 4096 / 8192 / 16384. Simpson makes an under-resolved peak WORSE than trapezoid, not better: (4T_h - T_2h)/3 carries the coarser T_2h and inherits its 2h alias. 'bandlimited' costs no extra likelihood evaluations and no extra precompute: kappa(t) is band-limited below Nyquist by construction and rho_sq is time-independent on this path, so the samples already computed determine the continuous integrand exactly, and one zero-padded FFT per row recovers it. Against a converged dense reference at srate 4096, rho=40: -0.007 nats, versus +0.745 for Simpson at the same grid phase. THERE IS DELIBERATELY NO RESOLUTION OPTION: the refinement factor is derived from the measured peak width and re-asserted on the refined grid. Cost scales with that factor and is paid only where the integrand actually demands it (a well-resolved peak derives a factor of 1 and costs nothing). Requires --time-marginalization --vectorized --gpu (--force-xpy is accepted), excludes --rotation-slow / --freqresponse / calibration marginalization, and is REFUSED, not ignored, if the configuration cannot honour it. Rationale, measured tables and exclusions: RIFT/likelihood/time_marginalization_quadrature.py. 'peak-local' is the same argument with the refined grid placed only where the integrand has support, because the dense rule refines the WHOLE window to a peak whose width shrinks as 1/rho -- it works hardest exactly where the peak occupies least of the domain. kappa's extrema are ENUMERATED on a small, SNR-INDEPENDENT upsample (kappa is band-limited at Nyquist, so enumerating it is not a function of SNR); an interval of a few sigma_t is built around each; overlapping intervals are MERGED into disjoint ones (without which the shared region is double-counted, measured +1.6 nats at rho~6); and each merged interval is integrated at its own derived spacing. The mass left OUTSIDE the intervals is bounded per row and CHECKED, so the truncation is not an assumption -- a row whose bound is not small enough, or whose local grid would cost more than the dense one, is given the 'bandlimited' value rather than an approximation with a caveat. Accuracy is that of 'bandlimited' by construction and is measured against it (max 1.9e-11 nats over 4000 extrinsic rows). COST: measured through this code path on CPU at n_extrinsic 4000, npts 614, it is NOT the prototype's headline figure -- that was measured with an analytic kappa in hand, where evaluating the interpolant at an arbitrary time was free, and here it is not. See RIFT/likelihood/DESIGN_time_marginalization_peak_local.md for the measured table. Same prerequisites and same exclusions as 'bandlimited', PLUS: 'peak-local' REFUSES phase marginalization. That is a deliberate scope cut -- production marginalizes over distance, not phase, and under phase marginalization the time peak's Laplace width picks up an (I1/I0)(|kappa|/D) factor that does not reduce, so the local spacing is no longer derivable from rho_sq and the curvature alone. 'bandlimited' still supports it. 'trapezoid' is the trapezoidal rule on the same fixed deltaT grid: no refinement and no extra cost. For a peak well inside the window it converges exponentially in sigma_t/deltaT and is more accurate than Simpson; like Simpson it does not fix under-resolution. Each choice is the same rule on CPU and GPU. Also supports analytic FD calibration. (Default=simpson)")
 integration_params.add_option("--d-prior",default='Euclidean' ,type=str,help="Distance prior for dL.  Options are dL^2 (Euclidean), 'pseudo_cosmo', and 'cosmo'  and 'cosmo_sourceframe' .")
 integration_params.add_option("--d-prior-redshift", action='store_true', help="If true, distance prior is computed in redshift. This option MAY be enforced for 'cosmo' sampling")
 integration_params.add_option("--d-max", default=10000,type=float,help="Maximum distance in volume integral. Used to SET THE PRIOR; changing this value changes the numerical answer.")
@@ -695,6 +699,15 @@ def _normalize_interpolate_time_argv(argv):
     return out
 
 opts, args = optp.parse_args(_normalize_interpolate_time_argv(sys.argv[1:]))
+
+analytic_cal = opts.calibration_analytic_only or opts.calibration_analytic_correction is not None
+cal_correction = None
+if analytic_cal:
+    from RIFT.calmarg.option_compat import validate_analytic_options
+    validate_analytic_options(opts)
+    # Basis columns are not draws. Never probe, grow or assign MC error to them.
+    opts.calibration_mc_error_extrinsic = 0
+    opts.calibration_neff_cal_target = 0
 
 # Command-line sky pins are equatorial angles, even for direct ILE calls.
 # A network rotation couples both angles, so a single pin rules it out.
@@ -1415,7 +1428,7 @@ _tq_prereqs = (
     ('not --freqresponse (separate likelihood, not audited for this)',
      not bool(opts.freqresponse)),
     ('no calibration marginalization (--calibration-envelope-directory)',
-     not bool(opts.calibration_envelope_directory)),
+     not bool(opts.calibration_envelope_directory) or (analytic_cal and opts._time_quadrature == "trapezoid")),
     ('not --internal-ile-inner-product td-gs (time-indexed rho_sq; only the historical '
      'Simpson rule has been checked for it)', not _time_indexed_uv_requested),
 )
@@ -1642,6 +1655,19 @@ if opts.resample_time_marginalization:
 # This gate only REFUSES.  It never changes what an accepted configuration computes.
 import RIFT.calmarg.option_compat as calibration_option_compat
 calibration_option_compat.refuse_incompatible_calibration_options(opts)
+if analytic_cal:
+    if not (opts.vectorized and opts.gpu and opts.time_marginalization):
+        optp.error("analytic calibration requires NoLoop")
+    if (opts.calibration_export_posterior and (opts.save_samples or opts.fairdraw_extrinsic_output)
+            and not (opts.save_samples and opts.output_file and opts.fairdraw_extrinsic_output
+                     and opts.resample_time_marginalization)):
+        optp.error("analytic calibration export requires saved fair draws, an output file and --resample-time-marginalization")
+    if (opts.resample_time_marginalization and opts._time_posterior_export == "grid"
+            and (opts.srate_resample_time_marginalization or 0) > (opts.srate_internal or opts.srate)):
+        optp.error("analytic calibration export requires the native time grid")
+    if (opts.resample_time_marginalization and opts._time_posterior_export == "continuous"
+            and opts._noloop_time_interp == "nearest"):
+        optp.error("continuous analytic time export requires cubic or sinc interpolation")
 
 
 manual_avoid_overflow_logarithm=opts.manual_logarithm_offset
@@ -2477,7 +2503,22 @@ if opts.calibration_envelope_directory:
      if not (os.path.exists(_bc_path) and os.path.getsize(_bc_path) > 0):
         print(" Calibration proposal breadcrumb {} missing or empty (iteration-0 placeholder); falling back to PRIOR cal draws.".format(_bc_path))
         opts.calibration_proposal_breadcrumb = None
-  if opts.calibration_dump_responsibilities:
+  if analytic_cal:
+     from RIFT.calmarg.analytic import response_basis, ExponentialCorrection
+     if opts.calibration_analytic_correction:
+         cal_correction = {}
+     for ifo in psd_dict:
+         _prior = RIFT.calmarg.generate_realizations.node_prior(
+             os.path.join(opts.calibration_envelope_directory, ifo + ".txt"),
+             cal_fmin_ifo[ifo], fmax, opts.calibration_spline_count, calibration_correction_types[ifo])
+         _basis_args = (_prior, 1./P.deltaF, P.deltaT, cal_fmin_ifo[ifo], fmax)
+         calibration_realization_dict[ifo] = response_basis(*_basis_args)
+         if cal_correction is not None:
+             cal_correction[ifo] = ExponentialCorrection(
+                 *_basis_args, opts.calibration_analytic_correction, _cal_rng("analytic." + ifo))
+     print("[calmarg analytic] NoLoop, conditional draws per detector:",
+           opts.calibration_analytic_correction or 0, "sigma excludes approximation and conditional MC error")
+  elif opts.calibration_dump_responsibilities:
      # PILOT (Option C): KEEP the cal node vectors so the per-realization responsibilities
      # accumulated below can be fitted into a proposal (util_CalPilotFit.py).  Deterministic
      # (seeded) so node draws are identical across intrinsic points and the accumulation
@@ -3664,6 +3705,9 @@ if opts.sampler_method == 'adaptive_cartesian_gpu' and opts.skymap_file:
   sampler.setup()
 
 
+from RIFT.calmarg.analytic import store_nodes as _store_calibration_nodes
+from RIFT.calmarg.analytic import write_samples as _write_calibration_samples
+
 def resample_samples(my_samples,
                      lookupNKDict=None, rholmArrayDict=None, ctUArrayDict=None, ctVArrayDict=None,epochDict=None, n_cal=1, cal_log_weights=None, ctUArrayDict_cal=None, ctVArrayDict_cal=None, *, P): # uses LOTS of global variables, don't pass them all
   # P: the CURRENT intrinsic point's params object.  The drawn extrinsic arrays are written
@@ -3677,6 +3721,7 @@ def resample_samples(my_samples,
   if opts.distance_marginalization:
     raise Exception( ' resample_samples currently only final extrinsic samples; you should NOT have distance marginalization on ')
 
+  export_analytic = analytic_cal and opts.calibration_export_posterior
   n_samples = len(my_samples['longitude'])
   print(" Time resampling size : {} ".format(n_samples))
 
@@ -3725,11 +3770,17 @@ def resample_samples(my_samples,
     # cal-marginalized lnL(t) timeseries (weighted log-sum-exp over realizations
     # per time bin), so the legacy/spline resampling below operates on the
     # marginalized likelihood.
-    lnLt = factored_likelihood.DiscreteFactoredLogLikelihoodViaArrayVectorNoLoop(tvals,
-                          P, lookupNKDict, rholmArrayDict, ctUArrayDict, ctVArrayDict,epochDict,Lmax=opts.l_max,xpy=xpy_default,return_lnLt=True,n_cal=n_cal,cal_log_weights=cal_log_weights,
+    native_times = tvals
+    def evaluate_grid(indices=None, offsets=None):
+        return factored_likelihood.DiscreteFactoredLogLikelihoodViaArrayVectorNoLoop(native_times,
+                          P, lookupNKDict, rholmArrayDict, ctUArrayDict, ctVArrayDict,epochDict,Lmax=opts.l_max,xpy=xpy_default,return_lnLt=indices is None and offsets is None,n_cal=n_cal,cal_log_weights=cal_log_weights,
+                          cal_draw_indices=indices, cal_draw_offsets=offsets,
+                          cal_draw_rng=None if indices is None and offsets is None else _cal_rng("analytic.export"),
+                          cal_method='analytic' if analytic_cal else 'loop', cal_correction=cal_correction,
                           time_interp=opts._noloop_time_interp, td_subsample=td_subsample_for_likelihood,
                           ctUArrayDict_cal=ctUArrayDict_cal, ctVArrayDict_cal=ctVArrayDict_cal)
 
+    lnLt = evaluate_grid()
     if opts._time_posterior_export == "continuous":
       # NoLoop's historical window gather consumes only tvals[0] and len(tvals),
       # stepping by P.deltaT. Its explicit-time mode instead evaluates the chosen
@@ -3761,6 +3812,7 @@ def resample_samples(my_samples,
                             time_interp=opts._noloop_time_interp, td_subsample=td_subsample_for_likelihood,
                             ctUArrayDict_cal=ctUArrayDict_cal,
                             ctVArrayDict_cal=ctVArrayDict_cal,
+                            cal_method="analytic" if analytic_cal else "loop", cal_correction=cal_correction,
                             explicit_time_values=True)
         sigma_dense, _, measurable_dense = _tm_export.peak_width_from_lnL(
             lnLt_dense, P.deltaT / time_export_refinement, xpy=xpy_default)
@@ -3822,13 +3874,29 @@ def resample_samples(my_samples,
       tvals = tvals_denser; lnLt= lnLt_new
       lnLt_norm = scipy.special.logsumexp(lnLt,axis=-1)
     if opts._time_posterior_export == "grid":
+      if export_analytic:
+          chosen = np.empty(n_samples, dtype=np.intp)
+      if analytic_cal:
+          from RIFT.calmarg.analytic import grid_probabilities
+          grid_mass = grid_probabilities(lnLt, P.deltaT, opts._time_quadrature)
       indx_list =np.arange(len(tvals))
       for indx in np.arange(n_samples):
-        indx_choose = np.random.choice(indx_list, p=np.exp(lnLt[indx] - lnLt_norm[indx]))
+        probabilities = grid_mass[indx] if analytic_cal else np.exp(lnLt[indx] - lnLt_norm[indx])
+        indx_choose = np.random.choice(indx_list, p=probabilities)
+        if export_analytic:
+            chosen[indx] = indx_choose
         t_out[indx] = tvals[indx_choose]
         lnL_out[indx] = lnLt[indx][indx_choose]
 #    print(' Resampled time offset {} '.format(t_out[indx])) #, lnLt[indx]-lnLt_norm[indx])
     
+  if export_analytic:
+      # Use integer bins before converting offsets to absolute GPS times.
+      from RIFT.calmarg.analytic import physical_nodes
+      z = (evaluate_grid(offsets=t_out) if opts._time_posterior_export == "continuous"
+           else evaluate_grid(chosen))
+      nodes = physical_nodes({d: identity_convert(v) for d, v in z.items()}, calibration_current_prior)
+      _store_calibration_nodes(my_samples, nodes, calibration_current_prior["dets"],
+                               calibration_current_prior["n_nodes_amp"])
   my_samples['t_ref'] = fiducial_epoch+t_out
   if opts._time_posterior_export == "continuous":
     # Keep the historical float compatibility view above, but serialize a
@@ -4710,6 +4778,12 @@ def analyze_event(P_list, indx_event, data_dict, psd_dict, fmax, opts,inv_spec_t
       # per-realization self-term cross terms (and their SVD-basis precompute) entirely.
       extra_kwargs['calibration_self_term'] = not bool(opts.calibration_global_norm)
       n_cal_for_likelihood = opts.calibration_n_realizations
+      if analytic_cal:
+          extra_kwargs.update(analytic_calibration=True, cal_correction=cal_correction)
+          n_cal_for_likelihood = 1 + 2 * opts.calibration_spline_count
+          if cal_correction is not None:
+              for context in cal_correction.values():
+                  context.reset_statistics()
     if ile_ip_factory is not None:
       extra_kwargs['IP_factory'] = ile_ip_factory
     if ile_td_gs_contexts is not None:
@@ -5564,7 +5638,7 @@ def analyze_event(P_list, indx_event, data_dict, psd_dict, fmax, opts,inv_spec_t
                 else:
                   lnL = _noloop_glitch(tvals,
                         P, rholmArrayDict, ctUArrayDict, ctVArrayDict,Lmax=opts.l_max,xpy=xpy_default,n_cal=n_cal_for_likelihood,
-                        cal_method=('fused' if use_fused_calmarg and opts._noloop_time_interp == 'nearest' else 'loop'), cal_log_weights=calibration_log_weights,
+                        cal_correction=cal_correction, cal_method=('analytic' if analytic_cal else 'fused' if use_fused_calmarg and opts._noloop_time_interp == 'nearest' else 'loop'), cal_log_weights=calibration_log_weights,
                         time_interp=opts._noloop_time_interp, td_subsample=td_subsample_for_likelihood,
                         ctUArrayDict_cal=ctUArrayDict_cal, ctVArrayDict_cal=ctVArrayDict_cal)  # non-distmarg: default-helper fused kernel (cal_distmarg=None)
 #                nEvals +=len(right_ascension)
@@ -6497,6 +6571,12 @@ def analyze_event(P_list, indx_event, data_dict, psd_dict, fmax, opts,inv_spec_t
     if not numpy.isfinite(res) or not numpy.isfinite(log_res):
       raise ValueError("Nonfinite combined likelihood; skipping this event")
 
+    if cal_correction is not None:
+        for ifo, context in cal_correction.items():
+            if not context.evaluations:
+                raise RuntimeError("conditional calibration did not run")
+            print("[calmarg conditional]", ifo, "evaluations", context.evaluations,
+                  "min ESS", context.min_ess, "max absolute delta lnL", context.max_abs_change)
     # Calibration MC error budget.  The sampler's `var` is the EXTRINSIC sampling
     # variance with the cal draw set held FIXED -- it is structurally blind to the
     # Monte-Carlo error of the (1/n_cal) sum over realizations, which dominates
@@ -7160,6 +7240,10 @@ def analyze_event(P_list, indx_event, data_dict, psd_dict, fmax, opts,inv_spec_t
         samples["inclination"] = numpy.arccos(samples["inclination"].astype(numpy.float64))
       if opts.declination_cosine_sampler:
         samples["declination"] = numpy.pi/2 - numpy.arccos(samples["declination"].astype(numpy.float64))
+      if analytic_cal and opts.internal_reparam_dl_incl:
+        # The sampler retained D_eff. Both time recovery and the output
+        # columns need the physical luminosity distance, after cos(i) inversion.
+        samples["distance"] = samples["distance"] * _reparam_A_of_incl(samples["inclination"])
       if opts.d_prior_redshift:
         samples['redshift'] = samples['distance'] # new field
         samples['distance']  = redshift_to_distance(samples['distance'])
@@ -7273,19 +7357,13 @@ def analyze_event(P_list, indx_event, data_dict, psd_dict, fmax, opts,inv_spec_t
             _wp = np.exp(_logp); _ns = _comp.shape[0]
             _idx = np.array([np.random.choice(n_cal_for_likelihood, p=_wp[_i]) for _i in range(_ns)])
             _nodes_drawn = np.asarray(_cal_nodes)[_idx]                     # (n_samples, 2*namp*ndet)
-            for _i_det, _ifo in enumerate(_cal_dets):
-                _base = _i_det * 2 * _cal_namp
-                for _k in range(_cal_namp):
-                    samples["cal_%s_amp_%d"   % (_ifo, _k)] = _nodes_drawn[:, _base + _k]
-                    samples["cal_%s_phase_%d" % (_ifo, _k)] = _nodes_drawn[:, _base + _cal_namp + _k]
-            _ekeys = sorted(k for k in samples if isinstance(k, str) and np.ndim(samples[k]) == 1 and np.size(samples[k]) == _ns)
-            _mat = np.column_stack([np.asarray(samples[k], dtype=float) for k in _ekeys])
-            _fn_cal = opts.output_file + "_" + str(indx_event) + "_cal.dat"
-            np.savetxt(_fn_cal, _mat, header=" ".join(_ekeys))
-            print(" Calibration posterior (full fair draws + cal nodes) -> {} ; {} samples x {} cols ({} cal cols over {})".format(
-                  _fn_cal, _ns, len(_ekeys), 2*_cal_namp*len(_cal_dets), _cal_dets))
+            _store_calibration_nodes(samples, _nodes_drawn, _cal_dets, _cal_namp)
+            _write_calibration_samples(opts.output_file, samples, _ns, _cal_dets, _cal_namp, indx_event)
           except Exception as _e_cep:
             print(" WARNING: --calibration-export-posterior failed ({}); skipping cal-posterior export.".format(_e_cep))
+        elif opts.calibration_export_posterior and analytic_cal:
+            _write_calibration_samples(opts.output_file, samples, len(samples["t_ref"]), calibration_current_prior["dets"],
+                                       calibration_current_prior["n_nodes_amp"], indx_event)
       xmlutils.append_samples_to_xmldoc(xmldoc, samples)
         # Extra metadata
       dict_out={"mass1": m1, "mass2": m2, "spin1z": P.s1z, "spin2z": P.s2z, "alpha4": P.eccentricity, "alpha": P.meanPerAno, "alpha5":P.lambda1, "alpha6":P.lambda2, "event_duration": sqrt_var_over_res, "ttotal": sampler.ntotal, "psi0": P.a6c, "psi3": P.E0, "beta": P.p_phi0}
@@ -7590,6 +7668,9 @@ for indx in numpy.arange(len(P_list)):
   if factored_likelihood.time_quadrature_module.is_gpu_resource_error(exception_failure):
     # A broken GPU context must never become a skipped intrinsic point or a
     # successful empty product, including under legacy soft-failure options.
+    raise
+  if analytic_cal:
+    # Do not return success with a missing posterior or failed factorization.
     raise
   print( "  ===> FAILED ANALYSIS <==== ")
   print( exception_failure)

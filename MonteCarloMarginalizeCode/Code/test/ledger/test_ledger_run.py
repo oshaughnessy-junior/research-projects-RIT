@@ -26,9 +26,16 @@ from RIFT.ledger import controller, engine, estimator, inproc, proposal, rundir
 from RIFT.ledger.space import Box, summaries, to_grid
 
 
-def test_certified_estimate_matches_the_known_posterior(clean_run):
-    """Protects: a certified run reports ln Z and a posterior mean within their stated errors.
+@pytest.mark.parametrize("run_name", ["clean_run", "mu_own_run"])
+def test_certified_estimate_matches_the_known_posterior(run_name, request):
+    """Protects: a certified run reports ln Z and a posterior mean within their stated errors, with
+    the default settings and with block A in mu coordinates and the out-of-sample freeze check.
     Oracle: analytic.  The fake likelihood has ln Z = 0 and a block-A posterior N(MU, COV)."""
+    clean_run = request.getfixturevalue(run_name)
+    if run_name == "mu_own_run":
+        arts = controller.Run(clean_run).artifacts()
+        assert all(a["proposal"]["family"] == proposal.MuBlockProposal.family for a in arts[1:])
+        assert all("k_hat_own" in a["fit"] for a in arts[1:]) and arts[-1]["fit"]["k_hat_own"] < 0.7
     cert = json.load(open(os.path.join(clean_run, "certificate.json")))
     est = cert["estimate"]
     assert cert["certified"] and cert["open_indices"] == 0
@@ -119,16 +126,46 @@ def _correlated_proposal():
         [0.6, 0.4], [mu, near_equal_mass], [cov, 0.5 * cov], mu, 2.25 * cov, a=0.2, seed=5)
 
 
-@pytest.mark.parametrize("kind", ["prior", "block shape", "block tail", "block fold"])
+def _mu_proposal(a0=(8.49, 0.25, 0.07, 0.10)):
+    """A proposal in mu coordinates: the u-image of a broad block-A Gaussian about a0 (by default
+    a GW191129-like point), widened, with its tail."""
+    from RIFT.ledger import mu_coords
+    a0 = np.array(a0)
+    sd = np.array([0.04 * a0[0] / 8.49, 0.15, 0.15, 0.25])
+    rng = np.random.default_rng(3)
+    a = a0 + sd * rng.standard_normal((20000, 4))
+    a[:, 1] = np.minimum(np.abs(a[:, 1]), 0.95)
+    u = mu_coords.to_u(a)
+    cu = np.cov(u.T)
+    return a0, sd, proposal.MuBlockProposal.from_covariances([1.0], [u.mean(axis=0)], [2.0 * cu], u.mean(axis=0),
+                                                            4.0 * cu, a=0.2, seed=9)
+
+
+@pytest.mark.parametrize("kind", ["prior", "block shape", "block tail", "block fold", "mu coordinates",
+                                  "mu coordinates, mu1 < 0"])
 def test_a_proposal_density_is_the_density_of_its_draws(kind):
     """Protects: importance weights p L / q are valid, since q is the density the points were
     drawn from.  Oracle: calibration.  E_q[g / q] = 1 for a normalised test density g inside
-    the support; the four g probe the prior's normalisation, the correlations of a component,
-    the Student-t tail and the fold in delta."""
+    the support; the g probe the prior's normalisation, the correlations of a component,
+    the Student-t tail, the fold in delta, and the Jacobian of a mixture in (mu1, mu2) mapped to
+    block A (MuBlockProposal; without the Jacobian the mean is off by about its value, ~1e4), and
+    the inverse map where mu1 < 0 (mc 30, negative aligned spins: 13% of g; a map without a
+    preimage there reads 0.87)."""
     box = Box.from_json(fake_engine.BOX)
     mu, sd, block = _correlated_proposal()
     cov = block.chols[0] @ block.chols[0].T
-    if kind == "prior":
+    if kind.startswith("mu coordinates"):
+        from RIFT.ledger import mu_coords
+        a0, sd_a, prop = _mu_proposal() if kind == "mu coordinates" else _mu_proposal((30.0, 0.4, -0.5, -0.5))
+        n = 40000
+        chol = np.linalg.cholesky(np.diag((0.8 * sd_a) ** 2))
+        if kind != "mu coordinates":
+            g = a0 + 0.8 * sd_a * np.random.default_rng(4).standard_normal((20000, 4))
+            assert (mu_coords.to_u(g)[:, 0] < 0).mean() > 0.05, "g must put mass where mu1 < 0"
+
+        def ln_g(a):       # a block-A Gaussian folded in delta
+            return np.logaddexp(proposal.ln_normal(a, a0, chol), proposal.ln_normal(a * [1, -1, 1, 1], a0, chol))
+    elif kind == "prior":
         prop, n = proposal.PriorProposal(box, 5), 120000
         lo, hi = np.array([22.0, 0.02, 0.02, -0.60]), np.array([41.0, 0.60, 0.60, -0.02])
 
@@ -146,7 +183,10 @@ def test_a_proposal_density_is_the_density_of_its_draws(kind):
         def ln_g(a):       # a Gaussian folded in delta, as the proposal is
             return np.logaddexp(proposal.ln_normal(a, centre, chol), proposal.ln_normal(a * [1, -1, 1, 1], centre, chol))
     a = np.array([prop.draw(0, i)[0] for i in range(n)])
-    val = np.exp(ln_g(a) - prop.ln_q(a))
+    has = np.isfinite(a).all(axis=1)                          # a mu draw may lack a preimage: g is 0 there
+    assert has.mean() > 0.95
+    val = np.zeros(n)
+    val[has] = np.exp(ln_g(a[has]) - prop.ln_q(a[has]))
     err = val.std(ddof=1) / np.sqrt(len(val))
     assert err < 0.02, "this test density is too rarely hit for the check to mean anything"
     assert abs(val.mean() - 1.0) < 4 * err
@@ -315,9 +355,53 @@ def test_the_estimate_is_the_weighted_one_over_every_draw():
     assert res["efficiency"] == pytest.approx(n_eff / n, rel=1e-12)
 
 
+@pytest.mark.parametrize("scale, frozen", [(0.5, False), (1.5, True)])
+def test_the_freeze_waits_for_the_newest_versions_own_rows(scale, frozen):
+    """Protects: with freeze_check "own" a proposal narrower than the posterior is not frozen even
+    when the mixture psi passes, and a run's fit weighs the newest version's rows against that
+    version alone.  Oracle: analytic.  Rows drawn from N(m, s^2 C) for a target N(m, C) have
+    weights of infinite variance for s^2 < 1/2, and bounded weights for s > 1; the run's mixture
+    of this version with one at s = 1.5 has bounded weights either way; a version with no usable
+    row has no tail to judge."""
+    import types
+    from RIFT.ledger import adapt
+    mu, sd, block = _correlated_proposal()
+    cov = block.chols[0] @ block.chols[0].T
+    target = np.linalg.cholesky(cov)
+    q = proposal.BlockProposal.from_covariances([1.0], [mu], [scale ** 2 * cov], mu, 4 * cov, a=1e-9, seed=11)
+    a = np.array([q.draw(0, i)[0] for i in range(20000)])
+    ln_pl = np.logaddexp(proposal.ln_normal(a, mu, target), proposal.ln_normal(a * [1, -1, 1, 1], mu, target))
+    own = adapt.own_tail(a, ln_pl, q)
+    assert (own["k_hat_own"] < adapt.K_FREEZE) == frozen, own
+    passed_psi = dict(beta=1.0, k_hat_all=0.2)
+    assert adapt.frozen([passed_psi, dict(passed_psi, **own)]) == frozen
+    assert adapt.frozen([passed_psi, passed_psi])           # a record without k_hat_own: the psi rule alone
+    box = Box.from_json(fake_engine.BOX)
+    wide = proposal.BlockProposal.from_covariances([1.0], [mu], [1.5 ** 2 * cov], mu, 4 * cov, a=1e-9, seed=12)
+    hist = []
+    for prop in (wide, q):
+        b = np.array([prop.draw(0, i)[0] for i in range(len(a))])
+        ln_p = box.ln_prior_A(b)
+        ok = np.isfinite(ln_p)
+        ln_t = np.logaddexp(proposal.ln_normal(b, mu, target), proposal.ln_normal(b * [1, -1, 1, 1], mu, target))
+        hist.append(dict(plan=dict(a=b, ok=ok), lnl=np.where(ok, ln_t - np.where(ok, ln_p, 0.0), np.nan), prop=prop))
+    run = types.SimpleNamespace(box=box, cfg=dict(controller.DEFAULTS, freeze_check="own"))
+    info = controller.fit_next(run, hist)[1]
+    b, ok = hist[-1]["plan"]["a"], hist[-1]["plan"]["ok"]
+    ln_t = np.logaddexp(proposal.ln_normal(b, mu, target), proposal.ln_normal(b * [1, -1, 1, 1], mu, target))
+    assert info["k_hat_own"] == pytest.approx(adapt.own_tail(b[ok], ln_t[ok], q)["k_hat_own"], rel=1e-9)
+    assert (info["k_hat_own"] < adapt.K_FREEZE) == frozen, info
+    assert info["k_hat_all"] < adapt.K_FREEZE, "the mixture alone would have frozen"
+    if frozen:                                      # a newest round with no usable row does not freeze
+        empty = dict(hist[-1], lnl=np.full(len(hist[-1]["lnl"]), np.nan))
+        info = controller.fit_next(run, [hist[0], empty])[1]
+        assert np.isnan(info["k_hat_own"]) and info["n_eff_own"] == 0.0
+        assert not adapt.frozen([passed_psi, dict(passed_psi, **info)])
+
+
 def test_each_line_of_the_stop_rule_can_refuse():
-    """Protects: the stop needs each of n_eff, the ln Z error, the tail index, the stream check and
-    the failed-row limit, each at its stated threshold.  Oracle: analytic.  One threshold at a
+    """Protects: the stop needs each of n_eff, the ln Z error, the tail index, the stream check, the
+    smallest bin count and the failed-row limit, each at its stated threshold.  Oracle: analytic.  One threshold at a
     time is moved just past the round's own value."""
     pl, lnl = _synthetic_round(n_per=5000, tail=0.3)
     cfg = dict(controller.DEFAULTS, target_n_eff=100.0)
@@ -325,7 +409,8 @@ def test_each_line_of_the_stop_rule_can_refuse():
     est = res["estimate"]
     assert res["stop"] and all(res["checks"].values())
     moved = dict(n_eff=dict(target_n_eff=est["n_eff"] * 1.001), lnZ_err=dict(lnz_tol=est["lnZ_err"] * 0.999),
-                 tail=dict(k_max=est["k_hat"] - 1e-6), groups=dict(chi2_max=max(res["group_chi2"].values()) - 1e-6))
+                 tail=dict(k_max=est["k_hat"] - 1e-6), groups=dict(chi2_max=max(res["group_chi2"].values()) - 1e-6),
+                 bins=dict(min_bin_n_eff=min(est["bin_n_eff"].values()) * 1.001))
     for check, change in moved.items():
         got = estimator.frozen_estimate(dict(cfg, **change), pl, lnl)
         assert not got["stop"] and [k for k, v in got["checks"].items() if not v] == [check], check
@@ -337,6 +422,46 @@ def test_each_line_of_the_stop_rule_can_refuse():
         bad[np.argsort(lnl)[:failed]] = -np.inf                      # the smallest weights: no other check moves
         got = estimator.frozen_estimate(cfg, pl, bad)
         assert got["failed_rows"] == failed and got["checks"]["failed"] == passes and got["stop"] == passes
+
+
+def test_a_marginal_bin_resting_on_few_rows_blocks_the_stop():
+    """Protects: the bin check counts effective rows per equal-probability bin of each marginal,
+    refuses a round whose a1 tail rests on a few heavy rows while n_eff passes, and forecasts the
+    draws that would raise the count to the line.  Oracle: analytic.  Equal weights put n / 20 rows
+    in each bin; a row heavier than a bin leaves a bin empty."""
+    n = 2000
+    x = np.random.default_rng(3).permutation(n).astype(float)
+    assert estimator.bin_n_eff(np.ones(n), x) == pytest.approx(n / estimator.BINS, rel=1e-12)
+    w = np.ones(n)
+    w[x == n - 1] = 0.3 * n                          # 23% of the weight on the largest x
+    assert estimator.bin_n_eff(w, x) == 0.0
+    w = np.ones(n)
+    top = x >= n - 30                                # the top 30 rows of x carry one bin's weight unevenly
+    w[top] = np.where(x[top] == n - 1, 40.0, 1.0)
+    got = estimator.bin_n_eff(w, x)
+    assert 1.0 < got < 10.0
+    from RIFT.ledger.space import GRID_COLUMNS      # the spin magnitudes, by column name
+    g = np.random.default_rng(5).uniform(0.1, 0.5, (50, len(GRID_COLUMNS)))
+    col = {c: g[:, i] for i, c in enumerate(GRID_COLUMNS)}
+    got = estimator.marginals(g)
+    for k in ("a1", "a2"):
+        assert got[k] == pytest.approx(np.sqrt(col[k + "x"] ** 2 + col[k + "y"] ** 2 + col[k + "z"] ** 2), rel=1e-12)
+    pl, lnl = _synthetic_round(n_per=5000, tail=0.3)
+    cfg = dict(controller.DEFAULTS, target_n_eff=100.0)
+    assert estimator.frozen_estimate(cfg, pl, lnl)["stop"]
+    a1 = np.linalg.norm(pl["grid"][:, 2:5], axis=1)
+    heavy = np.argsort(a1)[-5:]                      # five rows at the largest a1 carry a twentieth of the weight
+    lnl = lnl.copy()
+    lnl[heavy] = np.log(np.exp(lnl).sum() / 20 / 5)
+    res = estimator.frozen_estimate(cfg, pl, lnl)
+    est = res["estimate"]
+    assert est["n_eff"] > 10 * cfg["target_n_eff"] and est["bin_n_eff"]["a1"] < cfg["min_bin_n_eff"]
+    assert [k for k, v in res["checks"].items() if not v] == ["bins"] and not res["stop"]
+    worst = min(est["bin_n_eff"].values())
+    assert res["forecast_more"] == pytest.approx(est["n_total"] * (cfg["min_bin_n_eff"] / worst - 1.0), rel=1e-12)
+    assert estimator.frozen_estimate(dict(cfg, min_bin_n_eff=0.0), pl, lnl)["stop"]
+    old = {k: v for k, v in cfg.items() if k != "min_bin_n_eff"}      # a run made before the setting
+    assert estimator.frozen_estimate(old, pl, lnl)["checks"]["bins"]
 
 
 @pytest.mark.parametrize("k", [0.15, 0.45, 0.85])

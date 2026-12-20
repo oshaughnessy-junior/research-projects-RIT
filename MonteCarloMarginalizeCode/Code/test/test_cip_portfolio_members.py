@@ -75,7 +75,7 @@ def cip_portfolio_run(tmp_path_factory):
            "--n-max", "4000", "--n-eff", "10",
            "--n-output-samples", "20",
            "--no-plots", "--internal-use-lnL"]
-    # timeout MUST stay under the core-unit job's timeout-minutes: 20 (1200 s).  At 1800 s it
+    # timeout MUST stay under the core-unit job's timeout-minutes: 30 (1800 s).  At 1800 s it
     # could never fire: GitHub cancels the job first, so a hung driver yields a cancelled job
     # and NO test diagnostic.  900 s matches the rest of the manifest.
     return subprocess.run(cmd, cwd=str(tmp_path), env=env,

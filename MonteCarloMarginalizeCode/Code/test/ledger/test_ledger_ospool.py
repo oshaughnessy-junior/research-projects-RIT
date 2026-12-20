@@ -156,21 +156,22 @@ def test_a_run_resumes_when_its_station_and_pilots_end_on_their_budgets(inproc_r
     pilots started again take up the run: no packet of a live pilot is refused, no lease of a
     live pilot is closed as lost, and the run ends with the one-process certificate.  A lease
     handed out as its pilot's budget ended is closed after --stale-after, with no rows.
+    The last pilot has no budget: one that expires as the run ends exits 3, not 0, and is right to.
     Oracle: metamorphic, against the one-process run with the same seed."""
     ap = tmp_path / "ap"
-    statuses, k = [], 0
-    pilots = [_pilot(ap, tmp_path / "w0", ["--budget", "10"], env=dict(LEDGER_FAKE_SLEEP="0.004"))]
+    statuses, budgets = [], [["--budget", "10"], ["--budget", "10"], []]
+    pilots = [_pilot(ap, tmp_path / "w0", budgets[0], env=dict(LEDGER_FAKE_SLEEP="0.004"))]
     t_end = time.time() + 300
     while time.time() < t_end:
         st = _station(ap, ["--fleet", "1", "--station-for", "9"])
         statuses.append(st.wait(timeout=60))
         if statuses[-1] != 3:
             break
-        if pilots[-1].poll() is not None:          # a pilot spent its budget: start another, as condor would
-            k += 1
-            pilots.append(_pilot(ap, tmp_path / ("w%d" % k), ["--budget", "10"], env=dict(LEDGER_FAKE_SLEEP="0.004")))
-    assert statuses[-1] == 0 and len(statuses) >= 2 and len(pilots) >= 2, (statuses, len(pilots))
-    assert [p.wait(timeout=60) for p in pilots][-1] == 0
+        if pilots[-1].poll() is not None and len(pilots) < len(budgets):   # budget spent: start another, as condor would
+            k = len(pilots)
+            pilots.append(_pilot(ap, tmp_path / ("w%d" % k), budgets[k], env=dict(LEDGER_FAKE_SLEEP="0.004")))
+    assert statuses[-1] == 0 and len(statuses) > len(pilots), statuses   # a station that came back to a live pilot
+    assert [p.wait(timeout=60) for p in pilots] == [3, 3, 0]
     _same_certificate(inproc_run, ap)
     assert not _events(ap, "refused")
     recs = _records(ap)

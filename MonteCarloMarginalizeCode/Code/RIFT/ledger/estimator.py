@@ -14,6 +14,12 @@ weights) selected the samples without a heavy draw and made the certified ln Z w
 Read the certificate as ln Z within [-2 err, +2 err + 3 lnZ_tail] of the value; that
 interval missed the truth in at most 4% of certified rounds for true tail indices up to
 0.6 (`m0_delivery/tail_coverage.py` in the paper repository).
+
+n_eff can pass while one region of a marginal rests on a few rows: the noise there is then
+both large and badly estimated.  `bin_n_eff` reports, per marginal (the summaries and the two
+spin magnitudes), the smallest effective row count among BINS bins of equal posterior
+probability, and the stop needs it at least `min_bin_n_eff` in every marginal.  With equal
+weights each bin holds n_eff / BINS.  A run made before the setting existed reads 0, no check.
 """
 import numpy as np
 from scipy import special
@@ -100,6 +106,30 @@ def estimate(ln_w, params, n_total=None):
     return out
 
 
+BINS = 20
+
+
+def bin_n_eff(w, x, bins=BINS):
+    """The smallest effective row count (sum w)^2 / sum w^2 among `bins` bins of equal weight
+    in x.  A row belongs to the bin that holds the midpoint of its weight, so a row heavier than
+    one bin leaves a bin empty, and an empty bin counts 0."""
+    w, x = np.asarray(w, dtype=float), np.asarray(x, dtype=float)
+    if len(w) == 0 or not w.sum() > 0:
+        return 0.0
+    i = np.argsort(x, kind="stable")
+    ws = w[i] / w.sum()
+    b = np.minimum(((np.cumsum(ws) - 0.5 * ws) * bins).astype(int), bins - 1)
+    s1, s2 = np.bincount(b, ws, bins), np.bincount(b, ws ** 2, bins)
+    with np.errstate(invalid="ignore", divide="ignore"):
+        return float(np.where(s2 > 0, s1 ** 2 / s2, 0.0).min())
+
+
+def marginals(grid):
+    """The summaries and the two spin magnitudes, the parameters `bin_n_eff` is checked on."""
+    g = np.atleast_2d(grid)
+    return dict(summaries(g), a1=np.linalg.norm(g[:, 2:5], axis=1), a2=np.linalg.norm(g[:, 5:8], axis=1))
+
+
 def chi2(values, errors):
     """Chi-squared of values about their weighted mean; nan when any input is not finite."""
     v, e = np.asarray(values, dtype=float), np.asarray(errors, dtype=float)
@@ -126,13 +156,22 @@ def frozen_estimate(cfg, pl, lnl):
               **{k: chi2([g["params"][k]["mean"] for g in groups], [g["params"][k]["se_mean"] for g in groups])
                  for k in PARAMS})
     failed = int((pl["ok"] & ~np.isfinite(lnl)).sum())
+    w = np.exp(ln_w - ln_w.max()) if len(ln_w) else ln_w
+    est["bin_n_eff"] = {k: bin_n_eff(w, x) for k, x in marginals(pl["grid"][sel]).items()}
+    worst, min_bin = min(est["bin_n_eff"].values()), float(cfg.get("min_bin_n_eff", 0.0))
     # a comparison with nan is False, so a check that cannot be computed does not pass
     checks = dict(n_eff=est["n_eff"] >= cfg["target_n_eff"], lnZ_err=est["lnZ_err"] <= cfg["lnz_tol"],
                   tail=bool(est["k_hat"] < cfg["k_max"]),
                   groups=bool(all(v < cfg["chi2_max"] for v in c2.values())),
-                  failed=failed <= cfg["max_failed_fraction"] * len(sel))
+                  failed=failed <= cfg["max_failed_fraction"] * len(sel),
+                  bins=worst >= min_bin)
     eff = max(est["n_eff"] / est["n_total"], 1.0 / est["n_total"])
-    more = (cfg["target_n_eff"] - est["n_eff"]) / eff if not checks["n_eff"] else 0.25 * est["n_total"]
+    if not checks["n_eff"]:
+        more = (cfg["target_n_eff"] - est["n_eff"]) / eff
+    elif not checks["bins"]:            # a bin's count grows in proportion to the draws
+        more = est["n_total"] * max(min_bin / max(worst, 1.0) - 1.0, 0.25)
+    else:
+        more = 0.25 * est["n_total"]
     for e in [est] + groups:
         e["lnZ"] += cfg["lnl_offset"]
     return dict(estimate=est, groups=groups, group_chi2=c2, checks={k: bool(v) for k, v in checks.items()},

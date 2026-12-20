@@ -753,6 +753,9 @@ def time_quadrature_pipeline_prereqs(time_quadrature, ile_args):
         if not any(_matches(flag, t) for t in toks):
             missing.append("missing {} ({})".format(flag, why))
     for flag, why in _PIPELINE_EXCLUDING_ILE_FLAGS:
+        if (flag == "--calibration-envelope-directory" and time_quadrature == "trapezoid"
+                and ("--calibration-analytic-only" in toks or "--calibration-analytic-correction" in toks)):
+            continue
         if any(_matches(flag, t) for t in toks):
             missing.append("incompatible {} ({})".format(flag, why))
     return missing

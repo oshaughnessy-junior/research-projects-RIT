@@ -27,7 +27,7 @@ import lalsimulation as lalsim
 import RIFT.lalsimutils as lalsimutils
 from RIFT.misc import hyperpipeline_io
 from RIFT.misc import dag_utils_generic
-from RIFT.misc import cip_pipeline
+from RIFT.misc import cip_pipeline, cip_placement
 from RIFT.misc import extrinsic_stage
 import configparser as ConfigParser
 
@@ -589,6 +589,10 @@ parser.add_argument("--use-coinc",default=None,type=str,help="Intended to reprod
 parser.add_argument("--manual-ifo-list",default=None,type=str,help="Overrides IFO list normally retrieve by event ID.  Use with care (e.g., glitch studies) or for events specified with --event-time.")
 parser.add_argument("--online",action='store_true')
 parser.add_argument("--calibration-reweighting",action='store_true',help="Option to add job to DAG to reweight posterior samples due to calibration uncertainty.")
+parser.add_argument("--calibration-reweighting-adaptive", action="store_true",
+                    help="Learn a calibration proposal for the posterior reweighting stage.")
+parser.add_argument("--calibration-reweighting-envelope-directory",
+                    help="Directory containing IFO.txt envelopes for adaptive OSG with a Bilby pickle.")
 parser.add_argument("--calibration-reweighting-batchsize",type=int,default=None,help="If not 'None', tries to group the final set of points based on jobs of a fixed size")
 parser.add_argument("--calibration-reweighting-count",type=int,default=None,help="If not 'None', the number of calibration curves to request when marginalizing. Default is 100")
 parser.add_argument("--calibration-reweighting-initial-extra-args",type=str,default=None,help="If not 'None', pass through. One argument targets effective sample size, other duplicates inoutput")
@@ -609,6 +613,10 @@ parser.add_argument("--calmarg-pilot-top-fraction",default=0.05,type=float,help=
 parser.add_argument("--calmarg-pilot-max-points",default=32,type=int,help="Cap on harvested pilot points per iteration. Default 32.")
 parser.add_argument("--calmarg-first-cip-sigma-cut",default=100.0,type=float,help="With --calmarg-pilot: relax the first CIP stage's --sigma-cut to this value, so cold-start (prior-cal) iteration-0 points -- which have large MC error -- are not all stripped by CIP's default 0.6.  Threaded to helper_LDG_Events.py. Default 100 (effectively keep all cold-start points).")
 parser.add_argument("--calmarg-burn-in-neff",default=None,type=float,help="In-loop calmarg: burn the extrinsic sampler in on the cheap zero-cal likelihood to this n_eff before the full cal-marginalized integration (warm start; the extrinsic posterior is ~cal-independent). Threaded to ILE as --calibration-burn-in-neff.")
+parser.add_argument("--calmarg-analytic-only", action="store_true",
+                    help="FD NoLoop with linearized Gaussian calibration. Sample distance explicitly.")
+parser.add_argument("--calmarg-analytic-correction", type=int, default=None, metavar="N",
+                    help="FD NoLoop with N nonlinear correction draws at each time.")
 parser.add_argument("--calmarg-export-posterior",action='store_true',help="In-loop calmarg: at the final fairdraw export, also write the RECOVERED calibration posterior -- for each fair-draw sample, draw one cal realization in proportion to its posterior weight and write a self-contained sibling <output>_<event>_cal.dat with the full draw (intrinsic + extrinsic + cal_<IFO>_amp_<k>/cal_<IFO>_phase_<k> node columns). Threaded to ILE as --calibration-export-posterior (fires only at the extrinsic/fairdraw stage).")
 parser.add_argument("--extrinsic-handoff",action='store_true',help="Extrinsic handoff (GMM sampler only): each iteration's wide ILE jobs write a per-event extrinsic GMM proposal (--extrinsic-proposal-output) of their extrinsic posterior; a per-iteration consolidation picks the most representative one and SEEDS the next iteration's wide ILE jobs via --extrinsic-proposal-breadcrumb, so the extrinsic sampler starts on the answer instead of cold.  Requires --ile-sampler-method GMM.  See RIFT/calmarg/DESIGN_extrinsic_handoff.md.")
 parser.add_argument("--extrinsic-handoff-select",default="lnL",help="Metric the extrinsic consolidation ranks per-event proposals by (lnL|neff|n_samples). Default lnL (most peak-representative).")
@@ -782,6 +790,12 @@ parser.add_argument("--ile-retries",default=3,type=int)
 parser.add_argument("--general-retries",default=3,type=int)
 parser.add_argument("--ile-runtime-max-minutes",default=None,type=int,help="If not none, kills ILE jobs that take longer than the specified integer number of minutes. Do not use unless an expert")
 parser.add_argument("--fit-save-gp",action="store_true",help="If true, pass this argument to CIP. GP plot for each iteration will be saved. Useful for followup investigations or reweighting. Warning: lots of disk space (1G or so per iteration)")
+parser.add_argument("--cip-placement-select", action="append", default=[], metavar="ITER:COUNT",
+                    help="Select COUNT new ILE points jointly from bounded RF and GP placement grids")
+parser.add_argument("--cip-placement-training-box", action="store_true",
+                    help="Restrict auxiliary draws to each fit coordinate's observed range")
+parser.add_argument("--cip-placement", action="append", default=[],
+                    metavar="ITER:MODEL:COUNT[:RANK]", help=cip_placement.HELP)
 parser.add_argument("--cip-explode-jobs",type=int,default=None)
 parser.add_argument("--cip-explode-jobs-last",type=int,default=None,help="Number of jobs to use in last stage.  Hopefully in future auto-set")
 parser.add_argument("--cip-explode-jobs-auto",action='store_true',help="Auto-select --cip-explode-jobs based on SNR. Changes both cip-explode-jobs and cip-explode-jobs-last")
@@ -1110,6 +1124,10 @@ if opts.internal_ile_time_marginalization_quadrature is not None:
     _tq_early = ""
     if opts.calmarg_envelope_directory:
         _tq_early += " --calibration-envelope-directory " + str(opts.calmarg_envelope_directory)
+        if opts.calmarg_analytic_only:
+            _tq_early += " --calibration-analytic-only"
+        if opts.calmarg_analytic_correction is not None:
+            _tq_early += " --calibration-analytic-correction " + str(opts.calmarg_analytic_correction)
     if opts.manual_extra_ile_args:
         _tq_early += " " + str(opts.manual_extra_ile_args)
     if _tq_early:
@@ -1153,7 +1171,44 @@ if opts.internal_ile_q_time_pregrid_factor is not None:
             "this pipeline's own options (checked before the helper runs, so the failure is "
             "immediate rather than after a workflow has been built)")
 
+if opts.calibration_reweighting_adaptive:
+    if (not opts.calibration_reweighting or not opts.add_extrinsic
+            or not opts.add_extrinsic_time_resampling
+            or not (opts.bilby_pickle_file or opts.bilby_ini_file)):
+        parser.error("--calibration-reweighting-adaptive requires --calibration-reweighting, "
+                     "--add-extrinsic --add-extrinsic-time-resampling and a Bilby pickle or ini.")
+    if (opts.lisa_known_sky or opts.pipeline_builder not in (None, "BasicIteration", "Hyperpipe")
+            or (opts.pipeline_builder is None
+                and (opts.use_subdags or opts.internal_use_amr or opts.approx_extra))):
+        parser.error("Adaptive calibration reweighting requires BasicIteration or Hyperpipe.")
+    if opts.calibration_reweighting_osg and not opts.calibration_reweighting_batchsize:
+        parser.error("Adaptive OSG calibration requires batched reweighting for output transfer.")
+    if (opts.calibration_reweighting_batchsize is not None
+            and opts.calibration_reweighting_batchsize < 1):
+        parser.error("Adaptive calibration requires a positive calibration batch size.")
+    if opts.calibration_reweighting_count is not None and opts.calibration_reweighting_count < 1:
+        parser.error("Adaptive calibration requires a positive evaluation curve count.")
+    if opts.bilby_pickle_file:
+        opts.bilby_pickle_file = os.path.abspath(os.path.expanduser(opts.bilby_pickle_file))
+        if opts.calibration_reweighting_osg:
+            directory = opts.calibration_reweighting_envelope_directory
+            if not directory or not os.path.isdir(os.path.expanduser(directory)):
+                parser.error("Adaptive OSG calibration with a Bilby pickle requires "
+                             "--calibration-reweighting-envelope-directory containing IFO.txt envelopes.")
+            opts.calibration_reweighting_envelope_directory = os.path.abspath(
+                os.path.expanduser(directory))
+    elif opts.bilby_ini_file:
+        opts.bilby_ini_file = os.path.abspath(os.path.expanduser(opts.bilby_ini_file))
+    if opts.calibration_reweighting_batchsize:
+        opts.calibration_reweighting_extra_args = (
+            f"{opts.calibration_reweighting_extra_args or ''} --adaptive-calibration "
+            f"--adaptive-expected-count {int(opts.n_output_samples_last)}").strip()
+
 if opts.lisa_known_sky:
+    if opts.cip_placement or opts.cip_placement_training_box or opts.cip_placement_select:
+        parser.error("--cip-placement is unavailable with --lisa-known-sky")
+    if opts.calmarg_analytic_only or opts.calmarg_analytic_correction is not None:
+        parser.error("analytic calibration is unavailable with --lisa-known-sky")
     run_lisa_known_sky_surface(opts)
     sys.exit(0)
 
@@ -1383,6 +1438,28 @@ if opts.use_production_defaults:
     if opts.use_osg:
         opts.use_nogrid_nonworker = True
         opts.ile_retries=10  # very unstable environment
+
+analytic_cal = opts.calmarg_analytic_only or opts.calmarg_analytic_correction is not None
+if analytic_cal:
+    if not opts.calmarg_envelope_directory:
+        parser.error("analytic calibration needs --calmarg-envelope-directory")
+    if opts.ile_force_gpu and opts.ile_no_gpu:
+        parser.error("analytic calibration cannot combine --ile-force-gpu and --ile-no-gpu")
+    if opts.ile_xpu or opts.internal_ile_inner_product not in (None, "fd-diagonal"):
+        parser.error("analytic calibration requires FD NoLoop workers without --ile-xpu")
+    if opts.internal_marginalize_distance or opts.export_marginal_distance_grid or opts.export_distance_slices:
+        parser.error("analytic calibration requires explicit distance sampling without distance exports")
+    if opts.calmarg_pilot or opts.calmarg_burn_in_neff or opts.calmarg_fused_kernel or opts.calibration_reweighting:
+        parser.error("analytic calibration cannot use a calibration pilot, burn-in, fused kernel or reweighting")
+    if opts.calmarg_export_posterior and not (opts.add_extrinsic and opts.add_extrinsic_time_resampling):
+        parser.error("analytic posterior export needs --add-extrinsic --add-extrinsic-time-resampling")
+    if opts.calmarg_analytic_correction is not None:
+        if opts.calmarg_analytic_only or opts.calmarg_analytic_correction < 2:
+            parser.error("choose analytic-only or at least two correction draws")
+        if opts.internal_ile_interpolate_time is None:
+            opts.internal_ile_interpolate_time = "nearest"
+    if not opts.ile_force_gpu:
+        opts.ile_no_gpu = True
 
 if opts.internal_use_amr:
     # Require subdags!  Makes sure we evaluate all subgrid points
@@ -2312,7 +2389,7 @@ if opts.internal_ile_sky_network_coordinates:
     line += " --internal-sky-network-coordinates "
 if opts.internal_ile_sky_network_coordinates_raw:
     line += " --internal-sky-network-coordinates-raw "
-if opts.ile_no_gpu or opts.ile_sampler_method ==  "AV":  # make sure we are using the standard code path if not using GPUs
+if analytic_cal or opts.ile_no_gpu or opts.ile_sampler_method ==  "AV":  # make sure we are using the standard code path if not using GPUs
     line += " --force-xpy " 
 if opts.internal_ile_force_noreset_adapt:
     line = line.replace(' --force-reset-all ', ' ')
@@ -2352,6 +2429,15 @@ if opts.calmarg_envelope_directory:
         _cal_files = ",".join("{}/{}.txt".format(cal_dir, ifo) for ifo in event_dict["IFOs"])
         opts.ile_additional_files_to_transfer = (opts.ile_additional_files_to_transfer + "," + _cal_files) if opts.ile_additional_files_to_transfer else _cal_files
     line += " --calibration-envelope-directory {} --calibration-n-realizations {} --calibration-spline-count {} ".format(cal_dir_arg, opts.calmarg_n_realizations, opts.calmarg_spline_count)
+    if analytic_cal:
+        if opts.internal_ile_interpolate_time in ("sinc", "cubic"):
+            line += " --time-posterior-export continuous "
+        else:
+            line += " --time-posterior-export grid "
+        if opts.calmarg_analytic_only:
+            line += " --calibration-analytic-only "
+        else:
+            line += " --calibration-analytic-correction {} ".format(opts.calmarg_analytic_correction)
     if opts.calmarg_fused_kernel:
         line += " --calibration-fused-kernel "
     if opts.calmarg_burn_in_neff:
@@ -3172,6 +3258,19 @@ elif opts.ile_exe:
 else:
     resolved_ile_exe = "`which integrate_likelihood_extrinsic_batchmode`"
 cmd =cepp+ "  --ile-n-events-to-analyze {} --input-grid proposed-grid.{} --ile-exe  {}   --ile-args `pwd`/args_ile.txt --cip-args-list args_cip_list.txt --test-args args_test.txt --request-memory-CIP {} --request-memory-ILE {} --n-samples-per-job ".format(n_jobs_per_worker,grid_suffix_pp,resolved_ile_exe,cip_mem,ile_mem) + str(npts_it) + " --working-directory `pwd` --n-iterations " + str(n_iterations) + ("" if use_multiapprox else " --n-iterations-subdag-max {} ".format(opts.internal_n_iterations_subdag_max)) + "  --n-copies {} ".format(opts.ile_copies) + "   --ile-retries "+ str(opts.ile_retries) + " --general-retries " + str(opts.general_retries)
+if opts.cip_placement_select and not opts.cip_placement:
+    parser.error("--cip-placement-select requires --cip-placement")
+if opts.cip_placement_training_box and not opts.cip_placement:
+    parser.error("--cip-placement-training-box requires --cip-placement")
+if opts.cip_placement and cepp != "create_event_parameter_pipeline_BasicIteration":
+    parser.error("--cip-placement requires BasicIteration")
+if opts.cip_placement_training_box:
+    cmd += " --cip-placement-training-box"
+for spec in _as_list(opts.cip_placement_select):
+    cmd += " --cip-placement-select " + shlex.quote(spec)
+for spec in _as_list(opts.cip_placement):
+    cmd += " --cip-placement " + shlex.quote(spec)
+
 if opts.use_ini:
     from RIFT.compression.config import enabled as auto_fit_enabled
     if auto_fit_enabled(opts.use_ini):
@@ -3252,6 +3351,17 @@ if opts.assume_eccentric:
         cmd += " --use-meanPerAno "
 if opts.assume_hyperbolic:
     cmd += " --use-hyperbolic "
+if (opts.calibration_reweighting_adaptive and opts.calibration_reweighting_osg
+        and opts.bilby_pickle_file):
+    directory = opts.calibration_reweighting_envelope_directory
+    envelopes = [f"{ifo}.txt" for ifo in event_dict["IFOs"]]
+    for envelope in envelopes:
+        if not os.path.isfile(os.path.join(directory, envelope)):
+            parser.error(f"Adaptive OSG calibration envelope is missing: {envelope} in {directory}")
+    os.makedirs("cal_envelopes", exist_ok=True)
+    for envelope in envelopes:
+        shutil.copyfile(os.path.join(directory, envelope), os.path.join("cal_envelopes", envelope))
+
 if opts.calibration_reweighting and (not opts.bilby_pickle_file):
     cmd += " --calibration-reweighting --calibration-reweighting-exe `which calibration_reweighting.py` --bilby-ini-file {} --bilby-pickle-exe `which bilby_pipe_generation` ".format(str(opts.bilby_ini_file))
     if opts.calibration_reweighting_count:
@@ -3540,8 +3650,12 @@ if opts.calibration_reweighting:
         my_extra_string += ' --fref {} '.format(fref)
     if (opts.internal_mitigate_fd_J_frame =="L_frame"):
         my_extra_string += ' --internal-waveform-fd-L-frame '
+    if opts.calibration_reweighting_adaptive:
+        my_extra_string += " --adaptive-calibration "
     if opts.calibration_reweighting_initial_extra_args:
         my_extra_string+= ' {} '.format(opts.calibration_reweighting_initial_extra_args) # make sure to add spaces/padding
+    if opts.calibration_reweighting_adaptive and opts.calibration_reweighting_batchsize:
+        my_extra_string += f" --adaptive-expected-count {int(opts.n_output_samples_last)} "
     cmd += " --calibration-reweighting-initial-extra-args={} ".format(
         shlex.quote('  ' + my_extra_string))
     # Match BasicIteration's shell-to-Condor conversion of the resolved policy.
@@ -3930,6 +4044,7 @@ if opts.pipeline_builder == "Hyperpipe":
                                if opts.calibration_reweighting_count is not None
                                else 100),
                         pickle_file=calibration_pickle_file,
+                        time_marg=not opts.calibration_reweighting_adaptive,
                         use_osg=True,
                         use_oauth_files=(opts.internal_use_oauth_files or False),
                         use_singularity=True,

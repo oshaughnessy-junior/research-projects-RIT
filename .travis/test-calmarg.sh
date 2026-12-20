@@ -79,6 +79,9 @@ fi
 ( cd "$CODE/test" && "$PY" -m pytest -q test_calmarg_extra_args_transport.py \
     test_calmarg_ile_waveform_alignment.py )
 
+# Postprocessor workers, saved-time alignment, and adaptive merge.
+( cd "$CODE/test" && "$PY" -m pytest -q test_adaptive_calibration_postprocess.py test_adaptive_calibration_osg.py )
+
 # GWSignal backend-option transport: ILE/calmarg option assembly, the three GWSignal entry
 # points, Asimov rendering, BasicIteration and the Condor/Glue/Slurm argument encoders.  Each
 # file importorskips its optional dependencies, so a skip here means a dependency went missing
