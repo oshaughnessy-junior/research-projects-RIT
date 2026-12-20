@@ -84,19 +84,21 @@ extern "C" void cuda_seed(IMRPhenomXWaveformStruct *w,LALDict *opts,int l,int k,
         if(f.hm.AmpEMR==1)abort(); // alternate polynomial mutates its coefficients
     }
     f.w=*w;
-    Fits *d;
-    double2 *out;
-    double *unwrapped;
-    CUDA(cudaMemcpyToSymbol(pi_powers,&powers_of_lalpi,sizeof(pi_powers)));
-    CUDA(cudaMalloc(&d,sizeof(f)));
+    // Seed calls are serialized in the single-threaded helper. Keep
+    // scratch space across calls, including alternating grid lengths.
+    static Fits *d=nullptr;
+    static double2 *out=nullptr;
+    static double *unwrapped=nullptr;
+    if(n<1 || n>32768)abort();
+    if(!d){
+        CUDA(cudaMemcpyToSymbol(pi_powers,&powers_of_lalpi,sizeof(pi_powers)));
+        CUDA(cudaMalloc(&d,sizeof(f)));
+        CUDA(cudaMalloc(&out,32768*sizeof(double2)));
+        CUDA(cudaMalloc(&unwrapped,32768*sizeof(double)));
+    }
     CUDA(cudaMemcpy(d,&f,sizeof(f),cudaMemcpyHostToDevice));
-    CUDA(cudaMalloc(&out,n*sizeof(double2)));
-    CUDA(cudaMalloc(&unwrapped,n*sizeof(double)));
     evaluate<<<(n+127)/128,128>>>(d,l,k,first,n,out,unwrapped);
     CUDA(cudaGetLastError());
     CUDA(cudaMemcpy(h,out,n*sizeof(double2),cudaMemcpyDeviceToHost));
     if(l==2 && k==2)CUDA(cudaMemcpy(phase,unwrapped,n*sizeof(double),cudaMemcpyDeviceToHost));
-    CUDA(cudaFree(unwrapped));
-    CUDA(cudaFree(out));
-    CUDA(cudaFree(d));
 }

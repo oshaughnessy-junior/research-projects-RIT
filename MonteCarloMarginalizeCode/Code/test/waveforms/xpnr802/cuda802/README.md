@@ -87,7 +87,7 @@ BUILD_XPNR_WORKER=1 bash "$probe/build.sh"
 
 One child process serves framed requests from a single local client until
 EOF. Use the Worker context manager in worker.py. Each request contains
-one to five binaries and recomputes all outputs. The original executable
+one to 32 binaries and recomputes all outputs. The original executable
 remains the serial control. No new production options are registered.
 
 Each binary has nine output groups. The single host thread in worker.c
@@ -99,10 +99,11 @@ Each initial-value problem has its own block with one active thread.
 After copying accepted rows back, the scheduler resumes the groups to
 prepare the next dependent solves. It emits results in original order.
 The worker reuses the context and the integration scratch allocation
-(675 MiB for 45 full-capacity output buffers). This allocation excludes
+(4320 MiB for 288 full-capacity output buffers). This allocation excludes
 the CUDA context, CuPy and host memory. The calibrated knot and fit work
-remains on the CPU. Seed evaluation, IPC and CuPy reconstruction still
-process individual groups or points. No concurrent host calls into LAL.
+remains on the CPU. Seed evaluation and IPC still
+process individual groups. The original check_worker.py rotates one
+binary at a time. No concurrent host calls into LAL.
 
 The test checks the helper packets against the serial executable, repeats
 with permutations and shorter requests, compares signed modes and isolated
@@ -124,3 +125,64 @@ including IPC. Serial versus single combines process reuse with grouping
 within each binary. Warm results exclude initial worker creation. This
 fixture depends on private LAL interfaces and glibc context switching.
 It has no general service protocol or long-run stability qualification.
+
+## Large requests and fused rotation
+
+Use the same worker build. Run in the scratch directory with at least
+several GiB free beyond the fixed trajectory workspace for both mode
+arrays, temporaries and CUDA contexts. A single full 16 s output batch
+holds 672 MiB at complex128.
+
+```bash
+"$E/bin/python" -u check_wide.py --profile
+```
+
+This probe uses 32 distinct binaries, the five anchors and 27 nearby
+draws from NumPy seed 80232. The launcher sends one request per grid.
+The worker reuses device seed scratch and still makes individual seed
+calls. In wide.py one GPU block per group solves the natural cubic
+systems and integrates gamma on the original knots. A running sum
+implements the recurrent asymmetric amplitude smoother. The final
+kernel interpolates angles and rotates both signs for each output
+channel and frequency across the entire batch. The two-sided layout
+matches device.twist. Use only trusted packets from the same grid.
+
+The test compares all 32 binaries with dense LAL for signed full,
+symmetric and isolated asymmetric modes, then uses the five anchor
+slices per duration in the existing NoLoop checks. Timing uses fresh
+requests with no symmetry control. Each row gives seconds per 32
+binaries including preparation, reconstruction or upload, host return
+and total. Discard repetition zero. LAL includes host stacking before
+the upload. Both routes return all bins. Only compare with the earlier
+selected-band MSA tests after accounting for different output sizes,
+models and hardware load. Worker startup and likelihood are excluded.
+
+### Optional worker breakdown
+
+After parity and the uninstrumented timings, in the build directory
+run the following with the same environment and single-thread CPU
+libraries. The wrapper accepts ordinary requests only. Its stages
+rows give duration, batch size, orbit resolution, seed calls and total
+request wall seconds. Orbit resolution includes transfers and host
+repacking. Seed calls include CPU fits, GPU evaluation and copies.
+The residual includes LAL setup, knots, asymmetric inputs and pipe
+writes. These are separate diagnostic groups, not GPU event timings.
+
+```bash
+cp "$probe/profile_worker.c" .
+mkdir stages
+cd stages
+cp ../{profile_worker.c,worker.c,request.h,setup.c,device.py,worker.py,wide.py,check*.py} .
+gcc -std=gnu11 -DXPNR_CUDA -O2 -I../include -I"$E/include" -c profile_worker.c
+gcc -Wl,--export-dynamic-symbol=XLALSimInspiralSpinTaylorPNEvolveOrbit profile_worker.o ../seeds.o ../orbit.o ../worker_orbit.o -L"$E/lib" -llalsimulation -llal -lgsl -lm -L"$CUDA_PATH/lib64" -lcudart -lstdc++ -o worker802
+"$E/bin/python" -u - <<'PY' >stages.log 2>&1
+from check_wide import points,Worker
+with Worker() as w:
+    for t in (8,16):
+        for _ in range(4):
+            packets=w.prepare(points(t))
+            print("packet_bytes",t,sum(x.nbytes for x in packets))
+            del packets
+PY
+tail -4 stages.log
+```

@@ -57,8 +57,8 @@ class Worker:
 
     def prepare(self, points, *, verify=False):
         count = len(points)
-        if not 1 <= count <= 5:
-            raise ValueError("one to five binaries required")
+        if not 1 <= count <= 32:
+            raise ValueError("one to 32 binaries required")
         params = np.stack([device.parameters(*p) for p in points])
         deadline = time.monotonic() + 120
         request = struct.pack("=QQ", count, int(verify)) + params.tobytes()
