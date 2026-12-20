@@ -41,7 +41,7 @@ def schedule(specs, start, stop):
     return result
 
 
-def arguments(stage, lane):
+def arguments(stage, lane, training_box=False):
     """Retain the physical coordinates, priors and integration settings."""
     # BasicIteration has already quoted bracketed ranges for Condor.
     # Preserve their exact spelling while removing model and export controls.
@@ -53,7 +53,7 @@ def arguments(stage, lane):
                     "--fname-output-integral", "--integrate-prior", "--not-worker",
                     "--no-save-samples", "--posterior-unique-draw", "--fit-uncertainty-added",
                     "--using-eos-index", "--save-hyperfile-only", "--output-prior-dictionary-file",
-                    "--check-good-enough"}
+                    "--check-good-enough", "--internal-placement-training-box"}
     # shlex validates the values but Condor needs the original quoting.
     # Keep each token's source span, including quoted spaces in e.g. fit paths.
     stream = io.StringIO(stage)
@@ -79,6 +79,8 @@ def arguments(stage, lane):
             raise ValueError(f"--cip-placement cannot inherit {flag}")
         kept.append(stage[start:stream.tell()].strip())
     args = " ".join(kept + ["--no-plots", "--n-output-samples", str(lane.count)])
+    if training_box:
+        args += " --internal-placement-training-box"
     if lane.model == "rf":
         return args + " --fit-method rf"
     return (args + " --fit-method gp-matern --gp-matern-projection "
@@ -107,3 +109,24 @@ def seeded_ile(args, copies):
         raise ValueError("exhausted placement seed prefixes")
 
     return re.sub(pattern, "--seed $(macroplacementseed)$(process)", args), prefixes()
+
+def limit_to_training_box(predict, training):
+    """Restrict proposal mass to the marginal ranges of retained fit features."""
+    import numpy as np
+
+    x = np.asarray(training, dtype=float)
+    if x.ndim != 2 or not len(x) or not np.isfinite(x).all():
+        raise ValueError("placement needs finite training coordinates")
+    low, high = x.min(axis=0), x.max(axis=0)
+
+    def bounded(values):
+        values = np.atleast_2d(values)
+        if values.shape[1:] != low.shape:
+            raise ValueError("placement feature dimensions changed")
+        inside = np.all((values >= low) & (values <= high), axis=1)
+        result = np.full(len(values), -np.inf)
+        if inside.any():
+            result[inside] = np.asarray(predict(values[inside])).reshape(-1)
+        return result
+
+    return bounded

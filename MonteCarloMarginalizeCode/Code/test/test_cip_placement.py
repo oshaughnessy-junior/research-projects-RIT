@@ -40,6 +40,7 @@ def build(root, specs, staged=False, ascii_grid=False):
            "--last-iteration-extrinsic", "--last-iteration-extrinsic-nsamples", "2"]
     env["RIFT_HYPERPIPELINE_FORMAT"] = "1" if ascii_grid else "0"
     if ascii_grid:
+        cmd.append("--cip-placement-training-box")
         from RIFT.misc import hyperpipeline_io
         hyperpipeline_io.write_grid_from_P_list(str(root / "input.dat"), [p],
                                                  hyperpipeline_io.build_column_list())
@@ -182,6 +183,8 @@ def test_ascii_grid(tmp_path):
     assert "integrate_likelihood_extrinsic_batchmode" in sub
     assert "--sim-grid " + str(root / "placement_1_rf/placement_1_rf.dat") in sub
     assert "RIFT_HYPERPIPELINE_FORMAT=1" in sub
+    for path in root.glob("CIP*.sub"):
+        assert ("--internal-placement-training-box" in path.read_text()) == ("placement_" in path.name)
 
 
 def test_seed_split():
@@ -221,14 +224,42 @@ def test_reference_pipeline(tmp_path):
     ini.write_text(REF_INI.read_text().replace(
         "internal-truncate-files-for-osg-file-transfer=True",
         "internal-truncate-files-for-osg-file-transfer=False").replace(
-        "[rift-pseudo-pipe]", '[rift-pseudo-pipe]\ncip-placement=["2:rf:64","2:gp-matern-cupy:64:256"]'))
+        "[rift-pseudo-pipe]", '[rift-pseudo-pipe]\ncip-placement=["2:rf:64","2:gp-matern-cupy:64:256"]\ncip-placement-training-box=True'))
     proc, root = _build(tmp_path, ini)
     assert proc.returncode == 0, proc.stdout[-2000:]
     for model in ("rf", "gp_matern_cupy"):
         fit = (root / f"CIP_placement_2_{model}.sub").read_text()
+        assert "--internal-placement-training-box" in fit
         assert "--n-output-samples 64" in fit and "--fit-load" not in fit
         assert "--fit-method rf" in fit if model == "rf" else "--gp-matern-projection cupy" in fit
         for name in ("ILE", f"ILE_placement_2_{model}"):
             sub = (root / (name + ".sub")).read_text()
             for flag in ("--gpu", "--vectorized", "--time-marginalization", "--force-xpy"):
                 assert flag in sub.split()
+
+def test_bounded_proposals():
+    import numpy as np
+
+    seen = []
+    def predict(x):
+        seen.append(x)
+        return np.sum(x, axis=1)
+    bounded = cip_placement.limit_to_training_box(predict, [[1, -0.3], [3, 0.1]])
+    assert np.isneginf(bounded([[2, 0.45], [0, 0], [np.nan, 0]])).all()
+    assert not seen
+    np.testing.assert_allclose(bounded([[2, 0], [4, 1], [3, 0.1]]), [2, -np.inf, 3.1])
+    np.testing.assert_equal(seen[0], [[2, 0], [3, 0.1]])
+    with pytest.raises(ValueError):
+        bounded([1])
+    with pytest.raises(ValueError):
+        cip_placement.limit_to_training_box(predict, [[1, np.nan]])
+
+
+def test_primary_cannot_enable_placement_bound(tmp_path):
+    pytest.importorskip("lal")
+    driver = CODE / "bin/util_ConstructIntrinsicPosterior_GenericCoordinates.py"
+    proc = subprocess.run([sys.executable, str(driver), "--internal-placement-training-box",
+                           "--fname", "all.net", "--fname-output-integral", "overlap-grid-1",
+                           "--fname-output-samples", "overlap-grid-1"], cwd=tmp_path, text=True,
+                          capture_output=True, env=dict(os.environ, PYTHONPATH=str(CODE)), timeout=90)
+    assert proc.returncode == 2 and "isolated placement jobs only" in proc.stderr, proc.stderr

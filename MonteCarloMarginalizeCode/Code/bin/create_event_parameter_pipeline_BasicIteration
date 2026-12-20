@@ -241,6 +241,8 @@ parser.add_argument("--working-directory",default="./")
 parser.add_argument("--input-grid",default="overlap-grid.xml.gz")
 parser.add_argument("--cip-args",default=None,help="filename of args_cip.txt file  which holds CIP arguments.  Should NOT conflict with arguments auto-set by this DAG ... in particular, i/o arguments will be modified. ")
 parser.add_argument("--cip-args-list",default=None,help="filename of args_cip_list.file, which holds CIP arguments.  Overrides cip-args if present. One CIP_n.sub file is created for each line in the file, which is used for an integer m iterations, where m is the first item of each line (normally 'X' in CIP)")
+parser.add_argument("--cip-placement-training-box", action="store_true",
+                    help="Restrict auxiliary draws to each fit coordinate's observed range")
 parser.add_argument("--cip-placement", action="append", default=[],
                     metavar="ITER:MODEL:COUNT[:RANK]", help=cip_placement.HELP)
 parser.add_argument("--cip-explode-jobs",default=None,type=int,help="Number of CIP jobs to use to use in parallel to produce posterior samples for each iteration. Code will generate a fit first, save it, use this number of workers in parallel to generate samples, and then consolidates the samples together. Note that --n-output-samples and --n-eff are NOT adjusted ... if the user wants to adaptively fix the resolution, that needs to be controlled at a higher level")
@@ -379,6 +381,8 @@ parser.add_argument("--use-bw-psd",action='store_true',help="Use BW PSD, attempt
 parser.add_argument("--use-full-submit-paths",action='store_true',help="DAG created has full paths to submit files generated. Note this is implemented on a per-file/as-needed basis, mainly to facilitate using this dag as an external subdag")
 parser.add_argument("--auto-fit-config", default=None, help="Original production INI containing the optional [rift-auto-fit] terminal compression block")
 opts=  parser.parse_args()
+if opts.cip_placement_training_box and not opts.cip_placement:
+    parser.error("--cip-placement-training-box requires --cip-placement")
 if opts.cip_placement:
     opts.working_directory = os.path.abspath(opts.working_directory)
 from RIFT.compression.workflow import preflight as auto_fit_preflight
@@ -1674,7 +1678,8 @@ def write_placement_jobs(lane):
             or (cip_args_lines is not None and cip_stage_for_iteration[source] in creating_G_list)):
         parser.error("--cip-placement needs a preceding ordinary CIP stage")
     try:
-        args = cip_placement.arguments(cip_args_for_iteration[source], lane)
+        args = cip_placement.arguments(cip_args_for_iteration[source], lane,
+                                       training_box=opts.cip_placement_training_box)
     except ValueError as exc:
         parser.error(str(exc))
 

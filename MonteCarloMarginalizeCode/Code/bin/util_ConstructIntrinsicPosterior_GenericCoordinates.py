@@ -296,6 +296,7 @@ parser.add_argument("--gp-predict-backend",default="sklearn",choices=["sklearn",
 parser.add_argument("--gp-predict-batch-size",default=4096,type=int,help="Maximum queries per cached CuPy GP prediction block. Also bounds projected training blocks.")
 parser.add_argument("--gp-matern-max-train-points",default=4800,type=int,help="Opt-in gp-matern: deterministic balanced training bound; rho1/lnL strata when available, otherwise lnL strata. Fresh exact float64 fit on CPU.")
 parser.add_argument("--gp-matern-optimizer-maxiter",default=25,type=int,help="gp-matern: bounded single L-BFGS-B start; numerical convergence is not interpolation validation.")
+parser.add_argument("--internal-placement-training-box", action="store_true", help=argparse.SUPPRESS)
 parser.add_argument("--gp-matern-projection", choices=["numpy","cupy"], help="Experimental gp-matern fit and prediction. Use --gp-matern-max-train-points as inducing rank and --gp-predict-batch-size for both stages. All retained rows contribute.")
 parser.add_argument("--gp-matern-seed",default=25062842,type=int,help="gp-matern: deterministic row selection and sklearn seed, independent of sampler randomness.")
 parser.add_argument("--gp-torch-device",default="auto",help="gp-torch device: auto chooses CUDA when available, otherwise CPU; cpu or cuda[:index] selects explicitly.")
@@ -555,6 +556,13 @@ if opts.gp_matern_projection:
         # Both DAG builders clone the last CIP arguments for normalization.
         print("Prior normalization skips --gp-matern-projection")
         opts.gp_matern_projection = None
+if opts.internal_placement_training_box:
+    # A truncated proposal has no valid posterior or evidence interpretation.
+    if (opts.integrate_prior or opts.fit_load_gp or opts.fit_load_quadratic is not None
+            or opts.fit_save_gp or opts.fit_save_jax or opts.fit_method not in ("rf", "gp-matern")
+            or opts.fname_output_samples != opts.fname_output_integral
+            or not os.path.basename(opts.fname_output_samples).startswith("placement_")):
+        parser.error("training-box restriction is for isolated placement jobs only")
 bad_lnL_methods = ['default']
 if opts.internal_use_lnL and (opts.sampler_method  in bad_lnL_methods ):
   print(" OPTION MISMATCH : --internal-use-lnL not compatible with", opts.sampler_method, " can only use ", ok_lnL_methods)
@@ -3479,6 +3487,11 @@ else:
     sys.exit(55)
 
 
+
+if opts.internal_placement_training_box:
+    from RIFT.misc.cip_placement import limit_to_training_box
+    my_fit = limit_to_training_box(my_fit, X)
+    print("Placement only: restricting proposals to observed fit-coordinate ranges")
 
 # Sort for later convenience (scatterplots, etc)
 indx = Y.argsort()#[::-1]

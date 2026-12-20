@@ -14,13 +14,24 @@ takes an inducing rank. Use gp-matern-numpy for a CPU projection.
 The CuPy version requests at least one GPU. These are example budgets.
 The option is off by default.
 
+For interior placement, add `--cip-placement-training-box`. Both auxiliary
+models then assign zero sampling weight outside the observed minimum
+and maximum of each retained fit coordinate. The bounds apply after
+coordinate conversion. For instance, individual spin priors can allow
+effective spin values well beyond the training range. The box excludes
+that extrapolation. It can still include holes, corners and gaps between
+modes. A fit can overpredict there. Always measure the proposed points.
+The worker must have the corresponding CIP option installed.
+
 Each model fits the preceding all.net independently and draws a small
 grid from its fitted posterior. The proposal uses the preceding CIP
-stage's coordinates, priors, tempering and integration budget. The requested count fixes the ILE batch sizes. Placement drops
+stage's coordinates, priors, tempering and integration budget. The requested
+count fixes the ILE batch sizes. Placement drops
 the primary stage's quadpuff contingency and low-effective-size export cap.
 The fit must supply its own draws. HTCondor and the local backend check
 the producer status, grid presence and declared export count before
-starting the ILE jobs. Slurm lacks this check. A small count can still cost a full CIP run.
+starting the ILE jobs. Slurm lacks this check.
+A small count can still cost a full CIP run.
 Draws can repeat or fall outside the well sampled region. Neither model
 gets a vote on which posterior to report.
 
