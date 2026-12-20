@@ -585,10 +585,11 @@ if opts.request_gpu_ILE or opts.request_xpu_ILE:
 if opts.cip_placement:
     # Keep both sets of likelihoods on the same NoLoop implementation
     # even on workers where CuPy cannot load.
-    flags = shlex.split(ile_args)
-    if "--gpu" in flags and "--force-xpy" not in flags:
-        ile_args += " --force-xpy "
-if opts.ile_n_events_to_analyze > 1:
+    try:
+        ile_args = cip_placement.check_ile(ile_args)
+    except ValueError as exc:
+        parser.error(str(exc))
+if opts.ile_n_events_to_analyze > 1 or (opts.cip_placement and (opts.ile_n_events_to_analyze_first or 1) > 1):
     ile_args+= " --n-events-to-analyze  $(macrongroup) " # + str(opts.ile_n_events_to_analyze)
 #ile_args += ' --soft-fail-event-range '  #important in case event is out of range. Simply exit NO ...not backwards compatible
 print("ILE", ile_args)
@@ -891,7 +892,7 @@ if opts.ile_condor_commands and os.path.exists(opts.ile_condor_commands):
     # reset to None if none provided
     if len(ile_condor_commands) < 1:
         ile_condor_commands = None
-if ile_exe is None and (opts.ile_n_events_to_analyze > 1 or _use_hpip_pipeline):
+if ile_exe is None and (opts.cip_placement or opts.ile_n_events_to_analyze > 1 or _use_hpip_pipeline):
     ile_exe = dag_utils.which("integrate_likelihood_extrinsic_batchmode")
 output_file_names = None
 request_disk=opts.ile_request_disk
@@ -1656,12 +1657,13 @@ try:
         parser.error("--cip-placement cannot share adaptive ILE postscript counts")
     placements = cip_placement.schedule(opts.cip_placement, it_start, opts.n_iterations)
     selections = cip_placement.selection_schedule(opts.cip_placement_select, placements)
+    if placements:
+        placement_ile_args, placement_seeds = cip_placement.seeded_ile(ile_args_orig, opts.n_copies)
 except ValueError as exc:
     parser.error(str(exc))
 
 
 if placements:
-    placement_ile_args, placement_seeds = cip_placement.seeded_ile(ile_args_orig, opts.n_copies)
     # Batchmode treats an empty slice as success. Check once before fan-out
     # and preserve the producer status even when a retry left files behind.
     check_placement = os.path.join(opts.working_directory, "check_placement.sh")

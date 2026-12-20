@@ -50,7 +50,16 @@ the absolute difference between predictions, the standard deviation
 across trees and distance to the nearest retained training point.
 Distances use standardized fit coordinates with periodic wrapping.
 Divide ranks by the pool size. Multiply the first rank by one plus
-the sum of the other three. At each step multiply this score by
+the sum of the other three.
+
+Ranks can hide large differences in likelihood. For a budget of K,
+take the Kth highest lower prediction as the cutoff. Below the cutoff,
+multiply by the exponential of the log likelihood difference from that
+cutoff. This keeps an uncertain point far below the peak from winning
+on disagreement alone. The factor appears in the selection receipt.
+It has no role in posterior weighting.
+
+At each step multiply this score by
 `d / (1 + d)`, where d is the nearest distance to the primary grid or
 an earlier selection. Scale masses and spins by their standard deviations
 in the primary and candidate grids for this distance.
@@ -83,7 +92,7 @@ The selector or matching ILE jobs consume that grid. Those jobs write likelihood
 rows alongside the ordinary rows for consolidation. A failed proposal
 blocks its ILE jobs and thus consolidation.
 
-A literal nonnegative --seed on the ILE command initializes a repeatable
+Use a single nonnegative integer for --seed or omit it. A literal seed initializes a repeatable
 sequence of separate seeds for the auxiliary ILE jobs and copies.
 Primary jobs retain their configured seeds. Independent counts include repeated
 draws. Ordinary grid deduplication does not span the auxiliary grids.
@@ -99,7 +108,25 @@ Track missed modes and results in sparse regions alongside JS.
 With placement enabled, BasicIteration adds --force-xpy to GPU ILE
 arguments if absent so both grids use NoLoop even without CuPy.
 Include --time-marginalization --vectorized --gpu --force-xpy explicitly
-in hand-written ILE arguments and paired controls.
+in hand-written ILE arguments and paired controls. Placement checks the
+likelihood flags and uses batchmode by default even for one XML row per job.
+
+## Other ways to add points
+
+This selector works before ILE. It shares the parsimonious tracer's aim
+of exploring uncertain regions with few measurements. It ranks existing
+physical points. It does not advance tracer particles or fit a surrogate
+from a grid paired by position with cumulative all.net.
+
+A complementary experiment would target puff after a measured batch.
+Freeze the proposing fit's prediction with each exported parent. Match
+returned ILE rows by physical identity, resolve retries and require a
+common likelihood convention. Repeat isolated high residuals before
+spending a batch on them. Positive ILE minus fit residuals with nearby
+support can identify underestimated ridges. Estimate jitter scales from
+the full parent cloud. Keep ordinary exploration for modes absent from
+both fits. This would need its own job after measurement. The ordinary
+puff job runs too early to see these residuals.
 
 Use an ordinary preceding CIP stage and a fresh run directory. The builder
 rejects recursive or alternate fit sources, adaptive ILE postscripts and

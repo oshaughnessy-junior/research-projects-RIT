@@ -12,7 +12,7 @@ from RIFT.misc import cip_placement
 CODE = Path(__file__).resolve().parents[1]
 
 
-def build(root, specs, staged=False, ascii_grid=False, select=None):
+def build(root, specs, staged=False, ascii_grid=False, select=None, single=False):
     lal = pytest.importorskip("lal")
     from RIFT import lalsimutils
     root.mkdir()
@@ -46,6 +46,9 @@ def build(root, specs, staged=False, ascii_grid=False, select=None):
                                                  hyperpipeline_io.build_column_list())
         cmd[cmd.index("--input-grid")+1] = str(root / "input.dat")
         cmd[cmd.index("--ile-n-events-to-analyze")+1] = "1"
+    if single:
+        cmd[cmd.index("--ile-n-events-to-analyze")+1] = "1"
+        cmd += ["--ile-n-events-to-analyze-first", "3"]
     if staged == "cip-only":
         cmd += ["--use-osg-cip"]
     elif staged:
@@ -419,3 +422,49 @@ def test_joint_score_rewards_each_factor(factor):
     args = (points, measured, primary, training, x, rf, gp, spread, 1, 5)
     assert choose(*args)[0] == [1]
     assert choose(*args, inside=[True, False])[0] == [0]
+
+
+def test_xml_single_point_after_batched_seed_grid(tmp_path):
+    root = tmp_path / "single"
+    build(root, ["1:rf:3"], single=True)
+    for name in ("ILE.sub", "ILE_placement_1_rf.sub"):
+        sub = (root / name).read_text()
+        assert "integrate_likelihood_extrinsic_batchmode" in sub
+        assert "--n-events-to-analyze $(macrongroup)" in sub
+
+
+def test_placement_ile_guards():
+    args = "--time-marginalization --vectorized --gpu --force-xpy"
+    assert cip_placement.check_ile(args) == args
+    assert cip_placement.check_ile(args.replace("--force-xpy", "")).strip().endswith("--force-xpy")
+    for flag in ("--time-marginalization", "--vectorized", "--gpu"):
+        with pytest.raises(ValueError):
+            cip_placement.check_ile(args.replace(flag, ""))
+    for bad in ("--zero-likelihood", "--calibration-dump-responsibilities"):
+        with pytest.raises(ValueError):
+            cip_placement.check_ile(args + " " + bad)
+    for seed in ("--seed '17'", '--seed="17"', "--seed 17"):
+        assert cip_placement.seeded_ile(seed, 1)[0] == "--seed $(macroplacementseed)$(process)"
+    for seed in ("--seed 5 --seed 5", "--seed -1", "--seed $(process)"):
+        with pytest.raises(ValueError):
+            cip_placement.seeded_ile(seed, 1)
+
+
+def test_disagreement_cannot_hide_large_likelihood_gap():
+    import numpy as np
+    from RIFT.misc.placement_selection import choose
+    # A sparse candidate with high tree spread and GP optimism can outrank
+    # plausible points on percentile scores alone.
+    points = np.array([[-2.], [2.], [4.], [-4.], [6.], [-6.]])
+    measured, primary = np.array([[10.]]), np.array([[0.]])
+    training = np.array([[-10.], [10.]])
+    x = np.array([[-10.], [10.], [0.], [8.], [9.], [-9.]])
+    rf = np.array([260., 259., 205., 204., 203., 202.])
+    gp = rf.copy()
+    gp[2] = 300
+    spread = np.array([1., 1., 10., 2., 3., 4.])
+    args = (points, measured, primary, training, x)
+    for offset in (0, -10000, 10000):
+        picks, rows = choose(*args, rf + offset, gp + offset, spread, 2, 5)
+        assert sorted(picks) == [0, 1]
+        assert rows[2]["likelihood_factor"] == pytest.approx(np.exp(-54), abs=0)

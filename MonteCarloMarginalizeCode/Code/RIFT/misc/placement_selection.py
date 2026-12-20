@@ -94,7 +94,14 @@ def choose(physical, measured, primary, training, x, rf, gp, spread, count, digi
     def rank(values):
         return rankdata(values[eligible]) / len(eligible)
 
-    base = rank(np.minimum(rf, gp)) * (1 + rank(disagreement) + rank(spread) + rank(coverage))
+    lower = np.minimum(rf, gp)
+    base = rank(lower) * (1 + rank(disagreement) + rank(spread) + rank(coverage))
+    # A rank alone can make a 50-nat loss look like one step. Discount
+    # points below the last slot by the relative conservative likelihood.
+    # A single optimistic prediction cannot set the scale for the batch.
+    cutoff = np.partition(lower[eligible], -count)[-count]
+    penalty = np.exp(np.minimum(lower[eligible] - cutoff, 0.0))
+    base *= penalty
     # Space the actual ILE points, including spins absent from the fit.
     reference = np.vstack((primary, physical[eligible]))
     units = reference.std(axis=0)
@@ -103,7 +110,8 @@ def choose(physical, measured, primary, training, x, rf, gp, spread, count, digi
     distance = cKDTree(primary / units).query(pool)[0]
     rows = [dict(index=i, rf=float(rf[i]), gp=float(gp[i]), spread=float(spread[i]),
                  disagreement=float(disagreement[i]), coverage=float(coverage[i]),
-                 base=float(b)) for i, b in zip(eligible, base)]
+                 base=float(b), likelihood_factor=float(factor))
+            for i, b, factor in zip(eligible, base, penalty)]
     picks = []
     available = np.ones(len(eligible), dtype=bool)
     for _ in range(count):

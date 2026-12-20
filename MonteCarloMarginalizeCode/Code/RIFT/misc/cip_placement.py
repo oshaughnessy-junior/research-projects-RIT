@@ -86,13 +86,33 @@ def arguments(stage, lane, training_box=False):
     return (args + " --fit-method gp-matern --gp-matern-projection "
             + lane.model.split("-")[-1] + f" --gp-matern-max-train-points {lane.rank}")
 
+def check_ile(args):
+    """Validate the likelihood path before scheduling any additional points."""
+    flags = set(shlex.split(args))
+    if "--vectorized" not in flags or not flags.intersection({"--time-marginalization", "-m"}):
+        raise ValueError("--cip-placement requires --time-marginalization --vectorized")
+    if flags.intersection({"--zero-likelihood", "--calibration-dump-responsibilities"}):
+        raise ValueError("--cip-placement requires measured marginal likelihoods")
+    if "--gpu" not in flags:
+        if not flags.intersection({"--rotation-slow", "--freqresponse"}):
+            raise ValueError("--cip-placement requires --gpu --force-xpy even on CPU")
+    elif "--force-xpy" not in flags:
+        args += " --force-xpy "
+    return args
+
+
 def seeded_ile(args, copies):
     """Split a literal seed across auxiliary jobs and their Condor copies."""
-    pattern = r"(?<!\S)--seed(?:=|\s+)([0-9]+)(?!\S)"
+    if copies < 1:
+        raise ValueError("placement requires at least one ILE copy")
+    pattern = r"""(?<!\S)--seed(?:=|\s+)(['"]?)([0-9]+)\1(?!\S)"""
     matches = re.findall(pattern, args)
+    flags = [s for s in shlex.split(args) if s.partition("=")[0] == "--seed"]
+    if len(matches) != len(flags) or len(matches) > 1:
+        raise ValueError("placement needs a single literal nonnegative --seed or no seed")
     if not matches:
         return args, None
-    seed = int(matches[-1])
+    seed = int(matches[0][1])
     # Condor appends an unpadded process number. Fixed-width prefixes
     # keep the concatenation injective and below NumPy's uint32 limit.
     scale = 10 ** (9 - len(str(copies - 1)))
