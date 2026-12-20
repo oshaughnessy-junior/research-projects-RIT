@@ -142,8 +142,9 @@ def init(path, box, grid_header=None, fence=None, **overrides):
     if cfg["min_extension"] < 1:
         raise ValueError("min_extension must be at least 1, or a frozen round may never grow")
     cfg["box"] = box.to_json()
-    cfg["grid_header"] = list(grid_header or GRID_HEADER)
-    if cfg["grid_header"][-1].split()[1:] != ["lnL", "sigma_lnL"] + list(GRID_COLUMNS):
+    default_header = ["# RIFT_HYPERPIPELINE_V1", "# lnL sigma_lnL " + " ".join(box.grid_columns)]
+    cfg["grid_header"] = list(grid_header or default_header)
+    if cfg["grid_header"][-1].split()[1:] != ["lnL", "sigma_lnL"] + list(box.grid_columns):
         raise ValueError("unsupported grid columns: %s" % cfg["grid_header"][-1])
     os.makedirs(path, exist_ok=True)
     if fence is not None:
@@ -235,10 +236,11 @@ class Run:
         """The recorded plan of a version.  With a proposal and a size, draws not yet
         planned are made and recorded first."""
         files, covered = self.plan_files(version)
+        plan_cols = ("stream", "index", "ok", "ln_pq", "mc", "delta", "s1z", "s2z") + tuple(self.box.grid_columns)
         if prop is not None and per_stream is not None and covered < per_stream:
             pl = draw_plan(prop, self.box, self.cfg["n_streams"], covered, per_stream)
             lines = ["# RIFT ledger plan, version %d, indices [%d, %d) of %d streams"
-                     % (version, covered, per_stream, self.cfg["n_streams"]), "# " + " ".join(PLAN_COLUMNS)]
+                     % (version, covered, per_stream, self.cfg["n_streams"]), "# " + " ".join(plan_cols)]
             for j in range(len(pl["ok"])):
                 vals = [pl["ln_pq"][j]] + list(pl["a"][j]) + list(pl["grid"][j])
                 lines.append("%d %d %d " % (pl["stream"][j], pl["index"][j], pl["ok"][j])
@@ -259,7 +261,7 @@ class Run:
             want = np.repeat(np.arange(self.cfg["n_streams"]), hi - lo), np.tile(np.arange(lo, hi), self.cfg["n_streams"])
             # the hash is absent in a run made before it was recorded; the row check still holds there
             cut = os.path.exists(f + ".sha256") and open(f + ".sha256").read().strip() != sha256_file(f)
-            if cut or part.shape != (len(want[0]), len(PLAN_COLUMNS)) or not (
+            if cut or part.shape != (len(want[0]), len(plan_cols)) or not (
                     np.array_equal(np.sort(part[:, 0] * 10 ** 9 + part[:, 1]), want[0] * 10 ** 9 + want[1])):
                 raise SystemExit("plan file %s does not hold draws [%d, %d) of %d streams; it was cut or edited"
                                  % (f, lo, hi, self.cfg["n_streams"]))
@@ -267,7 +269,7 @@ class Run:
         t = np.vstack(parts)
         t = t[np.lexsort((t[:, 1], t[:, 0]))]
         return dict(stream=t[:, 0].astype(int), index=t[:, 1].astype(int), ok=t[:, 2] > 0.5, ln_pq=t[:, 3],
-                    a=t[:, 4:8], grid=t[:, 8:16])
+                    a=t[:, 4:8], grid=t[:, 8:8 + len(self.box.grid_columns)])
 
     # ---- ledger ----------------------------------------------------------------
 
@@ -320,7 +322,12 @@ class Run:
                 out[j] = -np.inf
                 continue
             pt, g = np.asarray(r.get("point", []), dtype=float), pl["grid"][j]
-            if pt.shape != (8,) or np.any(np.abs(pt[:2] / g[:2] - 1) > 1e-9) or np.any(np.abs(pt[2:] - g[2:]) > 1e-9):
+            n_grid = len(self.box.grid_columns)
+            bad_pt = (pt.shape != (n_grid,) or np.any(np.abs(pt[:2] / g[:2] - 1) > 1e-9)
+                      or np.any(np.abs(pt[2:8] - g[2:8]) > 1e-9))
+            if not bad_pt and n_grid > 8:
+                bad_pt = bool(np.any(np.abs(pt[8:] - g[8:]) > 1e-9 + 1e-9 * np.abs(g[8:])))
+            if bad_pt:
                 raise SystemExit("row %s does not carry its key's point %s" % (r, list(g)))
             out[j] = val
         return out

@@ -1,0 +1,195 @@
+"""Tests for tidal priors, OSG container-manifest submit, and BasicIteration/add-extrinsic ledger runs."""
+import json
+import os
+import subprocess
+import sys
+
+import numpy as np
+import pytest
+
+from ledger_common import CODE, ILE_EXE, run_bounded
+from RIFT import lalsimutils
+from RIFT.ledger import controller, extrinsic, ospool, proposal, rundir, space
+from RIFT.ledger.backends._cpu_precompute import _make_waveform_params
+
+
+def test_tidal_box_grid_and_lambda_tilde_parity():
+    box = space.Box([1.1, 1.4], [0.20, 0.25], 0.05, lambda1_range=[0.0, 5000.0], lambda2_range=[0.0, 5000.0])
+    assert box.has_tides and box.b_uniforms == 6 and len(box.grid_columns) == 10
+    reloaded = space.Box.from_json(box.to_json())
+    assert reloaded.has_tides and reloaded.lambda1_range == (0.0, 5000.0) and reloaded.lambda2_range == (0.0, 5000.0)
+
+    prop = proposal.PriorProposal(box, seed=42)
+    pl = proposal.draw_plan(prop, box, n_streams=2, lo=0, hi=16)
+    g = pl["grid"][pl["ok"]]
+    assert g.shape[1] == 10
+    assert np.all((g[:, 8] >= 0.0) & (g[:, 8] <= 5000.0))
+    assert np.all((g[:, 9] >= 0.0) & (g[:, 9] <= 5000.0))
+
+    a2, b2 = space.from_grid(g)
+    np.testing.assert_allclose(space.to_grid(a2, b2), g, rtol=1e-12, atol=1e-12)
+
+    s = space.summaries(g)
+    ref_lt, ref_dlt = lalsimutils.tidal_lambda_tilde(g[:, 0], g[:, 1], g[:, 8], g[:, 9])
+    np.testing.assert_allclose(s["lambda_tilde"], ref_lt, rtol=1e-12, atol=1e-12)
+    np.testing.assert_allclose(s["delta_lambda_tilde"], ref_dlt, rtol=1e-12, atol=1e-12)
+
+
+def test_rundir_parses_tidal_cip_options_and_refuses_missing_bounds():
+    base = [
+        "--mc-range", "[1.15,1.25]", "--eta-range", "[0.20,0.25]", "--chi-max", "0.05",
+        "--use-precessing", "--parameter", "mc", "--parameter", "delta_mc",
+        "--parameter", "chi1", "--parameter", "chi2", "--parameter", "cos_theta1",
+        "--parameter", "cos_theta2", "--parameter", "phi1", "--parameter", "phi2",
+        "--parameter", "lambda1", "--parameter", "lambda2",
+    ]
+    box = rundir.box_from_cip_tokens(base + ["--lambda-max", "5000", "--lambda-small-max", "4000"])
+    assert box.has_tides and box.lambda1_range == (0.0, 5000.0) and box.lambda2_range == (0.0, 4000.0)
+
+    nsbh = rundir.box_from_cip_tokens(base + ["--lambda1-range", "[0,0]", "--lambda2-range", "[0,5000]"])
+    assert nsbh.has_tides and nsbh.lambda1_range == (0.0, 0.0) and nsbh.lambda2_range == (0.0, 5000.0)
+
+    with pytest.raises(SystemExit, match="lambda1 needs"):
+        rundir.box_from_cip_tokens(base)
+
+    # BasicIteration synthesized header (path=None) matches box columns
+    hdr = rundir.grid_header(None, box=box)
+    assert hdr[-1].split()[1:] == ["lnL", "sigma_lnL"] + list(space.TIDAL_GRID_COLUMNS)
+
+
+def test_make_waveform_params_sets_lambdas_for_10_col_row():
+    cfg = dict(approx="IMRPhenomPv2_NRTidalv2", ampO=-1, phaseO=7, taper=0,
+               fmin_template=20.0, reference_freq=100.0, event_time=1126259462.4)
+    p8 = _make_waveform_params([1.4, 1.3, 0.0, 0.0, 0.01, 0.0, 0.0, -0.01], cfg, 1.0 / 4096.0, 1.0 / 32.0)
+    assert p8.lambda1 == 0.0 and p8.lambda2 == 0.0
+    p10 = _make_waveform_params([1.4, 1.3, 0.0, 0.0, 0.01, 0.0, 0.0, -0.01, 420.5, 610.25], cfg, 1.0 / 4096.0, 1.0 / 32.0)
+    assert p10.lambda1 == pytest.approx(420.5) and p10.lambda2 == pytest.approx(610.25)
+
+
+def test_tidal_extrinsic_posterior_table_appends_tidal_columns():
+    g = np.array([[1.4, 1.3, 0.0, 0.0, 0.01, 0.0, 0.0, -0.01, 400.0, 600.0]])
+    rec = [dict(ra=[0.5], dec=[0.2], tgeo=[0.0], phiorb=[0.1], incl=[0.4], psi=[0.3], dist=[40.0], lnL_draw=[100.0])]
+    text, _, _ = extrinsic.posterior_table(g, rec, np.array([0.0]), n_out=1, rng=np.random.default_rng(1),
+                                           event_time=1126259462.4, n_eff=10.0)
+    lines = text.strip().splitlines()
+    assert lines[0].endswith("lambda1 lambda2 lambda_tilde delta_lambda_tilde")
+    vals = [float(x) for x in lines[1].split()]
+    ref_lt, ref_dlt = lalsimutils.tidal_lambda_tilde(1.4, 1.3, 400.0, 600.0)
+    assert vals[-4:] == pytest.approx([400.0, 600.0, float(ref_lt), float(ref_dlt)])
+
+
+def test_tidal_end_to_end_fake_resident_run_certifies_and_verifies(tmp_path):
+    run_dir = tmp_path / "tidal_run"
+    env = dict(os.environ, PYTHONPATH=CODE, OMP_NUM_THREADS="1")
+    cmd = [
+        sys.executable, os.path.join(CODE, "bin", "rift-run"),
+        "--run-dir", str(run_dir),
+        "--resident-backend", "fake",
+        "--mc-range", "[21.4,42.0]", "--eta-range", "[0.0454,0.25]", "--chi-max", "0.99",
+        "--lambda1-range", "[0,5000]", "--lambda2-range", "[0,5000]",
+        "--set", "learn_per_stream=40", "--set", "frozen_per_stream=60",
+        "--set", "target_n_eff=80", "--set", "lnz_tol=0.2", "--set", "min_bin_n_eff=0",
+    ]
+    out = run_bounded(cmd, cwd=str(tmp_path), env=env, text=True, stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
+    assert out.returncode == 0, out.stdout[-2000:]
+    cert = json.load(open(run_dir / "certificate.json"))
+    assert cert["certified"] and "lambda_tilde" in cert["estimate"]["params"]
+    samples = np.loadtxt(run_dir / "posterior_samples.dat", comments="#", ndmin=2)
+    assert samples.shape[1] == 12  # lnL, sigma_lnL, + 10 tidal grid columns
+    ver = run_bounded([sys.executable, os.path.join(CODE, "bin", "rift-run"), "verify", "--run-dir", str(run_dir)],
+                      cwd=str(tmp_path), env=env, text=True, stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
+    assert ver.returncode == 0, ver.stdout[-2000:]
+
+
+def test_ospool_write_submit_supports_container_manifest_and_igwn_classads(tmp_path):
+    run_dir = tmp_path / "osg_run"
+    run_dir.mkdir()
+    manifest = tmp_path / "family.yaml"
+    manifest.write_text(
+        "version: 1\n"
+        "capability_attr: GPUs_Capability\n"
+        "fallback: cpu\n"
+        "containers:\n"
+        "- label: cpu\n"
+        "  image: osdf:///igwn/cit/staging/pe.testing/rift-cpu.sif\n"
+        "- label: legacy\n"
+        "  image: osdf:///igwn/cit/staging/pe.testing/rift-cuda118.sif\n"
+        "  cuda_capability_min: 6.1\n"
+        "  cuda_capability_max: 9\n"
+        "- label: modern\n"
+        "  image: osdf:///igwn/cit/staging/pe.testing/rift-cuda128.sif\n"
+        "  cuda_capability_min: 9\n"
+        "  cuda_capability_max: 12.1\n"
+    )
+    engine = dict(mode="resident", backend="fake", cwd=str(tmp_path), ile_args=[])
+    (run_dir / "engine.json").write_text(json.dumps(engine))
+    out = ospool.write_submit(
+        str(run_dir), fleet=4, image=str(manifest), event_bundle="osdf:///ospool/ap41/data/test/event.tgz",
+        accounting_group="cit.rift", accounting_group_user="richard.oshaughnessy",
+        pools="IGWN", flock_local=False, avoid_hosts=["node508.cluster.ldas.cit"],
+        online_cbc_iir_gpu=False, container_is_common=False,
+    )
+    sub = open(out["submit"]).read()
+    assert "universe                = container" in sub
+    assert "rift-cuda118.sif" in sub and "rift-cuda128.sif" in sub
+    assert "accounting_group        = cit.rift" in sub
+    assert "+POOLS                  = \"IGWN\"" in sub
+    assert "MY.flock_local          = False" in sub
+    assert "+Online_CBC_IIR_GPU_x2200 = False" in sub
+    assert "container_is_common     = False" in sub
+    assert 'TARGET.Machine =!= "node508.cluster.ldas.cit"' in sub
+    assert os.path.isfile(out["dag"]) and "JOB station" in open(out["dag"]).read()
+
+
+def test_pseudo_pipe_basic_iteration_ledger_with_extrinsic_and_osg(tmp_path):
+    import lal
+    from RIFT.misc import hyperpipeline_io
+
+    grid = str(tmp_path / "grid.dat")
+    P = lalsimutils.ChooseWaveformParams()
+    P.m1, P.m2 = 35.0 * lal.MSUN_SI, 30.0 * lal.MSUN_SI
+    P.s1z, P.s2z, P.fref = 0.1, -0.1, 20.0
+    hyperpipeline_io.write_grid_from_P_list(
+        grid, [P], hyperpipeline_io.DEFAULT_BASE_COLUMNS, lal_module=lal, lalsimutils_module=lalsimutils
+    )
+    (tmp_path / "empty.cache").write_text("")
+    manifest = tmp_path / "family.yaml"
+    manifest.write_text(
+        "version: 1\ncapability_attr: GPUs_Capability\nfallback: cpu\ncontainers:\n"
+        "- label: cpu\n  image: osdf:///igwn/rift-cpu.sif\n"
+        "- label: modern\n  image: osdf:///igwn/rift-cuda128.sif\n  cuda_capability_min: 9\n  cuda_capability_max: 12.1\n"
+    )
+    env = dict(os.environ, PYTHONPATH=CODE,
+               PATH=os.pathsep.join([os.path.join(CODE, "bin"), os.path.dirname(sys.executable), os.environ.get("PATH", "")]),
+               RIFT_DAG_BACKEND="local", GW_SURROGATE="", SINGULARITY_RIFT_IMAGE=str(manifest),
+               LIGO_ACCOUNTING="cit.rift", LIGO_USER_NAME="richard.oshaughnessy")
+    base = [
+        sys.executable, os.path.join(CODE, "bin", "util_RIFT_pseudo_pipe.py"), "--manual-initial-grid", grid,
+        "--fake-data-cache", str(tmp_path / "empty.cache"), "--event-time", "1126259462.391",
+        "--manual-ifo-list", "H1,L1", "--approx", "IMRPhenomXPHM", "--assume-precessing", "--fmin-template", "20",
+        "--internal-force-iterations", "2", "--internal-n-evaluations-per-iteration", "4", "--n-output-samples", "7",
+        "--n-output-samples-last", "7", "--ile-jobs-per-worker", "3", "--skip-reproducibility",
+        "--ile-sampler-method", "AV", "--ledger-run",
+    ]
+    # 1. BasicIteration + --add-extrinsic + --use-osg
+    run1 = tmp_path / "basic_osg_extr"
+    out1 = run_bounded(base + ["--use-rundir", str(run1), "--pipeline-builder", "BasicIteration",
+                               "--add-extrinsic", "--use-osg", "--ledger-run-pilots", "2"],
+                       cwd=str(tmp_path), env=env, text=True, stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
+    assert out1.returncode == 0, out1.stdout[-3000:]
+    eng = json.load(open(run1 / "ledger" / "engine.json"))
+    assert eng["backend"] == "cupy-noloop-2dsky" and eng["extrinsic_draws"] == 4
+    pilot_sub = open(run1 / "ledger" / "ospool" / "pilot.sub").read()
+    assert "rift-cuda128.sif" in pilot_sub and "+POOLS                  = \"IGWN\"" in pilot_sub
+    dag = open(run1 / "marginalize_intrinsic_parameters_BasicIterationWorkflow.dag").read()
+    assert "JOB ledger_station" in dag and "JOB ledger_pilots" in dag
+
+    # 2. Hyperpipe + --add-extrinsic (non-OSG) injects resident extrinsic draws and skips legacy extrinsic stage
+    run2 = tmp_path / "hp_extr"
+    out2 = run_bounded(base + ["--use-rundir", str(run2), "--pipeline-builder", "Hyperpipe", "--add-extrinsic"],
+                       cwd=str(tmp_path), env=env, text=True, stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
+    assert out2.returncode == 0, out2.stdout[-3000:]
+    stages = json.load(open(run2 / "terminal_stage_specs.json"))["stages"]
+    assert [s["name"] for s in stages] == ["ledger_run"]
+    assert "--resident-backend cupy-noloop-2dsky" in stages[0]["args"]
+    assert "--resident-extrinsic-draws 4" in stages[0]["args"]
