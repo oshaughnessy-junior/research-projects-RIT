@@ -163,6 +163,56 @@ def test_band_reaching_nyquist(workers, monkeypatch):
     assert b.nodes.min() >= 0 and b.nodes.max() == 16384 - 1 and b.k.max() == 16384 - 1
 
 
+_REAL_SEQUENCE = hetero.lal_sequence_22
+
+
+def _cut_generator(P, freqs):
+    """lalsimulation's sequence, set to zero above a cutoff that falls with total mass.
+
+    lalsimulation returns nonzero IMRPhenomD values at every node here (SPORC job 22237220), so
+    a model with a hard upper cutoff is made by hand.
+    """
+    cut = 700.0 * (REF_ROW[0] + REF_ROW[1]) * lal.MSUN_SI / (P.m1 + P.m2)
+    return np.where(np.asarray(freqs) < cut, _REAL_SEQUENCE(P, freqs), 0.0)
+
+
+def test_reference_that_ends_below_fmax(workers, monkeypatch):
+    stock, het = workers
+    ev = hetero._event_for(CFG)
+
+    def params(row):
+        return cpre._make_waveform_params(row, CFG, 1.0 / SRATE, 1.0 / SEGLEN)
+    heavier = (14.5, 12.5, 0.0, 0.0, 0.06, 0.0, 0.0, -0.02)      # ends below the reference
+    lighter = (13.5, 11.5, 0.0, 0.0, 0.06, 0.0, 0.0, -0.02)      # ends above it
+    r, rc = ev.ratios_from_sequence(params(REF_ROW), generator=_cut_generator)
+    dead = ev._seq0 == 0
+    assert 0 < np.count_nonzero(dead) < len(dead)
+    for m in r:
+        assert np.max(np.abs(r[m] - 1)) < 1e-12 and np.max(np.abs(rc[m] - 1)) < 1e-12     # finite, no 0/0
+    r, _ = ev.ratios_from_sequence(params(heavier), generator=_cut_generator)
+    pos = r[(2, -2)][ev.bins.n_nodes // 2:]
+    assert np.all(np.isfinite(pos)) and np.all(pos[dead] == pos[~dead][-1])
+    with pytest.raises(hetero.ReferenceSupportError):
+        ev.ratios_from_sequence(params(lighter), generator=_cut_generator)
+    # through the worker, a row the reference cannot represent takes RIFT's own precompute
+    monkeypatch.setattr(hetero, "lal_sequence_22", _cut_generator)
+    assert _worst_relative_error(stock((lighter, {}))[0], het((lighter, {}))[0]) == 0.0
+
+
+def test_sequence_ratio_uses_the_configured_reference_frequency(workers):
+    stock, het = workers
+    over = {"reference_freq": 100.0}
+    err = _worst_relative_error(stock((_aligned(NEAR_ROW), over))[0], het((NEAR_ROW, over))[0])
+    print("near-reference relative error at fref 100 Hz %.3e" % err)
+    assert err < TOL_NEAR
+
+
+def test_heterodyned_worker_refuses_extra_waveform_arguments(workers):
+    _, het = workers
+    packed, _ = het((REF_ROW, {"extra_waveform_kwargs": {"extra_waveform_args": {"PhenomXHMReleaseVersion": 122019}}}))
+    assert "extra waveform arguments" in packed["_error"]
+
+
 def test_heterodyned_worker_refuses_inverse_spectrum_truncation(workers):
     _, het = workers
     packed, _ = het((REF_ROW, {"inv_spec_trunc_time": 8.0}))

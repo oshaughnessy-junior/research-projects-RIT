@@ -53,6 +53,10 @@ def phase_bin_edges(fmin, fmax, n_bins, n_dense=200000):
     return np.interp(np.linspace(0, dphi[-1], n_bins + 1), dphi, f)
 
 
+class ReferenceSupportError(ValueError):
+    """The trial waveform has power where the reference waveform is zero."""
+
+
 class _Bins(object):
     """Nodes and bins on the two-sided grid, mirror symmetric in frequency."""
 
@@ -225,7 +229,19 @@ class HeteroEvent(object):
         f1 = self.f_nodes[n1:]
         if not hasattr(self, "_seq0"):
             self._seq0 = gen(self.P_ref, f1)
-        rho = gen(P, f1) / self._seq0
+            if not np.any(self._seq0 != 0):
+                raise ValueError("heterodyne reference waveform is zero at every node")
+        trial = gen(P, f1)
+        live = self._seq0 != 0
+        if np.any(trial[~live] != 0):
+            raise ReferenceSupportError("trial waveform is nonzero above the reference waveform's last frequency")
+        # The reference ends below fMax for a model with a cutoff frequency (IMRPhenomD at
+        # 0.2/M).  The summary data are zero there; nodes above the cutoff take the ratio of
+        # the last node below it, which the bin holding the cutoff interpolates to.
+        rho = np.empty(len(f1), dtype=complex)
+        rho[live] = trial[live] / self._seq0[live]
+        last = np.maximum.accumulate(np.where(live, np.arange(len(f1)), -1))
+        rho[~live] = np.where(last[~live] >= 0, rho[np.maximum(last[~live], 0)], 1.0)
         neg, pos = np.conj(rho[::-1]), rho
         one = np.ones(n1, dtype=complex)
         r = {(2, 2): np.concatenate([neg, one]), (2, -2): np.concatenate([one, pos])}
@@ -289,13 +305,17 @@ class HeteroEvent(object):
 
 
 def lal_sequence_22(P, freqs):
-    """Face-on plus polarization at the given frequencies (lalsimulation, CPU)."""
+    """Face-on plus polarization at the given frequencies (lalsimulation, CPU).
+
+    Reference frequency and LAL dictionary are those RIFT's full-grid generator passes for a
+    frequency-domain model (lalsimutils.hlmoft_FromFD_dict).
+    """
     import lalsimulation as lalsim
     fs = lal.CreateREAL8Vector(len(freqs))
     fs.data[:] = freqs
     hp_, _ = lalsim.SimInspiralChooseFDWaveformSequence(
-        0.0, P.m1, P.m2, 0.0, 0.0, P.s1z, 0.0, 0.0, P.s2z, P.fmin, fl.distMpcRef * 1e6 * lsu.lsu_PC,
-        0.0, getattr(P, "_lal_params", None), P.approx, fs)
+        0.0, P.m1, P.m2, 0.0, 0.0, P.s1z, 0.0, 0.0, P.s2z, P.fref, fl.distMpcRef * 1e6 * lsu.lsu_PC,
+        0.0, P.to_lal_dict(), P.approx, fs)
     return hp_.data.data.copy()
 
 
@@ -392,6 +412,8 @@ def _event_for(cfg):
     import RIFT.ledger.backends._cpu_precompute as cp_
     if float(cfg.get("inv_spec_trunc_time", 0.0)) != 0.0:
         raise ValueError("heterodyned precompute does not apply inverse-spectrum truncation")
+    if cfg.get("extra_waveform_kwargs"):
+        raise ValueError("heterodyned precompute does not apply extra waveform arguments")
     ref = _aligned(cfg["hetero_ref_row"])
     n_bins = int(cfg["hetero_n_bins"])
     P_ref = cp_._make_waveform_params(ref, cfg, cp_._W_DT, cp_._W_DF)
@@ -437,7 +459,12 @@ def worker(args):
             cfg.update(overrides)
         ev = _event_for(cfg)
         P = cp_._make_waveform_params(_aligned(row), cfg, cp_._W_DT, cp_._W_DF)
-        r, rc = ev.ratios_from_sequence(P)
+        try:
+            r, rc = ev.ratios_from_sequence(P)
+        except ReferenceSupportError:
+            # the reference cannot represent this row: RIFT's own precompute, same aligned row
+            packed, _ = cp_._worker_precompute_row((_aligned(row), overrides))
+            return packed, float(time.monotonic() - t0)
         rholms, U, V = ev.evaluate(r, rc)
         q_factor = int(cfg.get("q_time_pregrid_factor", 1))
         packed = {}
