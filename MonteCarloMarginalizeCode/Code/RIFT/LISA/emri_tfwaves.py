@@ -9,6 +9,17 @@ from . import emri_kerr as kerr
 from .emri_kerr import DT, DAY, N, PAD
 
 
+def adaptive_tail_days(centers):
+    """Frozen source-1 rule. Input is (day, mode) unrounded midpoint bins."""
+    centers = np.asarray(centers, dtype=float)
+    if centers.ndim != 2 or not centers.size or not np.isfinite(centers).all():
+        raise ValueError('expected finite daily carrier centers')
+    n = len(centers)
+    crossings = np.flatnonzero(np.any(np.abs(np.diff(centers, axis=0)) >= 8., axis=1))
+    start = min(max(0, n-7), int(crossings[0]) if crossings.size else n)
+    return n-start
+
+
 @dataclass(frozen=True)
 class PreparedResponse:
     """Host intermediates for one fixed source, before TDI contraction and whitening."""

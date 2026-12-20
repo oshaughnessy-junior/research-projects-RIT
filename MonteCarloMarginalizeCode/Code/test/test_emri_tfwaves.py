@@ -186,3 +186,18 @@ def test_independent_parity_rejects_consistent_biased_device_reduction():
     # A curve recalculated from these same device moments agrees but is biased.
     with pytest.raises(AssertionError):
         check_parity(data, model, grid, model, moments, distance_curve(moments, grid), truth)
+
+
+def test_adaptive_drift_boundary_and_floor():
+    centers = np.full((16, 2), 100.1)
+    assert tf.adaptive_tail_days(centers) == 7
+    centers[5:, 1] = 108.05  # Rounding would trigger too early.
+    assert tf.adaptive_tail_days(centers) == 7
+    centers[5:, 1] = 108.1
+    assert tf.adaptive_tail_days(centers) == 12
+    assert tf.adaptive_tail_days(-centers) == 12
+    assert tf.adaptive_tail_days(centers[4:]) == 12
+    assert tf.adaptive_tail_days(centers[:2]) == 2
+    centers[1, 0] = np.nan
+    with pytest.raises(ValueError):
+        tf.adaptive_tail_days(centers)
