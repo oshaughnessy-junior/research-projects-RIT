@@ -303,6 +303,8 @@ def first_start(opts, fence=None):
     elif opts.engine_command:
         engine["command"] = opts.engine_command
     else:
+        if box.has_tides:
+            raise SystemExit("rift-run: tidal priors require a resident backend (--resident-backend cupy-noloop-2dsky or fake)")
         if not (opts.ile_args_file and opts.grid_template):
             raise SystemExit("rift-run: give --ile-args-file and --grid-template, or --engine-command")
         tokens = rundir.read_args_line(opts.ile_args_file)

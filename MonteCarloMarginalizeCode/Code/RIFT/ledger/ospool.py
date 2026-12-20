@@ -920,6 +920,10 @@ def _deterministic_targz(members, dest_dir, prefix):
     return path
 
 
+class _MissingEventFile(SystemExit):
+    """Raised when a relative ILE event file (cache/PSD) is not staged yet."""
+
+
 def build_event_bundle(engine, dest_dir):
     """The files the ILE arguments of `engine` name, at the same relative paths, and the frames
     of each cache under frames/, with the cache rewritten to name them under EVENT_DIR_MARK.
@@ -933,7 +937,7 @@ def build_event_bundle(engine, dest_dir):
         src = os.path.join(cwd, val)
         data = _read(src)
         if data is None:
-            raise SystemExit("ledger ospool: %s, named in the ILE arguments, is not in %s" % (val, cwd))
+            raise _MissingEventFile("ledger ospool: %s, named in the ILE arguments, is not in %s" % (val, cwd))
         if kind == "cache":
             lines = []
             for line in data.decode().splitlines():
@@ -1050,13 +1054,15 @@ def write_submit(run_dir, fleet, image, event_bundle=None, ship_code=False, budg
     os.makedirs(os.path.join(d, "exit"), exist_ok=True)
     log_dir = os.path.abspath(log_dir or os.path.join(d, "logs"))
     os.makedirs(log_dir, exist_ok=True)
+    import RIFT
+    rift_parent = os.path.dirname(os.path.dirname(os.path.abspath(RIFT.__file__)))
     bundle_pre = None
     if event_bundle:
         bundle = event_bundle
     else:
         try:
             bundle = build_event_bundle(engine, d)
-        except SystemExit:
+        except _MissingEventFile:
             if not defer_bundle_if_missing:
                 raise
             # Asimov stages local.cache and XML PSDs in before_submit(), after build_dag().
@@ -1064,6 +1070,7 @@ def write_submit(run_dir, fleet, image, event_bundle=None, ship_code=False, budg
             bundle_pre = os.path.join(d, "make_bundle.sh")
             with open(bundle_pre, "w") as f:
                 f.write("#!/bin/bash\nset -eu\n")
+                f.write("export PYTHONPATH=%s${PYTHONPATH:+:$PYTHONPATH}\n" % shlex.quote(rift_parent))
                 f.write("exec %s -u -m RIFT.ledger.ospool bundle --run-dir %s --dest %s\n"
                         % (shlex.quote(sys.executable), shlex.quote(run_dir), shlex.quote(bundle)))
             os.chmod(bundle_pre, 0o755)
@@ -1079,6 +1086,7 @@ def write_submit(run_dir, fleet, image, event_bundle=None, ship_code=False, budg
     # Resolve container-family manifest (family.yaml) if supplied.
     req_clauses = []
     manifest_req_gpus = None
+    manifest_transfer_override = None
     if image == "vanilla":
         universe_lines = ["universe                = vanilla"]
     else:
@@ -1086,6 +1094,7 @@ def write_submit(run_dir, fleet, image, event_bundle=None, ship_code=False, budg
             build_capability_defined_requirement,
             build_container_image_select,
             build_require_gpus_floor,
+            build_transfer_input_expr,
             is_container_manifest,
             load_container_manifest,
         )
@@ -1101,13 +1110,21 @@ def write_submit(run_dir, fleet, image, event_bundle=None, ship_code=False, budg
                 cap_req = build_capability_defined_requirement(manifest)
                 if cap_req:
                     req_clauses.append(cap_req)
+                tx_expr = build_transfer_input_expr(manifest)
+                if tx_expr:
+                    inputs.append(tx_expr)
+                    manifest_transfer_override = ", ".join(inputs)
         else:
             universe_lines = [
                 "universe                = container",
                 "container_image         = %s" % image,
             ]
 
-    eff_require_gpus = os.environ.get("RIFT_REQUIRE_GPUS") or manifest_req_gpus or require_gpus
+    base_req_gpus = os.environ.get("RIFT_REQUIRE_GPUS") or require_gpus
+    if manifest_req_gpus and base_req_gpus and manifest_req_gpus not in base_req_gpus:
+        eff_require_gpus = "(%s) && (%s)" % (base_req_gpus, manifest_req_gpus)
+    else:
+        eff_require_gpus = base_req_gpus or manifest_req_gpus
     lines = [
         "# RIFT ledger run %s: OSPool/OSG pilots (RIFT/ledger/ospool.py).  Submit from this directory's" % run_dir,
         "# parent with condor_submit (or condor_submit_dag ospool/ledger_osg.dag).",
@@ -1117,6 +1134,9 @@ def write_submit(run_dir, fleet, image, event_bundle=None, ship_code=False, budg
                                                          int(budget), int(engines), poll, python),
         "initialdir              = %s" % run_dir,
         "transfer_input_files    = %s" % ", ".join(inputs),
+    ] + ([
+        "MY.TransferInput        = \"%s\"" % manifest_transfer_override.replace('"', '\\"'),
+    ] if manifest_transfer_override else []) + [
         "transfer_output_files   = pilot_exit.json",
         "transfer_output_remaps  = \"pilot_exit.json = ospool/exit/$(Cluster).$(Process).json\"",
         "should_transfer_files   = YES",
@@ -1203,6 +1223,8 @@ def write_submit(run_dir, fleet, image, event_bundle=None, ship_code=False, budg
         "# Self-contained OSG/OSPool ledger DAG: station (local) + chirp-linked GPU pilots.",
         "JOB station %s" % station_sub,
         "RETRY station 100",
+        "ABORT-DAG-ON station 4 RETURN 4",
+        "ABORT-DAG-ON station 5 RETURN 5",
         "JOB pilots %s" % sub,
         "RETRY pilots 3",
     ]

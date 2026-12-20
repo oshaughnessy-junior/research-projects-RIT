@@ -132,13 +132,81 @@ def test_ospool_write_submit_supports_container_manifest_and_igwn_classads(tmp_p
     sub = open(out["submit"]).read()
     assert "universe                = container" in sub
     assert "rift-cuda118.sif" in sub and "rift-cuda128.sif" in sub
+    assert "MY.TransferInput" in sub and "osdf:///igwn/cit/staging/pe.testing/rift-cuda128.sif" in sub
+    assert "GlobalMemoryMb >= 15000" in sub and "Capability >= 6.1" in sub
     assert "accounting_group        = cit.rift" in sub
     assert "+POOLS                  = \"IGWN\"" in sub
     assert "MY.flock_local          = False" in sub
     assert "+Online_CBC_IIR_GPU_x2200 = False" in sub
     assert "container_is_common     = False" in sub
     assert 'TARGET.Machine =!= "node508.cluster.ldas.cit"' in sub
-    assert os.path.isfile(out["dag"]) and "JOB station" in open(out["dag"]).read()
+    dag_text = open(out["dag"]).read()
+    assert os.path.isfile(out["dag"]) and "JOB station" in dag_text and "ABORT-DAG-ON station 5 RETURN 5" in dag_text
+
+
+def test_review_regressions_pilot_10col_nsbh_bundle_and_refusals(tmp_path):
+    from RIFT.ledger.backends._sky_proposal import plan_pilot_rows, pilot_items_for_lease
+
+    # CRITICAL #1: plan_pilot_rows must preserve all 10 tidal columns (not r[-8:])
+    run_dir = tmp_path / "pilot10"
+    box = space.Box([1.1, 1.4], [0.20, 0.25], 0.05, lambda1_range=[0.0, 5000.0], lambda2_range=[0.0, 5000.0])
+    controller.init(str(run_dir), box, learn_per_stream=8, frozen_per_stream=8)
+    r = controller.Run(str(run_dir))
+    os.makedirs(r.p("plans"), exist_ok=True)
+    pl = r.plan(1, proposal.PriorProposal(box, seed=7), 8)
+    want = [tuple(float(x) for x in g) for g in pl["grid"][pl["ok"]][:4]]
+    got = plan_pilot_rows(str(run_dir), 1, 4)
+    assert got == want and all(len(row) == 10 for row in got)
+    items = pilot_items_for_lease(want, len(want), got, 4, lambda i: f"lease-{i}", lambda row: "recomputed", lambda: False)
+    assert [x[1] for x in items] == [f"lease-{i}" for i in range(4)]
+
+    # HIGH #3: --input-tides accepted, NSBH keeps lambda1=(0,0), stray --lambda-max on BBH stays 8-col
+    common = [
+        "--mc-range", "[1.15,1.25]", "--eta-range", "[0.20,0.25]", "--chi-max", "0.05",
+        "--use-precessing", "--parameter", "mc", "--parameter", "delta_mc",
+        "--parameter", "chi1", "--parameter", "chi2", "--parameter", "cos_theta1",
+        "--parameter", "cos_theta2", "--parameter", "phi1", "--parameter", "phi2",
+    ]
+    nsbh_box = rundir.box_from_cip_tokens(common + ["--input-tides", "--parameter", "lambda2", "--lambda-max", "5000"])
+    assert nsbh_box.has_tides and nsbh_box.lambda1_range == (0.0, 0.0) and nsbh_box.lambda2_range == (0.0, 5000.0)
+    bbh_box = rundir.box_from_cip_tokens(common + ["--lambda-max", "5000"])
+    assert not bbh_box.has_tides
+
+    # HIGH #5: defer_bundle_if_missing never swallows absolute path refusal, and make_bundle.sh executes cleanly
+    abs_dir = tmp_path / "abs_run"
+    abs_dir.mkdir()
+    (abs_dir / "engine.json").write_text(json.dumps(dict(
+        mode="resident", backend="fake", cwd=str(tmp_path), ile_args=["--cache-file", "/abs/local.cache"]
+    )))
+    with pytest.raises(SystemExit, match="absolute path"):
+        ospool.write_submit(str(abs_dir), fleet=1, image="vanilla", defer_bundle_if_missing=True)
+
+    def_dir = tmp_path / "def_run"
+    def_dir.mkdir()
+    (def_dir / "engine.json").write_text(json.dumps(dict(
+        mode="resident", backend="fake", cwd=str(def_dir), ile_args=["--cache-file", "local.cache"]
+    )))
+    out = ospool.write_submit(str(def_dir), fleet=1, image="vanilla", defer_bundle_if_missing=True)
+    assert out["bundle_pre"] and os.path.isfile(out["bundle_pre"])
+    (def_dir / "local.cache").write_text("")
+    res = run_bounded(["bash", out["bundle_pre"]], cwd=str(def_dir), env={"PATH": os.environ["PATH"]},
+                      text=True, stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
+    assert res.returncode == 0 and os.path.isfile(out["event_bundle"]), res.stdout
+
+    # HIGH #6: tidal priors refused with non-resident backend
+    env = dict(os.environ, PYTHONPATH=CODE, OMP_NUM_THREADS="1")
+    nr = run_bounded([
+        sys.executable, os.path.join(CODE, "bin", "rift-run"), "--run-dir", str(tmp_path / "nr_tides"),
+        "--mc-range", "[1.1,1.4]", "--eta-range", "[0.2,0.25]", "--chi-max", "0.05",
+        "--lambda1-range", "[0,5000]", "--lambda2-range", "[0,5000]",
+    ], cwd=str(tmp_path), env=env, text=True, stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
+    assert nr.returncode != 0 and "tidal priors require a resident backend" in nr.stdout
+
+    # MEDIUM #11: sky-proposal none with add-extrinsic and valueless flags fail with SystemExit
+    with pytest.raises(SystemExit, match="sky-proposal none"):
+        rundir.resolve_ledger_run_args("--resident-sky-proposal none", add_extrinsic=True)
+    with pytest.raises(SystemExit, match="requires a value"):
+        rundir.resolve_ledger_run_args("--resident-backend", add_extrinsic=True)
 
 
 def test_pseudo_pipe_basic_iteration_ledger_with_extrinsic_and_osg(tmp_path):

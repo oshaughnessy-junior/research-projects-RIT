@@ -1344,22 +1344,37 @@ if ((opts.ledger_run or opts.ledger_run_args)
         and opts.pipeline_builder not in (None, "BasicIteration", "Hyperpipe")):
     raise SystemExit(
         "pseudo_pipe: --ledger-run requires --pipeline-builder BasicIteration or Hyperpipe")
-if opts.ledger_run and opts.pipeline_builder is None and opts.use_subdags:
-    raise SystemExit(
-        "pseudo_pipe: --ledger-run is not supported with --use-subdags")
-if opts.ledger_run and opts.ile_sampler_method != "AV":
-    raise SystemExit("pseudo_pipe: --ledger-run without --ile-sampler-method AV")
-if opts.ledger_run and opts.use_jax_ile:
-    raise SystemExit("pseudo_pipe: --ledger-run with --use-jax-ile")
-if opts.ledger_run:
-    from RIFT.ledger import rundir as _ledger_rundir
-    _ledger_rundir.resolve_ledger_run_args(
-        opts.ledger_run_args, add_extrinsic=bool(opts.add_extrinsic),
-        use_osg=bool(opts.use_osg), pilots=int(opts.ledger_run_pilots))
 if opts.ledger_run_args and not opts.ledger_run:
     raise SystemExit("pseudo_pipe: --ledger-run-args requires --ledger-run")
 if opts.ledger_run_pilots != 1 and not opts.ledger_run:
     raise SystemExit("pseudo_pipe: --ledger-run-pilots requires --ledger-run")
+if opts.ledger_run:
+    _ledger_bad = [
+        label for active, label in (
+            (opts.use_subdags, "--ledger-run with --use-subdags"),
+            (opts.use_ile_subdags, "--ledger-run with --use-ile-subdags"),
+            (opts.internal_use_amr, "--ledger-run with --internal-use-amr"),
+            (opts.ile_sampler_method != "AV", "--ledger-run without --ile-sampler-method AV"),
+            (opts.use_jax_ile, "--ledger-run with --use-jax-ile"),
+            (opts.ile_zero_likelihood_data_free, "--ledger-run with --ile-zero-likelihood-data-free"),
+            (opts.ledger_run_pilots < 1, "--ledger-run-pilots must be at least 1"),
+            (opts.calibration_reweighting, "--ledger-run with --calibration-reweighting"),
+            (opts.distance_reweighting, "--ledger-run with --distance-reweighting"),
+            (opts.archive_pesummary_label is not None, "--ledger-run with --archive-pesummary-label"),
+            (opts.export_marginal_distance_grid, "--ledger-run with --export-marginal-distance-grid"),
+            (bool(opts.export_distance_slices), "--ledger-run with --export-distance-slices"),
+            (opts.extrinsic_handoff, "--ledger-run with --extrinsic-handoff"),
+            (opts.calmarg_pilot, "--ledger-run with --calmarg-pilot"),
+            (bool(opts.terminal_stage_extra_file) and (opts.use_osg or opts.use_osg_public),
+             "--ledger-run --use-osg with --terminal-stage-extra-file"),
+        ) if active
+    ]
+    if _ledger_bad:
+        raise SystemExit("pseudo_pipe: refusing unsupported options: {}".format(", ".join(_ledger_bad)))
+    from RIFT.ledger import rundir as _ledger_rundir
+    _ledger_rundir.resolve_ledger_run_args(
+        opts.ledger_run_args, add_extrinsic=bool(opts.add_extrinsic),
+        use_osg=bool(opts.use_osg or opts.use_osg_public), pilots=int(opts.ledger_run_pilots))
 
 if (opts.terminal_stage_extra_file
         and opts.pipeline_builder != "Hyperpipe"):
@@ -4197,6 +4212,8 @@ if opts.pipeline_builder == "Hyperpipe":
             opts.ledger_run_args, add_extrinsic=bool(opts.add_extrinsic),
             use_osg=bool(opts.use_osg), pilots=ledger_pilots)
         if opts.use_osg:
+            _osg_disk = opts.internal_ile_request_disk or opts.internal_general_request_disk or "8G"
+            _osg_pools = os.environ.get("RIFT_LEDGER_OSG_POOLS") or ("IGWN" if os.environ.get("LIGO_ACCOUNTING") else None)
             _ledger_rundir.write_basic_ledger_workflow(
                 os.getcwd(),
                 ile_args_file="args_ile.txt",
@@ -4207,15 +4224,15 @@ if opts.pipeline_builder == "Hyperpipe":
                 add_extrinsic=bool(opts.add_extrinsic),
                 use_osg=True,
                 request_memory=int(ile_mem),
-                request_disk=general_request_disk,
+                request_disk=_osg_disk,
                 request_gpu=not opts.ile_no_gpu,
                 retries=int(opts.general_retries),
                 grid_template="proposed-grid.dat",
                 singularity_image=os.environ.get("SINGULARITY_RIFT_IMAGE"),
                 accounting_group=os.environ.get("LIGO_ACCOUNTING"),
                 accounting_group_user=os.environ.get("LIGO_USER_NAME"),
-                pools="IGWN",
-                flock_local=False,
+                pools=_osg_pools,
+                flock_local=(False if _osg_pools == "IGWN" else None),
             )
         else:
             ledger_log_dir = os.path.abspath("ledger_logs")
@@ -4379,9 +4396,11 @@ if opts.pipeline_builder == "Hyperpipe":
         subprocess.run(hyperpipe_cmd, check=True, env=os.environ.copy())
 elif opts.ledger_run:
     from RIFT.ledger import rundir as _ledger_rundir
-    _ile_exe = shutil.which("integrate_likelihood_extrinsic_batchmode") or "integrate_likelihood_extrinsic_batchmode"
+    _ile_exe = opts.ile_exe or shutil.which("integrate_likelihood_extrinsic_batchmode") or "integrate_likelihood_extrinsic_batchmode"
     _ledger_mem = int(opts.internal_ile_request_memory or 4096)
     _ledger_disk = opts.internal_ile_request_disk or opts.internal_general_request_disk or "8G"
+    _osg_pools = (os.environ.get("RIFT_LEDGER_OSG_POOLS")
+                  or ("IGWN" if (opts.use_osg and os.environ.get("LIGO_ACCOUNTING")) else None))
     _ledger_rundir.write_basic_ledger_workflow(
         os.getcwd(),
         ile_args_file="args_ile.txt",
@@ -4399,8 +4418,8 @@ elif opts.ledger_run:
         singularity_image=os.environ.get("SINGULARITY_RIFT_IMAGE"),
         accounting_group=os.environ.get("LIGO_ACCOUNTING"),
         accounting_group_user=os.environ.get("LIGO_USER_NAME"),
-        pools="IGWN" if opts.use_osg else None,
-        flock_local=(False if opts.use_osg else None),
+        pools=_osg_pools,
+        flock_local=(False if _osg_pools == "IGWN" else None),
     )
 else:
     print(cmd)

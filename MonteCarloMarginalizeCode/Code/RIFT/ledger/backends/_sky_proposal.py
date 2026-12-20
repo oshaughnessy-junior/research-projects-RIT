@@ -638,8 +638,8 @@ def run_pilot(
     return prop, diag, kept
 
 
-# Grid columns of a plan file: the last eight (controller.PLAN_COLUMNS ends with GRID_COLUMNS).
-_PLAN_GRID_COLUMNS = 8
+# Leading non-grid columns of a plan file: stream, index, ok, ln_pq, mc, delta, s1z, s2z.
+_PLAN_LEADING_COLUMNS = 8
 
 
 def pilot_version(run_dir: str, sky_refit: str, lease_version: int) -> int:
@@ -661,7 +661,10 @@ def plan_pilot_rows(run_dir: str, version: int, n: int) -> list[tuple[float, ...
         part = np.loadtxt(f, comments="#", ndmin=2)
         for r in part:
             if int(r[2]) == 1:
-                out.append(tuple(float(x) for x in r[-_PLAN_GRID_COLUMNS:]))
+                row = tuple(float(x) for x in r[_PLAN_LEADING_COLUMNS:])
+                if len(row) not in (8, 10):
+                    raise ValueError(f"plan {f!r} has {len(row)} grid columns; expected 8 or 10")
+                out.append(row)
                 if len(out) == n:
                     return out
     return out

@@ -34,6 +34,8 @@ REFLECT = np.array([1.0, -1.0, 1.0, 1.0])     # the fold in delta
 
 
 def _validate_tidal_range(name, rng):
+    if len(rng) != 2:
+        raise ValueError("bad %s range %r (expected [low, high])" % (name, rng))
     lo, hi = float(rng[0]), float(rng[1])
     if not (np.isfinite(lo) and np.isfinite(hi) and 0.0 <= lo <= hi):
         raise ValueError("bad %s range %r" % (name, rng))

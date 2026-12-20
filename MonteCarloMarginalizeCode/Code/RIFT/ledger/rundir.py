@@ -23,7 +23,8 @@ CIP_INERT = {
     "--internal-n-comp": 1, "--tripwire-fraction": 1,
 }
 CIP_PRIOR = {"--mc-range": 1, "--eta-range": 1, "--chi-max": 1, "--chi-small-max": 1, "--use-precessing": 0,
-             "--lambda-max": 1, "--lambda-small-max": 1, "--lambda1-range": 1, "--lambda2-range": 1,
+             "--input-tides": 0, "--lambda-min": 1, "--lambda-max": 1, "--lambda-small-max": 1,
+             "--lambda1-range": 1, "--lambda2-range": 1,
              "--parameter": 1, "--parameter-implied": 1, "--parameter-nofit": 1,
              "--downselect-parameter": 1, "--downselect-parameter-range": 1}
 POLAR_SPINS = {"chi1", "chi2", "cos_theta1", "cos_theta2", "phi1", "phi2"}
@@ -83,31 +84,39 @@ def box_from_cip_tokens(tokens):
         raise SystemExit("ledger run: the final posterior line must sample mc, delta_mc and the polar spin "
                          "coordinates %s (uniform magnitude, isotropic), optionally with %s; it samples %s"
                          % (sorted(POLAR_SPINS), sorted(TIDAL_SAMPLE), sorted(sampled)))
-    chi_max = float(seen.get("--chi-max", ["1"])[0])
-    if "--chi-small-max" in seen and float(seen["--chi-small-max"][0]) != chi_max:
+    def _opt_val(opt):
+        vals = seen.get(opt)
+        if not vals:
+            raise SystemExit("ledger run: option %s requires a value" % opt)
+        return vals[0]
+
+    chi_max = float(_opt_val("--chi-max")) if "--chi-max" in seen else 1.0
+    if "--chi-small-max" in seen and float(_opt_val("--chi-small-max")) != chi_max:
         raise SystemExit("ledger run: --chi-small-max differs from --chi-max")
     l1_range = l2_range = None
-    has_tidal_opt = bool(tidal_sampled or any(k in seen for k in ("--lambda-max", "--lambda-small-max", "--lambda1-range", "--lambda2-range")))
+    has_tidal_opt = bool(tidal_sampled or "--lambda1-range" in seen or "--lambda2-range" in seen)
     if has_tidal_opt:
+        lam_min = float(_opt_val("--lambda-min")) if "--lambda-min" in seen else 0.0
         if "--lambda1-range" in seen:
-            l1_range = tuple(_pair(seen["--lambda1-range"][0]))
-        elif "--lambda-max" in seen:
-            l1_range = (0.0, float(seen["--lambda-max"][0]))
+            l1_range = tuple(_pair(_opt_val("--lambda1-range")))
         elif "lambda1" in tidal_sampled:
-            raise SystemExit("ledger run: tidal parameter lambda1 needs --lambda-max or --lambda1-range")
+            if "--lambda-max" not in seen:
+                raise SystemExit("ledger run: tidal parameter lambda1 needs --lambda-max or --lambda1-range")
+            l1_range = (lam_min, float(_opt_val("--lambda-max")))
         else:
             l1_range = (0.0, 0.0)
         if "--lambda2-range" in seen:
-            l2_range = tuple(_pair(seen["--lambda2-range"][0]))
-        elif "--lambda-small-max" in seen:
-            l2_range = (0.0, float(seen["--lambda-small-max"][0]))
-        elif "--lambda-max" in seen and "lambda2" in tidal_sampled:
-            l2_range = (0.0, float(seen["--lambda-max"][0]))
+            l2_range = tuple(_pair(_opt_val("--lambda2-range")))
         elif "lambda2" in tidal_sampled:
-            raise SystemExit("ledger run: tidal parameter lambda2 needs --lambda-small-max, --lambda-max, or --lambda2-range")
+            if "--lambda-small-max" in seen:
+                l2_range = (lam_min, float(_opt_val("--lambda-small-max")))
+            elif "--lambda-max" in seen:
+                l2_range = (lam_min, float(_opt_val("--lambda-max")))
+            else:
+                raise SystemExit("ledger run: tidal parameter lambda2 needs --lambda-small-max, --lambda-max, or --lambda2-range")
         else:
             l2_range = (0.0, 0.0)
-    box = Box(_pair(seen["--mc-range"][0]), _pair(seen["--eta-range"][0]), chi_max,
+    box = Box(_pair(_opt_val("--mc-range")), _pair(_opt_val("--eta-range")), chi_max,
               lambda1_range=l1_range, lambda2_range=l2_range)
     # a downselect is a cut on the prior support; accept it only where it cannot bind
     eta_lo = box.eta_range[0]
@@ -182,17 +191,31 @@ def resolve_ledger_run_args(raw_args="", add_extrinsic=False, use_osg=False, pil
     """
     tokens = shlex.split(raw_args or "")
     parsed = dict(_options(tokens))
-    backend = parsed.get("--resident-backend", [None])[0]
+
+    def _one(opt):
+        if opt not in parsed:
+            return None
+        if not parsed[opt]:
+            raise SystemExit("pseudo_pipe: --ledger-run-args option %s requires a value" % opt)
+        return parsed[opt][0]
+
+    backend = _one("--resident-backend")
+    sky_prop = _one("--resident-sky-proposal")
     if add_extrinsic:
         if backend is not None and not str(backend).startswith("cupy"):
             raise SystemExit(
                 "pseudo_pipe: --ledger-run with --add-extrinsic requires a CuPy resident backend "
                 "(got --resident-backend %s)" % backend)
+        if sky_prop == "none":
+            raise SystemExit(
+                "pseudo_pipe: --ledger-run with --add-extrinsic cannot use --resident-sky-proposal none")
         if backend is None:
             tokens = ["--resident-backend", "cupy-noloop-2dsky"] + tokens
             backend = "cupy-noloop-2dsky"
         if "--resident-extrinsic-draws" not in parsed:
             tokens = tokens + ["--resident-extrinsic-draws", str(int(default_extrinsic_draws))]
+        else:
+            _one("--resident-extrinsic-draws")
     if use_osg:
         if backend == "none":
             raise SystemExit("pseudo_pipe: --ledger-run with --use-osg requires a resident backend")
@@ -242,6 +265,15 @@ def write_basic_ledger_workflow(
         ile_tokens = read_args_line(ile_args_file)
         lnl_offset = check_ile_tokens(ile_tokens, ile_exe)
         parsed = dict(_options(extra_tokens))
+        allowed_osg_opts = {
+            "--resident-backend", "--resident-sky-proposal", "--resident-extrinsic-draws",
+            "--resident-cupy-tile", "--resident-sky-refit", "--resident-time-quadrature",
+        }
+        unknown_osg = sorted(set(parsed) - allowed_osg_opts)
+        if unknown_osg:
+            raise SystemExit(
+                "pseudo_pipe: --ledger-run --use-osg does not yet forward %s; pass supported resident options "
+                "or initialize with rift-run ospool-submit directly" % ", ".join(unknown_osg))
         backend = parsed.get("--resident-backend", ["cupy-noloop-2dsky"])[0]
         sky = parsed.get("--resident-sky-proposal", ["network-2d"])[0]
         given = {}
@@ -277,8 +309,8 @@ def write_basic_ledger_workflow(
         if backend != "fake":
             engine.update(engine_settings(backend, given))
         os.makedirs(ledger_dir, exist_ok=True)
-        controller.write_atomic(os.path.join(ledger_dir, "engine.json"), json.dumps(engine, indent=1, sort_keys=True))
         if not os.path.exists(os.path.join(ledger_dir, "config.json")):
+            controller.write_atomic(os.path.join(ledger_dir, "engine.json"), json.dumps(engine, indent=1, sort_keys=True))
             controller.init(ledger_dir, box, header, lnl_offset=lnl_offset)
         image = singularity_image or os.environ.get("SINGULARITY_RIFT_IMAGE") or "vanilla"
         is_igwn = (pools == "IGWN")
