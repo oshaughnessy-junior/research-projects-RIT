@@ -147,22 +147,21 @@ peak narrower than the grid spacing weights a draw by where its arrival time fal
 kept extrinsic draws cluster on grid times. `bandlimited` and `peak-local` remove that.
 The setting changes the rows.
 
-### Replacement precompute worker (experimental)
+### Heterodyned precompute (experimental)
 
-The resident CuPy backend builds its CPU precompute pool with RIFT's own worker. Two
-environment variables replace it, each naming an importable `module:function`:
-`RIFT_RESIDENT_PRECOMPUTE_WORKER_FN` and `RIFT_RESIDENT_PRECOMPUTE_INIT_FN`. The worker
-must return what `_cpu_precompute._worker_precompute_row` returns. The names are logged
-and are not written to the ledger, so a certificate does not show which worker made its
-rows.
+`--resident-precompute heterodyne` replaces RIFT's row precompute in the CuPy backend by
+`backends/hetero_precompute.py`. Each mode is written as a reference mode times a ratio
+that is linear between frequency nodes, so the full-grid sums are done once per event.
+`--resident-hetero-ref-row` gives the reference point and `--resident-hetero-n-bins` the
+number of bins. All three are engine settings: they are written to `engine.json` at the
+first start, and a later start that names other values is refused. The certificate
+holds the hash of that file.
 
-`backends/hetero_precompute.py` is one such worker. It writes each mode as a reference
-mode times a ratio that is linear between frequency nodes, so the full-grid sums are done
-once per event. It covers aligned-spin approximants with the (2, ±2) modes and drops a
-row's in-plane spin components. It does not apply inverse-spectrum truncation. The
-reference point comes from `RIFT_RESIDENT_HETERO_REF_ROW`. On a 512 s binary neutron
-star it cut the precompute from 3.7 s to 0.10 s per row and both runs certified
-(RIFT_roboto_paper `analyses/alvey_speedups_20261219`).
+It is an approximation whose error grows away from the reference point. It covers
+aligned-spin approximants with the (2, ±2) modes, drops a row's in-plane spin components
+and refuses inverse-spectrum truncation. On a 512 s binary neutron star it cut the
+precompute from 3.7 s to 0.10 s per row and both runs certified (RIFT_roboto_paper
+`analyses/alvey_speedups_20261219`).
 
 ## Transport
 

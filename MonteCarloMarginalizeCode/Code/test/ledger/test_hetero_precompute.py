@@ -6,8 +6,6 @@ code the heterodyne replaces, not a copy of it.  CPU only, no frames, no GPU.
 """
 from __future__ import annotations
 
-import json
-
 import numpy as np
 import pytest
 
@@ -17,7 +15,7 @@ lalsim = pytest.importorskip("lalsimulation")
 import RIFT.lalsimutils as lsu
 import RIFT.ledger.backends._cpu_precompute as cpre
 import RIFT.ledger.backends.hetero_precompute as hetero
-from RIFT.ledger.backends.cupy_noloop import _precompute_hooks_from_env
+from RIFT.ledger.backends.cupy_noloop import _precompute_pool_setup, cupy_settings
 
 EVENT_TIME = 1400000000.0
 SEGLEN, SRATE, FMIN, FMAX = 8.0, 2048.0, 30.0, 900.0
@@ -35,6 +33,7 @@ CFG = dict(
     approx="IMRPhenomD", ampO=-1, phaseO=-1, taper="TAPER_START", fmin_template=FMIN, reference_freq=FMIN,
     event_time=EVENT_TIME, inv_spec_trunc_time=0.0, internal_data_storage_window_half=0.1, l_max=2,
     data_start_time=EVENT_TIME - SEGLEN + 2.0, data_end_time=EVENT_TIME + 2.0,
+    hetero_ref_row=list(REF_ROW), hetero_n_bins=1000,
 )
 
 
@@ -79,8 +78,6 @@ def workers(event, monkeypatch):
         monkeypatch.setattr(cpre, name, val)
     monkeypatch.setattr(hetero, "_CFG", dict(CFG))
     monkeypatch.setattr(hetero, "_EVS", {})
-    monkeypatch.setenv("RIFT_RESIDENT_HETERO_REF_ROW", json.dumps(REF_ROW))
-    monkeypatch.setenv("RIFT_RESIDENT_HETERO_NBINS", "1000")
     monkeypatch.delenv("RIFT_RESIDENT_HETERO_CACHE", raising=False)
     return cpre._worker_precompute_row, hetero.worker
 
@@ -143,17 +140,19 @@ def test_heterodyned_worker_refuses_inverse_spectrum_truncation(workers):
     assert "inverse-spectrum truncation" in packed["_error"]
 
 
-def test_precompute_hooks_from_env(monkeypatch):
-    monkeypatch.delenv("RIFT_RESIDENT_PRECOMPUTE_WORKER_FN", raising=False)
-    monkeypatch.delenv("RIFT_RESIDENT_PRECOMPUTE_INIT_FN", raising=False)
-    assert _precompute_hooks_from_env() == {}
-    # RIFT's own worker named through the hook is the object the pool uses by default
-    monkeypatch.setenv("RIFT_RESIDENT_PRECOMPUTE_WORKER_FN", "RIFT.ledger.backends._cpu_precompute:_worker_precompute_row")
-    monkeypatch.setenv("RIFT_RESIDENT_PRECOMPUTE_INIT_FN", "RIFT.ledger.backends._cpu_precompute:_worker_init")
-    hooks = _precompute_hooks_from_env()
-    assert hooks == {"worker_fn": cpre._worker_precompute_row, "worker_init_fn": cpre._worker_init}
-    monkeypatch.setenv("RIFT_RESIDENT_PRECOMPUTE_WORKER_FN", "RIFT.ledger.backends.hetero_precompute:worker")
-    assert _precompute_hooks_from_env()["worker_fn"] is hetero.worker
-    monkeypatch.setenv("RIFT_RESIDENT_PRECOMPUTE_WORKER_FN", "no_colon_here")
-    with pytest.raises(ValueError):
-        _precompute_hooks_from_env()
+def test_precompute_setting_selects_the_worker_and_carries_its_settings():
+    base = {"l_max": 2}
+    assert _precompute_pool_setup(cupy_settings({}), base) == (base, {})
+    st = cupy_settings({"precompute": "heterodyne", "hetero_ref_row": list(REF_ROW)})
+    assert st["hetero_n_bins"] == 5000 and st["hetero_ref_row"] == list(REF_ROW)
+    cfg, kw = _precompute_pool_setup(st, base)
+    assert kw == {"worker_fn": hetero.worker, "worker_init_fn": hetero.worker_init}
+    assert cfg == {"l_max": 2, "hetero_ref_row": list(REF_ROW), "hetero_n_bins": 5000}
+    assert base == {"l_max": 2}
+    for bad in ({"precompute": "relbin", "hetero_ref_row": list(REF_ROW)}, {"precompute": "heterodyne"},
+                {"hetero_ref_row": list(REF_ROW)}, {"hetero_n_bins": 5000},
+                {"precompute": "heterodyne", "hetero_ref_row": list(REF_ROW[:7])},
+                {"precompute": "heterodyne", "hetero_ref_row": [0.0] + list(REF_ROW[1:])},
+                {"precompute": "heterodyne", "hetero_ref_row": list(REF_ROW), "hetero_n_bins": 8}):
+        with pytest.raises(ValueError):
+            cupy_settings(bad)

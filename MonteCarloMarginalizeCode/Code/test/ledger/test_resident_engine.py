@@ -831,7 +831,8 @@ def test_resident_settings_recorded_at_first_start_and_read_from_the_record(tmp_
     want = {"pilot_draws": 65536, "pilot_points": 8, "pilot_stages": 2, "pilot_resample": 25000,
             "sky_components": 8, "cupy_tile": 4096, "sky_refit": "once", "target_sigma": None,
             "target_min_draws": None, "target_depth": None, "target_unreferenced": None,
-            "extrinsic_draws": None, "time_quadrature": None}
+            "extrinsic_draws": None, "time_quadrature": None, "precompute": None, "hetero_ref_row": None,
+            "hetero_n_bins": None}
     assert {k: eng.get(k) for k in want} == want
     assert sorted(want) == engine_setting_keys("cupy-noloop-2dsky")
     assert not any(k.startswith("dist_") or k.startswith("xla") for k in eng)
@@ -892,6 +893,30 @@ def test_resident_settings_recorded_at_first_start_and_read_from_the_record(tmp_
                                           "--resident-time-quadrature", "peak-local"] + common))
     assert json.loads((tq_dir / "engine.json").read_text(encoding="utf-8"))["time_quadrature"] == "peak-local"
     assert cupy_settings({})["time_quadrature"] is None
+    # The heterodyned precompute is recorded with its reference and bins; a later start that names
+    # another reference is refused; a record made before the setting existed reads as RIFT's own.
+    het_dir = tmp_path / "cupy_het"
+    ref = "14,12,0,0,0.05,0,0,-0.03"
+    cli.first_start(_parse_rift_run(cli, ["--run-dir", het_dir, "--resident-backend", "cupy-noloop-2dsky",
+                                          "--resident-precompute", "heterodyne", "--resident-hetero-ref-row", ref] + common))
+    eng_h = json.loads((het_dir / "engine.json").read_text(encoding="utf-8"))
+    assert ((eng_h["precompute"], eng_h["hetero_ref_row"], eng_h["hetero_n_bins"])
+            == ("heterodyne", [14.0, 12.0, 0.0, 0.0, 0.05, 0.0, 0.0, -0.03], 5000))
+    cli.check_resident_settings(_parse_rift_run(cli, ["--run-dir", het_dir, "--resident-hetero-ref-row", ref]), eng_h)
+    try:
+        cli.check_resident_settings(_parse_rift_run(cli, ["--run-dir", het_dir, "--resident-hetero-ref-row",
+                                                          "14.1,12,0,0,0.05,0,0,-0.03"]), eng_h)
+    except SystemExit as exc:
+        assert "--resident-hetero-ref-row" in str(exc)
+    else:
+        raise AssertionError("a later start changed the heterodyne reference")
+    try:
+        cli.check_resident_settings(_parse_rift_run(cli, ["--run-dir", run_dir, "--resident-precompute", "heterodyne"]), eng)
+    except SystemExit as exc:
+        assert "--resident-precompute" in str(exc)
+    else:
+        raise AssertionError("a later start turned the heterodyned precompute on")
+    assert cupy_settings({})["precompute"] is None
     for bad in ({"target_min_draws": 4096}, {"target_sigma": 0.0}, {"target_sigma": 0.1, "target_min_draws": 0},
                 {"target_depth": 20.0}, {"target_sigma": 0.1, "target_depth": -1.0},
                 {"target_unreferenced": "floor"}, {"target_sigma": 0.1, "target_unreferenced": "cap"},
