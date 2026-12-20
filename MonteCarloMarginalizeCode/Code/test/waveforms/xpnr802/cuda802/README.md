@@ -172,7 +172,7 @@ writes. These are separate diagnostic groups, not GPU event timings.
 cp "$probe/profile_worker.c" .
 mkdir stages
 cd stages
-cp ../{profile_worker.c,worker.c,request.h,setup.c,device.py,worker.py,wide.py,check*.py} .
+cp ../{profile_worker.c,worker.c,costs.h,request.h,setup.c,device.py,worker.py,wide.py,check*.py} .
 gcc -std=gnu11 -DXPNR_CUDA -O2 -I../include -I"$E/include" -c profile_worker.c
 gcc -Wl,--export-dynamic-symbol=XLALSimInspiralSpinTaylorPNEvolveOrbit profile_worker.o ../seeds.o ../orbit.o ../worker_orbit.o -L"$E/lib" -llalsimulation -llal -lgsl -lm -L"$CUDA_PATH/lib64" -lcudart -lstdc++ -o worker802
 "$E/bin/python" -u - <<'PY' >stages.log 2>&1
@@ -252,7 +252,7 @@ This last comparison is diagnostic only.
 ```bash
 cp "$probe/profile_worker.c" .
 mkdir -p stages; cd stages
-cp ../{profile_worker.c,worker.c,request.h,share.h,setup.c,device.py,worker.py,wide.py,check*.py} .
+cp ../{profile_worker.c,worker.c,costs.h,request.h,share.h,setup.c,device.py,worker.py,wide.py,check*.py} .
 gcc -std=gnu11 -DSHARE_ORBITS -DXPNR_CUDA -O2 -I../include -I"$E/include" -c profile_worker.c
 gcc -Wl,--wrap=IMRPhenomX_PNR_GeneratePNRAngleInterpolants,--wrap=fwrite,--export-dynamic-symbol=XLALSimInspiralSpinTaylorPNEvolveOrbit profile_worker.o ../seeds.o ../orbit.o ../worker_orbit.o -L"$E/lib" -llalsimulation -llal -lgsl -lm -L"$CUDA_PATH/lib64" -lcudart -lstdc++ -o worker802
 export TRACE_KEYS=1
@@ -397,7 +397,7 @@ now works on its own copy. The IPC orbit object uses the same three
 groups per binary as its caller.
 
 This synthetic test keeps the dense modes on device, batches conditioning
-and both correlations in groups of eight, and shares overlaps for the two
+and both correlations in groups of four, and shares overlaps for the two
 detectors with identical weights. It computes the conjugate spectrum by
 reversing signed bins and conjugating. Only U and V omit zero weights.
 Host code supplies bounds and Wigner matrices. The sampled (2,2) beta at
@@ -407,9 +407,40 @@ by the binary parameters and grid. No mode or detector bank is cached.
 
 Before profiling, check both grids against dense LAL, run NoLoop on
 five anchors per grid, and compare all six returned arrays per binary
-against serial conditioning at chunk sizes eight and seven. The timing
+against serial conditioning at chunk sizes four, seven and eight. The timing
 columns follow check_ipc.py. Serial uses the original per-binary path.
 Miss transfers detector inputs once per group of 32 and fills a fresh
 angle cache. Hit reuses those angles for identical inputs. Each route
 includes worker requests and the full Q/U/V return. Ignore repetition
 zero and compare total wall times within a run.
+
+The T4 kernel reuses the derivative at the accepted endpoint, or the
+unchanged start on rejection. This relies on the pinned autonomous RHS
+and on prev_domega being used only by the stopping test. The CUDA seed
+routine returns the quadrupole phase fit and time shift for the asymmetric
+connection. Rebuild all objects together because this changes its C ABI.
+
+The batched route queues the conditioning FFTs before evaluating the
+exact CPU opening angles for each chunk. It keeps packed bin order
+and compensates for the odd time roll on the longer grid. Run
+`"$E/bin/python" check_roll.py` for the independent time-domain control.
+It also preweights the two detector inputs once and reuses gathered
+active bins. The worker rejects grid changes on live packets.
+
+For diagnostics only, build in separate scratch with XPNR_COSTS=1
+in addition to the two build switches above. Each stderr cost row
+reports the point count and wall seconds for all share rounds, the
+nested spin launch through blocking status return, CPU seed fits,
+seed submission including any stalls, and total worker time through
+seed synchronization before pipe output. These intervals overlap.
+Use an uninstrumented build for throughput. To isolate preparation run
+
+    "$E/bin/python" -u - <<'PY'
+    from check_batch import Worker, points, clock
+    for t in (8, 16):
+        with Worker(resident=True) as w:
+            for i in range(4):
+                start = clock()
+                packets = w.prepare(points(t))
+                print("prepare", t, i, clock() - start)
+    PY

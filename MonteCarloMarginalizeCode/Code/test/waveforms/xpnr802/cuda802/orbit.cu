@@ -25,8 +25,11 @@ __device__ void evolve(Params p, Start initial, double dt, double *out, Status *
     out[0]=0;
     for(int i=0;i<N;i++) out[1+i]=y[i]=initial.y[i];
     status->count=0;
+    // A rejection leaves y unchanged. On acceptance stage 6 already
+    // evaluated the autonomous T4 RHS at tmp. The stopping test changes
+    // prev_domega, used only by the stopping test in this pinned RHS.
+    if(gpuSpinTaylorT4DerivativesAvg(t,y,k[0],&p))return;
     for(int step=0;step<100000;step++){
-        if(gpuSpinTaylorT4DerivativesAvg(t,y,k[0],&p))return;
         #define STAGE(j,expr) do { \
             for(int i=0;i<N;++i) tmp[i]=y[i]+h*(expr); \
             if(gpuSpinTaylorT4DerivativesAvg(t,tmp,k[j],&p)) return; \
@@ -66,7 +69,7 @@ __device__ void evolve(Params p, Start initial, double dt, double *out, Status *
             status->reason=reason;
             return;
         }
-        for(int i=0;i<N;i++) y[i]=tmp[i];
+        for(int i=0;i<N;i++){ y[i]=tmp[i]; k[0][i]=k[6][i]; }
         if(err<.5)h*=fmin(5.,fmax(1.,.9/pow(err,1./6)));
     }
 }
@@ -115,6 +118,7 @@ extern "C" int integrate_cuda(Params *p,double *y,double dt,REAL8Array **output,
 #endif
 #ifdef XPNR_WORKER
 #include "request.h"
+#include "costs.h"
 
 extern "C" void resolve(Request *queue,int n) {
     // Reuse the high-water allocation until the worker exits. Each solve
@@ -136,9 +140,11 @@ extern "C" void resolve(Request *queue,int n) {
         input[i].dt=queue[i].dt;
     }
     CUDA(cudaMemcpy(jobs,input.data(),n*sizeof(Job),cudaMemcpyHostToDevice));
+    BEGIN_COST(kernel_start);
     batch<<<n,1>>>(jobs,rows,results);
     CUDA(cudaGetLastError());
     CUDA(cudaMemcpy(status.data(),results,n*sizeof(Status),cudaMemcpyDeviceToHost));
+    ADD_COST(1,kernel_start);
     std::vector<double> buf;
     for(int i=0;i<n;i++){
         const int len=status[i].count;

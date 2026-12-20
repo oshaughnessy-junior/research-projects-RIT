@@ -4,6 +4,7 @@
 #include "LALSimIMRPhenomX_PNR.h"
 #include <thrust/complex.h>
 #include <cuda_runtime.h>
+#include "costs.h"
 
 using Complex=thrust::complex<double>;
 template<class V>
@@ -73,13 +74,18 @@ extern "C" void publish_seeds(void){
 extern "C" void finish_seeds(void){ CUDA(cudaDeviceSynchronize()); }
 #endif
 extern "C" void cuda_seed(IMRPhenomXWaveformStruct *w,LALDict *opts,int l,int k,
-                          int first,int n,double *h,double *phase,size_t wfbytes) {
+                          int first,int n,double *h,double *phase,size_t wfbytes,
+                          IMRPhenomXPhaseCoefficients *ph,double *shift) {
     if(wfbytes!=sizeof(*w) || w->IMRPhenomXPNRForceXHMAlignment)abort();
+    BEGIN_COST(fit_start);
     Fits f{};
     if(l==2 && k==2){
         if(IMRPhenomXGetAmplitudeCoefficients(w,&f.a) || IMRPhenomXGetPhaseCoefficients(w,&f.p))abort();
         IMRPhenomX_Phase_22_ConnectionCoefficients(w,&f.p);
         f.shift=IMRPhenomX_TimeShift_22(&f.p,w);
+        // The same (2,2) connection is needed immediately by asym().
+        *ph=f.p;
+        *shift=f.shift;
         IMRPhenomX_UsefulPowers u;
         IMRPhenomX_Initialize_Powers(&u,w->MfRef);
         f.ref=2*w->phi0+LAL_PI_4-f.shift*w->MfRef-IMRPhenomX_Phase_22(w->MfRef,&u,&f.p,w)/w->eta;
@@ -100,6 +106,8 @@ extern "C" void cuda_seed(IMRPhenomXWaveformStruct *w,LALDict *opts,int l,int k,
         if(f.hm.AmpEMR==1)abort(); // alternate polynomial mutates its coefficients
     }
     f.w=*w;
+    ADD_COST(2,fit_start);
+    BEGIN_COST(launch_start);
     // Seed calls are serialized in the single-threaded helper. Keep
     // scratch space across calls, including alternating grid lengths.
     static Fits *d=nullptr;
@@ -123,6 +131,7 @@ extern "C" void cuda_seed(IMRPhenomXWaveformStruct *w,LALDict *opts,int l,int k,
     CUDA(cudaMemcpy(d,&f,sizeof(f),cudaMemcpyHostToDevice));
     evaluate<<<(n+127)/128,128>>>(d,l,k,first,n,out,unwrapped);
     CUDA(cudaGetLastError());
+    ADD_COST(3,launch_start);
 #ifndef RESIDENT_SEEDS
     CUDA(cudaMemcpy(h,out,n*sizeof(double2),cudaMemcpyDeviceToHost));
     if(l==2 && k==2)CUDA(cudaMemcpy(phase,unwrapped,n*sizeof(double),cudaMemcpyDeviceToHost));

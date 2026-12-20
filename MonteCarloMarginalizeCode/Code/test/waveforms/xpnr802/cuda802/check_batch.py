@@ -23,17 +23,23 @@ def params(p):
     return P
 
 
-def geometry(args, opening, n):
-    rotations = []
+def bounds(args, n):
     cuts = []
     nt = max(int(0.01 * n), int(1 / (25 * c.dt)))
-    for p, beta in zip(args, opening, strict=True):
+    for p in args:
         P = params(p)
         spin = ls.SimInspiralFinalBlackHoleSpinBound(P.s1z, P.s2z)
         bound = ls.SimInspiralMergeTimeBound(
             P.m1, P.m2
         ) + ls.SimInspiralRingdownTimeBound(P.m1 + P.m2, spin)
         cuts.append(min(n - nt, int(n * 0.9) + int((bound + 3 / 25) / c.dt)))
+    return cp.asarray(cuts), nt
+
+
+def geometry(args, opening):
+    rotations = []
+    for p, beta in zip(args, opening, strict=True):
+        P = params(p)
         a, b, g = c.lsu.extract_JL_angles(P, return_inverse=True, opening_angle=beta)
         rotations.append(
             [
@@ -48,22 +54,23 @@ def geometry(args, opening, n):
                 for l, m in device.LMS
             ]
         )
-    return cp.asarray(rotations), cp.asarray(cuts), nt
+    return cp.asarray(rotations)
 
 
-def condition(arr, rot, cuts, nt, t):
+def condition(arr, cuts, nt, t):
     n = t * 4096
     bins = cp.arange(n)
     rise = cp.clip((cp.abs(bins - n // 2) / t / 25 - 0.8) / (1 - 0.8), 0.0, 1.0)
-    y = cp.fft.ifft(
-        cp.fft.ifftshift(arr * (0.5 - 0.5 * cp.cos(cp.pi * rise)), axes=-1), axis=-1
-    )
-    y = cp.roll(y, -int(n * (1 - 0.9)), axis=-1)
+    # Keeping the packed order adds (-1)^j in time. The roll offsets
+    # this modulation by a constant sign, removed in the taper.
+    roll = int(n * (1 - 0.9))
+    y = cp.fft.ifft(arr * (0.5 - 0.5 * cp.cos(cp.pi * rise)), axis=-1)
     stop = cp.clip(cuts[:, None] + nt - 1 - bins, 0, nt)
     window = 0.5 - 0.5 * cp.cos(cp.pi * stop / nt)
     window[:, :nt] = 0.5 - 0.5 * cp.cos(cp.pi * bins[:nt] / nt)
-    y *= window[:, None, :]
-    return rot @ cp.fft.fftshift(cp.fft.fft(y, axis=-1), axes=-1)
+    y = cp.roll(y, -roll, axis=-1)
+    y *= ((-1) ** roll * window)[:, None, :]
+    return cp.fft.fft(y, axis=-1)
 
 
 def plan(fixture, t):
@@ -78,36 +85,41 @@ def plan(fixture, t):
     ):
         raise ValueError("expected two detectors and a common PSD")
     active = cp.asarray(np.flatnonzero(w))
-    return cp.asarray(data), cp.asarray(w), active, cp.arange(-256, 256) % n
+    return (
+        cp.asarray(np.asarray(data) * w * 2),
+        cp.asarray(w),
+        active,
+        cp.arange(-256, 256) % n,
+    )
 
 
 def reduce_banks(h, plan, t):
     d, w, active, idx = plan
     n = h.shape[-1]
-    x = 0.4 * h
-    right = (x[:, :, active] * w[active]).swapaxes(-1, -2)
-    u = (2 / t) * (x[:, :, active].conj() @ right)
+    x = h * 0.4
+    band = x[:, :, active]
+    right = (band * w[active]).swapaxes(-1, -2)
+    u = (2 / t) * (band.conj() @ right)
     # FT(conj h) is the conjugate of the opposite signed bin.
     v = (2 / t) * (x[:, :, (-active) % n] @ right)
     banks = []
+    xc = x.conj()
     for det in d:
-        q = (
-            cp.fft.ifft(2 * x.conj() * det * w, axis=-1)[:, :, idx]
-            * (1 - 2 * (idx & 1))
-            * (n / t)
-        )
+        q = cp.fft.ifft(xc * det, axis=-1)[:, :, idx] * (1 - 2 * (idx & 1)) * (n / t)
         banks.extend([q[:, None], u[:, None, None], v[:, None, None]])
     return banks
 
 
-def batch(args, arr, t, fixture, beta, width=8):
-    rot, cuts, nt = geometry(args, beta, len(arr[0, 0]))
+def batch(args, arr, t, fixture, cache, width=4):
+    cuts, nt = bounds(args, t * 4096)
     grid = plan(fixture, t)
     result = []
     for i in range(0, len(args), width):
         sl = slice(i, i + width)
-        h = condition(arr[sl], rot[sl], cuts[sl], nt, t)
-        result.append(reduce_banks(h, grid, t))
+        h = condition(arr[sl], cuts[sl], nt, t)
+        # Queue the FFTs before the CPU opening-angle calculation.
+        rot = geometry(args[sl], openings(args[sl], cache))
+        result.append(reduce_banks(rot @ h, grid, t))
     return [cp.concatenate(v) for v in zip(*result)]
 
 
@@ -134,13 +146,15 @@ def gates(w, t):
     args = points(t)
     op = cp.empty(len(args))
     packets = w.prepare(args)
+    with np.testing.assert_raises_regex(ValueError, "seed grid mismatch"):
+        wide.twist(packets, 24 - t, policy="shared", worker=w)
     arr, sym = wide.twist(packets, t, both=True, policy="shared", worker=w, opening=op)
     cache = {}
     beta = openings(args, cache)
     assert len(cache) == 32 and openings(args[::-1], cache) == beta[::-1]
     print("angle", t, len(cache), max(abs(op.get() - beta)))
-    rot, cuts, nt = geometry(args[:5], beta[:5], t * 4096)
-    h = condition(arr[:5], rot, cuts, nt, t)
+    cuts, nt = bounds(args[:5], t * 4096)
+    h = geometry(args[:5], beta[:5]) @ condition(arr[:5], cuts, nt, t)
     hc = h[:, :, (-cp.arange(t * 4096)) % (t * 4096)].conj()
     sample = []
     original = c.likelihood
@@ -203,8 +217,8 @@ def gates(w, t):
             print("path", c.nl.__name__, t, i)
     del sym
     old = precompute(args, arr, t, sample[0])
-    for width in (8, 7):
-        new = batch(args, arr, t, sample[0], beta, width)
+    for width in (4, 7, 8):
+        new = batch(args, arr, t, sample[0], {} if width == 4 else cache, width)
         diffs = [
             float(
                 cp.max(
@@ -235,8 +249,7 @@ def profile(w, t, fixture, cache):
             if route == "serial":
                 banks = precompute(args, arr, t, fixture)
             else:
-                beta = openings(args, cache if route == "hit" else {})
-                banks = batch(args, arr, t, fixture, beta)
+                banks = batch(args, arr, t, fixture, cache if route == "hit" else {})
             cp.cuda.get_current_stream().synchronize()
             reduced = clock()
             result = [x.get() for x in banks]

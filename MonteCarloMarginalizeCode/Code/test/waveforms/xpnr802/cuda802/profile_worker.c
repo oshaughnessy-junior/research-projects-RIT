@@ -83,11 +83,12 @@ void timed_resolve(Request *q,int n){
 }
 
 extern void cuda_seed(IMRPhenomXWaveformStruct *,LALDict *,int,int,int,int,
-                      double *,double *,size_t);
+                      double *,double *,size_t,IMRPhenomXPhaseCoefficients *,double *);
 void timed_seed(IMRPhenomXWaveformStruct *w,LALDict *opts,int l,int k,
-                int first,int n,double *seed,double *phase,size_t bytes){
+                int first,int n,double *seed,double *phase,size_t bytes,
+                IMRPhenomXPhaseCoefficients *ph,double *shift){
     double start=now();
-    cuda_seed(w,opts,l,k,first,n,seed,phase,bytes);
+    cuda_seed(w,opts,l,k,first,n,seed,phase,bytes,ph,shift);
     seed_seconds+=now()-start;
 }
 

@@ -4,6 +4,8 @@
 #define XPNR_WORKER
 #include <stdint.h>
 #include <ucontext.h>
+#include "costs.h"
+double costs[4];
 #include "setup.c"
 #include "request.h"
 
@@ -78,6 +80,8 @@ static int representative[MAX_POINTS];
 
 static void request(int count,double x[][12]) {
     int total=0,rounds=0,peak=0,solves=0;
+    BEGIN_COST(start);
+    for(int j=0;j<4;j++)costs[j]=0;
     spin_calls=seed_calls=0;
     for(int i=0;i<count;i++) {
         CHECK(x[i][11]==0.125 || x[i][11]==0.0625);
@@ -112,7 +116,9 @@ static void request(int count,double x[][12]) {
 #ifdef PAIRED_GRIDS
         for(int i=0;i<queued;i++)owner[i]=representative[owner[i]];
 #endif
+        BEGIN_COST(round_start);
         share_round();
+        ADD_COST(0,round_start);
 #else
         resolve(requests,queued);
 #endif
@@ -126,6 +132,10 @@ static void request(int count,double x[][12]) {
     CHECK(solves==spin_calls && seed_calls==(GROUPS==3?5:14)*count && peak==total);
 #ifdef RESIDENT_SEEDS
     finish_seeds();
+#endif
+#ifdef XPNR_COSTS
+    fprintf(stderr,"cost %d %.9f %.9f %.9f %.9f %.9f\n",count,
+            costs[0],costs[1],costs[2],costs[3],stamp()-start);
 #endif
     uint64_t header[]={count,solves,seed_calls,rounds,peak};
     CHECK(fwrite(header,sizeof(header),1,stdout)==1);

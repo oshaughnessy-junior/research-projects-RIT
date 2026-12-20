@@ -23,7 +23,7 @@ extern int spin_calls;
 static int seed_calls;
 static int verify_seeds;
 extern void cuda_seed(IMRPhenomXWaveformStruct *,LALDict *,int,int,int,int,
-                      double *,double *,size_t);
+                      double *,double *,size_t,IMRPhenomXPhaseCoefficients *,double *);
 #endif
 
 #ifdef XPNR_WORKER
@@ -39,11 +39,14 @@ static void emit(const double *x, size_t n) {
 /* 8.0.2 antisymmetric connection constants and the intrinsic alpha.
  * The latter is evaluated directly, not through the twist interpolant. */
 static void asym(IMRPhenomXWaveformStruct *w, IMRPhenomXPrecessionStruct *p,
-                 LALDict *opts, size_t first, size_t n, const double *seed_phase) {
-    IMRPhenomXPhaseCoefficients ph = {0};
+                 LALDict *opts, size_t first, size_t n, const double *seed_phase,
+                 IMRPhenomXPhaseCoefficients ph, double b) {
+    double a0, a1, b0;
+#ifndef XPNR_CUDA
     OK(IMRPhenomXGetPhaseCoefficients(w, &ph));
     IMRPhenomX_Phase_22_ConnectionCoefficients(w, &ph);
-    double b = IMRPhenomX_TimeShift_22(&ph, w), a0, a1, b0;
+    b = IMRPhenomX_TimeShift_22(&ph, w);
+#endif
     OK(IMRPhenomX_PNR_GenerateAntisymmetricPhaseCoefficients(
         &a0, &a1, &b0, .85*w->fRING, 0, b, 1/w->eta, w, p, &ph));
     double meta[] = {a0, a1, b0, p->phiJ_Sf, w->eta, 1-2*w->m2,
@@ -126,13 +129,15 @@ static void packet(double *x, int l, int min_m) {
         COMPLEX16FrequencySeries *h=NULL;
         double map[]={0,0,0};
         const int quad=l==2 && k==2;
+        IMRPhenomXPhaseCoefficients ph={0};
+        double shift=0;
         double *phase=NULL, *seed=NULL;
 #ifdef XPNR_CUDA
         phase=malloc(n*sizeof(*phase));
         seed=malloc(2*n*sizeof(*seed));
         CHECK(seed && phase);
         IMRPhenomXWaveformStruct ref=*w;
-        cuda_seed(w,opts,l,k,first,n,seed,phase,sizeof(*w));
+        cuda_seed(w,opts,l,k,first,n,seed,phase,sizeof(*w),&ph,&shift);
         ++seed_calls;
         if (verify_seeds) {
             if (quad) OK(IMRPhenomXASGenerateFD(&h,&range,&ref,opts));
@@ -154,7 +159,7 @@ static void packet(double *x, int l, int min_m) {
         CHECK(h && h->data->length>=first+n);
         seed=(double *)(h->data->data+first);
 #endif
-        if (quad) asym(w,p,opts,first,n,phase);
+        if (quad) asym(w,p,opts,first,n,phase,ph,shift);
         else {
             map[2]=IMRPhenomXHM_GenerateRingdownFrequency(l,k,w);
             OK(IMRPhenomX_PNR_LinearFrequencyMapTransitionFrequencies(

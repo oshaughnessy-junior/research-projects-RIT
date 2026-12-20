@@ -17,6 +17,7 @@ class Worker:
         self.resident = resident
         self.pointer = 0
         self.current = None
+        self.grids = ()
         compact = compact or resident
         if sum((shared, paired, compact)) > 1:
             raise ValueError("choose one worker")
@@ -35,12 +36,21 @@ class Worker:
         return self
 
     def __exit__(self, exc, *_):
-        if self.pointer:
-            import cupy as cp
+        self.current = None
+        self.grids = ()
+        try:
+            if self.pointer:
+                import cupy as cp
 
-            cp.cuda.runtime.deviceSynchronize()
-            cp.cuda.runtime.ipcCloseMemHandle(self.pointer)
+                try:
+                    cp.cuda.runtime.deviceSynchronize()
+                finally:
+                    cp.cuda.runtime.ipcCloseMemHandle(self.pointer)
+        finally:
             self.pointer = 0
+            self._shutdown(exc)
+
+    def _shutdown(self, exc):
         self.child.stdin.close()
         try:
             code = self.child.wait(timeout=5)
@@ -73,6 +83,7 @@ class Worker:
 
     def prepare(self, points, *, verify=False):
         self.current = None
+        self.grids = ()
         count = len(points)
         if not 1 <= count <= 32:
             raise ValueError("one to 32 binaries required")
@@ -112,5 +123,6 @@ class Worker:
             packets.append(np.frombuffer(b"".join(parts), dtype=np.float64))
         self.stats = header
         if self.resident:
+            self.grids = tuple(params[:, 11])
             self.current = tuple(packets)
         return packets

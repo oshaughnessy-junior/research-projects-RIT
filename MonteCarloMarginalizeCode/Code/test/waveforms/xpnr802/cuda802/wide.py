@@ -205,6 +205,8 @@ def twist(
         or any(a is not b for a, b in zip(worker.current, packets))
     ):
         raise ValueError("stale or reordered seed slots")
+    if worker is not None and any(df * t != 1 for df in worker.grids):
+        raise ValueError("resident seed grid mismatch")
     ptr = 0 if worker is None else worker.pointer
     if worker is not None and (not ptr or policy == "original"):
         raise ValueError("need live resident worker and compact packets")
