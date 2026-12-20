@@ -71,29 +71,88 @@ def _trajectory(source, modes, stop):
     return wave
 
 
+def _finite(label, *values):
+    if not all(np.isfinite(value).all() for value in values):
+        raise ValueError(f'nonfinite {label}')
+
+
+def _strict_arms(stft, wave, strips, keep, kernels):
+    """Single midpoint, level 2. Check each mode *before* merging shared bins.
+
+    tfwaves 1.0.0 compute_arm_response_tf calls nan_to_num before returning.
+    Use its endpoint fits and TD kernels directly so invalid modes cannot vanish.
+    """
+    mid = stft.t_bins
+    modal = wave.compute_amplitudes_and_phases_derivatives(mid)
+    _finite('modal input', *modal)
+    shape = (len(strips), 1)
+    if len(modal) != 4 or any(v.shape != shape for v in modal):
+        raise ValueError('unexpected modal input dimensions')
+    half = stft.half_window_time
+    edges = np.array([mid[0]-half, mid[0]+half])
+
+    def fit(key):
+        for endpoints in stft.response_splines[key](edges):
+            _finite('response endpoints', endpoints)
+            yield kernels._fit_affine_endpoints(
+                endpoints[:1], endpoints[1:], edges[0], edges[1], eval_at=mid[0])
+
+    plus, cross = fit('fplusfcross')
+    fp = np.conj(np.asarray(wave.fact_amplitude_plus)).reshape(-1, 1, 1, 1)
+    fc = np.conj(np.asarray(wave.fact_amplitude_cross)).reshape(-1, 1, 1, 1)
+    value, slope = (fp*p + fc*c for p, c in zip(plus, cross))
+    _finite('polarization response', value, slope)
+    frequencies = stft.f_bins[strips[..., None]]
+
+    def link(delay):
+        carrier, k0, k1, shift = kernels._compute_td_kernels(
+            frequencies, *modal, *delay, mid, half, approx_level=2)
+        _finite('arm kernel', carrier, k0, k1, shift)
+        return carrier*((value-slope*shift)*k0 + slope*k1)
+
+    emitter, receiver = fit('demidrec')
+    contributions = (link(emitter)-link(receiver))/stft.w_sum/stft.dt
+    _finite('arm contribution', contributions)
+    bins, inverse = np.unique(strips.ravel(), return_inverse=True)
+    if not np.array_equal(bins, keep):
+        raise ValueError('tfwaves changed the fixed support')
+    arms = np.zeros((len(bins), 6), dtype=np.complex128)
+    np.add.at(arms, inverse, contributions.reshape(-1, 6))
+    return arms
+
+
 def _window(wave, source, orbit, midpoint, strips, keep):
-    """Isolate the version-specific tfwaves singleton-window and bin conventions."""
-    from tfwaves.stft import ObservationConfig, TimeToTFWaveform
+    from tfwaves import stft as kernels
 
-    class FrozenWindow(TimeToTFWaveform):
-        def get_nonzero_indices(self, f_tau, di):
-            return strips[:, :, None], np.array([0])
-
-    stft = FrozenWindow(np.ones(N), N, 1/DT, wave,
-                        ObservationConfig(str(orbit), midpoint-DAY, 3*N))
+    config = kernels.ObservationConfig(str(orbit), midpoint-DAY, 3*N)
+    stft = kernels.TimeToTFWaveform(np.ones(N), N, 1/DT, wave, config)
     stft._build_response(np.pi/2-source.qS, source.phiS)
     stft._build_response_splines()
     stft.t_bins = np.array([midpoint])
     stft._response.t = stft.t_bins
     stft.t_start = 0.
-    arms, f, t = stft.compute_arm_response_tf(di=5, approx_level=2)
-    order = np.argsort(f)
-    if np.any(t != 0) or not np.array_equal(f[order], keep):
-        raise ValueError('tfwaves changed the fixed support')
-    matrix = stft._get_tdi_matrix('AET2')[f, t]
-    if not np.isfinite(arms).all() or not np.isfinite(matrix).all():
-        raise ValueError('nonfinite arm response or transfer matrix')
-    return arms[order], matrix[order]
+    arms = _strict_arms(stft, wave, strips, keep, kernels)
+    matrix = stft._get_tdi_matrix('AET2')[np.asarray(keep), 0]
+    _finite('arm response or transfer matrix', arms, matrix)
+    return arms, matrix
+
+
+def _check_tail(wave, modes, stop, days):
+    """Include both guards and whole FEW polynomials straddling the edges."""
+    start = (stop-days)*DAY-PAD*DT
+    end = stop*DAY+PAD*DT
+    times = np.asarray(wave.integrator_spline_t)
+    coeff = np.asarray(wave.integrator_spline_phase_coeff)
+    if (times.ndim != 1 or len(times) < 2 or not np.isfinite(times).all()
+            or np.any(np.diff(times) <= 0) or times[0] > start or times[-1] < end
+            or coeff.shape != (len(times)-1, 3, 8)):
+        raise ValueError('invalid spline coverage for padded tail')
+    i = np.searchsorted(times, start, side='right')-1
+    j = np.searchsorted(times, end)
+    bound = kerr._carrier_frequency_bound(times[i:j+1]-times[i], coeff[i:j],
+                                          modes, end-times[i])
+    if 2*DT*bound >= 1:
+        raise ValueError('retained Kerr carrier reaches Nyquist in padded tail')
 
 
 def prepare_tfwaves(source, modes, orbit, observation, *, dense_tail_days=0):
@@ -104,8 +163,8 @@ def prepare_tfwaves(source, modes, orbit, observation, *, dense_tail_days=0):
     """
     if not isinstance(source, kerr.KerrSource):
         raise TypeError('expected KerrSource')
-    modes = kerr._checked_modes(modes)
-    modes = [(l, m, n) for l, m, _, n in modes]
+    lmkn = kerr._checked_modes(modes)
+    modes = [(l, m, n) for l, m, _, n in lmkn]
     first, remainder = divmod(observation.first_sample, N)
     stop = first+len(observation.bins)
     if (observation.dt != DT or observation.samples != N or remainder
@@ -123,6 +182,8 @@ def prepare_tfwaves(source, modes, orbit, observation, *, dense_tail_days=0):
         if version(name) != wanted:
             raise ImportError(f'tfwaves reference requires {name}=={wanted}')
     wave = _trajectory(source, modes, stop)
+    if dense_tail_days:
+        _check_tail(wave, lmkn, stop, dense_tail_days)
     mid = (np.arange(first, stop)+.5)*DAY
     centers = np.asarray(wave.compute_frequencies(mid)).reshape(len(modes), len(mid)).T*DAY
     if not np.isfinite(centers).all() or np.any(centers <= 5) or np.any(centers >= N//2-5):

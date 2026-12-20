@@ -41,6 +41,19 @@ case explicitly, for example with a dense evaluation on the same support.
 Never discard the proposal or redefine the data mask in response to it.
 
 The CPU stage computes level-2 arm responses and AET2 transfer matrices.
+The tfwaves 1.0.0 high-level arm routine replaces NaNs before returning.
+We call the pinned endpoint fits and TD kernels directly and reject
+nonfinite modal inputs, response endpoints, polarization weights, kernel
+outputs and individual arm contributions before accumulating overlapping
+frequency bins. We also check the merged arms and transfer matrices.
+
+For a dense tail we apply the same conservative FEW carrier bound as
+the dense reference. We include both padding regions and every entire
+spline interval that overlaps them or the retained days. The adapter
+rejects incomplete coverage or a bound reaching Nyquist before sampling
+the strain. This can reject a marginal interval outside the precise
+endpoint and does not guarantee that response sidebands are resolved.
+
 The hybrid evaluates the final week at full cadence from the same
 trajectory, conjugates the plugin strain to hp+i hc and applies the
 padded TDI-2 response. It never substitutes reference bins. The device
@@ -72,7 +85,13 @@ python test/emri/compare_tfwaves.py "$ARCHIVE" "$OUT" --device gpu
 ```
 
 The prepared response checks include array-level parity against the
-original tfwaves predictions. Device timings cover host input transfer,
+original tfwaves predictions. Each device run also constructs a separate
+NumPy template from the host inputs. It compares the relative template
+error against 1e-12 and checks independently accumulated moments, both
+the NumPy likelihood and a second quadratic expansion at all 40001 grid
+points, plus direct residual norms at five distances. The absolute
+tolerance is 1e-9 for moments and log likelihoods. These checks run
+outside the timed section. Device timings cover host input transfer,
 projection or contraction, whitening, moments, the 40001-point distance
 curve and direct likelihood at truth. They exclude file setup, waveform
 preparation and subsequent host scoring. The runner synchronizes CUDA

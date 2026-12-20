@@ -9,7 +9,11 @@ import numpy as np
 from RIFT.LISA.emri_kerr import DT, N
 from RIFT.LISA.emri_observation import AETObservation, distance_curve
 from RIFT.LISA.emri_tfwaves import PreparedResponse, prepare_tfwaves
-from source1 import EXPECTED, HASHES, MODES, SOURCE, score
+
+if __package__:
+    from .source1 import EXPECTED, HASHES, MODES, SOURCE, score
+else:
+    from source1 import EXPECTED, HASHES, MODES, SOURCE, score
 
 
 def setup(root, device):
@@ -57,6 +61,34 @@ def load_prepared(path, obs, tail_days):
         return PreparedResponse(1, obs.bins, record['arms'], record['transfer'], record['tail'])
 
 
+def host_template(name, obs, days, models):
+    """Repeat the full projection on NumPy, independent of the device output."""
+    if name != 'dense':
+        return models[name].evaluate(obs)
+    return np.concatenate([obs.project(y, first_sample=i*N)
+                           for i, y in enumerate(days, 1)], axis=1)
+
+
+def check_parity(data, cpu_model, grid, model, moments, curve, at_truth):
+    """Inputs are host arrays. Never seed the reference with device reductions."""
+    r = cpu_model-data
+    expected = np.array([np.sum(abs(data)**2), np.sum((data.conj()*r).real),
+                         np.sum(abs(r)**2)])
+    np.testing.assert_allclose(moments, expected, atol=1e-9, rtol=0, equal_nan=False)
+    rel = np.linalg.norm(model-cpu_model)/np.linalg.norm(cpu_model)
+    if not rel < 1e-12:
+        raise AssertionError(f'template disagreement {rel}')
+    # Different expansion from distance_curve: directly use data/model products.
+    dm = np.sum((data.conj()*cpu_model).real)
+    mm = np.sum(abs(cpu_model)**2)
+    oracle = -.5*(expected[0]-2*dm/grid+mm/grid**2)
+    ids = np.array([0, 19500, 20000, 20500, 40000])
+    direct = np.array([-.5*np.linalg.norm(data-cpu_model/grid[i])**2 for i in ids])
+    for got, want in [(curve, oracle), (curve[ids], direct), (at_truth, direct[2])]:
+        np.testing.assert_allclose(got, want, atol=1e-9, rtol=0, equal_nan=False)
+    return rel, np.max(abs(curve-oracle)), np.max(abs(curve[ids]-direct))
+
+
 def compare(root, prepared, device):
     start = perf_counter()
     obs, reference = setup(root, device)
@@ -78,6 +110,9 @@ def compare(root, prepared, device):
     grid = xp.linspace(.6, 1.4, 40001)
     data = xp.asarray(reference)
     print('setup including files', clock()-start)
+    cpu = setup(root, 'cpu')[0] if device == 'gpu' else obs
+    ratios = np.linspace(.6, 1.4, 40001)
+    np.testing.assert_allclose(host(grid), ratios, rtol=0, atol=5e-16)
     for name in ('dense', 'sparse', 'hybrid'):
         elapsed = []
         for _ in range(4):
@@ -95,8 +130,13 @@ def compare(root, prepared, device):
             raise AssertionError('unexpected device fallback')
         expected = reference if name == 'dense' else np.load(root/(name+'.npy'))
         np.testing.assert_allclose(host(model), expected, atol=1e-9, rtol=1e-7)
-        np.testing.assert_allclose(host(curve), distance_curve(host(moments), host(grid)),
-                                   atol=1e-9, rtol=1e-12)
+        cpu_model = host_template(name, cpu, days, models)
+        errors = check_parity(reference, cpu_model, ratios, host(model), host(moments),
+                              host(curve), host(at_truth))
+        cpu_curve = distance_curve(cpu.distance_moments(reference, cpu_model), ratios)
+        np.testing.assert_allclose(host(curve), cpu_curve, rtol=0, atol=1e-9, equal_nan=False)
+        print(name, 'relative template, max curve and direct residual errors', errors,
+              'max difference from CPU curve', np.max(abs(host(curve)-cpu_curve)))
         result = score(host(moments))
         np.testing.assert_allclose(result, EXPECTED[name], atol=1e-6, rtol=0)
         np.testing.assert_allclose(host(at_truth), result[0], atol=1e-9)

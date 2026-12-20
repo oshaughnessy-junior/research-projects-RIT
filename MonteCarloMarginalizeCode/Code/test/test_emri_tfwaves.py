@@ -1,6 +1,7 @@
 """tfwaves bridge contracts without model downloads or detector dependencies."""
 from dataclasses import replace
 import os
+import sys
 from types import SimpleNamespace
 
 import numpy as np
@@ -72,6 +73,8 @@ def test_switch_reuses_trajectory_and_checks_support(monkeypatch, tmp_path):
         return np.full(len(t), 1-2j)
 
     wave = SimpleNamespace(compute_frequencies=lambda mid: np.full((1, 8), 100/tf.DAY),
+                           integrator_spline_t=np.array([0., 10*tf.DAY]),
+                           integrator_spline_phase_coeff=np.zeros((1, 3, 8)),
                            compute_strain=strain)
     monkeypatch.setattr(tf, '_trajectory', lambda *args: wave)
 
@@ -93,8 +96,93 @@ def test_switch_reuses_trajectory_and_checks_support(monkeypatch, tmp_path):
     assert calls == [1.5*tf.DAY] and prepared.tail.shape[0] == 7
     assert tf.prepare_tfwaves(*args).tail.shape[0] == 0
     assert len(calls) == 9
+    wave.integrator_spline_phase_coeff[0, 0, 1] = 2*np.pi*10*tf.DAY
+    with pytest.raises(ValueError, match='Nyquist'):
+        tf.prepare_tfwaves(*args, dense_tail_days=7)
+    assert len(calls) == 9
+    wave.integrator_spline_phase_coeff.fill(0.)
     wave.compute_frequencies = lambda mid: np.full((1, 8), 101/tf.DAY)
     with pytest.raises(ValueError, match='support changed'):
         tf.prepare_tfwaves(*args)
     with pytest.raises(ValueError, match='seven'):
         tf.prepare_tfwaves(*args, dense_tail_days=1)
+
+
+@pytest.mark.parametrize('field', range(4))
+def test_bad_modal_input_rejected_before_tf_sanitization(field, monkeypatch):
+    # The first amplitude was silently zeroed by tfwaves in the original fault test.
+    modal = [np.ones((2, 1), complex) for _ in range(4)]
+    modal[field][0, 0] = np.nan
+    wave = SimpleNamespace(compute_amplitudes_and_phases_derivatives=lambda tau: modal)
+    # Model the upstream method that masks bad inputs by returning finite zeros.
+    stft = SimpleNamespace(_response=SimpleNamespace(), _build_response=lambda *a: None,
+                           _build_response_splines=lambda: None,
+                           compute_arm_response_tf=lambda **kw: (np.zeros((11, 6)),
+                                                                 np.arange(11), np.zeros(11, int)),
+                           _get_tdi_matrix=lambda *a: np.ones((11, 1, 3, 6)))
+    kernels = SimpleNamespace(ObservationConfig=lambda *a: None, TimeToTFWaveform=lambda *a: stft)
+    monkeypatch.setitem(sys.modules, 'tfwaves', SimpleNamespace(stft=kernels))
+    source = SimpleNamespace(qS=1., phiS=2.)
+    with pytest.raises(ValueError, match='modal input'):
+        tf._window(wave, source, 'orbit', 1.5*tf.DAY, np.tile(np.arange(11), (2, 1)), np.arange(11))
+
+
+def test_strict_arm_merge_and_faults():
+    strips = np.array([np.arange(11), np.arange(1, 12)])
+    keep = np.arange(12)
+    wave = SimpleNamespace(compute_amplitudes_and_phases_derivatives=lambda tau:
+                           [np.ones((2, 1))]*4, fact_amplitude_plus=1., fact_amplitude_cross=0.)
+    edges = np.ones((2, 6))
+    stft = SimpleNamespace(t_bins=np.array([1.]), half_window_time=1., w_sum=1., dt=1.,
+                           response_splines={'fplusfcross': lambda t: (edges, edges),
+                                             'demidrec': lambda t: (edges, edges*0)},
+                           f_bins=keep)
+    carrier = np.ones((2, 11, 1, 6))
+    kernels = SimpleNamespace(
+        _fit_affine_endpoints=lambda a, *args, **kw: (a, a*0),
+        _compute_td_kernels=lambda f, a, p, freq, fdot, d, *args, **kw: (carrier, d, 0., 0.))
+    arms = tf._strict_arms(stft, wave, strips, keep, kernels)
+    np.testing.assert_array_equal(arms[:, 0], [1]+[2]*10+[1])
+    carrier[0, 1, 0, 0] = np.inf
+    with pytest.raises(ValueError, match='arm kernel'):
+        tf._strict_arms(stft, wave, strips, keep, kernels)
+    carrier.fill(1.)
+    stft.w_sum = 0.
+    with np.errstate(divide='ignore'):
+        with pytest.raises(ValueError, match='arm contribution'):
+            tf._strict_arms(stft, wave, strips, keep, kernels)
+
+
+@pytest.mark.parametrize('location', ['before', 'leading pad', 'between midpoints', 'trailing pad'])
+def test_nyquist_over_full_padded_tail(location):
+    # Quadratic carrier 4*f_peak*u*(1-u) on just one DOP853 segment.
+    # Both ends are safe and the peak falls outside all midpoint checks.
+    a, b = 2*tf.DAY, 9*tf.DAY
+    width = tf.PAD*tf.DT
+    times = np.array([0., a-width, a, 3*tf.DAY-100., 3*tf.DAY+100., b, b+width])
+    idx = {'before': 0, 'leading pad': 1, 'between midpoints': 3, 'trailing pad': 5}[location]
+    coeff = np.zeros((len(times)-1, 3, 8))
+    # For m=2, integrate the carrier in normalized segment coordinates.
+    scale = np.pi*np.diff(times)[idx]*.21
+    coeff[idx, 0, 1:4] = scale*np.array([2/3, -2/3, 4/3])
+    wave = SimpleNamespace(integrator_spline_t=times, integrator_spline_phase_coeff=coeff)
+    if location == 'before':
+        tf._check_tail(wave, [(2, 2, 0, 0)], 9, 7)
+    else:
+        with pytest.raises(ValueError, match='Nyquist'):
+            tf._check_tail(wave, [(2, 2, 0, 0)], 9, 7)
+
+
+def test_independent_parity_rejects_consistent_biased_device_reduction():
+    from emri.compare_tfwaves import check_parity
+
+    grid = np.linspace(.6, 1.4, 40001)
+    data = np.ones((3, 88), complex)
+    model = data*(1+.01j)
+    moments = observation().distance_moments(data, model)
+    truth = observation().log_likelihood(data, model)
+    check_parity(data, model, grid, model, moments, distance_curve(moments, grid), truth)
+    moments[1] += 1e-5
+    # A curve recalculated from these same device moments agrees but is biased.
+    with pytest.raises(AssertionError):
+        check_parity(data, model, grid, model, moments, distance_curve(moments, grid), truth)
