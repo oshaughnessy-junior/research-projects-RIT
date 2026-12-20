@@ -70,6 +70,7 @@ def test_exact_flat_bilby_dependency(staged, tmp_path):
 def test_real_submit_path_and_retry(staged, tmp_path, monkeypatch):
     monkeypatch.setenv("OMP_NUM_THREADS", "12")
     popen = Mock()
+    popen.return_value.returncode = 0
     popen.return_value.communicate.return_value = (b"submitted to cluster 123", None)
     monkeypatch.setattr(rift.subprocess, "Popen", popen)
     staged._check_staged_calibration(bind=True)
@@ -135,3 +136,17 @@ def test_reject_same_basename_external_envelope_transfer(staged, tmp_path):
     submit.write_text(submit.read_text().replace("./cal_envelopes", "../other/cal_envelopes"))
     with pytest.raises(rift.PipelineException, match="envelope transfer"):
         staged._check_staged_calibration()
+
+
+@pytest.mark.parametrize("code,output", [
+    (1, b"submit rejected"), (1, b"not submitted to cluster 123"), (0, b"submitted to cluster unknown"),
+])
+def test_submit_error_without_issue_object(staged, monkeypatch, code, output):
+    staged._check_staged_calibration(bind=True)
+    popen = Mock()
+    popen.return_value.returncode = code
+    popen.return_value.communicate.return_value = (output, None)
+    monkeypatch.setattr(rift.subprocess, "Popen", popen)
+    with pytest.raises(rift.PipelineException, match="DAG file could not be submitted"):
+        staged.submit_dag()
+    assert not hasattr(staged.production, "job_id")
