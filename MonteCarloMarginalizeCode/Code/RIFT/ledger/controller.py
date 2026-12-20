@@ -594,25 +594,32 @@ def make_final(parent, child, target_n_eff, overrides=None, engine_update=None):
     return cfg
 
 
-def anchor_summary(rows, version, groups):
+def anchor_summary(rows, version, groups, local=False):
     """Check stream isolation and estimate total scatter across independent banks."""
-    from .backends.cupy_anchor import source_row
+    from .backends.cupy_anchor import Neighborhoods, source_row
 
-    source = source_row(rows, version)[0]
-    hashes = [set() for _ in groups]
+    refs = Neighborhoods(rows, version) if local else source_row(rows, version)
+    digests = {}
     for (v, stream, _), row in rows.items():
         if v != version or row["status"] != "OK":
             continue
+        source = refs.nearest(row["point"])[0] if local else refs[0]
         info = row.get("anchor") or {}
         if tuple(info.get("source", ())) != source or not info.get("bank"):
             raise ValueError("missing or inconsistent frozen anchor")
-        hashes[stream].add(info["bank"])
-    if any(len(h) != 1 for h in hashes) or len(set.union(*hashes)) != len(groups):
-        raise ValueError("need a single distinct bank for each stream")
+        if digests.setdefault((stream, source), info["bank"]) != info["bank"]:
+            raise ValueError("inconsistent bank for stream and source")
+    if ({s for s, _ in digests} != set(range(len(groups)))
+            or len(set(digests.values())) != len(digests)):
+        raise ValueError("need distinct banks per stream and source")
     z = np.array([g["lnZ"] for g in groups])
     scaled = np.exp(z - z.max())
     se = float(scaled.std(ddof=1) / (np.sqrt(len(groups)) * scaled.mean()))
-    return dict(source=list(source), banks=[next(iter(h)) for h in hashes], stream_se=se)
+    if local:
+        return dict(banks=[dict(stream=s, source=list(k), bank=digest)
+                           for (s, k), digest in sorted(digests.items())], stream_se=se)
+    return dict(source=list(refs[0]), banks=[digests[s, refs[0]] for s in range(len(groups))],
+                stream_se=se)
 
 
 def certificate(run, hist, rows, stat):
@@ -644,9 +651,10 @@ def certificate(run, hist, rows, stat):
     tables = product_tables(run, cur, rows, v, res)
     # A final stage promises the joint extrinsic posterior: without that table it is not certified.
     res["certified"] = bool(res["stop"] and (not cfg.get("extrinsic_required") or extrinsic.EXTRINSIC_TABLE in tables))
-    if os.path.exists(engine_file) and json.load(open(engine_file)).get("backend") == "cupy-anchor":
+    backend = json.load(open(engine_file)).get("backend") if os.path.exists(engine_file) else None
+    if backend in ("cupy-anchor", "cupy-local-anchor"):
         res["format"] = ANCHOR_CERT_FORMAT
-        res["anchor"] = anchor_summary(rows, v, res["groups"])
+        res["anchor"] = anchor_summary(rows, v, res["groups"], local=backend == "cupy-local-anchor")
         res["checks"]["anchor_streams"] = res["anchor"]["stream_se"] <= cfg["lnz_tol"]
         res["certified"] = bool(res["certified"] and res["checks"]["anchor_streams"]
                                 and extrinsic.EXTRINSIC_TABLE in tables)
@@ -654,6 +662,8 @@ def certificate(run, hist, rows, stat):
                           "bank. The usual lnZ_err and row sigma omit shared-bank error. The "
                           "delta-method stream_se uses independent streams including bank variation. "
                           "Neither estimate bounds missed modes or guarantees coverage.")
+        if backend == "cupy-local-anchor":
+            res["reading"] = res["reading"].replace("share one bank", "share banks by neighborhood")
     return res, tables
 
 

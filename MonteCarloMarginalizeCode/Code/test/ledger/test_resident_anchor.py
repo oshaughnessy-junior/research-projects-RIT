@@ -54,3 +54,41 @@ def test_banks():
 def test_settings():
     assert engine_settings("cupy-anchor", environ={}) == engine_settings("cupy-noloop-2dsky", environ={})
     assert get_backend("cupy-anchor").name == "cupy-anchor"
+
+
+def test_local_anchors_are_learning_only_and_replayable():
+    from RIFT.ledger.backends.cupy_anchor import Neighborhoods
+
+    rows = {(1, 0, i): dict(status="OK", point=[25+i, 15, 0, 0, .02*i, 0, 0, 0],
+                            lnL=float(i)) for i in range(16)}
+    refs = Neighborhoods(rows, 2)
+    assert len(set(k for k, _, _ in refs.sources)) == 4
+    for s in range(2):
+        for i, (key, point, _) in enumerate(refs.sources):
+            assert refs.nearest(point)[0] == key
+            rows[2, s, i] = dict(status="OK", point=point, lnL=1e6,
+                                  anchor=dict(source=key, bank=f"{s}-{i}"))
+    groups = [dict(lnZ=1.)] * 2
+    summary = anchor_summary(rows, 2, groups, local=True)
+    assert len(summary["banks"]) == 8
+    assert summary == anchor_summary(dict(reversed(list(rows.items()))), 2, groups, local=True)
+    rows[2, 1, 0]["anchor"]["bank"] = "0-0"
+    with pytest.raises(ValueError):
+        anchor_summary(rows, 2, groups, local=True)
+    rows[2, 1, 0]["anchor"] = dict(source=refs.sources[1][0], bank="1-0")
+    with pytest.raises(ValueError):
+        anchor_summary(rows, 2, groups, local=True)
+
+
+def test_local_guards():
+    from RIFT.ledger.backends.cupy_anchor import Neighborhoods
+
+    backend = get_backend("cupy-local-anchor")
+    assert backend.local
+    with pytest.raises(ValueError):
+        backend.initialize([], {})
+    with pytest.raises(ValueError):
+        Neighborhoods({}, 2)
+    with pytest.raises(ValueError):
+        Neighborhoods({(1, 0, i): dict(status="OK", lnL=1., point=[30, 20]+[0]*6)
+                       for i in range(6)}, 2)

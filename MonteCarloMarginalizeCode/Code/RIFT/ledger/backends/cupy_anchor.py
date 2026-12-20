@@ -31,6 +31,58 @@ def source_row(rows, version):
     return key, rows[key]["point"], level
 
 
+def intrinsic_coordinates(points):
+    """Chirp mass, mass ratio and aligned/effective precession spins."""
+    from ..space import summaries
+
+    x = summaries(np.asarray(points, dtype=float))
+    out = np.column_stack([x[k] for k in ("mc", "q", "chi_eff", "chi_p")])
+    if not np.isfinite(out).all():
+        raise ValueError("nonfinite intrinsic coordinates")
+    return out
+
+
+class Neighborhoods:
+    """Four representative learning rows. No frozen likelihood enters selection."""
+
+    def __init__(self, rows, version):
+        ranked = sorted(
+            (float(r["lnL"]), k) for k, r in rows.items()
+            if k[0] < version and r["status"] == "OK" and np.isfinite(r["lnL"])
+        )[::-1][:256]
+        if len(ranked) < 4:
+            raise ValueError("need four learning points")
+        points = [rows[k]["point"] for _, k in ranked]
+        x = intrinsic_coordinates(points)
+        self.scale = np.maximum(x.std(axis=0), 1e-8)
+        # Seed from the maximum, then maximize the reduction in squared
+        # distance over the training set. Refine to actual cluster medoids.
+        d = np.sum(((x[:, None] - x[None, :]) / self.scale) ** 2, axis=2)
+        ids = [0]
+        for _ in range(3):
+            best = d[ids].min(axis=0)
+            nxt = int(np.argmin(np.minimum(best, d).sum(axis=1)))
+            if nxt in ids or best[nxt] <= 0:
+                raise ValueError("need four distinct learning neighborhoods")
+            ids.append(nxt)
+        for _ in range(12):
+            labels = np.argmin(d[ids], axis=0)
+            updated = []
+            for j in range(4):
+                members = np.flatnonzero(labels == j)
+                costs = d[np.ix_(members, members)].sum(axis=1)
+                updated.append(int(members[np.argmin(costs)]))
+            if updated == ids:
+                break
+            ids = updated
+        self.centers = x[ids]
+        self.sources = [(ranked[i][1], points[i], ranked[i][0]) for i in ids]
+
+    def nearest(self, point):
+        delta = (intrinsic_coordinates([point]) - self.centers) / self.scale
+        return self.sources[int(np.argmin(np.sum(delta ** 2, axis=1)))]
+
+
 def angles(x, xp):
     """NoLoop order is RA, dec, orbital phase, inclination, polarization."""
     ra, dec, inc, psi, phase = xp.asarray(x).T
@@ -77,6 +129,8 @@ def partition(bank, on_bank, on_sky, source_sky, log_prior_over_q, cutoff):
 class CupyAnchorBackend(CupyNoLoop2DSkyBackend):
     name = "cupy-anchor"
 
+    local = False
+
     def initialize(self, ile_args, meta, gpu=None):
         if (
             meta.get("sky_proposal") != "network-2d"
@@ -92,6 +146,7 @@ class CupyAnchorBackend(CupyNoLoop2DSkyBackend):
             raise ValueError(
                 "need independent streams and one tile covering the full draw count"
             )
+        self._references = {}
         self._sources = {}
         self._banks = {}
         return super().initialize(ile_args, meta, gpu)
@@ -99,28 +154,34 @@ class CupyAnchorBackend(CupyNoLoop2DSkyBackend):
     def _bank(self, version, stream, n):
         from ..controller import Run
 
-        if version not in self._sources:
+        if version not in self._references:
             rows, _ = Run(self._run_dir).ledger()
-            key, point, level = source_row(rows, version)
+            self._references[version] = (
+                Neighborhoods(rows, version) if self.local else source_row(rows, version)
+            )
+        ref = self._references[version]
+        key, point, level = ref.nearest(self._point) if self.local else ref
+        if key not in self._sources:
             packed, _ = self._pool.precompute_one(
                 point, lease_overrides=self._lease_overrides
             )
             if "_error" in packed:
                 raise RuntimeError(packed["_error"])
             level += float(self._event_cfg["manual_logarithm_offset"])
-            self._sources[version] = (
+            self._sources[key] = (
                 key,
                 self._upload_packed_once(packed),
                 level + math.log(1024.0),
             )
-        key, uploaded, cutoff = self._sources[version]
-        ident = (version, stream, n)
+        key, uploaded, cutoff = self._sources[key]
+        ident = (version, stream, n, key)
         if ident not in self._banks:
 
             def evaluate(x):
                 return self._eval_uploaded_tile(uploaded, *angles(x, self._cp)).get()
 
-            seed = deterministic_seed(self.name, self._run_seed, version, stream)
+            parts = key if self.local else ()
+            seed = deterministic_seed(self.name, self._run_seed, version, stream, *parts)
             bank = draw_angular_anchor(evaluate, n=n, seed=seed)
             digest = hashlib.sha256(
                 bank.samples.tobytes()
@@ -131,6 +192,7 @@ class CupyAnchorBackend(CupyNoLoop2DSkyBackend):
         return key, uploaded, cutoff, self._banks[ident]
 
     def integrate_point(self, point_row, key, key_seed, n_max_samples):
+        self._point = point_row
         self._active_key = key
         self._diagnostic = None
         row = super().integrate_point(point_row, key, key_seed, n_max_samples)
@@ -180,3 +242,8 @@ class CupyAnchorBackend(CupyNoLoop2DSkyBackend):
             setup_s=build,
         )
         return norm, sigma, neff, t_like, n_tot
+
+
+class CupyLocalAnchorBackend(CupyAnchorBackend):
+    name = "cupy-local-anchor"
+    local = True

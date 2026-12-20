@@ -110,6 +110,7 @@ def engine_setting_keys(backend: str) -> list:
 
 register_backend("fake", "RIFT.ledger.backends.fake:FakeBackend")
 register_backend("cupy-noloop-2dsky", _load_cupy_noloop)
+register_backend("cupy-local-anchor", "RIFT.ledger.backends.cupy_anchor:CupyLocalAnchorBackend")
 register_backend("cupy-anchor", "RIFT.ledger.backends.cupy_anchor:CupyAnchorBackend")
 register_backend("jax-distmarg-2dsky", _load_jax_distmarg)
 

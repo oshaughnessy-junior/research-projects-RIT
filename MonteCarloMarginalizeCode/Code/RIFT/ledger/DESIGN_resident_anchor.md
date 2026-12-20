@@ -34,3 +34,20 @@ resampling invalidate independent-row error interpretations. Stream
 scatter has few degrees of freedom and cannot diagnose a common missed
 mode. Require independent replication and posterior comparisons before
 drawing conclusions about precision or speed. See test/ledger/test_resident_anchor.py.
+
+## Local references
+
+Use --resident-backend cupy-local-anchor with the same fixed-count settings.
+Rank finite successful earlier learning rows by lnL, breaking ties by key.
+Use the first 256 at most. Standardize chirp mass, mass ratio, chi_eff and
+chi_p by their population standard deviations in this subset (floor 1e-8).
+Greedily choose four centers starting from the maximum lnL to minimize
+summed squared distance to the nearest center. Refine within clusters
+for up to 12 medoid updates. Reject degenerate training sets.
+
+Select the nearest center before evaluating the target. Use the same split
+as cupy-anchor, with a separate source cutoff and independent bank seed per
+source and stream. Banks are built lazily by each worker. The certificate
+recomputes the source assignment and checks digest isolation over all used
+stream and source pairs. Four sources can multiply cold cost by four.
+A nearby intrinsic point need not have a similar angular posterior.
