@@ -68,11 +68,24 @@ static void init_task(Task *job,double *x,int l,int m) {
     makecontext(&job->context,run_group,0);
 }
 
+#ifdef PAIRED_GRIDS
+static int representative[MAX_POINTS];
+#endif
+
 static void request(int count,double x[][12]) {
     int total=0,rounds=0,peak=0,solves=0;
     spin_calls=seed_calls=0;
     for(int i=0;i<count;i++) {
         CHECK(x[i][11]==0.125 || x[i][11]==0.0625);
+#ifdef PAIRED_GRIDS
+        // Same physical inputs, possibly different df. Still require an
+        // exact solve-key match before any reuse.
+        representative[i]=i;
+        for(int j=0;j<i;j++)if(!memcmp(x[i],x[j],11*sizeof(double))){
+            representative[i]=j;
+            break;
+        }
+#endif
         for(int l=2;l<=4;l++)for(int m=1;m<=l;m++)
             init_task(&tasks[total++],x[i],l,m);
     }
@@ -88,6 +101,9 @@ static void request(int count,double x[][12]) {
         }
         if(!queued)break;
 #ifdef SHARE_ORBITS
+#ifdef PAIRED_GRIDS
+        for(int i=0;i<queued;i++)owner[i]=representative[owner[i]];
+#endif
         share_round();
 #else
         resolve(requests,queued);

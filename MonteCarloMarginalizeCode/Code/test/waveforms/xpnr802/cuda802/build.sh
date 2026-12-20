@@ -25,7 +25,7 @@ gcc -Wl,--export-dynamic-symbol=XLALSimInspiralSpinTaylorPNEvolveOrbit \
 # Optional persistent worker. Linux/glibc only. The two entry points in
 # orbit.cu share the same integrator, with different launch policies.
 if [[ ${BUILD_XPNR_WORKER:-0} == 1 ]]; then
-    cp "$here"/{worker.c,share.h,check_share.py,check_overlap.py,audit_grids.c,request.h,worker.py,check_worker.py,wide.py,check_wide.py} .
+    cp "$here"/{worker.c,share.h,check_pairs.py,check_share.py,check_overlap.py,audit_grids.c,request.h,worker.py,check_worker.py,wide.py,check_wide.py} .
     gcc -std=gnu11 -DXPNR_CUDA -O2 -Iinclude -I"$E/include" -c worker.c
     "$CUDA_PATH/bin/nvcc" "${flags[@]}" -DXPNR_WORKER -c orbit.cu -o worker_orbit.o
     gcc -Wl,--export-dynamic-symbol=XLALSimInspiralSpinTaylorPNEvolveOrbit \
@@ -35,4 +35,8 @@ if [[ ${BUILD_XPNR_WORKER:-0} == 1 ]]; then
     gcc -Wl,--export-dynamic-symbol=XLALSimInspiralSpinTaylorPNEvolveOrbit \
         shared.o seeds.o orbit.o worker_orbit.o -L"$E/lib" -llalsimulation -llal -lgsl -lm \
         -L"$CUDA_PATH/lib64" -lcudart -lstdc++ -o shared802
+    gcc -std=gnu11 -DXPNR_CUDA -DSHARE_ORBITS -DPAIRED_GRIDS -O2 -Iinclude -I"$E/include" -c worker.c -o paired.o
+    gcc -Wl,--export-dynamic-symbol=XLALSimInspiralSpinTaylorPNEvolveOrbit \
+        paired.o seeds.o orbit.o worker_orbit.o -L"$E/lib" -llalsimulation -llal -lgsl -lm \
+        -L"$CUDA_PATH/lib64" -lcudart -lstdc++ -o paired802
 fi

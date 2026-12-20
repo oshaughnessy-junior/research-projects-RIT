@@ -267,3 +267,18 @@ with Worker() as w:
 PY
 tail -4 stages.log
 ```
+
+## Two spacings in one request
+
+Run `"$E/bin/python" -u check_pairs.py` in the same build directory.
+Worker(paired=True) selects paired802. This variant groups identical
+physical inputs (all eleven doubles before deltaF). It still matches
+the complete trajectory key before reusing any data. A batch can mix
+8 and 16 s packets. Separate them by grid before calling wide.twist.
+The test covers 32 physical points in two chunks. Timing uses the
+first 16 points on both grids, once as separate requests and once in
+one request. Each pair_time row gives repetition, paired flag, worker,
+rotation, host return and total seconds. The reuse counts are charged
+to the first instance of each physical point. Outputs and angle
+interpolants remain grid-specific. This checks a prerequisite for
+multibanding. It does not validate sparse frequency interpolation.
