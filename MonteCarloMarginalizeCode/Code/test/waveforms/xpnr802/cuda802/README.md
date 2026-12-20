@@ -186,3 +186,84 @@ with Worker() as w:
 PY
 tail -4 stages.log
 ```
+
+## Exact spin reuse and overlap controls
+
+With the same optional worker build, use
+
+```bash
+"$E/bin/python" -u check_share.py --profile
+"$E/bin/python" -u check_overlap.py
+```
+
+The first command keeps two workers live for interleaved comparisons.
+Allow 8640 MiB for their trajectory buffers alone, plus contexts, CuPy
+arrays and host copies. The unshared executable remains the default.
+Worker(shared=True) selects shared802. The cache stores the raw output
+before LAL trims and reorders the time series. It matches the full
+pointer-free 8.0.2 coefficient structure (including endpoint), signed
+step and 14 initial doubles byte for byte. Each suspended call gets
+its own array and termination code. Different binaries never share an
+entry. Cache lifetime is one request, with at most 64 distinct problems
+per binary. No frequency map, tuned angle or asymmetric term is shared
+by this key.
+
+The reuse diagnostic gives binary count, actual GPU trajectories, peak
+new trajectories per launch and per-binary unique counts. The legacy
+launch header still counts logical requests and scheduling rounds.
+Packet and signed array checks compare uint64 views, followed by the
+same dense and NoLoop gates as check_wide. Timing is per 32 full returns.
+
+The overlap probe uses conditioned modes already on device. It retains
+the full inverse transform and gathers the 512 time samples directly.
+Only U and V omit bins with exactly zero weight. Both matrices can be
+read by both detectors when the conditioned basis and weights coincide.
+Unequal weights require separate contractions. Detector data always
+enter Q separately. The test compares to compound_precompute_arrays
+and routes the resulting banks to NoLoop. Times are seconds per detector
+pair including host data and weight input, excluding waveform generation,
+conditioning, likelihood and output transfer.
+
+To compare exact solve inputs across 8 and 16 s on the same 32 binaries,
+run the following in the build directory. The last grid_inputs field
+counts one-to-one matches against the first grid for each binary, summed
+over binaries. This diagnostic recomputes both grids.
+
+```bash
+gcc -std=gnu11 -DXPNR_CUDA -O2 -Iinclude -I"$E/include" -c audit_grids.c
+gcc -Wl,--wrap=resolve,--export-dynamic-symbol=XLALSimInspiralSpinTaylorPNEvolveOrbit audit_grids.o seeds.o orbit.o worker_orbit.o -L"$E/lib" -llalsimulation -llal -lgsl -lm -L"$CUDA_PATH/lib64" -lcudart -lstdc++ -o audit802
+"$E/bin/python" -u - <<'PY' >grid.log 2>&1
+import device, numpy as np, subprocess
+from check_wide import points
+params=np.stack([device.parameters(*p) for p in points(8)])
+subprocess.run(["./audit802"],input=params.tobytes(),check=True,timeout=120)
+PY
+tail -4 grid.log
+```
+
+For a separate shared worker breakdown run in a fresh build directory
+after the worker build. The host_cost row gives duration, wall seconds
+inside the PNR interpolant constructor excluding scheduler suspension,
+and stdout write seconds excluding the final flush. The key rows for
+the first binary give index, start and end frequencies, signed step,
+and earliest matching index if only the end frequency is ignored.
+This last comparison is diagnostic only.
+
+```bash
+cp "$probe/profile_worker.c" .
+mkdir -p stages; cd stages
+cp ../{profile_worker.c,worker.c,request.h,share.h,setup.c,device.py,worker.py,wide.py,check*.py} .
+gcc -std=gnu11 -DSHARE_ORBITS -DXPNR_CUDA -O2 -I../include -I"$E/include" -c profile_worker.c
+gcc -Wl,--wrap=IMRPhenomX_PNR_GeneratePNRAngleInterpolants,--wrap=fwrite,--export-dynamic-symbol=XLALSimInspiralSpinTaylorPNEvolveOrbit profile_worker.o ../seeds.o ../orbit.o ../worker_orbit.o -L"$E/lib" -llalsimulation -llal -lgsl -lm -L"$CUDA_PATH/lib64" -lcudart -lstdc++ -o worker802
+export TRACE_KEYS=1
+"$E/bin/python" -u - <<'PY' >stages.log 2>&1
+from check_wide import points,Worker
+with Worker() as w:
+    for t in (8,16):
+        for _ in range(4):
+            packets=w.prepare(points(t))
+            print("packet_bytes",t,sum(x.nbytes for x in packets))
+            del packets
+PY
+tail -4 stages.log
+```

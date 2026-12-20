@@ -13,9 +13,9 @@ import device
 class Worker:
     """One client and one synchronous request at a time. No cached waveforms."""
 
-    def __init__(self):
+    def __init__(self, *, shared=False):
         self.child = subprocess.Popen(
-            [str(Path(__file__).with_name("worker802"))],
+            [str(Path(__file__).with_name("shared802" if shared else "worker802"))],
             stdin=subprocess.PIPE,
             stdout=subprocess.PIPE,
             bufsize=0,

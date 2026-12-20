@@ -22,10 +22,16 @@ static Task tasks[MAX_JOBS], *active;
 static ucontext_t scheduler;
 static Request requests[MAX_JOBS];
 static int queued;
+#ifdef SHARE_ORBITS
+#include "share.h"
+#endif
 
 int integrate_cuda(XLALSimInspiralSpinTaylorTxCoeffs *p,double *y,double dt,
                    REAL8Array **out,int *reason) {
     CHECK(active && queued<MAX_JOBS);
+#ifdef SHARE_ORBITS
+    owner[queued]=(active-tasks)/GROUPS;
+#endif
     Request *req=&requests[queued++];
     *req=(Request){p,y,dt,out,reason,0};
     ++active->calls;
@@ -81,11 +87,18 @@ static void request(int count,double x[][12]) {
             active=NULL;
         }
         if(!queued)break;
+#ifdef SHARE_ORBITS
+        share_round();
+#else
         resolve(requests,queued);
+#endif
         ++rounds;
         if(queued>peak)peak=queued;
         solves+=queued;
     }
+#ifdef SHARE_ORBITS
+    release_cache(count);
+#endif
     CHECK(solves==spin_calls && seed_calls==14*count && peak==total);
     uint64_t header[]={count,solves,seed_calls,rounds,peak};
     CHECK(fwrite(header,sizeof(header),1,stdout)==1);
