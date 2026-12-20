@@ -93,15 +93,21 @@ def plan(fixture, t):
     )
 
 
+def products(a, b):
+    # The strided batched GEMM regressed for the skinny 21-mode matrices
+    # on Ampere. Keep FFTs batched and submit one GEMM per binary.
+    return cp.stack([x @ y for x, y in zip(a, b, strict=True)])
+
+
 def reduce_banks(h, plan, t):
     d, w, active, idx = plan
     n = h.shape[-1]
     x = h * 0.4
     band = x[:, :, active]
     right = (band * w[active]).swapaxes(-1, -2)
-    u = (2 / t) * (band.conj() @ right)
+    u = (2 / t) * (products(band.conj(), right))
     # FT(conj h) is the conjugate of the opposite signed bin.
-    v = (2 / t) * (x[:, :, (-active) % n] @ right)
+    v = (2 / t) * (products(x[:, :, (-active) % n], right))
     banks = []
     xc = x.conj()
     for det in d:
@@ -119,7 +125,7 @@ def batch(args, arr, t, fixture, cache, width=4):
         h = condition(arr[sl], cuts[sl], nt, t)
         # Queue the FFTs before the CPU opening-angle calculation.
         rot = geometry(args[sl], openings(args[sl], cache))
-        result.append(reduce_banks(rot @ h, grid, t))
+        result.append(reduce_banks(products(rot, h), grid, t))
     return [cp.concatenate(v) for v in zip(*result)]
 
 
@@ -154,7 +160,7 @@ def gates(w, t):
     assert len(cache) == 32 and openings(args[::-1], cache) == beta[::-1]
     print("angle", t, len(cache), max(abs(op.get() - beta)))
     cuts, nt = bounds(args[:5], t * 4096)
-    h = geometry(args[:5], beta[:5]) @ condition(arr[:5], cuts, nt, t)
+    h = products(geometry(args[:5], beta[:5]), condition(arr[:5], cuts, nt, t))
     hc = h[:, :, (-cp.arange(t * 4096)) % (t * 4096)].conj()
     sample = []
     original = c.likelihood

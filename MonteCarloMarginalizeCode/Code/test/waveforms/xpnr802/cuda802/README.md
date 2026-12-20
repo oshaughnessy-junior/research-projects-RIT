@@ -444,3 +444,8 @@ Use an uninstrumented build for throughput. To isolate preparation run
                 packets = w.prepare(points(t))
                 print("prepare", t, i, clock() - start)
     PY
+
+For the 21-mode rotation and overlaps the test submits one matrix
+product per binary on the GPU. The width-four FFTs and preprocessing
+remain batched. Compare against serial within each duration because
+machine load and GPU architecture can affect this choice.
