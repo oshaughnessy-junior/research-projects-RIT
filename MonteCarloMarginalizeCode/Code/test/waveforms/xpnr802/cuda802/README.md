@@ -332,3 +332,11 @@ Its last two default_check fields report paired-plus-likelihood and
 raw mode passes. A failed tolerance exits nonzero after all anchors.
 LAL's internal multibanding and the GPU angle approximation are
 different algorithms.
+
+For the default-threshold failure at 40+20 solar masses over 16 s run
+`"$E/bin/python" -u isolate_angle_defaults.py`. This follow-up keeps
+the CPU default injection and draws fixed, changing only the template.
+A threshold name in an isolate row means that threshold alone was set
+to zero. The last three numbers are absolute fixed, time and joint log
+differences. The diagnostic reports differences without changing the
+acceptance limits in the primary tests.
