@@ -296,6 +296,7 @@ parser.add_argument("--gp-predict-backend",default="sklearn",choices=["sklearn",
 parser.add_argument("--gp-predict-batch-size",default=4096,type=int,help="Maximum queries per cached CuPy GP prediction block. Also bounds projected training blocks.")
 parser.add_argument("--gp-matern-max-train-points",default=4800,type=int,help="Opt-in gp-matern: deterministic balanced training bound; rho1/lnL strata when available, otherwise lnL strata. Fresh exact float64 fit on CPU.")
 parser.add_argument("--gp-matern-optimizer-maxiter",default=25,type=int,help="gp-matern: bounded single L-BFGS-B start; numerical convergence is not interpolation validation.")
+parser.add_argument("--internal-puff-grid", action="append", type=int, default=[], help=argparse.SUPPRESS)
 parser.add_argument("--internal-placement-committee", action="store_true", help=argparse.SUPPRESS)
 parser.add_argument("--internal-placement-training-box", action="store_true", help=argparse.SUPPRESS)
 parser.add_argument("--gp-matern-projection", choices=["numpy","cupy"], help="Experimental gp-matern fit and prediction. Use --gp-matern-max-train-points as inducing rank and --gp-predict-batch-size for both stages. All retained rows contribute.")
@@ -5165,6 +5166,16 @@ if opts.internal_placement_committee:
               for name in coord_names] for point in P_list[:n_output_size]]
     snapshot(placement_model, opts.fname_output_samples + (".dat" if _use_hpip else ".xml.gz"),
              opts.fname, coord_names, placement_training, draws, lnL_shift)
+if opts.internal_puff_grid and not opts.integrate_prior:
+    from RIFT.misc.puff_batch import freeze
+    stem = os.path.basename(opts.fname_output_samples)
+    if any(stem == f"overlap-grid-{i}" or stem.startswith(f"overlap-grid-{i}-")
+           for i in opts.internal_puff_grid):
+        if (opts.input_tides or opts.use_eccentricity or opts.supplementary_likelihood_factor_code
+                or opts.fit_uncertainty_added or _extra_fit_names):
+            raise ValueError("targeted puff requires vacuum BBH likelihoods without extra factors")
+        freeze(opts.fname_output_samples + (".dat" if _use_hpip else ".xml.gz"),
+               lnL_list[:n_output_size], lnL_shift, opts.lnL_downscale_factor or 1.)
 np.savetxt(opts.fname_output_samples+"_lnL.dat", lnL_list)
 if eos_affine_central:
     # sim_inspiral XML has no branch column: sidecar aligned row-for-row with the XML export.

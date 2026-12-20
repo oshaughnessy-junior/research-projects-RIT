@@ -790,6 +790,8 @@ parser.add_argument("--ile-retries",default=3,type=int)
 parser.add_argument("--general-retries",default=3,type=int)
 parser.add_argument("--ile-runtime-max-minutes",default=None,type=int,help="If not none, kills ILE jobs that take longer than the specified integer number of minutes. Do not use unless an expert")
 parser.add_argument("--fit-save-gp",action="store_true",help="If true, pass this argument to CIP. GP plot for each iteration will be saved. Useful for followup investigations or reweighting. Warning: lots of disk space (1G or so per iteration)")
+parser.add_argument("--cip-placement-puff", action="append", default=[], metavar="ITER:COUNT:SEED",
+                    help="Add residual-targeted BBH puff children from the preceding measured primary grid")
 parser.add_argument("--cip-placement-select", action="append", default=[], metavar="ITER:COUNT",
                     help="Select COUNT new ILE points jointly from bounded RF and GP placement grids")
 parser.add_argument("--cip-placement-training-box", action="store_true",
@@ -1205,7 +1207,7 @@ if opts.calibration_reweighting_adaptive:
             f"--adaptive-expected-count {int(opts.n_output_samples_last)}").strip()
 
 if opts.lisa_known_sky:
-    if opts.cip_placement or opts.cip_placement_training_box or opts.cip_placement_select:
+    if opts.cip_placement or opts.cip_placement_training_box or opts.cip_placement_select or opts.cip_placement_puff:
         parser.error("--cip-placement is unavailable with --lisa-known-sky")
     if opts.calmarg_analytic_only or opts.calmarg_analytic_correction is not None:
         parser.error("analytic calibration is unavailable with --lisa-known-sky")
@@ -3262,10 +3264,12 @@ if opts.cip_placement_select and not opts.cip_placement:
     parser.error("--cip-placement-select requires --cip-placement")
 if opts.cip_placement_training_box and not opts.cip_placement:
     parser.error("--cip-placement-training-box requires --cip-placement")
-if opts.cip_placement and cepp != "create_event_parameter_pipeline_BasicIteration":
+if (opts.cip_placement or opts.cip_placement_puff) and cepp != "create_event_parameter_pipeline_BasicIteration":
     parser.error("--cip-placement requires BasicIteration")
 if opts.cip_placement_training_box:
     cmd += " --cip-placement-training-box"
+for spec in _as_list(opts.cip_placement_puff):
+    cmd += " --cip-placement-puff " + shlex.quote(spec)
 for spec in _as_list(opts.cip_placement_select):
     cmd += " --cip-placement-select " + shlex.quote(spec)
 for spec in _as_list(opts.cip_placement):
