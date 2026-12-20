@@ -16,12 +16,21 @@ cases = list(zip(*points()))[:3] + [
 ]
 
 
-def modes(p, t, cuda_evolution):
+def modes(p, t, cuda_evolution, *, packet=None):
     a, b, u, v = p
     mid = t * 2048
-    packet = device.prepare(
-        *p, dist, 0.2, 0.3, 20.0, 20.0, 1 / t, mid + 1, cuda_evolution=cuda_evolution
-    )
+    if packet is None:
+        packet = device.prepare(
+            *p,
+            dist,
+            0.2,
+            0.3,
+            20.0,
+            20.0,
+            1 / t,
+            mid + 1,
+            cuda_evolution=cuda_evolution
+        )
     idx = np.arange(20 * t, 800 * t)
     cols = mid + np.r_[-idx, idx]
 
@@ -74,7 +83,7 @@ def modes(p, t, cuda_evolution):
         assert np.isfinite(e).all() and e.max() < 1e-3
 
 
-def likelihood(p, t, cuda_evolution):
+def likelihood(p, t, cuda_evolution, *, packet=None):
     import check_resident_lframe as c
 
     if c.fl.cupy is not cp or c.fl.distMpcRef != 1000:
@@ -82,6 +91,14 @@ def likelihood(p, t, cuda_evolution):
 
     def generate(model, *args, xp):
         assert model == "XPNR" and xp is cp
+        if packet is not None:
+            expected = device.parameters(
+                *p, dist, 0.2, 0.3, 20.0, 20.0, 1 / t, 2048 * t + 1
+            )
+            np.testing.assert_allclose(
+                device.parameters(*args), expected, rtol=2e-15, atol=0
+            )
+            return device.twist(packet, 1 / t, verify=True)
         return device.twist(
             device.prepare(*args, cuda_evolution=cuda_evolution), 1 / t, verify=True
         )

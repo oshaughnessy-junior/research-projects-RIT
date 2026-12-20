@@ -26,8 +26,14 @@ extern void cuda_seed(IMRPhenomXWaveformStruct *,LALDict *,int,int,int,int,
                       double *,double *,size_t);
 #endif
 
+#ifdef XPNR_WORKER
+static FILE *destination;
+#else
+#define destination stdout
+#endif
+
 static void emit(const double *x, size_t n) {
-    CHECK(fwrite(x, sizeof(double), n, stdout) == n);
+    CHECK(fwrite(x, sizeof(double), n, destination) == n);
 }
 
 /* 8.0.2 antisymmetric connection constants and the intrinsic alpha.
@@ -177,6 +183,7 @@ static void packet(double *x, int l, int min_m) {
     XLALDestroyDict(opts);
 }
 
+#ifndef XPNR_WORKER
 int main(void) {
 #ifdef XPNR_CUDA
     verify_seeds=getenv("RIFT_CHECK_XPNR_SEEDS")!=NULL;
@@ -192,3 +199,4 @@ int main(void) {
 #endif
     return fflush(stdout)!=0;
 }
+#endif

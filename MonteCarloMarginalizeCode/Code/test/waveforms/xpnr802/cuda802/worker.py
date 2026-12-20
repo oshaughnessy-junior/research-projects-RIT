@@ -1,0 +1,87 @@
+"""Persistent GPU SpinTaylor worker for the dense 8.0.2 probe."""
+
+from pathlib import Path
+import os
+import select
+import struct
+import subprocess
+import time
+import numpy as np
+import device
+
+
+class Worker:
+    """One client and one synchronous request at a time. No cached waveforms."""
+
+    def __init__(self):
+        self.child = subprocess.Popen(
+            [str(Path(__file__).with_name("worker802"))],
+            stdin=subprocess.PIPE,
+            stdout=subprocess.PIPE,
+            bufsize=0,
+        )
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, exc, *_):
+        self.child.stdin.close()
+        try:
+            code = self.child.wait(timeout=5)
+        except subprocess.TimeoutExpired:
+            self.child.kill()
+            self.child.wait()
+            if not exc:
+                raise
+        else:
+            if code and not exc:
+                raise RuntimeError(f"worker exit {code}")
+        finally:
+            self.child.stdout.close()
+
+    def _read(self, size, deadline):
+        data = bytearray(size)
+        view = memoryview(data)
+        while view:
+            remaining = deadline - time.monotonic()
+            if (
+                remaining <= 0
+                or not select.select([self.child.stdout], [], [], remaining)[0]
+            ):
+                raise TimeoutError("XPNR worker stalled")
+            n = self.child.stdout.readinto(view)
+            if not n:
+                raise RuntimeError("truncated XPNR response")
+            view = view[n:]
+        return data
+
+    def prepare(self, points, *, verify=False):
+        count = len(points)
+        if not 1 <= count <= 5:
+            raise ValueError("one to five binaries required")
+        params = np.stack([device.parameters(*p) for p in points])
+        deadline = time.monotonic() + 120
+        request = struct.pack("=QQ", count, int(verify)) + params.tobytes()
+        if self.child.stdin.write(request) != len(request):
+            raise RuntimeError("short XPNR request")
+        header = struct.unpack("=5Q", self._read(40, deadline))
+        size, orbits, seeds, launches, peak = header
+        if (
+            size != count
+            or peak != 9 * count
+            or orbits < peak
+            or seeds != 14 * count
+            or not 0 < launches < orbits
+        ):
+            raise RuntimeError(f"unexpected CUDA counts {header}")
+        packets = []
+        for i in range(count):
+            parts = []
+            for j in range(9):
+                (n,) = struct.unpack("=Q", self._read(8, deadline))
+                if n % 8 or not 0 < n <= 64 * 1024**2:
+                    raise RuntimeError(f"invalid group size {n}")
+                parts.append(self._read(n, deadline))
+            packets.append(np.frombuffer(b"".join(parts), dtype=np.float64))
+        self.stats = header
+        return packets

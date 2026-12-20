@@ -150,7 +150,7 @@ def asymmetric(mf, rd, h, params, phi, alpha):
     return cp.abs(h) * ratio * cp.exp(1j * phase)
 
 
-def prepare(
+def parameters(
     m1,
     m2,
     chi1,
@@ -162,8 +162,6 @@ def prepare(
     f_ref,
     delta_f,
     n_freq,
-    *,
-    cuda_evolution=False
 ):
     if (
         ls.__version__ != "7.0.1"
@@ -198,6 +196,37 @@ def prepare(
         )
     ):
         raise ValueError("outside development range")
+    return args
+
+
+def prepare(
+    m1,
+    m2,
+    chi1,
+    chi2,
+    distance,
+    phi_ref,
+    inclination,
+    f_min,
+    f_ref,
+    delta_f,
+    n_freq,
+    *,
+    cuda_evolution=False
+):
+    args = parameters(
+        m1,
+        m2,
+        chi1,
+        chi2,
+        distance,
+        phi_ref,
+        inclination,
+        f_min,
+        f_ref,
+        delta_f,
+        n_freq,
+    )
     name = "evolve802" if cuda_evolution else "setup802"
     raw = subprocess.run(
         [str(Path(__file__).with_name(name))],

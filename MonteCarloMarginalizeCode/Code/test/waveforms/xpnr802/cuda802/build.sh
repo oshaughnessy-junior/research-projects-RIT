@@ -21,3 +21,14 @@ flags=(-std=c++17 -O3 "-arch=${GPU_ARCH:-sm_120}" --fmad=false -Iinclude -I"$E/i
 gcc -Wl,--export-dynamic-symbol=XLALSimInspiralSpinTaylorPNEvolveOrbit \
     setup.o seeds.o orbit.o cudaorbit.o -L"$E/lib" -llalsimulation -llal -lgsl -lm \
     -L"$CUDA_PATH/lib64" -lcudart -lstdc++ -o evolve802
+
+# Optional persistent worker. Linux/glibc only. The two entry points in
+# orbit.cu share the same integrator, with different launch policies.
+if [[ ${BUILD_XPNR_WORKER:-0} == 1 ]]; then
+    cp "$here"/{worker.c,request.h,worker.py,check_worker.py} .
+    gcc -std=gnu11 -DXPNR_CUDA -O2 -Iinclude -I"$E/include" -c worker.c
+    "$CUDA_PATH/bin/nvcc" "${flags[@]}" -DXPNR_WORKER -c orbit.cu -o worker_orbit.o
+    gcc -Wl,--export-dynamic-symbol=XLALSimInspiralSpinTaylorPNEvolveOrbit \
+        worker.o seeds.o orbit.o worker_orbit.o -L"$E/lib" -llalsimulation -llal -lgsl -lm \
+        -L"$CUDA_PATH/lib64" -lcudart -lstdc++ -o worker802
+fi
