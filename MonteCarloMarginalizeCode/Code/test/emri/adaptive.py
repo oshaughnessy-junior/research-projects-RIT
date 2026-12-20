@@ -8,8 +8,12 @@ import numpy as np
 from RIFT.LISA import emri_kerr as kerr
 from RIFT.LISA import emri_tfwaves as tf
 from RIFT.LISA.emri_observation import AETObservation, distance_curve
-from source1 import SOURCE, MODES, score
-from compare_tfwaves import check_parity
+if __package__:
+    from .source1 import SOURCE, MODES, score
+    from .compare_tfwaves import check_parity
+else:
+    from source1 import SOURCE, MODES, score
+    from compare_tfwaves import check_parity
 
 # Ghosh et al., arXiv:2612.26755v1 Table I, same prograde conventions as source1.
 SOURCES = {

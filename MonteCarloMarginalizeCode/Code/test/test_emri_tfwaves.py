@@ -248,3 +248,26 @@ def test_adaptive_blocks_and_support(monkeypatch, tmp_path, jump, expected_block
     assert output.shape == obs.shape
     np.testing.assert_allclose(output[0, (first-1)*11::11],
                                np.arange(first, 13)*tf.DT*np.sqrt(4/tf.DAY))
+
+
+@pytest.mark.parametrize('device', ['cpu', 'gpu'])
+def test_leakage_diagnostic(device):
+    from emri.leakage import diagnostic
+    if device == 'gpu' and os.getenv('RIFT_EMRI_GPU_TEST') != '1':
+        pytest.skip('requires requested CuPy device')
+    obs = observation(device)
+    xp = obs.xp
+    h = xp.ones(obs.shape, dtype=xp.complex128)
+    w = h.copy()
+    # A phase-quadrature residual has zero linear distance projection.
+    w[:, :11] += 1j
+    proxy, flags = diagnostic(obs, h, w)
+    np.testing.assert_array_equal(flags, np.arange(2, 9))
+    np.testing.assert_array_equal(proxy, np.zeros(8))
+    w[:, :11] += .01
+    proxy, flags = diagnostic(obs, h, w)
+    np.testing.assert_array_equal(flags, np.arange(1, 9))
+    assert proxy[0] == pytest.approx(2.576*.01*np.sqrt(33))
+    w[0, 0] = xp.nan
+    with pytest.raises(ValueError, match='diagnostic'):
+        diagnostic(obs, h, w)
