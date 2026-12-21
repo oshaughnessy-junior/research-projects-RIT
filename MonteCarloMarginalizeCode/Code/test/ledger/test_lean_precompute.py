@@ -75,6 +75,25 @@ def test_lean_worker_reproduces_stock_worker(workers, case, monkeypatch):
         assert a[det][3] == b[det][3] and a[det][4] == b[det][4]        # epoch and mode order
 
 
+# LAL cannot set up the MSA angles here and switches its modes to NNLO ones.  The first row is from a
+# GW150914 run, where the lean precompute once read 157 nat below RIFT's.
+NO_MSA = ((50.29532514702266, 40.639531566564365, -0.0646093082779596, -0.0017592586137887172, -0.42518971361608837,
+           -0.2867468437995274, 0.3179171818754111, -0.2914787811761798),
+          (33.16196418295685, 21.05052416829846, -0.05954879278994479, -0.15577626120592927, 0.04034644300514885,
+           -0.3404371968771927, 0.011444250292569848, -0.7671756442284531))
+
+
+@pytest.mark.parametrize("row", NO_MSA)
+def test_lean_follows_lal_where_msa_angles_fail(workers, row):
+    """Protects: the waveform where LAL changes precession angles.  Oracle: reference (RIFT's row precompute)."""
+    stock, fast = workers
+    over = dict(approx="IMRPhenomXPHM", extra_waveform_kwargs=L_FRAME, reference_freq=20.0, fmin_template=20.0)
+    a = stock((row, over))[0]
+    nnlo = dict(over, extra_waveform_kwargs=dict(L_FRAME, extra_waveform_args={"PhenomXPrecVersion": 102}))
+    assert _worst_relative_error(a, stock((row, nnlo))[0]) == 0.0     # LAL did fall back: the row tests something
+    assert _worst_relative_error(a, fast((row, over))[0]) < TOL
+
+
 def test_lean_refuses_what_it_does_not_reproduce(workers):
     _, fast = workers
     for approx in ("IMRPhenomD", "SEOBNRv4HM_ROM"):
