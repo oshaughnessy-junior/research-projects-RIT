@@ -832,7 +832,7 @@ def test_resident_settings_recorded_at_first_start_and_read_from_the_record(tmp_
             "sky_components": 8, "cupy_tile": 4096, "sky_refit": "once", "target_sigma": None,
             "target_min_draws": None, "target_depth": None, "target_unreferenced": None,
             "extrinsic_draws": None, "time_quadrature": None, "precompute": None, "hetero_ref_row": None,
-            "hetero_n_bins": None}
+            "hetero_n_bins": None, "extrinsic_method": None}
     assert {k: eng.get(k) for k in want} == want
     assert sorted(want) == engine_setting_keys("cupy-noloop-2dsky")
     assert not any(k.startswith("dist_") or k.startswith("xla") for k in eng)
@@ -887,6 +887,14 @@ def test_resident_settings_recorded_at_first_start_and_read_from_the_record(tmp_
     (ext_dir / "engine.json").write_text(json.dumps({k: v for k, v in eng_x.items() if k != "extrinsic_draws"}))
     _args, meta_x = resident._load_meta_and_args(str(ext_dir), [], "cupy-noloop-2dsky", "network-2d")
     assert cupy_settings(meta_x)["extrinsic_draws"] is None
+    # So is how they are computed; a later start cannot turn it on; it needs draws to apply to.
+    try:
+        cli.check_resident_settings(_parse_rift_run(cli, ["--run-dir", ext_dir, "--resident-extrinsic-method", "batched"]), eng_x)
+    except SystemExit as exc:
+        assert "--resident-extrinsic-method" in str(exc)
+    else:
+        raise AssertionError("a later start changed extrinsic_method")
+    assert engine_settings("cupy-noloop-2dsky", {"extrinsic_draws": 4, "extrinsic_method": "batched"})["extrinsic_method"] == "batched"
     # The time quadrature is recorded; a record made before the setting existed reads as the default.
     tq_dir = tmp_path / "cupy_tq"
     cli.first_start(_parse_rift_run(cli, ["--run-dir", tq_dir, "--resident-backend", "cupy-noloop-2dsky",
@@ -921,7 +929,8 @@ def test_resident_settings_recorded_at_first_start_and_read_from_the_record(tmp_
                 {"target_depth": 20.0}, {"target_sigma": 0.1, "target_depth": -1.0},
                 {"target_unreferenced": "floor"}, {"target_sigma": 0.1, "target_unreferenced": "cap"},
                 {"extrinsic_draws": 0}, {"extrinsic_draws": 65}, {"extrinsic_draws": 1.5}, {"extrinsic_draws": True},
-                {"time_quadrature": "gauss"}):
+                {"time_quadrature": "gauss"}, {"extrinsic_method": "batched"},
+                {"extrinsic_draws": 4, "extrinsic_method": "host"}):
         try:
             engine_settings("cupy-noloop-2dsky", bad)
         except ValueError as exc:

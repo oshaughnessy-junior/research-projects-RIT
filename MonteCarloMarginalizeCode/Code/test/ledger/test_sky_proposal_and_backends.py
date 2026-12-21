@@ -2023,6 +2023,112 @@ def test_extrinsic_time_and_distance_draws_follow_their_conditional_posterior():
         shutil.rmtree(tmpdir, ignore_errors=True)
 
 
+def _mixed_draw_terms(k, tv, seed=4):
+    """(kappa(t), rho) of k draws that need different grids: SNR parameter rho from 1 to 4000,
+    carriers to 900 Hz of the 1024 Hz Nyquist limit, envelopes of 1 to 10 ms and time peaks anywhere in the window.  The first 16 have a 900 Hz carrier at SNR 60
+    and peaks at 16 places between two samples, so screening nodes a quarter sample apart straddle a peak."""
+    rng = np.random.default_rng(seed)
+    rho = 10.0 ** rng.uniform(0.0, 3.6, k)
+    t0, s_t = rng.uniform(-0.09, 0.09, (k, 1)), 10.0 ** rng.uniform(-3.0, -2.0, (k, 1))
+    x0, f_c = rng.uniform(-0.5, 6.0, k), rng.uniform(0.0, 900.0, (k, 1))
+    rho[:16], x0[:16], f_c[:16], s_t[:16] = 3600.0, 1.0, 900.0, 0.02
+    t0[:16, 0] = (np.arange(16) / 16.0 + 3.0) / 2048
+    return (rho * x0)[:, None] * np.exp(-0.5 * ((tv - t0) / s_t) ** 2) * np.cos(2.0 * np.pi * f_c * (tv - t0)), rho
+
+
+def test_batched_extrinsic_draws_are_the_one_at_a_time_draws():
+    """Protects: extrinsic_method "batched" changes how a kept draw's time and distance are computed,
+    not what they are, and a row's draws do not depend on the rows drawn beside it.  From the same
+    uniforms the times agree with the default's to round-off (in a cell where the density is nearly
+    flat its inverse CDF is ill-conditioned, and 0.002 of a sample is allowed), a distance within 0.02 of the width of
+    its conditional density (its grid is coarser), and the density's ln integral within 1e-4 nat;
+    alone or beside 11 others a row reads the same bits.
+    Oracle: reference.  The default code, itself checked against quadrature in the test above, on 12
+    rows of 8 draws (_mixed_draw_terms) that mix upsampling factors from 1 to over 64 (asserted)."""
+    from RIFT.ledger import extrinsic_batch
+    from RIFT.ledger.extrinsic import draw_distance
+
+    d_min, d_max, k, n_rows = 10.0, 1500.0, 8, 12
+    tv = np.arange(-0.1, 0.1 + 0.5 / 2048, 1.0 / 2048)
+    kappa, rho = _mixed_draw_terms(k * n_rows, tv)
+    seen, exact = set(), 0
+    groups = extrinsic_batch._groups
+    tmpdir = tempfile.mkdtemp(prefix="extrb_")
+    try:
+        extrinsic_batch._groups = lambda sizes: seen.update(int(v) for v in sizes) or groups(sizes)
+        lut_path = os.path.join(tmpdir, "lut.npz")
+        _build_synthetic_distmarg_lut(lut_path, dmin=d_min, dmax=d_max)
+        be = _extr_backend(lut_path, d_min, d_max, k, 0)
+        be._extr_lut, be._tvals_cp = validate_cupy_event_config(be._event_cfg), tv
+        slots = [{n: np.full(k, r + 0.5) for n in be._EXTR_NAMES} for r in range(n_rows)]
+        gens = lambda: [np.random.default_rng([r, 5]) for r in range(n_rows)]
+        rngs = gens()
+        got = be._extrinsic_draws_rows(slots, rngs, kappa, rho)
+        for r, rng in enumerate(gens()):
+            s = slice(r * k, (r + 1) * k)
+            be._extr_slots, be._extr_rng, be._extr_batched = slots[r], rng, False
+            be._lnLt_terms = lambda _up, _sl: (tv, kappa[s], rho[s])
+            ref = be._extrinsic_draws(None)
+            assert rng.random() == rngs[r].random()                    # both used the same uniforms
+            be._extr_rng, be._extr_batched = gens()[r], True
+            alone = be._extrinsic_draws(None)
+            assert set(got[r]) == set(ref) and got[r]["ra"] == ref["ra"] == [r + 0.5] * k
+            assert {n: v for n, v in alone.items() if n != "t_s"} == {n: v for n, v in got[r].items() if n != "t_s"}
+            moved = np.abs(np.array(got[r]["tgeo"]) - ref["tgeo"])
+            assert np.all(moved < 2e-3 / 2048)
+            exact += int(np.sum(moved < 1e-13))
+            kt = np.array([np.interp(t, tv, kap) for t, kap in zip(ref["tgeo"], kappa[s])])
+            width = 1.0 / np.maximum(np.abs(kt) / np.sqrt(rho[s]), 1.0)
+            assert np.all(np.abs(np.log(np.array(got[r]["dist"]) / np.array(ref["dist"]))) < 0.02 * width)
+            _d, lni = draw_distance(kt, rho[s], d_min, d_max, 1000.0, be._ln_dprior, np.random.default_rng(0))
+            _d, lni_b = extrinsic_batch.draw_distance(kt, rho[s], d_min, d_max, 1000.0, be._ln_dprior, np.full((k, 2), 0.5))
+            assert np.allclose(lni_b, lni, rtol=0, atol=1e-4)
+    finally:
+        extrinsic_batch._groups = groups
+        shutil.rmtree(tmpdir, ignore_errors=True)
+    assert len(seen & {1, 2, 4, 8, 16, 32, 64, 128, 256}) >= 5, seen
+    assert exact >= 0.95 * k * n_rows, exact
+
+
+def test_a_row_keeps_the_time_series_of_its_own_kept_draws():
+    """Protects: with extrinsic_method "batched" the kappa(t) and rho that a row keeps beside its
+    kept draws, taken from the tiles of the row's integral, are those draws' own, and the row and its
+    kept draws are bit for bit those of a row that keeps none.
+    Oracle: analytic.  The toy kernel's terms are functions of the sky point, kappa(t) = ra + t dec
+    and rho = 1 + dec^2, so each kept slot's series follows from its own ra and dec; 8 tiles a row,
+    40 rows, so slots are overwritten by later tiles."""
+    from RIFT.ledger.backends import cupy_noloop as cn
+
+    prop, _diag, _ = _toy_pilot(1, 3)
+    tv, k = np.linspace(-0.1, 0.1, 7), 4
+    rows = {}
+    for batched in (False, True):
+        be = _toy_row_backend(prop, 0.3, 256)
+        toy = be._eval_uploaded_tile
+
+        def eval_tile(_up, ra, dec, *rest):
+            kap = ra[:, None] + tv * dec[:, None]
+            be._distmarg_fn(kap, np.broadcast_to((1.0 + dec * dec)[:, None], kap.shape))
+            return toy(_up, ra, dec, *rest)
+
+        be._eval_uploaded_tile, be._distmarg_fn, be._extr_k = eval_tile, lambda kap, rho: kap, k
+        table = be._distmarg_fn
+        for seed in range(40):
+            be._extr_slots, be._extr_rng = None, np.random.default_rng([seed, cn._EXTR_STREAM])
+            if batched:
+                with be._tile_terms_kept():
+                    row = be._integrate_2d_sky_tiled(None, seed, 2048)
+                assert be._distmarg_fn is table and be._tile_terms is None
+                sl = be._extr_slots
+                assert np.array_equal(sl["kappa"], sl["ra"][:, None] + tv * sl["dec"][:, None])
+                assert np.array_equal(sl["rho"], 1.0 + sl["dec"] ** 2)
+            else:
+                row = be._integrate_2d_sky_tiled(None, seed, 2048)
+            rows[batched, seed] = (row[:3] + row[4:], {n: list(be._extr_slots[n]) for n in be._EXTR_NAMES})
+    for seed in range(40):
+        assert rows[True, seed] == rows[False, seed]
+
+
 # ---------------------------------------------------------------------------
 # Direct runner (for environments like RIFT_devel_v2 without pytest)
 # ---------------------------------------------------------------------------

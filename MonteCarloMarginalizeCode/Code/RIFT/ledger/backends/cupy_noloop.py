@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from collections import deque
+import contextlib
 import json
 import math
 import os
@@ -30,6 +31,7 @@ from RIFT.ledger.backends._sky_proposal import (
     write_json_if_absent,
 )
 from RIFT.ledger.backends.base import ResidentBackend, block_gpu_stacks, lease_rows_from_meta
+from RIFT.ledger import extrinsic_batch
 from RIFT.ledger.extrinsic import distance_log_density, draw_distance, draw_time, reservoir_step, validate_draws
 
 # Stream of the extrinsic draws' own uniforms, apart from the row's (extrinsic.reservoir_step).
@@ -42,11 +44,14 @@ _LOG_4PI = float(math.log(4.0 * math.pi))
 # so the tile size changes the rows.  An engine.json key (bin/rift-run --resident-cupy-tile).
 CUPY_DEFAULTS = {"cupy_tile": 4096, "sky_refit": "once", "target_sigma": None, "target_min_draws": None,
                  "target_depth": None, "target_unreferenced": None, "extrinsic_draws": None,
-                 "time_quadrature": None, "precompute": None, "hetero_ref_row": None, "hetero_n_bins": None}
+                 "time_quadrature": None, "precompute": None, "hetero_ref_row": None, "hetero_n_bins": None,
+                 "extrinsic_method": None}
 # Replacements for RIFT's row precompute (None: RIFT's own, PrecomputeLikelihoodTerms).
 PRECOMPUTE_CHOICES = ("heterodyne",)
 HETERO_N_BINS_DEFAULT = 5000
 SKY_REFIT_CHOICES = ("once", "version")
+# How the time and distance of a row's kept draws are computed (None: draw by draw on the host).
+EXTRINSIC_METHOD_CHOICES = ("batched",)
 # Rules for a row's time integral (factored_likelihood.DiscreteFactoredLogLikelihoodViaArrayVectorNoLoop).
 TIME_QUADRATURE_CHOICES = ("simpson", "trapezoid", "bandlimited", "peak-local")
 # A row stopped at a target sigma also needs this Kish n_eff: below it the delta-method sigma
@@ -103,6 +108,11 @@ def cupy_settings(meta: dict[str, Any] | None, first_start: bool = False) -> dic
     extrinsic_draws: None keeps no extrinsic draws.  K keeps K draws from each frozen-version
     row's importance weights, with time and distance drawn from their conditional posterior, in
     the sidecar beside the row's shard (RIFT/ledger/extrinsic.py).  It changes no row.
+
+    extrinsic_method: None draws the time and distance of each kept draw in turn, with calls to the
+    GPU for each (extrinsic.py).  "batched" reads kappa(t) of all kept draws once and draws them
+    together on the host (extrinsic_batch.py) from the same uniforms: a time moves by round-off, a
+    distance by less than 0.02 of its conditional width, and no row changes.
 
     time_quadrature: the rule for each draw's time integral, passed to the NoLoop likelihood.  None
     (a record made before the setting existed, or a run that does not set it) is that function's
@@ -169,7 +179,18 @@ def cupy_settings(meta: dict[str, Any] | None, first_start: bool = False) -> dic
             "target_sigma": None if tgt is None else float(tgt), "target_min_draws": mind,
             "target_depth": None if depth is None else float(depth), "target_unreferenced": unref,
             "extrinsic_draws": validate_draws(meta.get("extrinsic_draws")),
+            "extrinsic_method": _validate_extrinsic_method(meta.get("extrinsic_method"), meta.get("extrinsic_draws")),
             "time_quadrature": _validate_time_quadrature(meta.get("time_quadrature"))}
+
+
+def _validate_extrinsic_method(val, draws):
+    if val is None:
+        return None
+    if val not in EXTRINSIC_METHOD_CHOICES:
+        raise ValueError(f"extrinsic_method must be one of {EXTRINSIC_METHOD_CHOICES} or None, got {val!r} (fail-closed)")
+    if draws is None:
+        raise ValueError("extrinsic_method needs extrinsic_draws (fail-closed)")
+    return str(val)
 
 
 def _validate_time_quadrature(val):
@@ -397,6 +418,10 @@ class CupyNoLoop2DSkyBackend(ResidentBackend):
         self._target_refs: dict[int, float | None] = {}     # version -> reference ln L (target_reference)
         self._row_ref_raw: float | None = None               # the row's reference, before the ln L offset
         self._extr_k: int | None = None                       # extrinsic_draws: draws kept per frozen row
+        self._extr_lut: dict[str, Any] | None = None          # the distance table, for its copy on the host
+        self._extr_host: tuple | None = None                  # (first time, spacing, distance table) on the host
+        self._tile_terms: tuple | None = None                 # (kappa(t), rho) of the last tile (_tile_terms_kept)
+        self._extr_batched: bool = False                      # extrinsic_method "batched"
         self._extr_kinds: dict[int, bool] = {}                # version -> frozen (draws kept for its rows)
         self._extr_rng: np.random.Generator | None = None     # set per row while draws are kept
         self._extr_slots: dict[str, np.ndarray] | None = None # the reservoir of the row being integrated
@@ -438,6 +463,7 @@ class CupyNoLoop2DSkyBackend(ResidentBackend):
                                  f"{self._target_min_draws}, so no row could stop early (fail-closed)")
         self._time_quadrature = cupy_settings(self._meta)["time_quadrature"]
         self._extr_k = cupy_settings(self._meta)["extrinsic_draws"]
+        self._extr_batched = cupy_settings(self._meta)["extrinsic_method"] == "batched"
         if self._extr_k is not None:
             if self._sky_proposal_mode != "network-2d":
                 raise ValueError("extrinsic_draws needs the 2D sky proposal (fail-closed)")
@@ -445,6 +471,7 @@ class CupyNoLoop2DSkyBackend(ResidentBackend):
         self._run_seed = run_seed_from_meta(self._meta)
         self._run_dir = self._meta.get("run_dir")
         self._phase_marginalization = bool(lut["phase_marginalization"])
+        self._extr_lut = lut
         if self._extr_k is not None:
             if self._phase_marginalization:
                 raise ValueError("extrinsic_draws: the lookup table marginalizes phase, so no row samples it (fail-closed)")
@@ -534,6 +561,7 @@ class CupyNoLoop2DSkyBackend(ResidentBackend):
             "target_depth": self._target_depth,
             "target_unreferenced": cupy_settings(self._meta)["target_unreferenced"],
             "extrinsic_draws": self._extr_k,
+            "extrinsic_method": cupy_settings(self._meta)["extrinsic_method"],
             "precompute": cupy_settings(self._meta)["precompute"],
             "pilot": dict(self._pilot),
             "run_seed": int(self._run_seed),
@@ -879,6 +907,25 @@ class CupyNoLoop2DSkyBackend(ResidentBackend):
 
     _EXTR_NAMES = ("ra", "dec", "phiorb", "incl", "psi", "lnL_marg")
 
+    @contextlib.contextmanager
+    def _tile_terms_kept(self):
+        """Within: each tile's kappa(t) and rho stay on the device for _extr_keep to take the kept
+        draws' from, so they need no second likelihood call.  Only for the time rules that call the
+        distance table once per tile; under the others the kept draws are evaluated again."""
+        if self._time_quadrature not in (None, "simpson", "trapezoid"):
+            yield
+            return
+        table = self._distmarg_fn
+
+        def keep(kappa_sq, rho_sq):
+            self._tile_terms = (kappa_sq, rho_sq)
+            return table(kappa_sq, rho_sq)
+        self._distmarg_fn = keep
+        try:
+            yield
+        finally:
+            self._distmarg_fn, self._tile_terms = table, None
+
     def _extr_keep(self, s_old: float, wc, arrays) -> None:
         """One tile of the reservoir of the row's draws (extrinsic.reservoir_step)."""
         take, idx = reservoir_step(self._extr_rng, int(self._extr_k), s_old, wc, self._cp)
@@ -886,9 +933,20 @@ class CupyNoLoop2DSkyBackend(ResidentBackend):
             return
         if self._extr_slots is None:
             self._extr_slots = {k: np.full(int(self._extr_k), np.nan) for k in self._EXTR_NAMES}
-        for name, arr in zip(self._EXTR_NAMES, arrays):
-            got = arr[idx]
-            self._extr_slots[name][take] = np.asarray(got.get() if hasattr(got, "get") else got, dtype=float)
+        cols = [arr[idx][:, None] for arr in arrays]
+        if self._tile_terms is not None:
+            kappa, rho = self._tile_terms
+            self._tile_terms = None
+            cols += [rho[idx, :1], kappa[idx]]
+        got = self._cp.concatenate(cols, axis=1)                    # one transfer for all of them
+        got = got.get() if hasattr(got, "get") else np.asarray(got)
+        n = len(self._EXTR_NAMES)
+        for name, vals in zip(self._EXTR_NAMES, got.T):
+            self._extr_slots[name][take] = vals
+        if got.shape[1] > n:
+            if "kappa" not in self._extr_slots:
+                self._extr_slots.update(rho=np.empty(int(self._extr_k)), kappa=np.empty((int(self._extr_k), got.shape[1] - n - 1)))
+            self._extr_slots["rho"][take], self._extr_slots["kappa"][take] = got[:, n], got[:, n + 1:]
 
     def _lnLt_terms(self, uploaded, slots: dict[str, np.ndarray]):
         """kappa(t) (shape (k, n_time)) and rho (shape (k,)) of the kept draws at the reference
@@ -916,17 +974,58 @@ class CupyNoLoop2DSkyBackend(ResidentBackend):
         slots, rng = self._extr_slots, self._extr_rng
         if slots is None or not np.all(np.isfinite(slots["ra"])):
             return None
+        if self._extr_batched:
+            terms = (slots["kappa"], slots["rho"]) if "kappa" in slots else self._lnLt_terms(uploaded, slots)[1:]
+            return dict(self._extrinsic_draws_rows([slots], [rng], *terms)[0], t_s=float(time.monotonic() - t0))
         tvals, kappa, rho = self._lnLt_terms(uploaded, slots)
         t_draw, k_at = draw_time(tvals, kappa, rho, self._distmarg_np, rng)
         d_ref = float(self._fl.distMpcRef)
         dist, lni = draw_distance(k_at, rho, float(self._event_cfg["d_min"]), float(self._event_cfg["d_max"]),
                                   d_ref, self._ln_dprior, rng)
         lut = np.asarray(self._distmarg_np(k_at, rho), dtype=float)
+        return self._extrinsic_record(slots, t_draw, k_at, rho, dist, lni, lut, d_ref, time.monotonic() - t0)
+
+    def _extrinsic_draws_rows(self, slots_by_row, rngs, kappa, rho) -> list[dict[str, list] | None]:
+        """_extrinsic_draws of several rows at once (extrinsic_method "batched"): one record per row,
+        None where the row kept no draws.  ``slots_by_row[r]`` holds row r's k kept draws and
+        ``rngs[r]`` its own generator, as reservoir_step left it.  ``kappa`` (rows * k, n_time) and
+        ``rho`` (rows * k,) are those draws' terms at the reference distance on the backend's time
+        grid, rows in turn, on the device or the host.  A row's draws do not depend on the others."""
+        t0 = time.monotonic()
+        k = int(self._extr_k)
+        as_np = lambda a: np.asarray(a.get() if hasattr(a, "get") else a, dtype=float)
+        if self._extr_host is None:
+            tv = as_np(self._tvals_cp)
+            self._extr_host = (float(tv[0]), float(tv[1] - tv[0]), _build_distmarg_cupy(
+                self._extr_lut, self._event_cfg, float(self._fl.distMpcRef), np))
+        t_grid0, dt, table = self._extr_host
+        rows = [r for r, sl in enumerate(slots_by_row) if sl is not None and np.all(np.isfinite(sl["ra"]))]
+        out: list[dict[str, list] | None] = [None] * len(slots_by_row)
+        if not rows:
+            return out
+        kappa, rho = as_np(kappa), as_np(rho)
+        if len(rows) < len(slots_by_row):
+            pick = np.concatenate([np.arange(r * k, (r + 1) * k) for r in rows])
+            kappa, rho = kappa[pick], rho[pick]
+        u_t, u_d = (np.concatenate(u) for u in zip(*((rngs[r].random((k, 2)), rngs[r].random((k, 2))) for r in rows)))
+        d_ref = float(self._fl.distMpcRef)
+        t_draw, k_at = extrinsic_batch.draw_time(t_grid0, dt, kappa, rho, table, u_t)
+        dist, lni = extrinsic_batch.draw_distance(k_at, rho, float(self._event_cfg["d_min"]),
+                                                  float(self._event_cfg["d_max"]), d_ref, self._ln_dprior, u_d)
+        t_s = (time.monotonic() - t0) / len(rows)
+        lut = np.asarray(table(k_at, rho), dtype=float)
+        for j, r in enumerate(rows):
+            s = slice(j * k, (j + 1) * k)
+            out[r] = self._extrinsic_record(slots_by_row[r], t_draw[s], k_at[s], rho[s], dist[s], lni[s], lut[s], d_ref, t_s)
+        return out
+
+    def _extrinsic_record(self, slots, t_draw, k_at, rho, dist, lni, lut, d_ref: float, t_s: float) -> dict[str, list]:
+        """The sidecar fields of one row's kept draws."""
         x = d_ref / dist
         out = {k: [float(v) for v in slots[k]] for k in ("ra", "dec", "phiorb", "incl", "psi")}
         out.update(tgeo=[float(v) for v in t_draw], dist=[float(v) for v in dist],
                    lnL_draw=[float(v) for v in k_at * x - 0.5 * rho * x * x],
-                   dist_check=float(np.max(np.abs(lni - lut))), t_s=float(time.monotonic() - t0))
+                   dist_check=float(np.max(np.abs(lni - lut))), t_s=float(t_s))
         return out
 
     def _distmarg_np(self, kappa, rho):
@@ -1178,7 +1277,8 @@ class CupyNoLoop2DSkyBackend(ResidentBackend):
             self._extr_slots = None
             self._extr_rng = np.random.default_rng([int(key_seed), _EXTR_STREAM]) if keep else None
             try:
-                lnZ_raw, sigma_val, neff_val, t_like, n_tot = self._integrate_2d_sky_tiled(packed, key_seed, n_tot)
+                with self._tile_terms_kept() if keep and self._extr_batched else contextlib.nullcontext():
+                    lnZ_raw, sigma_val, neff_val, t_like, n_tot = self._integrate_2d_sky_tiled(packed, key_seed, n_tot)
                 if keep:
                     try:
                         extr = self._extrinsic_draws(self._row_uploaded)
