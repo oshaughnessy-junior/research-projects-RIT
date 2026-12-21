@@ -11,9 +11,10 @@ import subprocess
 import sys
 from pathlib import Path
 
+import numpy as np
 import pytest
 
-pytest.importorskip("lal")
+lal = pytest.importorskip("lal")
 pytest.importorskip("lalsimulation")
 
 import RIFT.ledger.backends._cpu_precompute as cpre
@@ -92,6 +93,39 @@ def test_lean_follows_lal_where_msa_angles_fail(workers, row):
     nnlo = dict(over, extra_waveform_kwargs=dict(L_FRAME, extra_waveform_args={"PhenomXPrecVersion": 102}))
     assert _worst_relative_error(a, stock((row, nnlo))[0]) == 0.0     # LAL did fall back: the row tests something
     assert _worst_relative_error(a, fast((row, over))[0]) < TOL
+
+
+def _copy(series, scale=1.0, shift=0, length=None):
+    """The series times ``scale`` (number or array), ``shift`` samples later, or its first ``length`` bins."""
+    n = length or series.data.length
+    make = lal.CreateREAL8FrequencySeries if isinstance(series, lal.REAL8FrequencySeries) else lal.CreateCOMPLEX16FrequencySeries
+    out = make(series.name, series.epoch + shift / SRATE, series.f0, series.deltaF, series.sampleUnits, n)
+    out.data.data = (series.data.data * scale)[:n]
+    return out
+
+
+def test_detectors_with_their_own_psd_and_start_time(workers, event, monkeypatch):
+    """Protects: weights, data and start time are each detector's own.  Oracle: reference (RIFT's row precompute)."""
+    stock, fast = workers
+    data, psd = event
+    f = np.arange(psd["H1"].data.length) / SEGLEN
+    line = np.where(np.abs(f - 60.0) < 1.0, 0.0, 1.0)                  # bins without weight inside the band
+    monkeypatch.setattr(cpre, "_W_DATA", {"H1": data["H1"], "L1": _copy(data["L1"], shift=37),
+                                          "V1": _copy(data["H1"], 0.4 - 0.3j, shift=-190)})
+    monkeypatch.setattr(cpre, "_W_PSD", {"H1": psd["H1"], "L1": _copy(psd["L1"], 1.0 + (f / 100.0) ** 2),
+                                         "V1": _copy(psd["H1"], 3.0 * line * (f >= 45.0))})
+    over = dict(approx="IMRPhenomXPHM", extra_waveform_kwargs=L_FRAME)
+    # one process, one cache: a later row under other settings must not reuse the first one's weights or tapers
+    for more in ({}, {"fmin_template": 45.0}, {"extra_waveform_kwargs": dict(L_FRAME, fd_standoff_factor=0.7)}):
+        a, b = stock((PRECESSING, dict(over, **more)))[0], fast((PRECESSING, dict(over, **more)))[0]
+        assert _worst_relative_error(a, b) < TOL
+        assert [a[det][3] for det in a] == [b[det][3] for det in a]
+
+
+def test_lean_refuses_a_sample_count_that_is_not_a_power_of_two(workers, event, monkeypatch):
+    data, _ = event
+    monkeypatch.setattr(cpre, "_W_DATA", {det: _copy(d, length=12288) for det, d in data.items()})
+    assert "power-of-two" in lean.worker((PRECESSING, {"approx": "IMRPhenomXPHM"}))[0]["_error"]
 
 
 def test_lean_refuses_what_it_does_not_reproduce(workers):
