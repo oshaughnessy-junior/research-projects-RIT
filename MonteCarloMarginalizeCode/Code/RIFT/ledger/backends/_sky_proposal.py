@@ -638,8 +638,15 @@ def run_pilot(
     return prop, diag, kept
 
 
-# Leading non-grid columns of a plan file: stream, index, ok, ln_pq, mc, delta, s1z, s2z.
-_PLAN_LEADING_COLUMNS = 8
+def _plan_grid_start(path: str) -> int:
+    """The first grid column of a plan file, from its header: block A before it has 4 or 5 columns."""
+    with open(path) as f:
+        for line in f:
+            if not line.startswith("#"):
+                break
+            if "m1" in line.split():
+                return line.split().index("m1") - 1
+    raise ValueError(f"plan {path!r} names no column m1")
 
 
 def pilot_version(run_dir: str, sky_refit: str, lease_version: int) -> int:
@@ -658,10 +665,10 @@ def plan_pilot_rows(run_dir: str, version: int, n: int) -> list[tuple[float, ...
     proposal.  Empty if the run directory has no plan for the version."""
     out: list[tuple[float, ...]] = []
     for f in sorted(glob.glob(os.path.join(run_dir, "plans", "plan-v%02d-i*-i*.dat" % int(version)))):
-        part = np.loadtxt(f, comments="#", ndmin=2)
+        part, at = np.loadtxt(f, comments="#", ndmin=2), _plan_grid_start(f)
         for r in part:
             if int(r[2]) == 1:
-                row = tuple(float(x) for x in r[_PLAN_LEADING_COLUMNS:])
+                row = tuple(float(x) for x in r[at:])
                 if len(row) not in (8, 10):
                     raise ValueError(f"plan {f!r} has {len(row)} grid columns; expected 8 or 10")
                 out.append(row)

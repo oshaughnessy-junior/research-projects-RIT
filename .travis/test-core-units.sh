@@ -186,6 +186,7 @@ FILES=(
   "$C/test/ledger/test_ledger_spool.py"
   "$C/test/ledger/test_ledger_ospool.py"
   "$C/test/ledger/test_ledger_osg_extr_tides.py"
+  "$C/test/ledger/test_ledger_tidal_block.py"
   # -- resident engine (RIFT/ledger/resident.py, RIFT/ledger/backends): the persistent worker with the
   # stand-in backend, and the sky proposal in NumPy.  No GPU, no jax, no cupy.
   "$C/test/ledger/test_resident_engine.py"
@@ -688,7 +689,8 @@ done
 # test/ledger/test_ledger_ospool.py (OSPool transport) adds 9 tests (no skips) -> PROVISIONAL 1991.
 # test/ledger (pilot CPU pinning): +2 tests; the pinning test needs taskset, which ubuntu has -> PROVISIONAL 1993.
 # test/ledger/test_ledger_osg_extr_tides.py (PR #595) adds 10 tests (no skips) -> PROVISIONAL 2003.
-EXPECTED_TESTS=2003
+# test/ledger/test_ledger_tidal_block.py adds 22 tests (no skips; 60 s on a laptop) -> PROVISIONAL 2025.
+EXPECTED_TESTS=2025
 # Outcomes, not just exit status: a collection floor cannot see a test that collects, runs and
 # asserts nothing, and a pytest.skip can quietly absorb a lost gate.  The 13 skips are
 # environment legs -- cupy in test_seeding_reproducibility, device legs in
@@ -750,7 +752,8 @@ EXPECTED_TESTS=2003
 # test/ledger/test_ledger_ospool.py: +9 passes -> PROVISIONAL 1956.
 # test/ledger (pilot CPU pinning): +2 passes -> PROVISIONAL 1958.
 # test/ledger/test_ledger_osg_extr_tides.py (PR #595): +10 passes -> PROVISIONAL 1968.
-EXPECTED_PASSED=1968
+# test/ledger/test_ledger_tidal_block.py: +22 passes -> PROVISIONAL 1990.
+EXPECTED_PASSED=1990
 # PR #382: +1 skip, the CuPy leg of test_cached_matern_gp.py (no GPU on the CI runner).
 # The six solver="gs" tests in test_td_inner_product.py need tdanalysis >= 1.1, which this
 # job does not install, so they skip here; ci.yml's time-domain likelihood step runs them

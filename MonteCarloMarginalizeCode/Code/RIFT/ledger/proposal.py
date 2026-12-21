@@ -43,6 +43,11 @@ def ln_student(x, loc, chol, df):
             - float(np.sum(np.log(np.diag(chol)))) - 0.5 * (df + d) * np.log1p(np.sum(y * y, axis=0) / df))
 
 
+def _reflect(dim):
+    """The fold in delta, block A's second coordinate in every set of coordinates."""
+    return np.concatenate([REFLECT, np.ones(dim - A_DIM)])
+
+
 class PriorProposal:
     """Version 1: block A from the prior, so a weight is the likelihood alone."""
     family = "prior"
@@ -57,7 +62,7 @@ class PriorProposal:
     def draw(self, stream, index, b_uniforms=None):
         rng = np.random.default_rng([self.seed, int(stream), int(index)])
         nb = self.box.b_uniforms if b_uniforms is None else int(b_uniforms)
-        return self.box.prior_A(rng.random(6)), rng.random(nb)
+        return self.box.prior_A(rng.random(self.box.a_uniforms)), rng.random(nb)
 
     def to_json(self):
         return dict(family=self.family, seed=self.seed, a=self.a)
@@ -66,6 +71,7 @@ class PriorProposal:
 class BlockProposal:
     """h = (1 - a) Gaussian mixture + a Student-t on (mc, delta', s1z, s2z); delta = |delta'|."""
     family = "gmm+t, cholesky"
+    dim = A_DIM
 
     def __init__(self, weights, means, chols, t_loc, t_chol, t_df=4.0, a=0.1, seed=0):
         self.weights = np.asarray(weights, dtype=float)
@@ -73,7 +79,8 @@ class BlockProposal:
         self.chols = np.asarray(chols, dtype=float)
         self.t_loc, self.t_chol = np.asarray(t_loc, dtype=float), np.asarray(t_chol, dtype=float)
         self.t_df, self.a, self.seed = float(t_df), float(a), int(seed)
-        if self.means.shape != (len(self.weights), A_DIM) or self.chols.shape != (len(self.weights), A_DIM, A_DIM):
+        if (self.means.shape != (len(self.weights), self.dim)
+                or self.chols.shape != (len(self.weights), self.dim, self.dim)):
             raise ValueError("inconsistent proposal shapes")
         self._cum = np.cumsum(self.weights / self.weights.sum())
 
@@ -81,6 +88,11 @@ class BlockProposal:
     def from_covariances(cls, weights, means, covs, t_loc, t_shape, **kw):
         return cls(weights, means, [np.linalg.cholesky(c) for c in np.asarray(covs)], t_loc,
                    np.linalg.cholesky(np.asarray(t_shape)), **kw)
+
+    @staticmethod
+    def to_fit(a):
+        """Block-A rows in the coordinates the mixture is fitted in."""
+        return a
 
     def ln_gmm(self, x):
         parts = [np.log(w) + ln_normal(x, m, c) for w, m, c in zip(self.weights / self.weights.sum(), self.means, self.chols)]
@@ -101,7 +113,7 @@ class BlockProposal:
         """One draw: block A (folded) and the block-B uniforms."""
         rng = np.random.default_rng([self.seed, int(stream), int(index)])
         u = rng.random(2)
-        z = rng.standard_normal(A_DIM)
+        z = rng.standard_normal(self.dim)
         g = float(rng.chisquare(self.t_df))
         ub = rng.random(int(b_uniforms))
         if u[0] < self.a:
@@ -128,6 +140,11 @@ class MuBlockProposal(BlockProposal):
     A draw without a preimage in block A is returned as nan, outside the support."""
     family = "gmm+t mu, cholesky"
 
+    @staticmethod
+    def to_fit(a):
+        from . import mu_coords
+        return mu_coords.to_u(a)
+
     def ln_q(self, a):
         from . import mu_coords
         a = np.atleast_2d(np.asarray(a, dtype=float))
@@ -140,13 +157,56 @@ class MuBlockProposal(BlockProposal):
         return mu_coords.from_u(u), ub
 
 
+class TidalBlockProposal(BlockProposal):
+    """BlockProposal's mixture on (mc, delta', s1z, s2z, y) with y = sqrt(lambda_tilde), for tidal_block
+    "lambda_tilde" (space.py).  A draw with y <= 0 is returned as nan, outside the support."""
+    family = "gmm+t sqrt(lambda_tilde), cholesky"
+    dim = A_DIM + 1
+    four = BlockProposal                # the coordinates of the other four
+
+    @classmethod
+    def to_fit(cls, a):
+        a = np.atleast_2d(np.asarray(a, dtype=float))
+        return np.column_stack([cls.four.to_fit(a[:, :A_DIM]), np.sqrt(a[:, A_DIM])])
+
+    def ln_q(self, a):
+        a = np.atleast_2d(np.asarray(a, dtype=float))
+        x = self.to_fit(a)
+        out = np.logaddexp(self.ln_h(x), self.ln_h(x * _reflect(self.dim))) - np.log(2.0 * x[:, A_DIM])
+        if self.four is MuBlockProposal:
+            from . import mu_coords
+            out += mu_coords.ln_jacobian(a[:, :A_DIM])
+        return out
+
+    def draw(self, stream, index, b_uniforms=5):
+        x, ub = BlockProposal.draw(self, stream, index, b_uniforms=b_uniforms)
+        if not x[A_DIM] > 0.0:
+            return np.full(self.dim, np.nan), ub
+        four = x[:A_DIM]
+        if self.four is MuBlockProposal:
+            from . import mu_coords
+            four = mu_coords.from_u(four)
+        return np.append(four, x[A_DIM] ** 2), ub
+
+
+class MuTidalBlockProposal(TidalBlockProposal):
+    """The same on (mu1, delta', mu2, s2z, y)."""
+    family = "gmm+t mu sqrt(lambda_tilde), cholesky"
+    four = MuBlockProposal
+
+
+FITTED = {("mc", "prior"): BlockProposal, ("mu", "prior"): MuBlockProposal,          # (block_a_coords, tidal_block)
+          ("mc", "lambda_tilde"): TidalBlockProposal, ("mu", "lambda_tilde"): MuTidalBlockProposal}
+
+
 def proposal_from_json(d, box):
     if d["family"] == PriorProposal.family:
         return PriorProposal(box, d["seed"])
-    if d["family"] == BlockProposal.family:
-        return BlockProposal.from_json(d)
-    if d["family"] == MuBlockProposal.family:
-        return MuBlockProposal.from_json(d)
+    for cls in FITTED.values():
+        if d["family"] == cls.family:
+            if cls.dim != box.a_dim:
+                raise ValueError("a proposal %r in a run whose block A is %s" % (cls.family, box.a_columns))
+            return cls.from_json(d)
     raise ValueError("unknown proposal family %r" % (d["family"],))
 
 
@@ -160,7 +220,7 @@ def draw_plan(prop, box, n_streams, lo, hi):
     n = (hi - lo) * n_streams
     stream = np.repeat(np.arange(n_streams), hi - lo)
     index = np.tile(np.arange(lo, hi), n_streams)
-    a, u = np.empty((n, A_DIM)), np.empty((n, box.b_uniforms))
+    a, u = np.empty((n, box.a_dim)), np.empty((n, box.b_uniforms))
     for j in range(n):
         a[j], u[j] = prop.draw(stream[j], index[j], b_uniforms=box.b_uniforms)
     with np.errstate(invalid="ignore"):                     # a nan row (no preimage) is outside

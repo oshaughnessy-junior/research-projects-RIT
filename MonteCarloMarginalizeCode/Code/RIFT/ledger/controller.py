@@ -39,13 +39,13 @@ import numpy as np
 
 from . import adapt, estimator, extrinsic
 from .proposal import PriorProposal, draw_plan, proposal_from_json
-from .space import GRID_COLUMNS, PARAMS, Box, from_grid
+from .space import A_COLUMNS, GRID_COLUMNS, PARAMS, Box, from_grid
 
 DEFAULTS = dict(seed=20261119, n_streams=4, learn_per_stream=375, frozen_per_stream=375, max_learn_versions=12,
                 target_n_eff=1000.0, lnz_tol=0.05, k_max=0.7, chi2_max=11.3, max_frozen_per_stream=2000,
                 min_extension=64, extension_margin=1.1, extension_factor=1.5, lnl_offset=0.0,
                 n_max_samples=400000, max_failed_fraction=0.002, max_failed_fraction_learn=0.2,
-                freeze_check="psi", block_a_coords="mc", min_bin_n_eff=10.0, extrinsic_required=False)
+                freeze_check="psi", block_a_coords="mc", tidal_block="prior", min_bin_n_eff=10.0, extrinsic_required=False)
 # freeze_check: "psi" freezes on the tail index of p Lhat / psi over every learning row (adapt.frozen).
 # "own" also requires the newest learning version's own rows to pass against that version's density,
 # an out-of-sample test of the proposal the fits have converged to.  A run made before the setting
@@ -55,10 +55,14 @@ FREEZE_CHECKS = ("psi", "own")
 # s2z) or "mu" (mu1, delta, mu2, s2z: ledger.mu_coords, for low-mass binaries).  A run made before
 # the setting existed reads as "mc".
 BLOCK_A_COORDS = ("mc", "mu")
+# tidal_block: "prior" draws lambda1 and lambda2 from the prior; "lambda_tilde" adds lambda_tilde to block A,
+# learned as its square root, with either block_a_coords (space.py).  It needs a tidal prior.  A run
+# made before the setting existed reads as "prior".
 # min_bin_n_eff: the stop needs every marginal's every equal-probability bin to hold this many
 # effective rows (estimator.bin_n_eff).  A run made before the setting existed reads 0, no check.
 GRID_HEADER = ["# RIFT_HYPERPIPELINE_V1", "# lnL sigma_lnL " + " ".join(GRID_COLUMNS)]
-PLAN_COLUMNS = ("stream", "index", "ok", "ln_pq", "mc", "delta", "s1z", "s2z") + GRID_COLUMNS
+PLAN_LEAD = ("stream", "index", "ok", "ln_pq")           # then block A's columns, then the grid's
+PLAN_COLUMNS = PLAN_LEAD + A_COLUMNS + GRID_COLUMNS
 STATES_OVER = ("DONE", "FAILED")
 # Tables that are draws made with floating-point weights: `verify` on another CPU model compares
 # them by the hash the certificate records, not by drawing them again.
@@ -154,6 +158,7 @@ def init(path, box, grid_header=None, fence=None, **overrides):
         raise ValueError("block_a_coords must be one of %s, got %r" % (BLOCK_A_COORDS, cfg["block_a_coords"]))
     if cfg["min_extension"] < 1:
         raise ValueError("min_extension must be at least 1, or a frozen round may never grow")
+    Box.from_json(box.to_json(), tidal_block=cfg["tidal_block"])          # raises where the setting does not fit the prior
     cfg["box"] = box.to_json()
     default_header = ["# RIFT_HYPERPIPELINE_V1", "# lnL sigma_lnL " + " ".join(box.grid_columns)]
     cfg["grid_header"] = list(grid_header or default_header)
@@ -199,7 +204,7 @@ class Run:
         if os.path.exists(fixed) and open(fixed).read().strip() != sha256_file(os.path.join(path, "config.json")):
             raise SystemExit("%s was edited after the run began; a run's configuration is fixed at its first "
                              "start, because its leases and its certificate both read it" % os.path.join(path, "config.json"))
-        self.box = Box.from_json(self.cfg["box"])
+        self.box = Box.from_json(self.cfg["box"], tidal_block=self.cfg.get("tidal_block", "prior"))
 
     def p(self, *parts):
         return os.path.join(self.path, *parts)
@@ -249,7 +254,7 @@ class Run:
         """The recorded plan of a version.  With a proposal and a size, draws not yet
         planned are made and recorded first."""
         files, covered = self.plan_files(version)
-        plan_cols = ("stream", "index", "ok", "ln_pq", "mc", "delta", "s1z", "s2z") + tuple(self.box.grid_columns)
+        plan_cols = PLAN_LEAD + self.box.a_columns + tuple(self.box.grid_columns)
         if prop is not None and per_stream is not None and covered < per_stream:
             pl = draw_plan(prop, self.box, self.cfg["n_streams"], covered, per_stream)
             lines = ["# RIFT ledger plan, version %d, indices [%d, %d) of %d streams"
@@ -281,8 +286,9 @@ class Run:
             parts.append(part)
         t = np.vstack(parts)
         t = t[np.lexsort((t[:, 1], t[:, 0]))]
+        at = len(PLAN_LEAD) + self.box.a_dim
         return dict(stream=t[:, 0].astype(int), index=t[:, 1].astype(int), ok=t[:, 2] > 0.5, ln_pq=t[:, 3],
-                    a=t[:, 4:8], grid=t[:, 8:8 + len(self.box.grid_columns)])
+                    a=t[:, len(PLAN_LEAD):at], grid=t[:, at:at + len(self.box.grid_columns)])
 
     # ---- ledger ----------------------------------------------------------------
 
@@ -413,7 +419,8 @@ def fit_next(run, hist):
         ln_pl.append(run.box.ln_prior_A(h["plan"]["a"][sel]) + h["lnl"][sel])
     props = [h["prop"] for h in hist]
     prop, info = adapt.next_version(np.vstack(a), np.concatenate(ln_pl), props, run.cfg["seed"] + 1000 * len(props),
-                                    coords=run.cfg.get("block_a_coords", "mc"))
+                                    coords=run.cfg.get("block_a_coords", "mc"),
+                                    tidal_block=run.cfg.get("tidal_block", "prior"))
     if run.cfg.get("freeze_check", "psi") == "own":
         # The newest version's rows were drawn from its own proposal: weigh them against it alone.
         info.update(adapt.own_tail(a[-1], ln_pl[-1], hist[-1]["prop"]))
@@ -470,8 +477,9 @@ def tick(run, engines=1, defer=(), busy=(), min_lease_rows=1, hold=False):
         if v >= cfg["max_learn_versions"]:
             run.set_head(**dict(head, state="FAILED", reason="no freeze by version %d" % v))
             return dict(action="failed")
-        if sum(int(np.isfinite(h["lnl"]).sum()) for h in hist) < adapt.N_FIT:
-            run.set_head(**dict(head, state="FAILED", reason="%d evaluations are needed for a fit" % adapt.N_FIT))
+        if sum(int(np.isfinite(h["lnl"]).sum()) for h in hist) < adapt.n_fit(run.box.a_dim):
+            run.set_head(**dict(head, state="FAILED", reason="%d evaluations are needed for a fit"
+                                % adapt.n_fit(run.box.a_dim)))
             return dict(action="failed")
         prop, info = fit_next(run, hist)
         is_frozen = adapt.frozen([h["fit"] for h in hist if h["fit"]] + [info])
