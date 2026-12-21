@@ -6,6 +6,8 @@ GPU backends share one deterministic sky-proposal representation.
 """
 from __future__ import annotations
 
+from collections import deque
+from concurrent.futures import ThreadPoolExecutor
 import glob
 import hashlib
 import json
@@ -18,6 +20,8 @@ from typing import Any, Callable, Sequence
 import numpy as np
 from scipy.special import logsumexp
 from sklearn.mixture import GaussianMixture
+
+from RIFT.ledger.backends._cpu_precompute import usable_cpus
 
 _LOG_4PI = math.log(4.0 * math.pi)
 _LOG_2PI = math.log(2.0 * math.pi)
@@ -596,7 +600,8 @@ def run_pilot(
     fit (whose prior component keeps p/q <= 1/w_prior) and refits.  Every draw is weighted by
     ``pilot_log_weights(lnL, log_pq)``; each point's weights are normalized to sum 1, so every
     point counts equally in the fit.  The number of stages is ``settings["pilot_stages"]``
-    alone.  ``eval_lnL(payload, draws)`` is the backend's likelihood of the draws.
+    alone.  ``eval_lnL(payload, draws)`` is the backend's likelihood of the draws.  One line per
+    evaluation goes to stdout, the lease's log in an engine.
 
     Returns ``(proposal or None, diagnostics, kept)``; ``kept`` holds every stage's draws with
     ``lnL`` and ``log_w`` when ``keep_draws``.  None when a stage has no finite weight."""
@@ -608,10 +613,21 @@ def run_pilot(
     for stage in range(1, int(settings["pilot_stages"]) + 1):
         t0 = time.monotonic()
         cts, phs, lws, kish, kept_stage = [], [], [], [], []
+        # A stage-2 point's draws and their density take longer on one core than its likelihood on a
+        # GPU, so threads make them ahead.  Each point has its own seed: the draws are the same.
+        ahead = ThreadPoolExecutor(max_workers=min(len(items), usable_cpus()))
+        drawn = deque(ahead.submit(draw_pilot_point, prop, n, pilot_draw_seed(run_seed, stage, idx, row))
+                      for idx, row in enumerate(rows))
+        ahead.shutdown(wait=False)
         for idx, (row, payload) in enumerate(items):
-            d = draw_pilot_point(prop, n, pilot_draw_seed(run_seed, stage, idx, row))
+            t1 = time.monotonic()
+            d = drawn.popleft().result()
             lnL = np.asarray(eval_lnL(payload, d), dtype=np.float64)
             lw = pilot_log_weights(lnL, d["log_pq"])
+            # The engine's sign of work: on one CPU core the pilot runs for over an hour before the
+            # lease's first row, and an engine whose log and shard stand still is killed as hung.
+            print("[sky pilot] stage %d of %d, point %d of %d: %d draws in %.1f s" % (
+                stage, int(settings["pilot_stages"]), idx + 1, len(items), n, time.monotonic() - t1), flush=True)
             if keep_draws:
                 kept_stage.append(dict(d, lnL=lnL, log_w=lw))
             fin = np.isfinite(lw)

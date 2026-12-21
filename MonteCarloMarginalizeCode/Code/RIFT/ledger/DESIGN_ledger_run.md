@@ -64,7 +64,7 @@ rounds without a heavy draw and made the certified ln Z worse.
 | `ledger/shard-vNN-nK*.jsonl` | one line per finished key |
 | `certificate.json` | the estimate, checks, proposals, plan hashes and configuration; from format 3 the CPU model of the host that wrote it (`certified_on`). On another model `verify` compares what is not a floating-point number, builds the weighted table again, reports the largest difference between the numbers, and exits 2 with nothing differing |
 | `posterior_weighted.dat`, `posterior_samples.dat` | the frozen round as hyperpipeline grids: every weighted row, and equal-weight draws |
-| `ledger/extr-vNN-nK*.jsonl`, `extrinsic_posterior_samples.dat` | with `--resident-extrinsic-draws K` (CuPy): K extrinsic draws per frozen-round row; joint samples in the production extrinsic file's columns (`extrinsic.py`) |
+| `ledger/extr-vNN-nK*.jsonl`, `extrinsic_posterior_samples.dat` | with `--resident-extrinsic-draws K` (CuPy): K extrinsic draws per frozen-round row; joint samples in the production extrinsic file's columns (`extrinsic.py`). `--resident-extrinsic-method batched` draws the time and distance of a row's K draws together after one read of the GPU (`extrinsic_batch.py`): the same times to round-off, distances within a grid cell |
 | final stage (`rift-run final`, its own directory) | a copy of a certified run, `final_of` in its config; it draws the extrinsic samples its frozen rows lack and extends that round to a larger `target_n_eff`. Without `extrinsic_posterior_samples.dat` it ends FAILED (exit 4). `--set` takes only `FINAL_SETTINGS`, the keys of how the round grows |
 
 The controller (`controller.py`) is a function of these files. One tick reads them and

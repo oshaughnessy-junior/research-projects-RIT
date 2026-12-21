@@ -191,6 +191,11 @@ def parse():
                          "distance) from each frozen-round row's own importance weights, in ledger/extr-*.jsonl "
                          "beside the shards, and write DIR/extrinsic_posterior_samples.dat with the certificate. "
                          "It changes no row (default: none)")
+    ap.add_argument("--resident-extrinsic-method", choices=["batched"],
+                    help="CuPy backend, first start (also of a final stage), with extrinsic draws: draw the time "
+                         "and distance of all of a row's kept draws together, after one read of the GPU, not in turn "
+                         "with several reads each.  The same draws within the distance grid's cell; it changes no row "
+                         "(default: in turn)")
     ap.add_argument("--resident-time-quadrature", choices=["simpson", "trapezoid", "bandlimited", "peak-local"],
                     help="CuPy backend, first start: the rule for each draw's time integral.  Simpson on the "
                          "1/srate grid under-resolves a peak narrower than the spacing, which biases which "
@@ -225,6 +230,7 @@ _SETTING_OPTION = {
     "target_unreferenced": "--resident-target-unreferenced", "extrinsic_draws": "--resident-extrinsic-draws",
     "time_quadrature": "--resident-time-quadrature", "precompute": "--resident-precompute",
     "hetero_ref_row": "--resident-hetero-ref-row", "hetero_n_bins": "--resident-hetero-n-bins",
+    "extrinsic_method": "--resident-extrinsic-method",
 }
 
 
@@ -394,6 +400,8 @@ def start_final(opts):
                 raise SystemExit("rift-run final: the run keeps %s extrinsic draws per row; --resident-extrinsic-draws "
                                  "%s would mix two counts" % (engine["extrinsic_draws"], k))
             update["extrinsic_draws"] = int(k)
+            if opts.resident_extrinsic_method:
+                update["extrinsic_method"] = opts.resident_extrinsic_method
         elif opts.resident_extrinsic_draws:
             raise SystemExit("rift-run final: --resident-extrinsic-draws applies to the CuPy resident backend only")
         elif engine.get("mode") == "resident" or engine.get("ile_args"):
