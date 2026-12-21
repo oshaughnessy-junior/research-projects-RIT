@@ -897,8 +897,19 @@ def test_resident_settings_recorded_at_first_start_and_read_from_the_record(tmp_
     # another reference is refused; a record made before the setting existed reads as RIFT's own.
     het_dir = tmp_path / "cupy_het"
     ref = "14,12,0,0,0.05,0,0,-0.03"
-    cli.first_start(_parse_rift_run(cli, ["--run-dir", het_dir, "--resident-backend", "cupy-noloop-2dsky",
-                                          "--resident-precompute", "heterodyne", "--resident-hetero-ref-row", ref] + common))
+    het_cli = ["--run-dir", het_dir, "--resident-backend", "cupy-noloop-2dsky",
+               "--resident-precompute", "heterodyne", "--resident-hetero-ref-row", ref]
+    ile_line = ile.read_text()
+    try:                                        # IMRPhenomXHM has more modes than the heterodyne covers
+        ile.write_text(ile_line.replace("X ", "X --approximant IMRPhenomXHM ", 1))
+        cli.first_start(_parse_rift_run(cli, het_cli + common))
+    except SystemExit as exc:
+        assert "--approximant" in str(exc) and not (het_dir / "engine.json").exists()
+    else:
+        raise AssertionError("the heterodyned precompute accepted IMRPhenomXHM")
+    ile.write_text(ile_line.replace("X ", "X --approximant IMRPhenomD ", 1))
+    cli.first_start(_parse_rift_run(cli, het_cli + common))
+    ile.write_text(ile_line)
     eng_h = json.loads((het_dir / "engine.json").read_text(encoding="utf-8"))
     assert ((eng_h["precompute"], eng_h["hetero_ref_row"], eng_h["hetero_n_bins"])
             == ("heterodyne", [14.0, 12.0, 0.0, 0.0, 0.05, 0.0, 0.0, -0.03], 5000))
