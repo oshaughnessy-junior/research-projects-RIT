@@ -923,6 +923,10 @@ def _deterministic_targz(members, dest_dir, prefix):
     return path
 
 
+class _MissingEventFile(SystemExit):
+    """Raised when a relative ILE event file (cache/PSD) is not staged yet."""
+
+
 def build_event_bundle(engine, dest_dir):
     """The files the ILE arguments of `engine` name, at the same relative paths, and the frames
     of each cache under frames/, with the cache rewritten to name them under EVENT_DIR_MARK.
@@ -936,7 +940,7 @@ def build_event_bundle(engine, dest_dir):
         src = os.path.join(cwd, val)
         data = _read(src)
         if data is None:
-            raise SystemExit("ledger ospool: %s, named in the ILE arguments, is not in %s" % (val, cwd))
+            raise _MissingEventFile("ledger ospool: %s, named in the ILE arguments, is not in %s" % (val, cwd))
         if kind == "cache":
             lines = []
             for line in data.decode().splitlines():
@@ -1040,11 +1044,17 @@ exit $rc
 def write_submit(run_dir, fleet, image, event_bundle=None, ship_code=False, budget=8 * 3600.0, engines=1,
                  request_memory="16GB", request_disk="8GB", request_cpus=4,
                  require_gpus="(GlobalMemoryMb >= 15000) && (Capability >= 7.0)", project=None, log_dir=None,
-                 poll=2.0, stale_after=600.0, station_for=3300.0, python="python3", gpus=True):
-    """Write ospool/pilot.sub, ospool/pilot.sh, ospool/station.cron and ospool/station.sub for `fleet` pilots.
-    Returns their paths.  Conventions from dag_utils.write_ILE_sub_simple's OSG branch:
-    periodic_release on transfer holds, machine history, DESIRED_SITES and UNDESIRED_SITES from
-    the environment, RIFT_REQUIRE_GPUS overriding require_gpus."""
+                 poll=2.0, stale_after=600.0, station_for=3300.0, python="python3", gpus=True,
+                 accounting_group=None, accounting_group_user=None, pools=None, flock_local=None,
+                 avoid_hosts=None, online_cbc_iir_gpu=None, container_is_common=None,
+                 defer_bundle_if_missing=False):
+    """Write ospool/pilot.sub, ospool/pilot.sh, ospool/station.sub, ospool/station.cron, and
+    ospool/ledger_osg.dag for `fleet` pilots.  Returns their paths.  Supports both a single
+    image string (OSDF/CVMFS/vanilla) and a container-family YAML manifest via
+    ``RIFT.misc.container_manifest`` (multi-arch CUDA 11.8/12.8 container-universe selection).
+    Conventions from dag_utils.write_ILE_sub_simple's OSG branch: periodic_release on transfer
+    holds, machine history, DESIRED_SITES and UNDESIRED_SITES from the environment,
+    RIFT_REQUIRE_GPUS overriding require_gpus."""
     engine = json.load(open(os.path.join(run_dir, "engine.json")))
     if engine.get("mode") != "resident":
         raise SystemExit("ledger ospool: the run's engine is not resident")
@@ -1061,7 +1071,26 @@ def write_submit(run_dir, fleet, image, event_bundle=None, ship_code=False, budg
     os.makedirs(os.path.join(d, "exit"), exist_ok=True)
     log_dir = os.path.abspath(log_dir or os.path.join(d, "logs"))
     os.makedirs(log_dir, exist_ok=True)
-    bundle = event_bundle or build_event_bundle(engine, d)
+    import RIFT
+    rift_parent = os.path.dirname(os.path.dirname(os.path.abspath(RIFT.__file__)))
+    bundle_pre = None
+    if event_bundle:
+        bundle = event_bundle
+    else:
+        try:
+            bundle = build_event_bundle(engine, d)
+        except _MissingEventFile:
+            if not defer_bundle_if_missing:
+                raise
+            # Asimov stages local.cache and XML PSDs in before_submit(), after build_dag().
+            bundle = os.path.abspath(os.path.join(d, "event.tgz"))
+            bundle_pre = os.path.join(d, "make_bundle.sh")
+            with open(bundle_pre, "w") as f:
+                f.write("#!/bin/bash\nset -eu\n")
+                f.write("export PYTHONPATH=%s${PYTHONPATH:+:$PYTHONPATH}\n" % shlex.quote(rift_parent))
+                f.write("exec %s -u -m RIFT.ledger.ospool bundle --run-dir %s --dest %s\n"
+                        % (shlex.quote(sys.executable), shlex.quote(os.path.abspath(run_dir)), shlex.quote(bundle)))
+            os.chmod(bundle_pre, 0o755)
     if "://" not in bundle:
         bundle = os.path.abspath(bundle)
     code = build_code_tarball(d) if ship_code else None
@@ -1070,22 +1099,61 @@ def write_submit(run_dir, fleet, image, event_bundle=None, ship_code=False, budg
         f.write(PILOT_SH)
     os.chmod(sh, 0o755)
     inputs = [bundle] + ([code] if code else [])
+
+    # Resolve container-family manifest (family.yaml) if supplied.
+    req_clauses = []
+    manifest_req_gpus = None
+    manifest_transfer_override = None
+    if image == "vanilla":
+        universe_lines = ["universe                = vanilla"]
+    else:
+        from RIFT.misc.container_manifest import (
+            build_capability_defined_requirement,
+            build_container_image_select,
+            build_require_gpus_floor,
+            build_transfer_input_expr,
+            is_container_manifest,
+            load_container_manifest,
+        )
+        if is_container_manifest(image):
+            manifest = load_container_manifest(image)
+            container_img = build_container_image_select(manifest, request_gpu=bool(gpus))
+            universe_lines = [
+                "universe                = container",
+                "container_image         = %s" % container_img,
+            ]
+            if gpus:
+                manifest_req_gpus = build_require_gpus_floor(manifest)
+                cap_req = build_capability_defined_requirement(manifest)
+                if cap_req:
+                    req_clauses.append(cap_req)
+                tx_expr = build_transfer_input_expr(manifest)
+                if tx_expr:
+                    inputs.append(tx_expr)
+                    manifest_transfer_override = ", ".join(inputs)
+        else:
+            universe_lines = [
+                "universe                = container",
+                "container_image         = %s" % image,
+            ]
+
+    base_req_gpus = os.environ.get("RIFT_REQUIRE_GPUS") or require_gpus
+    if manifest_req_gpus and base_req_gpus and manifest_req_gpus not in base_req_gpus:
+        eff_require_gpus = "(%s) && (%s)" % (base_req_gpus, manifest_req_gpus)
+    else:
+        eff_require_gpus = base_req_gpus or manifest_req_gpus
     lines = [
-        "# RIFT ledger run %s: OSPool pilots (RIFT/ledger/ospool.py).  Submit from this directory's" % run_dir,
-        "# parent with condor_submit; the station must run beside the run directory (station.cron).",
-    ] + ([
-        # vanilla: the pool's default image.  Several GPU sites advertise no HasSandboxImage, which a
-        # container-universe job with a CVMFS image path requires (ap41, 2026-12-08).
-        "universe                = vanilla",
-    ] if image == "vanilla" else [
-        "universe                = container",
-        "container_image         = %s" % image,
-    ]) + [
+        "# RIFT ledger run %s: OSPool/OSG pilots (RIFT/ledger/ospool.py).  Submit from this directory's" % run_dir,
+        "# parent with condor_submit (or condor_submit_dag ospool/ledger_osg.dag).",
+    ] + universe_lines + [
         "executable              = %s" % sh,
         "arguments               = %s %s %d %d %g %s" % (os.path.basename(bundle), os.path.basename(code) if code else "-",
                                                          int(budget), int(engines), poll, python),
         "initialdir              = %s" % run_dir,
         "transfer_input_files    = %s" % ", ".join(inputs),
+    ] + ([
+        "MY.TransferInput        = \"%s\"" % manifest_transfer_override.replace('"', '\\"'),
+    ] if manifest_transfer_override else []) + [
         "transfer_output_files   = pilot_exit.json",
         "transfer_output_remaps  = \"pilot_exit.json = ospool/exit/$(Cluster).$(Process).json\"",
         "should_transfer_files   = YES",
@@ -1093,7 +1161,7 @@ def write_submit(run_dir, fleet, image, event_bundle=None, ship_code=False, budg
         "want_io_proxy           = true",
     ] + ([
         "request_gpus            = 1",
-        "require_gpus            = %s" % os.environ.get("RIFT_REQUIRE_GPUS", require_gpus),
+        "require_gpus            = %s" % eff_require_gpus,
     ] if gpus else []) + [
         # CPU pilots: JAX on its CPU backend (the JAX resident backend accepts it only when told)
         "environment             = \"OMP_NUM_THREADS=1 PILOT_CPUS=%d%s\"" % (int(request_cpus), "" if gpus else " JAX_PLATFORMS=cpu"),
@@ -1111,8 +1179,25 @@ def write_submit(run_dir, fleet, image, event_bundle=None, ship_code=False, budg
     ]
     if project:
         lines.append("+ProjectName            = \"%s\"" % project)
+    if accounting_group:
+        lines.append("accounting_group        = %s" % accounting_group)
+    if accounting_group_user:
+        lines.append("accounting_group_user   = %s" % accounting_group_user)
+    if pools:
+        lines.append("+POOLS                  = \"%s\"" % pools)
+    if flock_local is not None:
+        lines.append("MY.flock_local          = %s" % ("True" if flock_local else "False"))
+    if online_cbc_iir_gpu is not None:
+        lines.append("+Online_CBC_IIR_GPU_x2200 = %s" % ("True" if online_cbc_iir_gpu else "False"))
+    if container_is_common is not None:
+        lines.append("container_is_common     = %s" % ("True" if container_is_common else "False"))
     if python.startswith("/cvmfs/software.igwn.org/"):
-        lines.append("requirements            = (HAS_CVMFS_software_igwn_org =?= TRUE)")
+        req_clauses.append("(HAS_CVMFS_software_igwn_org =?= TRUE)")
+    for host in (avoid_hosts or ()):
+        if host:
+            req_clauses.append('(TARGET.Machine =!= "%s")' % host)
+    if req_clauses:
+        lines.append("requirements            = %s" % " && ".join(req_clauses))
     for env, attr in (("OSG_DESIRED_SITES", "+DESIRED_SITES"), ("OSG_UNDESIRED_SITES", "+UNDESIRED_SITES")):
         if env in os.environ:
             lines.append("%-23s = %s" % (attr, os.environ[env]))
@@ -1131,31 +1216,55 @@ def write_submit(run_dir, fleet, image, event_bundle=None, ship_code=False, budg
     import RIFT
     station_starts = max(2, int(math.ceil(STATION_RESTART_DAYS * 86400.0 / station_for)))
     station_sub = os.path.join(d, "station.sub")
+    station_lines = [
+        "# Station of the ledger run %s (RIFT/ledger/ospool.py): a local-universe job on the access" % run_dir,
+        "# point, beside the run directory.  It ends with the run, or after --station-for seconds (status 3).",
+        "# Status 3 after half of --station-for or more starts it again, for about %g days." % STATION_RESTART_DAYS,
+        "# Status 3 sooner means another station holds the run; any other status ends the job.",
+        "universe    = local",
+        "executable  = %s" % sys.executable,
+        "arguments   = -u %s --transport ospool --run-dir %s --fleet %d --station-for %d --stale-after %d --poll %g" % (
+            rift_run, run_dir, int(fleet) * int(engines), int(station_for), int(stale_after), poll),
+        "initialdir  = %s" % run_dir,
+        "environment = \"PYTHONPATH=%s OMP_NUM_THREADS=1\"" % os.path.dirname(os.path.dirname(os.path.abspath(RIFT.__file__))),
+        "output      = %s/station.$(Cluster).out" % log_dir,
+        "error       = %s/station.$(Cluster).err" % log_dir,
+        "log         = %s/station.log" % log_dir,
+    ]
+    if accounting_group:
+        station_lines.append("accounting_group = %s" % accounting_group)
+    if accounting_group_user:
+        station_lines.append("accounting_group_user = %s" % accounting_group_user)
+    station_lines.append("on_exit_remove = (ExitCode =!= %d) || (NumJobStarts >= %d) || (time() - JobCurrentStartDate < %d)" % (
+        EXIT_BUDGET, station_starts, int(station_for) // 2))
+    station_lines.append("queue")
     with open(station_sub, "w") as f:
-        f.write("\n".join([
-            "# Station of the ledger run %s (RIFT/ledger/ospool.py): a local-universe job on the access" % run_dir,
-            "# point, beside the run directory.  It ends with the run, or after --station-for seconds (status 3).",
-            "# Status 3 after half of --station-for or more starts it again, for about %g days." % STATION_RESTART_DAYS,
-            "# Status 3 sooner means another station holds the run; any other status ends the job.",
-            "universe    = local",
-            "executable  = %s" % sys.executable,
-            "arguments   = -u %s --transport ospool --run-dir %s --fleet %d --station-for %d --stale-after %d --poll %g" % (
-                rift_run, run_dir, int(fleet) * int(engines), int(station_for), int(stale_after), poll),
-            "initialdir  = %s" % run_dir,
-            "environment = \"PYTHONPATH=%s OMP_NUM_THREADS=1\"" % os.path.dirname(os.path.dirname(os.path.abspath(RIFT.__file__))),
-            "output      = %s/station.$(Cluster).out" % log_dir,
-            "error       = %s/station.$(Cluster).err" % log_dir,
-            "log         = %s/station.log" % log_dir,
-            "on_exit_remove = (ExitCode =!= %d) || (NumJobStarts >= %d) || (time() - JobCurrentStartDate < %d)" % (
-                EXIT_BUDGET, station_starts, int(station_for) // 2),
-            "queue", ""]))
-    return dict(submit=sub, wrapper=sh, cron=cron, station=station_sub, event_bundle=bundle, code=code)
+        f.write("\n".join(station_lines) + "\n")
+    dag_path = os.path.join(d, "ledger_osg.dag")
+    dag_lines = [
+        "# Self-contained OSG/OSPool ledger DAG: station (local) + chirp-linked GPU pilots.",
+        "JOB station %s" % station_sub,
+        "RETRY station 100",
+        "ABORT-DAG-ON station 4 RETURN 4",
+        "ABORT-DAG-ON station 5 RETURN 5",
+        "JOB pilots %s" % sub,
+        "RETRY pilots 3",
+    ]
+    if bundle_pre:
+        dag_lines.append("SCRIPT PRE pilots %s" % bundle_pre)
+    dag_lines.append("")
+    with open(dag_path, "w") as f:
+        f.write("\n".join(dag_lines))
+    return dict(submit=sub, wrapper=sh, cron=cron, station=station_sub, dag=dag_path,
+                event_bundle=bundle, bundle_pre=bundle_pre, code=code)
 
 
 def main(argv=None):
     import argparse
     ap = argparse.ArgumentParser(prog="python -m RIFT.ledger.ospool")
-    ap.add_argument("role", choices=["pilot"])
+    ap.add_argument("role", choices=["pilot", "bundle"])
+    ap.add_argument("--run-dir")
+    ap.add_argument("--dest")
     ap.add_argument("--work", default=".")
     ap.add_argument("--event-bundle")
     ap.add_argument("--event-dir")
@@ -1167,6 +1276,15 @@ def main(argv=None):
     ap.add_argument("--link-dir", help="testing: the AP's run directory as a local directory")
     ap.add_argument("--link-faults", help="testing, with --link-dir: seed=S,put=P,fetch=Q")
     opts = ap.parse_args(argv)
+    if opts.role == "bundle":
+        if not opts.run_dir:
+            raise SystemExit("ledger ospool bundle: --run-dir is required")
+        engine = json.load(open(os.path.join(opts.run_dir, "engine.json")))
+        dest_dir = os.path.dirname(os.path.abspath(opts.dest)) if opts.dest else os.path.join(opts.run_dir, "ospool")
+        built = build_event_bundle(engine, dest_dir)
+        if opts.dest and os.path.abspath(built) != os.path.abspath(opts.dest):
+            os.replace(built, os.path.abspath(opts.dest))
+        return 0
     work = os.path.abspath(opts.work)
     event_dir = os.path.abspath(opts.event_dir or os.path.join(work, "event"))
     if opts.event_bundle:

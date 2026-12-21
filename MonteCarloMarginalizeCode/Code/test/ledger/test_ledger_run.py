@@ -865,10 +865,11 @@ def test_pseudo_pipe_builds_the_stage_and_refuses_what_it_cannot_run(tmp_path):
     for name, extra, named in (
             ("r1", ["--pipeline-builder", "Hyperpipe"], "--ledger-run without --ile-sampler-method AV"),
             ("r2", ["--pipeline-builder", "Hyperpipe", "--ile-sampler-method", "AV", "--add-extrinsic",
-                    "--add-extrinsic-time-resampling"], "--ledger-run with --add-extrinsic"),
-            ("r3", ["--pipeline-builder", "Hyperpipe", "--ile-sampler-method", "AV", "--use-osg"], "--ledger-run with --use-osg"),
-            ("r4", ["--pipeline-builder", "BasicIteration", "--ile-sampler-method", "AV"],
-             "--ledger-run requires --pipeline-builder Hyperpipe")):
+                    "--ledger-run-args", "--resident-backend none"], "--ledger-run with --add-extrinsic requires a CuPy"),
+            ("r3", ["--pipeline-builder", "Hyperpipe", "--ile-sampler-method", "AV", "--use-osg",
+                    "--ledger-run-args", "--resident-backend none"], "--ledger-run with --use-osg requires a resident"),
+            ("r4", ["--pipeline-builder", "AlternateIteration", "--ile-sampler-method", "AV"],
+             "--ledger-run requires --pipeline-builder BasicIteration or Hyperpipe")):
         out = build(name, extra)
         assert out.returncode != 0 and named in out.stdout, (name, out.stdout[-1500:])
     out = run_bounded([x for x in base if x != "--ledger-run"] + ["--use-rundir", str(tmp_path / "r5"), "--ledger-run-pilots", "3"],
