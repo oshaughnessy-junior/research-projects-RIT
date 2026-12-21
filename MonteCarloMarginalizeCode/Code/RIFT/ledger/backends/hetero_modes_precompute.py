@@ -397,8 +397,11 @@ def worker(args):
     t0 = time.monotonic()
     try:
         check_config(cfg)
+        P = cp_._make_waveform_params(row, cfg, cp_._W_DT, cp_._W_DF)
+        if P.lambda1 or P.lambda2:
+            raise ValueError("heterodyne-modes precompute has no tides, and this row has tidal deformability (fail-closed)")
         ev = _event_for(cp_, cfg)
-        Cp, Cn, miss = ev.coefficients(cp_._make_waveform_params(row, cfg, cp_._W_DT, cp_._W_DF))
+        Cp, Cn, miss = ev.coefficients(P)
         if not (miss[0] <= MAX_NODE_ERROR and miss[1] <= MAX_TAPER_ERROR):
             return lean_precompute.worker(args)[0], float(time.monotonic() - t0)
         arrays = ev.evaluate(Cp, Cn)

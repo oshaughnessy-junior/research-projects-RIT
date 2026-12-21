@@ -127,7 +127,12 @@ def bin_n_eff(w, x, bins=BINS):
 def marginals(grid):
     """The summaries and the two spin magnitudes, the parameters `bin_n_eff` is checked on."""
     g = np.atleast_2d(grid)
-    return dict(summaries(g), a1=np.linalg.norm(g[:, 2:5], axis=1), a2=np.linalg.norm(g[:, 5:8], axis=1))
+    out = dict(summaries(g), a1=np.linalg.norm(g[:, 2:5], axis=1), a2=np.linalg.norm(g[:, 5:8], axis=1))
+    # Drop constant tidal summaries (e.g. lambda1 == lambda2 == 0) so bins stay well-defined.
+    for k in ("lambda_tilde", "delta_lambda_tilde"):
+        if k in out and (len(out[k]) == 0 or float(np.ptp(out[k])) == 0.0):
+            del out[k]
+    return out
 
 
 def chi2(values, errors):
@@ -152,9 +157,10 @@ def frozen_estimate(cfg, pl, lnl):
     per = len(sel) // cfg["n_streams"]
     groups = [estimate(ln_w[stream == s], {k: v[stream == s] for k, v in par.items()}, n_total=per)
               for s in range(cfg["n_streams"])]
+    c2_params = [k for k in par if k in PARAMS or (len(par[k]) > 0 and float(np.ptp(par[k])) > 0.0)]
     c2 = dict(lnZ=chi2([g["lnZ"] for g in groups], [g["lnZ_err"] for g in groups]),
               **{k: chi2([g["params"][k]["mean"] for g in groups], [g["params"][k]["se_mean"] for g in groups])
-                 for k in PARAMS})
+                 for k in c2_params})
     failed = int((pl["ok"] & ~np.isfinite(lnl)).sum())
     w = np.exp(ln_w - ln_w.max()) if len(ln_w) else ln_w
     est["bin_n_eff"] = {k: bin_n_eff(w, x) for k, x in marginals(pl["grid"][sel]).items()}

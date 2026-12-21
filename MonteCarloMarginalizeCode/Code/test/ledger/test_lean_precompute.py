@@ -6,6 +6,11 @@ waveform call, and for precessing IMRPhenomXPHM not the waveform call either.  C
 """
 from __future__ import annotations
 
+import os
+import subprocess
+import sys
+from pathlib import Path
+
 import pytest
 
 pytest.importorskip("lal")
@@ -20,6 +25,7 @@ CFG = dict(HETERO_CFG, l_max=4)
 L_FRAME = {"fd_alignment_postevent_time": 2, "fd_L_frame": True}
 PRECESSING = (32.0, 21.0, 0.3, 0.1, 0.2, -0.2, 0.1, -0.1)
 ALIGNED = (32.0, 21.0, 0.0, 0.0, 0.4, 0.0, 0.0, -0.3)
+LIGHT = (9.0, 5.0, 0.0, 0.0, 0.4, 0.0, 0.0, -0.3)       # modes reach the Nyquist frequency
 
 # Roundoff.  Measured 2026-12-21 on ap41: at most 2e-14 over these cases.
 TOL = 1e-10
@@ -49,17 +55,18 @@ CASES = {
         L_FRAME, extra_waveform_args={"PhenomXPrecVersion": 102}))),
     "XO4a-precessing-threshold": (PRECESSING, "IMRPhenomXO4a", dict(extra_waveform_kwargs=L_FRAME, ignore_threshold=1e-3)),
     "XPNR-precessing": (PRECESSING, "IMRPhenomXPNR", dict(extra_waveform_kwargs=L_FRAME)),
-    "XHM-truncated-psd": (ALIGNED, "IMRPhenomXHM", dict(inv_spec_trunc_time=1.0)),
+    "XHM-band-to-nyquist": (LIGHT, "IMRPhenomXHM", dict(inv_spec_trunc_time=1.0, fmax=SRATE / 2)),
     "HM-no-condition": (ALIGNED, "IMRPhenomHM", dict(extra_waveform_kwargs=dict(L_FRAME, no_condition=True))),
 }
 
 
 @pytest.mark.parametrize("case", sorted(CASES))
-def test_lean_worker_reproduces_stock_worker(workers, case):
+def test_lean_worker_reproduces_stock_worker(workers, case, monkeypatch):
     """Protects: Q, U, V, epoch and modes of a row.  Oracle: reference (RIFT's row precompute)."""
     stock, fast = workers
     row, approx, over = CASES[case]
     over = dict(over, approx=approx)
+    monkeypatch.setattr(cpre, "_W_FMAX", over.pop("fmax", FMAX))
     a, b = stock((row, over))[0], fast((row, over))[0]
     err = _worst_relative_error(a, b)
     print("%s relative error %.2e" % (case, err))
@@ -70,9 +77,32 @@ def test_lean_worker_reproduces_stock_worker(workers, case):
 
 def test_lean_refuses_what_it_does_not_reproduce(workers):
     _, fast = workers
-    assert "covers" in fast((ALIGNED, {"approx": "IMRPhenomD"}))[0]["_error"]
+    for approx in ("IMRPhenomD", "SEOBNRv4HM_ROM"):
+        assert "covers" in fast((ALIGNED, {"approx": approx}))[0]["_error"]
     stray = dict(L_FRAME, fmin_backstop=5)
     assert "fmin_backstop" in fast((ALIGNED, {"approx": "IMRPhenomXHM", "extra_waveform_kwargs": stray}))[0]["_error"]
+
+
+@pytest.mark.parametrize("row, approx", [(PRECESSING, "IMRPhenomXPHM"), (ALIGNED, "IMRPhenomXHM")])
+def test_tidal_columns_are_refused_unless_zero(workers, row, approx):
+    """Protects: a row's deformability is never dropped.  Oracle: reference (LAL refuses it for these models)."""
+    stock, fast = workers
+    over = {"approx": approx, "extra_waveform_kwargs": L_FRAME}
+    for lams in ((400.0, 0.0), (0.0, 600.0)):
+        assert "_error" in stock((row + lams, over))[0]
+        assert "no tides" in fast((row + lams, over))[0]["_error"]
+    assert _worst_relative_error(stock((row + (0.0, 0.0), over))[0], fast((row + (0.0, 0.0), over))[0]) < TOL
+
+
+def test_rift_run_refuses_a_tidal_prior_with_lean(tmp_path):
+    code = Path(__file__).resolve().parents[2]
+    out = subprocess.run(
+        [sys.executable, str(code / "bin" / "rift-run"), "run", "--run-dir", str(tmp_path / "r"), "--mc-range", "[1.1,1.3]",
+         "--eta-range", "[0.2,0.25]", "--chi-max", "0.05", "--lambda1-range", "[0,1000]", "--lambda2-range", "[0,1000]",
+         "--resident-backend", "cupy-noloop-2dsky", "--resident-precompute", "lean"],
+        env=dict(os.environ, PYTHONPATH=str(code)), capture_output=True, text=True, timeout=120)
+    assert out.returncode != 0 and "lean does not support tidal priors" in out.stderr
+    assert not (tmp_path / "r").exists()
 
 
 def test_precompute_setting_selects_the_lean_worker():

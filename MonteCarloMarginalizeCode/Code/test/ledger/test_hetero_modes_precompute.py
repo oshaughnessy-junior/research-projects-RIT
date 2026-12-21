@@ -72,7 +72,7 @@ def test_ln_l_of_a_row(stock, name):
     assert any(e > x for e, x in zip(ev.coefficients(P)[2], limits)) == (name == "unresolved")
 
 
-def test_setting_selects_the_worker_and_refuses_other_configurations():
+def test_setting_selects_the_worker_and_refuses_other_configurations(stock):
     settings = cupy_settings({"precompute": "heterodyne-modes", "hetero_ref_row": REF_ROW})
     assert settings["hetero_n_bins"] == 256 and settings["hetero_ref_row"] == list(REF_ROW)
     assert _precompute_pool_setup(settings, CFG)[1] == {"worker_fn": modes.worker, "worker_init_fn": modes.worker_init}
@@ -82,3 +82,4 @@ def test_setting_selects_the_worker_and_refuses_other_configurations():
                  dict(extra_waveform_kwargs={"extra_waveform_args": {"PhenomXPrecVersion": 102}})):
         with pytest.raises(ValueError):
             _precompute_pool_setup(settings, dict(CFG, **over))
+    assert "no tides" in modes.worker((ROWS["precessing"] + (400.0, 0.0), {}))[0]["_error"]

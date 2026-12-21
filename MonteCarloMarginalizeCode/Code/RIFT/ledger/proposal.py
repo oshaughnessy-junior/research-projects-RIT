@@ -54,9 +54,10 @@ class PriorProposal:
     def ln_q(self, a):
         return self.box.ln_prior_A(a)
 
-    def draw(self, stream, index):
+    def draw(self, stream, index, b_uniforms=None):
         rng = np.random.default_rng([self.seed, int(stream), int(index)])
-        return self.box.prior_A(rng.random(6)), rng.random(4)
+        nb = self.box.b_uniforms if b_uniforms is None else int(b_uniforms)
+        return self.box.prior_A(rng.random(6)), rng.random(nb)
 
     def to_json(self):
         return dict(family=self.family, seed=self.seed, a=self.a)
@@ -96,13 +97,13 @@ class BlockProposal:
         a = np.atleast_2d(np.asarray(a, dtype=float))
         return np.logaddexp(self.ln_h(a), self.ln_h(a * REFLECT))
 
-    def draw(self, stream, index):
-        """One draw: block A (folded) and the four block-B uniforms."""
+    def draw(self, stream, index, b_uniforms=4):
+        """One draw: block A (folded) and the block-B uniforms."""
         rng = np.random.default_rng([self.seed, int(stream), int(index)])
         u = rng.random(2)
         z = rng.standard_normal(A_DIM)
         g = float(rng.chisquare(self.t_df))
-        ub = rng.random(4)
+        ub = rng.random(int(b_uniforms))
         if u[0] < self.a:
             scale = float(np.sqrt(self.t_df / g))
             x = _affine(self.t_loc, self.t_chol, [scale * float(v) for v in z])
@@ -133,9 +134,9 @@ class MuBlockProposal(BlockProposal):
         u = mu_coords.to_u(a)
         return np.logaddexp(self.ln_h(u), self.ln_h(u * REFLECT)) + mu_coords.ln_jacobian(a)
 
-    def draw(self, stream, index):
+    def draw(self, stream, index, b_uniforms=4):
         from . import mu_coords
-        u, ub = BlockProposal.draw(self, stream, index)
+        u, ub = BlockProposal.draw(self, stream, index, b_uniforms=b_uniforms)
         return mu_coords.from_u(u), ub
 
 
@@ -159,13 +160,13 @@ def draw_plan(prop, box, n_streams, lo, hi):
     n = (hi - lo) * n_streams
     stream = np.repeat(np.arange(n_streams), hi - lo)
     index = np.tile(np.arange(lo, hi), n_streams)
-    a, u = np.empty((n, A_DIM)), np.empty((n, 4))
+    a, u = np.empty((n, A_DIM)), np.empty((n, box.b_uniforms))
     for j in range(n):
-        a[j], u[j] = prop.draw(stream[j], index[j])
+        a[j], u[j] = prop.draw(stream[j], index[j], b_uniforms=box.b_uniforms)
     with np.errstate(invalid="ignore"):                     # a nan row (no preimage) is outside
         ln_p = box.ln_prior_A(a) if n else np.empty(0)
     ok = np.isfinite(ln_p)
-    grid = np.full((n, 8), np.nan)
+    grid = np.full((n, len(box.grid_columns)), np.nan)
     ln_pq = np.full(n, -np.inf)
     if ok.any():
         grid[ok] = to_grid(a[ok], box.draw_B(a[ok], u[ok]))
