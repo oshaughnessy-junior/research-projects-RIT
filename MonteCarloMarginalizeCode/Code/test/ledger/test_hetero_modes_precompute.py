@@ -180,6 +180,27 @@ def test_reference_is_the_best_row_of_earlier_versions(tmp_path):
     assert list(modes.verify_references(ledger, True)["versions_wrong"]) == ["3"]
 
 
+def test_reference_reads_a_keys_first_line_as_the_ledger_does(tmp_path):
+    """Protects: a key written twice (FAILED, then OK on a retry) counts by its first line in shard-name
+    order, as Run.ledger keeps it, so the engine and verify agree on the reference.  Oracle: the
+    ledger's first-line rule applied by hand."""
+    def row(s, i, st, x):
+        return dict(v=1, s=s, i=i, status=st, lnL=x, point=[11.0, 5.0 + s] + [0.0] * 6, precompute="modes")
+    (tmp_path / "ledger").mkdir()
+    shards = [[row(0, 0, "OK", -3.0), row(1, 0, "FAILED", None)], [row(1, 0, "OK", 7.0)]]
+    for n, part in enumerate(shards):
+        (tmp_path / "ledger" / ("shard-v01-n%04d.jsonl" % n)).write_text("".join(json.dumps(r) + "\n" for r in part))
+    ledger = {}
+    for part in shards:
+        for r in part:
+            ledger.setdefault((r["v"], r["s"], r["i"]), r)
+    ref = modes.version_reference(str(tmp_path), 2)
+    assert ref == ((1, 0, 0), shards[0][0]["point"])
+    ledger[(2, 0, 0)] = dict(v=2, s=0, i=0, status="OK", lnL=1.0, point=[12.0, 5.0] + [0.0] * 6,
+                             precompute="modes", hetero_ref=list(ref[0]))
+    assert modes.verify_references(ledger, True)["ok"]
+
+
 def _echo_reference(args):
     return {"_route": json.dumps(args[1]["hetero_ref_row"])}, 0.0
 
@@ -219,6 +240,15 @@ def test_rows_of_a_mixed_lease_use_and_record_their_own_versions_reference(tmp_p
     assert [json.loads(r["precompute"]) for r in rows] == [want[v] and want[v]["point"] for v in versions]
     assert [r.get("hetero_ref") for r in rows] == [want[v] and [want[v][k] for k in "vsi"] for v in versions]
     assert again == old[0]["point"]
+
+
+def test_bins_are_bounded_for_heterodyne_modes_only():
+    """Protects: heterodyne-modes' memory grows with the bins squared (3.5 GB per worker at 1000), so
+    more than 1024 is refused, naming the option; the plain heterodyne keeps its 5000 default."""
+    assert cupy_settings({"precompute": "heterodyne-modes", "hetero_n_bins": 1024})["hetero_n_bins"] == 1024
+    with pytest.raises(ValueError, match="--resident-hetero-n-bins"):
+        cupy_settings({"precompute": "heterodyne-modes", "hetero_n_bins": 1025})
+    assert cupy_settings({"precompute": "heterodyne", "hetero_ref_row": REF_ROW})["hetero_n_bins"] == 5000
 
 
 def test_setting_selects_the_worker_and_refuses_other_configurations(stock, monkeypatch):

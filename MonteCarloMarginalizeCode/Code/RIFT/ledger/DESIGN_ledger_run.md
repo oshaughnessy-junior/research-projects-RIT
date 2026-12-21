@@ -216,8 +216,20 @@ and final stage reads the same row. The first version has none and runs on `lean
 `--resident-hetero-ref-row` fixes one reference for the whole run instead. Each row records
 its route (`precompute`: `modes` or `lean`) and the key of its reference (`hetero_ref`).
 `rift-run status` counts the routes by version, and `rift-run verify` checks the references.
-In four events 97% or more of the frozen version's rows took the fast path (RIFT_roboto_paper
+At the current limits 91% to 97% of the frozen version's rows took the fast path in six
+events; in a blind test of 12 events two had 69% and 72% (RIFT_roboto_paper
 `analyses/ledger_speed_20261221/prechet`).
+
+Limits of heterodyne-modes:
+
+- The taper estimate places tapers at stationary-phase times only. On heavy systems, or
+  with fmin 15 to 30 Hz, it can read 0 while a mode is off by 0.4% to 0.8%: rows err by up
+  to 0.045 nat and a version's mean row by up to +0.011.
+- The fast route does not use LAL's multibanding, which RIFT's modes do. At ordinary
+  settings the modes agree to 3.5e-4; at fmin 40 Hz, fref 100 Hz, q = 0.05 and mass 266
+  the row averages differ by 0.09 to 0.2 nat.
+- On GW191204 and GW200220 the rows read 0.004 to 0.006 nat high on average. That is a
+  ln Z bias as large as a final stage's error (0.0065), and the certificate does not hold it.
 
 ### Lean precompute (opt-in)
 

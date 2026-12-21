@@ -52,6 +52,7 @@ CUPY_DEFAULTS = {"cupy_tile": 4096, "sky_refit": "once", "target_sigma": None, "
 PRECOMPUTE_CHOICES = ("heterodyne", "lean", "heterodyne-modes")
 HETERO_N_BINS_DEFAULT = 5000
 HETERO_MODES_N_BINS_DEFAULT = 256
+HETERO_MODES_N_BINS_MAX = 1024          # heterodyne-modes memory grows with the bins squared
 SKY_REFIT_CHOICES = ("once", "version")
 # How the time and distance of a row's kept draws are computed (None: draw by draw on the host).
 EXTRINSIC_METHOD_CHOICES = ("batched",)
@@ -132,7 +133,7 @@ def cupy_settings(meta: dict[str, Any] | None, first_start: bool = False) -> dic
     backends/lean_precompute.py: RIFT's own numbers to roundoff, without its repeated work, for
     the approximants SimInspiralChooseFDModes covers; any other configuration is refused.
     "heterodyne-modes" is backends/hetero_modes_precompute.py, the same idea for precessing
-    IMRPhenomXPHM through its coprecessing modes (hetero_n_bins default 256).  Its hetero_ref_row is
+    IMRPhenomXPHM through its coprecessing modes (hetero_n_bins default 256, at most 1024).  Its hetero_ref_row is
     "version" by default: each version's reference is the best row of the earlier versions, and the
     first version takes the lean route, as does any row the nodes do not resolve.  It changes the rows.
 
@@ -193,6 +194,10 @@ def cupy_settings(meta: dict[str, Any] | None, first_start: bool = False) -> dic
         if isinstance(nb, bool) or float(nb) != int(float(nb)) or int(float(nb)) < 16:
             raise ValueError(f"hetero_n_bins must be an integer of at least 16, got {nb!r} (fail-closed)")
         nb = int(float(nb))
+        if pre == "heterodyne-modes" and nb > HETERO_MODES_N_BINS_MAX:
+            # memory grows with the bins squared: 3.5 GB per worker at 1000
+            raise ValueError(f"--resident-hetero-n-bins (hetero_n_bins) with heterodyne-modes must be at most "
+                             f"{HETERO_MODES_N_BINS_MAX}, got {nb} (fail-closed)")
     integ, n_rows = meta.get("integrator"), meta.get("fused_rows")
     if integ is not None and integ not in fused_row.INTEGRATORS:
         raise ValueError(f"integrator must be one of {fused_row.INTEGRATORS} or None, got {integ!r} (fail-closed)")

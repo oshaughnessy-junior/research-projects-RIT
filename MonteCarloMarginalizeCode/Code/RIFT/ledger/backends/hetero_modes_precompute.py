@@ -20,7 +20,8 @@ taper while the reference's does not (or the reverse) differs there.
 
 Rows either approximation fails on go to ``lean_precompute.worker``, RIFT's own numbers.  Both
 tests come from C itself (``coefficients``' third output), not from a comparison with RIFT.
-A reference near the posterior keeps nearly all rows off that route.
+A reference near the posterior keeps most rows off that route: 91% to 97% of the frozen
+version's rows in six events, but 69% and 72% in two of 12 events of a blind test.
 
 Use with the resident ledger engine: ``rift-run --resident-precompute heterodyne-modes`` (engine
 settings precompute, hetero_ref_row, hetero_n_bins).  The reference is the best row of the earlier
@@ -405,10 +406,21 @@ def version_reference(run_dir, version):
     """(key, point) of the reference for rows of ``version``: the OK row of earlier versions with the
     largest ln L and mass ratio up to MAX_MASS_RATIO, the lowest key on a tie.  None if there is none, as for the first version.  Those
     versions are complete before ``version`` has a lease, so every engine, restart, replay and final
-    stage reads the same row (as _sky_proposal.target_reference)."""
+    stage reads the same row (as _sky_proposal.target_reference).  A key's row is its first line in
+    shard-name order, as Run.ledger reads it, so verify_references expects the same row."""
     from RIFT.ledger.backends._sky_proposal import _shard_rows
 
-    return _best_row(r for r in _shard_rows(run_dir) if int(r.get("v", version)) < int(version))
+    first = {}
+    for r in _shard_rows(run_dir):
+        if r.get("status") == "INVALID":
+            continue
+        try:
+            key = (int(r["v"]), int(r["s"]), int(r["i"]))
+        except (KeyError, TypeError, ValueError):
+            continue
+        if key[0] < int(version):
+            first.setdefault(key, r)
+    return _best_row(first.values())
 
 
 def _near_equal_mass(point):
