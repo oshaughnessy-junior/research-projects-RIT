@@ -44,8 +44,9 @@ CUPY_DEFAULTS = {"cupy_tile": 4096, "sky_refit": "once", "target_sigma": None, "
                  "target_depth": None, "target_unreferenced": None, "extrinsic_draws": None,
                  "time_quadrature": None, "precompute": None, "hetero_ref_row": None, "hetero_n_bins": None}
 # Replacements for RIFT's row precompute (None: RIFT's own, PrecomputeLikelihoodTerms).
-PRECOMPUTE_CHOICES = ("heterodyne", "lean")
+PRECOMPUTE_CHOICES = ("heterodyne", "lean", "heterodyne-modes")
 HETERO_N_BINS_DEFAULT = 5000
+HETERO_MODES_N_BINS_DEFAULT = 256
 SKY_REFIT_CHOICES = ("once", "version")
 # Rules for a row's time integral (factored_likelihood.DiscreteFactoredLogLikelihoodViaArrayVectorNoLoop).
 TIME_QUADRATURE_CHOICES = ("simpson", "trapezoid", "bandlimited", "peak-local")
@@ -117,7 +118,10 @@ def cupy_settings(meta: dict[str, Any] | None, first_start: bool = False) -> dic
     approximation whose error grows away from the reference, covers aligned-spin (2, +-2)
     approximants and drops a row's in-plane spin components.  It changes the rows.  "lean" is
     backends/lean_precompute.py: RIFT's own numbers to roundoff, without its repeated work, for
-    the approximants SimInspiralChooseFDModes covers; any other configuration is refused."""
+    the approximants SimInspiralChooseFDModes covers; any other configuration is refused.
+    "heterodyne-modes" is backends/hetero_modes_precompute.py, the same idea for precessing
+    IMRPhenomXPHM through its coprecessing modes (hetero_n_bins default 256); rows the nodes do
+    not resolve take the lean route.  It changes the rows."""
     meta = meta or {}
     val = meta.get("cupy_tile") if meta.get("cupy_tile") is not None else CUPY_DEFAULTS["cupy_tile"]
     if isinstance(val, bool) or float(val) != int(float(val)) or int(float(val)) <= 0:
@@ -153,16 +157,17 @@ def cupy_settings(meta: dict[str, Any] | None, first_start: bool = False) -> dic
     pre, ref, nb = meta.get("precompute"), meta.get("hetero_ref_row"), meta.get("hetero_n_bins")
     if pre is not None and pre not in PRECOMPUTE_CHOICES:
         raise ValueError(f"precompute must be one of {PRECOMPUTE_CHOICES} or None, got {pre!r} (fail-closed)")
-    if pre != "heterodyne" and (ref is not None or nb is not None):
-        raise ValueError("hetero_ref_row and hetero_n_bins need precompute 'heterodyne' (fail-closed)")
-    if pre == "heterodyne":
+    if pre not in ("heterodyne", "heterodyne-modes") and (ref is not None or nb is not None):
+        raise ValueError("hetero_ref_row and hetero_n_bins need precompute 'heterodyne' or 'heterodyne-modes' (fail-closed)")
+    if pre in ("heterodyne", "heterodyne-modes"):
         try:
             ref = [float(x) for x in ref]
         except (TypeError, ValueError):
-            raise ValueError(f"precompute 'heterodyne' needs hetero_ref_row, eight numbers, got {ref!r} (fail-closed)") from None
+            raise ValueError(f"precompute {pre!r} needs hetero_ref_row, eight numbers, got {ref!r} (fail-closed)") from None
         if len(ref) != 8 or not all(math.isfinite(x) for x in ref) or min(ref[0], ref[1]) <= 0.0:
             raise ValueError(f"hetero_ref_row must be m1 m2 s1x s1y s1z s2x s2y s2z with positive masses, got {ref!r} (fail-closed)")
-        nb = HETERO_N_BINS_DEFAULT if nb is None else nb
+        if nb is None:
+            nb = HETERO_N_BINS_DEFAULT if pre == "heterodyne" else HETERO_MODES_N_BINS_DEFAULT
         if isinstance(nb, bool) or float(nb) != int(float(nb)) or int(float(nb)) < 16:
             raise ValueError(f"hetero_n_bins must be an integer of at least 16, got {nb!r} (fail-closed)")
         nb = int(float(nb))
@@ -193,9 +198,14 @@ def _precompute_pool_setup(settings, event_cfg):
 
         lean_precompute.check_config(event_cfg)
         return event_cfg, {"worker_fn": lean_precompute.worker, "worker_init_fn": lean_precompute.worker_init}
+    cfg = dict(event_cfg, hetero_ref_row=list(settings["hetero_ref_row"]), hetero_n_bins=int(settings["hetero_n_bins"]))
+    if settings["precompute"] == "heterodyne-modes":
+        from . import hetero_modes_precompute
+
+        hetero_modes_precompute.check_config(cfg)
+        return cfg, {"worker_fn": hetero_modes_precompute.worker, "worker_init_fn": hetero_modes_precompute.worker_init}
     from . import hetero_precompute
 
-    cfg = dict(event_cfg, hetero_ref_row=list(settings["hetero_ref_row"]), hetero_n_bins=int(settings["hetero_n_bins"]))
     return cfg, {"worker_fn": hetero_precompute.worker, "worker_init_fn": hetero_precompute.worker_init}
 
 

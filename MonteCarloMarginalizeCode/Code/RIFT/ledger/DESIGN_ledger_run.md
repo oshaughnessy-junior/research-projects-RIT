@@ -163,6 +163,16 @@ and refuses inverse-spectrum truncation. On a 512 s binary neutron star it cut t
 precompute from 3.7 s to 0.10 s per row and both runs certified (RIFT_roboto_paper
 `analyses/alvey_speedups_20261219`).
 
+`--resident-precompute heterodyne-modes` (`backends/hetero_modes_precompute.py`) does the same
+for precessing IMRPhenomXPHM with l_max up to 4. An inertial mode has no smooth ratio to a
+reference, because precession mixes the coprecessing modes. Each inertial mode is written as
+a sum over coprecessing reference modes with smooth coefficients, held at
+`--resident-hetero-n-bins` + 1 nodes (default 257) and joined by a cubic spline. Two error
+estimates come with every row. A row over either limit takes the `lean` precompute, so a poor
+reference costs time rather than accuracy. Near a posterior-median reference 97% or more of
+the rows after version 2 stay on the fast path. A chirp mass 2% off or a wrong mass ratio
+can send many or all rows back (`analyses/ledger_speed_20261221/prechet`).
+
 ## Transport
 
 `inproc.py` is the one-host transport: a supervisor on one host that alternates a tick
