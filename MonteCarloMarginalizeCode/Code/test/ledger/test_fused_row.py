@@ -133,16 +133,30 @@ def _prop():
     return p
 
 
-def _noloop(world, pk, ang, interp, pregrid=1, half=0.05, **extra):
-    """ln L of the draws from the NumPy path of the NoLoop likelihood, called as the backend calls it."""
-    cfg, lut = dict(world[0], time_interp=interp), world[1]
+def _tiled(world, interp, pregrid=1, half=0.05, **cfg):
+    """The backend with what initialize sets for its tiled path, on NumPy."""
+    cfg, lut = dict(world[0], time_interp=interp, **cfg), world[1]
     be = cupy_noloop.CupyNoLoop2DSkyBackend()
-    be._cp, be._fl, be._detectors, be._tref, be._deltaT, be._event_cfg = np, fl, DETS, TREF, 1.0 / SRATE, cfg
+    be._cp, be._fl, be._detectors, be._tref, be._deltaT, be._event_cfg = T._NumpyAsCupy(), fl, DETS, TREF, 1.0 / SRATE, cfg
+    be._cp.asnumpy = np.asarray
     be._q_delta_t = 1.0 / SRATE / pregrid if pregrid > 1 else None
     be._ref_dist_si = float(fl.distMpcRef) * 1e6 * float(lal.PC_SI)
     be._tvals_cp = fl.marginalization_time_grid(half, 1.0 / SRATE, xpy=np)
     be._distmarg_fn = cupy_noloop._build_distmarg_cupy(lut, cfg, float(fl.distMpcRef), np)
-    return be._eval_uploaded_tile(be._upload_packed_once(pk), *ang.T, **extra)
+    return be
+
+
+def _tiled_lnL(be, pk, ang, **extra):
+    """ln L of the draws from the backend's tiled path: the NumPy branch of the NoLoop likelihood."""
+    be._cp, xp = np, be._cp
+    try:
+        return np.asarray(be._eval_uploaded_tile(be._upload_packed_once(pk), *ang.T, **extra))
+    finally:
+        be._cp = xp
+
+
+def _noloop(world, pk, ang, interp, pregrid=1, half=0.05, **extra):
+    return _tiled_lnL(_tiled(world, interp, pregrid, half), pk, ang, **extra)
 
 
 def _weaker(pk, a):
@@ -171,6 +185,44 @@ def test_fused_lnL_is_the_noloop_likelihood(world, interp, pregrid, half):
     fin = np.isfinite(want)
     assert fin.sum() > 250 and np.ptp(want[fin]) > 5.0
     assert np.array_equal(fin, np.isfinite(got)) and np.max(np.abs(got[fin] - want[fin])) < 1e-9
+
+
+def test_for_backend_carries_the_run_s_settings(world, monkeypatch):
+    """Protects: the fused integrator built from a backend uses that backend's settings (Q pregrid, time
+    rule, the event's own distance range inside the table's, depth rule) and refuses those it does not
+    implement (a phase-marginalized table, refined time rules).  Oracle: reference (the same backend's
+    tiled path at the same draws, to 1e-9 nat, where changing the setting moves ln L by far more); for the
+    depth rule, a row far below its reference makes the floor's draws and one at its reference makes all."""
+    monkeypatch.setattr(fused_row, "CudaKernels", lambda _cp: _kernels())
+    raw, ang = _packed(3), _angles(200, 6)
+    fine = {d: (np.ascontiguousarray(fl.build_reflected_q_pregrid(v[0].T, factor=2, xpy=np)[0].T), *v[1:]) for d, v in raw.items()}
+    seen = {}
+    for name, pk, interp, pregrid, rule, cfg in (
+            ("plain", raw, "cubic", 1, None, {}), ("pregrid", fine, "cubic", 2, None, {}), ("trapezoid", raw, "cubic", 1, "trapezoid", {}),
+            ("distance", raw, "cubic", 1, "simpson", dict(d_min=200.0, d_max=700.0))):
+        be = _tiled(world, interp, pregrid, **cfg)
+        be._time_quadrature = rule
+        want = _tiled_lnL(be, pk, ang)
+        got = _given(fused_row.for_backend(be, world[1], 1), pk, ang)
+        fin = np.isfinite(want)
+        assert fin.sum() > 150 and np.array_equal(fin, np.isfinite(got)) and np.max(np.abs(got[fin] - want[fin])) < 1e-9, name
+        seen[name] = np.where(fin, want, 0.0)
+    assert all(np.max(np.abs(seen[k] - seen["plain"])) > 1e-4 for k in ("trapezoid", "distance"))
+
+    for attr, val in (("_phase_marginalization", True), ("_time_quadrature", "bandlimited"), ("_time_quadrature", "peak-local")):
+        be = _tiled(world, "cubic")
+        setattr(be, attr, val)
+        with pytest.raises(ValueError, match="fail-closed"):
+            fused_row.for_backend(be, world[1], 1)
+
+    be = _tiled(world, "sinc")
+    prop = be._sky_prop = _prop()
+    be._R_net, be._gmst, be._b_tile = prop.R, prop.gmst, 512
+    be._fused, be._fetch_packed = fused_row.for_backend(be, world[1], 1), lambda _row: (_weaker(raw, 0.3), 0.0)
+    be._target_sigma, be._target_min_draws, be._target_depth = 1e-6, 1024, 20.0
+    for ref, n in ((None, 4096), (0.0, 4096), (1000.0, 1024)):
+        be._row_ref_raw = ref
+        assert fused_row.integrate_row(be, (1, 0, 0), (0.0,), 5, 4096, cupy_noloop.target_sigma_met)[4] == n, ref
 
 
 def _rows(fr, packs, seeds, n, tile=2048):
@@ -319,6 +371,35 @@ def test_lease_rows_ahead_target_sigma_and_failures(world, tmp_path):
             again = _run_lease(_backend(_fused(world), packs, 512), {pts[j]: 0}, [vers[j]], r["ntotal"], tmp, index=[j])[0][0]
             assert (again["lnL"], again["sigma"], again["effsamp"]) == (r["lnL"], r["sigma"], r["effsamp"])
             assert r["ntotal"] == 4096 or r["sigma"] <= _TARGET
+
+
+def test_a_failure_in_a_shared_call_is_charged_to_its_own_row(world, tmp_path):
+    """Protects: an exception raised by one row of a call of several leaves the worker while that row is
+    the one in flight, after the rows before it are written, unchanged; and no precompute is asked for
+    twice.  Oracle: the in-flight file, and the same lease one row per call."""
+    pts = [(30.0 + j, 20.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0) for j in range(5)]
+    packs, tmp = {p: _packed(j % 4) for j, p in enumerate(pts)}, str(tmp_path)
+    good = _run_lease(_backend(_fused(world), packs, 512), packs, [1] * 5, 1024, tmp)[0]
+    bad_seed = derive_key_seed(99, 1, 0, 3)
+    fr = _fused(world, rows_per_call=5)
+    begin = fr.begin
+
+    sizes = []
+
+    def failing(p, seeds, n):
+        sizes.append(len(seeds))
+        if bad_seed in seeds:
+            raise RuntimeError("out of memory")
+        return begin(p, seeds, n)
+
+    fr.begin = failing
+    be = _backend(fr, packs, 512)
+    with pytest.raises(RuntimeError, match="out of memory"):
+        _run_lease(be, packs, [1] * 5, 1024, tmp)
+    shard = os.path.join(tmp, "lease.jsonl")
+    assert json.loads(open(shard + ".inflight").read())["key"] == [1, 0, 3]
+    rows = [{k: v for k, v in json.loads(x).items() if k not in ("t_pre", "t_int", "t_like")} for x in open(shard)]
+    assert rows == good[:3] and sorted(be._pool.taken) == list(range(5)) and sizes == [5, 1, 1, 1, 1]
 
 
 def test_kept_extrinsic_draws_follow_the_row_weights(world):
