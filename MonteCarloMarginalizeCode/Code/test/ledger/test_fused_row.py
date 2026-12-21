@@ -10,6 +10,7 @@ import shutil
 import subprocess
 import sys
 import tempfile
+import weakref
 from pathlib import Path
 
 import numpy as np
@@ -61,6 +62,9 @@ class HostKernels:
 
     def stack(self, arrs):
         return np.stack(arrs)
+
+    def free_memory(self):
+        pass
 
 
 def _kernels():
@@ -355,7 +359,7 @@ def test_lease_rows_ahead_target_sigma_and_failures(world, tmp_path):
             calls.clear()
             be = _backend(fr, packs, 512, tgt, floor, k=3)
             out[k, name] = _run_lease(be, packs, vers, 4096, tmp)
-            assert be._pool.taken == list(range(7)) and not fr._ahead
+            assert be._pool.taken == list(range(7)) and not fr._ahead and not fr._fetched
             assert calls == ([[x] for j, x in enumerate(sd) if j != 3] if k == 1 else [sd[:3], sd[4:5], sd[5:]])
     for name in ("fixed", "target"):
         rows, extr = out[1, name]
@@ -401,6 +405,56 @@ def test_a_failure_in_a_shared_call_is_charged_to_its_own_row(world, tmp_path):
     assert json.loads(open(shard + ".inflight").read())["key"] == [1, 0, 3]
     rows = [{k: v for k, v in json.loads(x).items() if k not in ("t_pre", "t_int", "t_like")} for x in open(shard)]
     assert rows == good[:3] and sorted(be._pool.taken) == list(range(5)) and sizes == [5, 1, 1, 1, 1]
+
+
+def test_a_call_out_of_memory_leaves_none_of_its_arrays_to_the_retry(world, tmp_path):
+    """Protects: when a call of several rows runs out of memory, in a kernel or after some of its rows are
+    summed, the first row's retry starts with none of that call's arrays alive; the lease's rows and
+    extrinsic lines are those of one row per call; and the next lease shares calls again.
+    Oracle: weak references to every array the call made; the same lease one row per call."""
+    pts = [(30.0 + j, 20.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0) for j in range(4)]
+    packs, tmp = {p: _packed(j) for j, p in enumerate(pts)}, str(tmp_path)
+    good = _run_lease(_backend(_fused(world), packs, 512, k=3), packs, [1] * 4, 1024, tmp)
+    for where, call in (("lnL", 1), ("finish", 3)):
+        fr = _fused(world, rows_per_call=4)
+        refs, sizes, alive, count, freed = [], [], [], [], []
+
+        class Recording:                            # xp, remembering what empty makes
+            def __getattr__(self, name, xp=fr.xp):
+                return getattr(xp, name)
+
+            def empty(self, *a, xp=fr.xp, **kw):
+                refs.append(weakref.ref(out := xp.empty(*a, **kw)))
+                return out
+
+        def stack(arrs, real=fr.k.stack):
+            refs.append(weakref.ref(out := real(arrs)))
+            return out
+
+        def failing(*a, real=getattr(fr.k if where == "lnL" else fr, where), **kw):
+            count.append(1)
+            if len(count) == call:
+                raise MemoryError("Out of memory allocating 268435456 bytes")
+            return real(*a, **kw)
+
+        def begin(p, seeds, n, real=fr.begin):
+            sizes.append(len(seeds))
+            if len(sizes) == 2:
+                alive.extend(r().shape for r in refs if r() is not None)
+            return real(p, seeds, n)
+
+        def free_memory(real=fr.k.free_memory):
+            freed.append(len(sizes))
+            real()
+
+        setattr(fr.k if where == "lnL" else fr, where, failing)
+        fr.xp, fr.k.stack, fr.begin, fr.k.free_memory = Recording(), stack, begin, free_memory
+        be = _backend(fr, packs, 512, k=3)
+        assert _run_lease(be, packs, [1] * 4, 1024, tmp) == good, where
+        assert len(refs) > 8 and not alive and freed == [1], (where, len(refs), alive, freed)
+        assert sizes == [4, 1, 1, 1, 1] and be._pool.taken == [0, 1, 2, 3] and not fr._fetched, (where, sizes)
+        sizes.clear()
+        assert _run_lease(be, packs, [1] * 4, 1024, tmp) == good and sizes == [4], where
 
 
 def test_kept_extrinsic_draws_follow_the_row_weights(world):

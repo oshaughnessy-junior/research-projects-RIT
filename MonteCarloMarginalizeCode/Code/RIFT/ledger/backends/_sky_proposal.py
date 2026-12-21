@@ -720,27 +720,26 @@ def plan_pilot_rows(run_dir: str, version: int, n: int) -> list[tuple[float, ...
 
 def pilot_items_for_lease(rows: Sequence[tuple[float, ...]], n_lead: int, plan_rows: list[tuple[float, ...]],
                           pilot_points: int, take_lease_row: Callable[[int], Any],
-                          precompute: Callable[[tuple[float, ...]], Any], cancelled: Callable[[], bool]):
+                          precompute: Callable[[tuple[float, ...]], Any], cancelled: Callable[[], bool],
+                          progress: Callable[[], None] | None = None):
     """(row, packed) pairs the pilot fits to.  With plan rows: those rows, taken from the
     lease's own leading rows when they are the same (one worker at a first start), else
     precomputed apart from the lease.  Without (no run directory): the lease's leading rows,
-    as before the plan was read."""
+    as before the plan was read.  Each point's end is a sign of work, as in run_pilot."""
     if plan_rows and len(plan_rows) <= n_lead and [tuple(r) for r in rows[:len(plan_rows)]] == plan_rows:
-        idxs = list(range(len(plan_rows)))
+        todo = [(tuple(rows[i]), take_lease_row, i) for i in range(len(plan_rows))]
     elif plan_rows:
-        items = []
-        for row in plan_rows:
-            if cancelled():
-                break
-            items.append((row, precompute(row)))
-        return items
+        todo = [(row, precompute, row) for row in plan_rows]
     else:
-        idxs = list(range(min(int(pilot_points), int(n_lead))))
+        todo = [(tuple(rows[i]), take_lease_row, i) for i in range(min(int(pilot_points), int(n_lead)))]
     items = []
-    for idx in idxs:
+    for j, (row, fetch, arg) in enumerate(todo):
         if cancelled():
             break
-        items.append((tuple(rows[idx]), take_lease_row(idx)))
+        items.append((row, fetch(arg)))
+        print("[sky pilot] precompute of point %d of %d done" % (j + 1, len(todo)), flush=True)
+        if progress is not None:
+            progress()
     return items
 
 
@@ -872,7 +871,7 @@ class PilotClaim:
 
     The claim is a courtesy, not a lock: an engine that waits in vain fits the proposal itself, and
     write_json_if_absent keeps the first.  It stops waiting when the owner's process is gone, when
-    the claim, which grows at every evaluation, stands still for STALE seconds on the waiter's own
+    the claim, which grows at every point's precompute and every evaluation, stands still for STALE seconds on the waiter's own
     clock, or when the owner is on another host."""
 
     STALE = 600.0
@@ -884,14 +883,20 @@ class PilotClaim:
         self.mine = False
 
     def take(self) -> bool:
-        """True if this process now owns the claim."""
-        os.makedirs(os.path.dirname(self.path), exist_ok=True)
+        """True if this process should fit: it now owns the claim, or no claim can be written here."""
         try:
+            os.makedirs(os.path.dirname(self.path), exist_ok=True)
             fd = os.open(self.path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o644)
         except FileExistsError:
             return False
-        with os.fdopen(fd, "w") as fh:
-            fh.write(self._line())
+        except OSError:
+            return True
+        try:
+            with os.fdopen(fd, "w") as fh:
+                fh.write(self._line())
+        except OSError:                                          # quota: an empty claim would hold the others
+            self.release(force=True)
+            return True
         self.mine = True
         return True
 
@@ -901,8 +906,10 @@ class PilotClaim:
             try:
                 with open(self.path) as fh:
                     self.mine = fh.readline() == self._line()
-            except OSError:
+            except FileNotFoundError:
                 self.mine = False
+            except OSError:                                      # not readable now; it may be later
+                return False
         return self.mine
 
     @staticmethod
@@ -911,8 +918,11 @@ class PilotClaim:
 
     def progress(self) -> None:
         if self._still_mine():
-            with open(self.path, "a") as fh:
-                fh.write(".")
+            try:
+                with open(self.path, "a") as fh:
+                    fh.write(".")
+            except OSError:                                      # at worst a waiter fits the proposal too
+                pass
 
     def release(self, force: bool = False) -> None:
         if force or self._still_mine():

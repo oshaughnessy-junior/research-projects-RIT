@@ -101,6 +101,12 @@ class CudaKernels:
     def host(self, a):
         return a.get()
 
+    def free_memory(self):
+        """Give the memory no array uses back to the device and the host."""
+        self._pinned = None
+        for pool in (self.xp.get_default_memory_pool(), self.xp.get_default_pinned_memory_pool()):
+            pool.free_all_blocks()
+
     def stack(self, arrs):
         """np.stack of complex host arrays, on the device, through one page-locked buffer kept for the
         purpose: a fresh one for each call costs more in page faults than the copy."""
@@ -370,17 +376,24 @@ def integrate_row(be, key, point_row, seed, n_max, stop_rule):
     fr, key = be._fused, tuple(int(k) for k in key)
     name = (key, int(seed), int(n_max))
     if name not in fr._ahead:
-        items = fr.batch(key, point_row, seed)
+        items, failed = fr.batch(key, point_row, seed), False
         try:
             _run_batch(be, items, n_max, stop_rule)
         except Exception as exc:
             if len(items) == 1:
                 raise
-            # The worker's in-flight record names this row, so a failure may leave here only if it
-            # is this row's: run it alone, and the rest of the lease one by one when asked for.
             print("[fused] a call of %d rows failed, now one row per call to the lease's end: %s: %s"
                   % (len(items), type(exc).__name__, exc), flush=True)
+            failed = True
+        if failed:
+            # The worker's in-flight record names this row, so a failure may leave here only if it
+            # is this row's: run it alone, and the rest of the lease one by one when asked for.  Out
+            # here the exception is gone, and with it the failed call's arrays, which its traceback
+            # held; rows that call had finished hold them too, and are made again from their precompute.
             fr._alone = True
+            for item in items:
+                fr._ahead.pop((item[0], item[2], int(n_max)), None)
+            fr.k.free_memory()
             _run_batch(be, items[:1], n_max, stop_rule)
     res = fr._ahead.pop(name)
     if "kept" in res:

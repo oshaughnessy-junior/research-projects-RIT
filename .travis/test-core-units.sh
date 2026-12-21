@@ -303,6 +303,9 @@ FILES=(
   "$C/test/test_fd_end_taper_cap.py"
   # -- hlmoft ChooseFDModes epoch follows the integer centering roll (issue #559).
   "$C/test/test_fd_roll_epoch.py"
+  # -- FD modes keep f=0 centred when the sample count is not a power of two (hlmoft and LISA):
+  # ln L of a zero-noise LAL signal is rho^2/2 at 3 s as at 4 s.
+  "$C/test/test_fd_mode_grid_crop.py"
   # -- approximant fallback sentinels in lalsimutils are distinct (issue #488): a shared code
   # routes a model missing from LALSuite down another model's hlmoft branch.
   "$C/test/test_lalsimutils_fallback_codes.py"
@@ -696,8 +699,11 @@ done
 # test/ledger (pilot CPU pinning): +2 tests; the pinning test needs taskset, which ubuntu has -> PROVISIONAL 1993.
 # test/ledger/test_ledger_osg_extr_tides.py (PR #595) adds 10 tests (no skips) -> PROVISIONAL 2003.
 # test/ledger speedups (lean, fused, batched draws): +17 +12 +5, and the sparse heterodyne has one fewer -> PROVISIONAL 2036.
-# test/ledger/test_hetero_modes_precompute.py adds 15 tests (no skips) -> PROVISIONAL 2051.
-EXPECTED_TESTS=2051
+# test/ledger speedups, second review: +3 (failed call's memory, unwritable claim, non-finite angle) -> PROVISIONAL 2039.
+# test_fd_mode_grid_crop.py (PR #602) adds 6 tests (no skips; 6 passed on ap41, IGWN python 3.12) -> PROVISIONAL 2045.
+# test/ledger/test_hetero_precompute.py (lease settings, refused approximants): +5 tests -> PROVISIONAL 2050.
+# test/ledger/test_hetero_modes_precompute.py adds 15 tests (no skips) -> PROVISIONAL 2065.
+EXPECTED_TESTS=2065
 # Outcomes, not just exit status: a collection floor cannot see a test that collects, runs and
 # asserts nothing, and a pytest.skip can quietly absorb a lost gate.  The 13 skips are
 # environment legs -- cupy in test_seeding_reproducibility, device legs in
@@ -760,8 +766,11 @@ EXPECTED_TESTS=2051
 # test/ledger (pilot CPU pinning): +2 passes -> PROVISIONAL 1958.
 # test/ledger/test_ledger_osg_extr_tides.py (PR #595): +10 passes -> PROVISIONAL 1968.
 # test/ledger speedups: +32 passes; the GPU-only fused test skips within MAX_SKIPPED -> PROVISIONAL 2000.
-# test/ledger/test_hetero_modes_precompute.py: +15 passes -> PROVISIONAL 2015.
-EXPECTED_PASSED=2015
+# test/ledger speedups, second review: +3 passes -> PROVISIONAL 2003.
+# test_fd_mode_grid_crop.py (PR #602): +6 passes -> PROVISIONAL 2009.
+# test/ledger/test_hetero_precompute.py (lease settings, refused approximants): +5 passes -> PROVISIONAL 2014.
+# test/ledger/test_hetero_modes_precompute.py: +15 passes -> PROVISIONAL 2029.
+EXPECTED_PASSED=2029
 # PR #382: +1 skip, the CuPy leg of test_cached_matern_gp.py (no GPU on the CI runner).
 # The six solver="gs" tests in test_td_inner_product.py need tdanalysis >= 1.1, which this
 # job does not install, so they skip here; ci.yml's time-domain likelihood step runs them

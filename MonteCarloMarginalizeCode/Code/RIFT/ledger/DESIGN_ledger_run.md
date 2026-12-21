@@ -149,9 +149,11 @@ kept extrinsic draws cluster on grid times. `bandlimited` and `peak-local` remov
 The setting changes the rows.
 
 With the CuPy backend one engine of a host fits a version's sky proposal and the others wait
-for its file (`PilotClaim` in `backends/_sky_proposal.py`). Known limits: a claim left by a killed
-engine whose pid was reused holds the others for 600 s, and of three or more waiters more than
-one may then fit. Both cost time only, since every engine fits the same proposal.
+for its file (`PilotClaim` in `backends/_sky_proposal.py`). Engines of a second host that shares
+the run directory do not wait: they fit their own. Other known limits: a claim left by a killed
+engine whose pid was reused holds the others for 600 s, a point whose precompute takes longer than
+that makes the waiting engines fit too, and of three or more waiters more than one may then fit.
+All cost time only, since every engine fits the same proposal and the first file written is kept.
 
 ### Fused integrator (opt-in)
 
@@ -168,9 +170,11 @@ names other values.
 
 It covers sampled phase, time-independent U and V, the `nearest`, `cubic` (with a Q
 pregrid) and `sinc` stencils and the Simpson or trapezoid time rule, and refuses the rest.
-If a call of K rows raises an exception, the worker runs its first row alone and the rest of
-the lease one row per call, so the failure is charged to the row that caused it. A worker
-that is killed inside a call is charged to the first row of the call.
+If a call of K rows raises an exception, the worker frees that call's memory, runs its first
+row alone and the rest of the lease one row per call. A failure that belongs to one row's
+point then stops the worker at that row and is charged to it. A failure of the device or of
+memory that is still there at the retry is charged to the first row of the call, whichever row
+met it, and so is a worker killed inside a call.
 
 ### Heterodyned precompute (experimental)
 
@@ -188,6 +192,14 @@ and refuses inverse-spectrum truncation. The sums are kept as sparse matrices on
 frequency grid (a type-1 non-uniform FFT), so each worker builds its own at its first row.
 On a 512 s binary neutron star the build takes 9 s and a row 0.009 s, against 4.1 s for
 RIFT's precompute (RIFT_roboto_paper `analyses/alvey_speedups_20261219`).
+
+`rift-run` accepts only the approximants whose rows were compared with RIFT's
+(`HETERO_APPROX`). Each row keeps the reference's epoch, while RIFT places every
+waveform's peak at t = 0 to the nearest sample. A row can therefore arrive a whole number
+of samples from RIFT's, which moves kept geocentre times by the same amount. Use
+`--resident-time-quadrature peak-local` or `bandlimited` with the heterodyne: under the
+default an odd offset can change a row by up to ln 2 when the peak is narrower than a
+sample.
 
 `--resident-precompute heterodyne-modes` (`backends/hetero_modes_precompute.py`) does the same
 for precessing IMRPhenomXPHM with l_max up to 4. An inertial mode has no smooth ratio to a
