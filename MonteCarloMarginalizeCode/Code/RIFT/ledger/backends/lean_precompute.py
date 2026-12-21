@@ -15,7 +15,8 @@ operations, arranged so that each is done once:
 - Weights, weighted data and tapers are built once per process and configuration.
 
 The part after the waveform call takes the array module (numpy, or cupy) and leading batch axes.
-A configuration outside ``check_config``, and a row with tidal deformability, is refused.
+A configuration outside ``check_config``, a row with tidal deformability, and a segment whose sample
+count is not a power of two are refused.
 
 Precessing IMRPhenomXPHM takes the shorter waveform route ``xphm_modes``.  LAL's own call serves
 every other approximant, and IMRPhenomXPHM with extra LAL arguments (so any precession version
@@ -256,6 +257,9 @@ class LeanEvent(object):
         self.xp, self.deltaT, self.deltaF = xp, deltaT, deltaF
         self.detectors = list(data)
         self.N = N = data[self.detectors[0]].data.length
+        if N & (N - 1):
+            # LAL pads these modes to a longer grid, which hlmoft then truncates off centre
+            raise ValueError(f"lean precompute needs a power-of-two number of samples, got {N} (fail-closed)")
         self.n_window = int(2 * t_window / deltaT)
         self.epochs = {det: data[det].epoch for det in self.detectors}
         self.t_start = {det: float(fl.ComputeArrivalTimeAtDetector(det, 0.0, 0.0, event_time)) - float(t_window)
