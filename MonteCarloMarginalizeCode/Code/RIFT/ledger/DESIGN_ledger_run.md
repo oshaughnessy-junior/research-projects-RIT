@@ -169,9 +169,9 @@ reference, because precession mixes the coprecessing modes. Each inertial mode i
 a sum over coprecessing reference modes with smooth coefficients, held at
 `--resident-hetero-n-bins` + 1 nodes (default 257) and joined by a cubic spline. Two error
 estimates come with every row. A row over either limit takes the `lean` precompute, so a poor
-reference costs time rather than accuracy. Near a posterior-median reference 97% or more of
-the rows after version 2 stay on the fast path. A chirp mass 2% off or a wrong mass ratio
-can send many or all rows back (`analyses/ledger_speed_20261221/prechet`).
+reference costs time rather than accuracy. With the posterior median as reference, 97% or
+more of the frozen version's rows stay on the fast path in five events. A chirp mass 2% off
+or a wrong mass ratio can send many or all rows back (`analyses/ledger_speed_20261221/prechet`).
 
 ### Lean precompute (opt-in)
 
