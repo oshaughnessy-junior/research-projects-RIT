@@ -336,6 +336,47 @@ def test_extrinsic_required_blocks_certification_when_sidecars_missing_or_corrup
     extr_path.write_text("{not valid json\n")
     with pytest.raises(SystemExit, match="bad line"):
         controller.certificate(run, hist, rows, stat)
+    # End-to-end: fake backend with extrinsic_required=true must terminate FAILED (not loop re-leasing)
+    fail_dir = tmp_path / "extr_req_e2e"
+    fail_cmd = [
+        sys.executable, os.path.join(CODE, "bin", "rift-run"),
+        "--run-dir", str(fail_dir), "--resident-backend", "fake",
+        "--mc-range", "[21.4,42.0]", "--eta-range", "[0.0454,0.25]", "--chi-max", "0.99",
+        "--set", "learn_per_stream=40", "--set", "frozen_per_stream=60",
+        "--set", "target_n_eff=80", "--set", "lnz_tol=0.2", "--set", "min_bin_n_eff=0",
+        "--set", "extrinsic_required=true",
+    ]
+    run_bounded(fail_cmd, cwd=str(tmp_path), env=env, text=True,
+                stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
+    assert json.load(open(fail_dir / "HEAD.json"))["state"] == "FAILED"
+    assert json.load(open(fail_dir / "certificate.json"))["certified"] is False
+
+    # Restart via inproc or spool must refuse mismatched prior or --set overrides
+    for tr in ("inproc", "spool"):
+        bad_mc = run_bounded([
+            sys.executable, os.path.join(CODE, "bin", "rift-run"), "--transport", tr,
+            "--run-dir", str(run_dir), "--mc-range", "[1.15,1.35]",
+        ], cwd=str(tmp_path), env=env, text=True, stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
+        assert bad_mc.returncode != 0 and "mc_range" in bad_mc.stdout
+        bad_extr = run_bounded([
+            sys.executable, os.path.join(CODE, "bin", "rift-run"), "--transport", tr,
+            "--run-dir", str(run_dir), "--set", "extrinsic_required=true",
+        ], cwd=str(tmp_path), env=env, text=True, stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
+        assert bad_extr.returncode != 0 and "extrinsic_required" in bad_extr.stdout
+
+    # Heterodyned precompute must refuse tidal rows and tidal boxes
+    from RIFT.ledger.backends import hetero_precompute
+    with pytest.raises(ValueError, match="tidal"):
+        hetero_precompute._aligned([1.4, 1.3, 0.0, 0.0, 0.01, 0.0, 0.0, -0.01, 420.0, 610.0])
+    bad_het = run_bounded([
+        sys.executable, os.path.join(CODE, "bin", "rift-run"),
+        "--run-dir", str(tmp_path / "het_tides"),
+        "--resident-backend", "cupy-noloop-2dsky", "--resident-precompute", "heterodyne",
+        "--mc-range", "[1.15,1.25]", "--eta-range", "[0.20,0.25]", "--chi-max", "0.05",
+        "--lambda1-range", "[0.01,4000]", "--lambda2-range", "[0.01,4000]",
+    ], cwd=str(tmp_path), env=env, text=True, stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
+    assert bad_het.returncode != 0 and "heterodyne" in bad_het.stdout and "tidal" in bad_het.stdout
+
     # resolve_ledger_run_args propagates --set extrinsic_required=true and refuses false even with duplicate --set
     _, extr_toks = rundir.resolve_ledger_run_args("", add_extrinsic=True, use_osg=False, pilots=1)
     assert "--set" in extr_toks and "extrinsic_required=true" in extr_toks
