@@ -1233,22 +1233,31 @@ class CupyNoLoop2DSkyBackend(ResidentBackend):
             and self._R_net_cp is not None
             and (self._sky_prop is None or not self._sky_prop.is_fitted)
         ):
-            art = self._artifact_proposal_path()
-            claim = PilotClaim(art) if art else None
-            if claim is not None and not claim.take() and claim.wait(lambda: self._cancel_requested):
+            self._fit_or_wait_for_pilot(rows, n_lead, lease_meta)
+        if self._sky_proposal_mode == "network-2d" and not self._cancel_requested:
+            self._require_2d_sky("prepare_lease")
+
+    def _fit_or_wait_for_pilot(self, rows, n_lead: int, lease_meta: dict) -> None:
+        """The proposal this lease needs and no file holds yet: fitted here, or by another engine of
+        this host that already works on it (_sky_proposal.PilotClaim)."""
+        art = self._artifact_proposal_path()
+        claim = PilotClaim(art) if art else None
+        try:
+            if claim is not None and not claim.take():
+                claim.wait(lambda: self._cancel_requested)
+            if art and os.path.exists(art):              # also one finished just before this engine's claim
                 self._load_frozen_sky_proposal_if_present()
                 if self._sky_version is not None:
                     self._sky_by_version[self._sky_version] = self._sky_prop
-            elif not self._cancel_requested:
-                try:
-                    pilot_items = self._pilot_items(rows, n_lead, lease_meta)
-                    if not self._cancel_requested:
-                        self._fit_sky_proposal_from_pilot(pilot_items, claim.progress if claim and claim.mine else None)
-                finally:
-                    if claim is not None:
-                        claim.release()
-        if self._sky_proposal_mode == "network-2d" and not self._cancel_requested:
-            self._require_2d_sky("prepare_lease")
+                return
+            if self._cancel_requested:
+                return
+            pilot_items = self._pilot_items(rows, n_lead, lease_meta)
+            if not self._cancel_requested:
+                self._fit_sky_proposal_from_pilot(pilot_items, claim.progress if claim is not None else None)
+        finally:
+            if claim is not None:
+                claim.release()
 
     def _pilot_items(self, rows, n_lead: int, lease_meta: dict) -> list[tuple[tuple[float, ...], dict[str, Any]]]:
         """The pilot's points: the first keys of the pilot version's plan (see
