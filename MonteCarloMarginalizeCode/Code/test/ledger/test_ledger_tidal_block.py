@@ -121,8 +121,8 @@ def tidal_run(request, tmp_path_factory):
 
 def test_a_run_recovers_a_known_posterior_in_lambda_tilde(tidal_run):
     """Protects: a certified run with lambda_tilde in block A reports ln Z and the lambda_tilde and lambda2
-    posteriors within their errors, and learns lambda_tilde (its efficiency is over 0.2; with the lambdas
-    from the prior it is under 0.1).  Oracle: a direct sum over draws of delta from its Gaussian
+    posteriors within their errors, and learns lambda_tilde (its efficiency is over 0.4; with the lambdas
+    from the prior it was 0.11 on the first setting).  Oracle: a direct sum over draws of delta from its Gaussian
     posterior and of uniform lambdas, weighted by the likelihood; that also gives chirp mass."""
     run_dir, _, _ = tidal_run
     cert = json.load(open(os.path.join(run_dir, "certificate.json")))
@@ -144,7 +144,7 @@ def test_a_run_recovers_a_known_posterior_in_lambda_tilde(tidal_run):
         for x, p in zip(q, (0.05, 0.25, 0.5, 0.75, 0.95)):
             got = np.sum(v * (mine[name] < x)) / v.sum()
             assert abs(got - p) < 4 * np.sqrt(p * (1 - p) / est["n_eff"]), (name, p, got)
-    assert cert["efficiency"] > 0.2
+    assert cert["efficiency"] > 0.4
 
 
 def test_resume_verify_and_final_with_lambda_tilde(tidal_run, tmp_path):
