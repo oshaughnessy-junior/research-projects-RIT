@@ -891,16 +891,31 @@ class PilotClaim:
         except FileExistsError:
             return False
         with os.fdopen(fd, "w") as fh:
-            fh.write("%s %d\n" % (socket.gethostname(), os.getpid()))
+            fh.write(self._line())
         self.mine = True
         return True
 
+    def _still_mine(self) -> bool:
+        """This process made the claim and no engine has taken it over since."""
+        if self.mine:
+            try:
+                with open(self.path) as fh:
+                    self.mine = fh.readline() == self._line()
+            except OSError:
+                self.mine = False
+        return self.mine
+
+    @staticmethod
+    def _line() -> str:
+        return "%s %d\n" % (socket.gethostname(), os.getpid())
+
     def progress(self) -> None:
-        with open(self.path, "a") as fh:
-            fh.write(".")
+        if self._still_mine():
+            with open(self.path, "a") as fh:
+                fh.write(".")
 
     def release(self, force: bool = False) -> None:
-        if self.mine or force:
+        if force or self._still_mine():
             self.mine = False
             try:
                 os.remove(self.path)

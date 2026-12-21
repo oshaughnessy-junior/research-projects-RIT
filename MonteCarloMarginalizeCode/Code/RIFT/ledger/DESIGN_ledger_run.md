@@ -148,6 +148,11 @@ peak narrower than the grid spacing weights a draw by where its arrival time fal
 kept extrinsic draws cluster on grid times. `bandlimited` and `peak-local` remove that.
 The setting changes the rows.
 
+With the CuPy backend one engine of a host fits a version's sky proposal and the others wait
+for its file (`PilotClaim` in `backends/_sky_proposal.py`). Known limits: a claim left by a killed
+engine whose pid was reused holds the others for 600 s, and of three or more waiters more than
+one may then fit. Both cost time only, since every engine fits the same proposal.
+
 ### Fused integrator (opt-in)
 
 `--resident-integrator fused` evaluates a row in three GPU kernels
