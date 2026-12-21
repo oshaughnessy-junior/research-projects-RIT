@@ -15,7 +15,7 @@ operations, arranged so that each is done once:
 - Weights, weighted data and tapers are built once per process and configuration.
 
 The part after the waveform call takes the array module (numpy, or cupy) and leading batch axes.
-A configuration outside ``check_config`` is refused.
+A configuration outside ``check_config``, and a row with tidal deformability, is refused.
 
 Precessing IMRPhenomXPHM takes the shorter waveform route ``xphm_modes``.  LAL's own call serves
 every other approximant, and IMRPhenomXPHM with extra LAL arguments (so any precession version
@@ -197,6 +197,8 @@ def _frame_rotation(P, name, lms, precessing, L_frame, extra_params, f_low, f_ny
 
 def row_waveform(P, name, l_max, kwargs, cache):
     """What the device side needs of one row: modes, window, rotation, roll."""
+    if P.lambda1 != 0.0 or P.lambda2 != 0.0:              # LAL refuses these models too
+        raise ValueError(f"lean precompute: {name} has no tides, got lambda {P.lambda1:g}, {P.lambda2:g} (fail-closed)")
     kw = dict(kwargs)
     standoff = kw.get("fd_standoff_factor", 0.9)          # internal_hlm_generator's value
     N = int(1.0 / (P.deltaT * P.deltaF))

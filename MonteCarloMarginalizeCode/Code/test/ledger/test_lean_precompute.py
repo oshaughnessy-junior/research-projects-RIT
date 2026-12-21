@@ -6,6 +6,11 @@ waveform call, and for precessing IMRPhenomXPHM not the waveform call either.  C
 """
 from __future__ import annotations
 
+import os
+import subprocess
+import sys
+from pathlib import Path
+
 import pytest
 
 pytest.importorskip("lal")
@@ -76,6 +81,28 @@ def test_lean_refuses_what_it_does_not_reproduce(workers):
         assert "covers" in fast((ALIGNED, {"approx": approx}))[0]["_error"]
     stray = dict(L_FRAME, fmin_backstop=5)
     assert "fmin_backstop" in fast((ALIGNED, {"approx": "IMRPhenomXHM", "extra_waveform_kwargs": stray}))[0]["_error"]
+
+
+@pytest.mark.parametrize("row, approx", [(PRECESSING, "IMRPhenomXPHM"), (ALIGNED, "IMRPhenomXHM")])
+def test_tidal_columns_are_refused_unless_zero(workers, row, approx):
+    """Protects: a row's deformability is never dropped.  Oracle: reference (LAL refuses it for these models)."""
+    stock, fast = workers
+    over = {"approx": approx, "extra_waveform_kwargs": L_FRAME}
+    for lams in ((400.0, 0.0), (0.0, 600.0)):
+        assert "_error" in stock((row + lams, over))[0]
+        assert "no tides" in fast((row + lams, over))[0]["_error"]
+    assert _worst_relative_error(stock((row + (0.0, 0.0), over))[0], fast((row + (0.0, 0.0), over))[0]) < TOL
+
+
+def test_rift_run_refuses_a_tidal_prior_with_lean(tmp_path):
+    code = Path(__file__).resolve().parents[2]
+    out = subprocess.run(
+        [sys.executable, str(code / "bin" / "rift-run"), "run", "--run-dir", str(tmp_path / "r"), "--mc-range", "[1.1,1.3]",
+         "--eta-range", "[0.2,0.25]", "--chi-max", "0.05", "--lambda1-range", "[0,1000]", "--lambda2-range", "[0,1000]",
+         "--resident-backend", "cupy-noloop-2dsky", "--resident-precompute", "lean"],
+        env=dict(os.environ, PYTHONPATH=str(code)), capture_output=True, text=True, timeout=120)
+    assert out.returncode != 0 and "lean does not support tidal priors" in out.stderr
+    assert not (tmp_path / "r").exists()
 
 
 def test_precompute_setting_selects_the_lean_worker():
