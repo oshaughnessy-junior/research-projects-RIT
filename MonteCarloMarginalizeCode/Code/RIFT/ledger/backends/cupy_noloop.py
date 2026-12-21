@@ -132,8 +132,9 @@ def cupy_settings(meta: dict[str, Any] | None, first_start: bool = False) -> dic
     backends/lean_precompute.py: RIFT's own numbers to roundoff, without its repeated work, for
     the approximants SimInspiralChooseFDModes covers; any other configuration is refused.
     "heterodyne-modes" is backends/hetero_modes_precompute.py, the same idea for precessing
-    IMRPhenomXPHM through its coprecessing modes (hetero_n_bins default 256); rows the nodes do
-    not resolve take the lean route.  It changes the rows.
+    IMRPhenomXPHM through its coprecessing modes (hetero_n_bins default 256).  Its hetero_ref_row is
+    "version" by default: each version's reference is the best row of the earlier versions, and the
+    first version takes the lean route, as does any row the nodes do not resolve.  It changes the rows.
 
     integrator: None is the tiled integrator of this module.  "fused" is backends/fused_row.py: the
     same likelihood and sky proposal in three GPU kernels, with draws from a counter-based generator.
@@ -176,13 +177,17 @@ def cupy_settings(meta: dict[str, Any] | None, first_start: bool = False) -> dic
         raise ValueError(f"precompute must be one of {PRECOMPUTE_CHOICES} or None, got {pre!r} (fail-closed)")
     if pre not in ("heterodyne", "heterodyne-modes") and (ref is not None or nb is not None):
         raise ValueError("hetero_ref_row and hetero_n_bins need precompute 'heterodyne' or 'heterodyne-modes' (fail-closed)")
-    if pre in ("heterodyne", "heterodyne-modes"):
+    per_version = pre == "heterodyne-modes" and ref in (None, "version")
+    if per_version:
+        ref = "version"
+    elif pre in ("heterodyne", "heterodyne-modes"):
         try:
             ref = [float(x) for x in ref]
         except (TypeError, ValueError):
             raise ValueError(f"precompute {pre!r} needs hetero_ref_row, eight numbers, got {ref!r} (fail-closed)") from None
         if len(ref) != 8 or not all(math.isfinite(x) for x in ref) or min(ref[0], ref[1]) <= 0.0:
             raise ValueError(f"hetero_ref_row must be m1 m2 s1x s1y s1z s2x s2y s2z with positive masses, got {ref!r} (fail-closed)")
+    if pre in ("heterodyne", "heterodyne-modes"):
         if nb is None:
             nb = HETERO_N_BINS_DEFAULT if pre == "heterodyne" else HETERO_MODES_N_BINS_DEFAULT
         if isinstance(nb, bool) or float(nb) != int(float(nb)) or int(float(nb)) < 16:
@@ -236,7 +241,8 @@ def _precompute_pool_setup(settings, event_cfg):
 
         lean_precompute.check_config(event_cfg)
         return event_cfg, {"worker_fn": lean_precompute.worker, "worker_init_fn": lean_precompute.worker_init}
-    cfg = dict(event_cfg, hetero_ref_row=list(settings["hetero_ref_row"]), hetero_n_bins=int(settings["hetero_n_bins"]))
+    ref = settings["hetero_ref_row"]
+    cfg = dict(event_cfg, hetero_ref_row=ref if ref == "version" else list(ref), hetero_n_bins=int(settings["hetero_n_bins"]))
     if settings["precompute"] == "heterodyne-modes":
         from . import hetero_modes_precompute
 
@@ -465,6 +471,9 @@ class CupyNoLoop2DSkyBackend(ResidentBackend):
         self._sky_version: int | None = None                  # sky_refit "version": whose proposal is in use
         self._sky_by_version: dict[int, Defensive2DNetworkSkyProposal] = {}
         self._lease_overrides: dict[str, Any] = {}
+        self._hetero_refs: dict[int, tuple | None] | None = None      # version -> (key, point) (heterodyne-modes)
+        self._row_overrides: dict[tuple[float, ...], dict] = {}       # a lease row's own precompute settings
+        self._routes: dict[tuple[float, ...], str] = {}               # the precompute route a fetched row took
         self._row_idx_queue: dict[tuple[float, ...], deque[int]] = {}
         self._pilot_cache: dict[tuple[float, ...], deque[tuple[dict[str, Any], float]]] = {}
         self._cancel_requested: bool = False
@@ -538,7 +547,10 @@ class CupyNoLoop2DSkyBackend(ResidentBackend):
 
         # Spawn CPU precompute workers BEFORE touching CuPy / CUDA.
         n_workers = self._meta.get("precompute_workers")
-        pool_cfg, pool_kw = _precompute_pool_setup(cupy_settings(self._meta), self._event_cfg)
+        settings = cupy_settings(self._meta)
+        pool_cfg, pool_kw = _precompute_pool_setup(settings, self._event_cfg)
+        if settings["precompute"] == "heterodyne-modes" and settings["hetero_ref_row"] == "version":
+            self._hetero_refs = {}
         self._pool = SpawnPrecomputePool(
             pool_cfg,
             n_workers=int(n_workers) if n_workers is not None else None,
@@ -1220,7 +1232,12 @@ class CupyNoLoop2DSkyBackend(ResidentBackend):
             self._pool.cancel_lease()
             return
 
-        self._pool.start_lease(rows, lease_overrides=self._lease_overrides)
+        per_row = None
+        if self._hetero_refs is not None:
+            per_row = [self._reference_override(int(v))
+                       for v in lease_meta.get("versions") or [lease_meta["version"]] * len(rows)]
+            self._row_overrides, self._routes = dict(zip(rows, per_row)), {}
+        self._pool.start_lease(rows, lease_overrides=self._lease_overrides, row_overrides=per_row)
         for idx, row in enumerate(rows):
             self._row_idx_queue.setdefault(row, deque()).append(idx)
         if self._fused is not None:
@@ -1260,15 +1277,32 @@ class CupyNoLoop2DSkyBackend(ResidentBackend):
         if self._sky_proposal_mode == "network-2d" and not self._cancel_requested:
             self._require_2d_sky("prepare_lease")
 
+    def _reference_override(self, version: int) -> dict[str, Any]:
+        """The precompute's reference point for rows of ``version`` (heterodyne-modes without a fixed
+        one), read once per version from the run's shards; {} when the run has one reference."""
+        if self._hetero_refs is None:
+            return {}
+        if version not in self._hetero_refs:
+            from RIFT.ledger.backends.hetero_modes_precompute import version_reference
+
+            ref = version_reference(str(self._run_dir), version) if self._run_dir else None
+            self._hetero_refs[version] = ref
+            print("[heterodyne-modes] version %d: %s" % (version, "no reference, lean precompute" if ref is None else
+                                                         "reference row %s at %s" % ref), flush=True)
+        ref = self._hetero_refs[version]
+        return {"hetero_ref_row": None if ref is None else ref[1]}
+
     def _pilot_items(self, rows, n_lead: int, lease_meta: dict) -> list[tuple[tuple[float, ...], dict[str, Any]]]:
         """The pilot's points: the first keys of the pilot version's plan (see
         _sky_proposal.plan_pilot_rows), so every worker of a run fits the same proposal."""
         plan_rows: list[tuple[float, ...]] = []
+        over = dict(self._lease_overrides)
         if self._run_dir:
             vers = list(lease_meta.get("versions") or [lease_meta.get("version")])
             if vers and vers[0] is not None:
                 pv = pilot_version(str(self._run_dir), self._sky_refit, int(vers[0]))
                 plan_rows = plan_pilot_rows(str(self._run_dir), pv, self._pilot["pilot_points"])
+                over.update(self._reference_override(pv))
 
         def take(idx):
             packed_i, t_pre_i = self._pool.get_row(idx)
@@ -1280,7 +1314,7 @@ class CupyNoLoop2DSkyBackend(ResidentBackend):
 
         def precompute(r):                                       # all of them at the first call, one worker each
             if not ahead:
-                ahead.update({p: self._pool.submit_one(p, self._lease_overrides) for p in plan_rows})
+                ahead.update({p: self._pool.submit_one(p, over) for p in plan_rows})
             return ahead[r].result()[0]
 
         return pilot_items_for_lease(rows, n_lead, plan_rows, self._pilot["pilot_points"], take, precompute,
@@ -1302,13 +1336,17 @@ class CupyNoLoop2DSkyBackend(ResidentBackend):
     def _fetch_packed(self, point_row: Sequence[float]) -> tuple[dict[str, Any], float]:
         row_key = tuple(float(x) for x in point_row)
         cached_q = self._pilot_cache.get(row_key)
-        if cached_q:
-            return cached_q.popleft()
         idx_q = self._row_idx_queue.get(row_key)
-        if idx_q:
-            idx = idx_q.popleft()
-            return self._pool.get_row(idx)
-        return self._pool.precompute_one(row_key, lease_overrides=self._lease_overrides)
+        if cached_q:
+            out = cached_q.popleft()
+        elif idx_q:
+            out = self._pool.get_row(idx_q.popleft())
+        else:
+            over = dict(self._lease_overrides, **self._row_overrides.get(row_key, {}))
+            out = self._pool.precompute_one(row_key, lease_overrides=over)
+        if "_route" in out[0]:
+            self._routes[row_key] = out[0]["_route"]
+        return out
 
     def integrate_point(
         self,
@@ -1384,6 +1422,12 @@ class CupyNoLoop2DSkyBackend(ResidentBackend):
             "t_int": t_int,
             "t_like": float(t_like),
         }
+        route = self._routes.pop(tuple(float(x) for x in point_row), None)
+        if route is not None:
+            out["precompute"] = route
+            ref = (self._hetero_refs or {}).get(int(key[0]))
+            if ref is not None:
+                out["hetero_ref"] = list(ref[0])
         if extr is not None:
             out["extrinsic"] = dict(extr, tref=float(self._tref))
         return out

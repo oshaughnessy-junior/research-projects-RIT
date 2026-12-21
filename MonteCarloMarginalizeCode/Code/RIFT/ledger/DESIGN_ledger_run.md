@@ -187,10 +187,16 @@ for precessing IMRPhenomXPHM with l_max up to 4. An inertial mode has no smooth 
 reference, because precession mixes the coprecessing modes. Each inertial mode is written as
 a sum over coprecessing reference modes with smooth coefficients, held at
 `--resident-hetero-n-bins` + 1 nodes (default 257) and joined by a cubic spline. Two error
-estimates come with every row. A row over either limit takes the `lean` precompute, so a poor
-reference costs time rather than accuracy. With the posterior median as reference, 97% or
-more of the frozen version's rows stay on the fast path in five events. A chirp mass 2% off
-or a wrong mass ratio can send many or all rows back (`analyses/ledger_speed_20261221/prechet`).
+estimates come with every row, and a row over either limit takes the `lean` precompute.
+
+The reference is new for each version: the row with the largest ln L of the earlier
+versions, which are complete before the version has a lease. Every engine, restart, replay
+and final stage reads the same row. The first version has none and runs on `lean`.
+`--resident-hetero-ref-row` fixes one reference for the whole run instead. Each row records
+its route (`precompute`: `modes` or `lean`) and the key of its reference (`hetero_ref`).
+`rift-run status` counts the routes by version, and `rift-run verify` checks the references.
+In four events 97% or more of the frozen version's rows took the fast path (RIFT_roboto_paper
+`analyses/ledger_speed_20261221/prechet`).
 
 ### Lean precompute (opt-in)
 

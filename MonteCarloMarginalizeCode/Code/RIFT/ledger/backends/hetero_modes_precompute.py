@@ -22,12 +22,16 @@ Rows either approximation fails on go to ``lean_precompute.worker``, RIFT's own 
 tests come from C itself (``coefficients``' third output), not from a comparison with RIFT.
 A reference near the posterior keeps nearly all rows off that route.
 
-Use with the resident ledger engine: ``rift-run --resident-precompute heterodyne-modes
---resident-hetero-ref-row ...`` (engine settings precompute, hetero_ref_row, hetero_n_bins).
+Use with the resident ledger engine: ``rift-run --resident-precompute heterodyne-modes`` (engine
+settings precompute, hetero_ref_row, hetero_n_bins).  The reference is the best row of the earlier
+versions (``version_reference``), and the first version runs on lean; --resident-hetero-ref-row fixes
+one reference for the whole run instead.
 Measurements: RIFT_roboto_paper analyses/ledger_speed_20261221/prechet.
 """
 import json
+import math
 import time
+import types
 
 import numpy as np
 
@@ -148,9 +152,11 @@ class ModesEvent(object):
     def __init__(self, P_ref, data_dict, psd_dict, Lmax, fMax, event_time, t_window, n_bins=N_BINS_DEFAULT,
                  waveform_kwargs=None, n_fine=2000):
         import lal
+        import scipy.fft
         from scipy.interpolate import CubicSpline
         import RIFT.lalsimutils as lsu
         import RIFT.likelihood.factored_likelihood as fl
+        from RIFT.ledger.backends.hetero_precompute import _WindowNUFFT
 
         self.kw = dict(waveform_kwargs or {})
         self.Lmax = Lmax
@@ -176,7 +182,7 @@ class ModesEvent(object):
         k = np.arange(kmin, kmax)
         b = np.repeat(np.arange(nf - 1), hi - lo)
         u = (k - lo[b]) / (hi - lo)[b].astype(float)
-        starts = lo - kmin
+        starts, fine_bins = lo - kmin, types.SimpleNamespace(lo_node=np.arange(nf - 1), n_nodes=nf)
         # reference modes on the full grid from the generator's start frequency, with hlmoft's tapers
         ks = np.arange(int(np.ceil(P.fmin * self.kw.get("fd_standoff_factor", 0.9) / df - 1e-9)), half)
         ref, self.ref_nodes = self._reference(P, ks * df)
@@ -199,28 +205,17 @@ class ModesEvent(object):
             series = lal.LIGOTimeGPS(rho_epoch)             # accumulated as DataRollBins does
             series += shift * dt
             self.epochs[det] = float(series)
-            n = np.arange(nw) + shift - self.n_roll
             # overlap integrands of both signs of frequency; the second is conjugated so that both
             # carry exp(2 pi i f t), and conjugated back after the sum
             I = np.stack([np.conj(ref) * data.data.data[half + k] * w, np.conj(ref * data.data.data[half - k]) * w])
-            T = np.zeros((nn, 2 * nc * nw), dtype=complex)
-            step = np.exp(2j * np.pi * np.outer(np.arange((hi - lo).max()), n) / N)
-            for q0 in range(0, nf - 1, 64):                 # a part of the fine nodes at a time, to bound memory
-                part = np.zeros((min(64, nf - 1 - q0) + 1, 2 * nc, nw), dtype=complex)
-                for q in range(q0, q0 + len(part) - 1):
-                    a, z = starts[q], starts[q] + hi[q] - lo[q]
-                    r = np.concatenate([I[..., a:z] * (1 - u[a:z]), I[..., a:z] * u[a:z]]).reshape(-1, z - a) @ step[:z - a]
-                    r = (r * np.exp(2j * np.pi * (lo[q] * n % N) / N)).reshape(2, 2 * nc, nw)
-                    part[q - q0] += r[0]
-                    part[q - q0 + 1] += r[1]
-                T += B[q0:q0 + len(part)].T @ part.reshape(len(part), -1)
-            T = T.reshape(nn, 2, nc, nw)
-            T[:, 1] = np.conj(T[:, 1])
-            self.T[det] = {}
-            for l in range(2, Lmax + 1):
-                ic = [i for i, c in enumerate(self.co) if c[0] == l]
-                self.T[det][l] = T[:, :, ic].transpose(1, 2, 0, 3).reshape(-1, nw).astype(np.complex64)
-            del T
+            nufft = _WindowNUFFT(N, shift - self.n_roll, nw)
+            T = np.empty((2, nc, nn, nw), dtype=np.complex64)
+            for s in (0, 1):
+                for c in range(nc):
+                    spread = nufft.node_matrix(k, I[s, c], fine_bins, b, u) @ B
+                    t = (nufft.G * scipy.fft.ifft(spread, axis=0)[nufft.pick]).T * nufft.scale
+                    T[s, c] = np.conj(t) if s else t
+            self.T[det] = {l: T[:, [c for c in range(nc) if self.co[c][0] == l]].reshape(-1, nw) for l in range(2, Lmax + 1)}
             pair = np.conj(ref)[:, None] * ref[None] * w
             s0, s1, s2 = [np.add.reduceat(pair * h, starts, axis=-1) for h in ((1 - u) ** 2, u * (1 - u), u ** 2)]
             d = np.zeros((nc, nc, nf), dtype=complex)
@@ -252,8 +247,16 @@ class ModesEvent(object):
         has a zero; the (2, 1) and (3, 2) amplitudes can.  The model stops at a cutoff frequency
         that falls with total mass.  Above it the phase goes on linearly and the amplitude as a
         power law small beside the merger's, so that a lighter trial's ratio stays smooth there."""
+        import lal
+        import lalsimulation as lalsim
+
         full, nodes = [], []
-        scale = np.linalg.norm(jframe_from_lal(P, self.f_nodes, (2, 2))[:, 0])
+        params = lal.CreateDict()
+        lalsim.SimInspiralWaveformParamsInsertPhenomXPHMPrecModes(params, 1)
+        g = np.geomspace(f[0] / 2, 2 * f[-1], 6000)     # twice the orbital frequency of every mode at f
+        a22 = np.abs(lalsim.SimIMRPhenomXPHMFrequencySequenceOneMode(
+            _vector(g), 2, -2, *_spins(P), P.dist, P.incl, P.phiref, P.fref, params)[0].data.data)
+        a22 = a22 / np.interp(self.f_nodes[0], g, a22)
         for c in self.co:
             h = np.abs(jframe_from_lal(P, self.f_nodes, c))
             live = h.any(axis=0)
@@ -264,9 +267,8 @@ class ModesEvent(object):
                     last = np.flatnonzero(h)[-1]
                     f_last, phase_last = f[last], np.angle(h[last])
                     slope = np.angle(h[last] * np.conj(h[last - 1])) / (f[last] - f[last - 1])
-                a22 = np.linalg.norm(jframe_from_lal(P, 2. * x / c[1], (2, 2)), axis=0) / scale
                 phase = np.where(x > f_last, phase_last + slope * (x - f_last), np.angle(h))
-                out.append(np.hypot(a22, FLOOR * (x / self.f_nodes[0]) ** (-7. / 6)) * np.exp(1j * phase))
+                out.append(np.hypot(np.interp(2. * x / c[1], g, a22), FLOOR * (x / self.f_nodes[0]) ** (-7. / 6)) * np.exp(1j * phase))
         return np.array(full), np.array(nodes)
 
     def _window(self, P):
@@ -355,7 +357,9 @@ class ModesEvent(object):
 
 # ---- worker for the resident ledger engine ----------------------------------------------------
 # Contract of _cpu_precompute._worker_precompute_row: (packed, t_pre) with
-# packed[det] = (q_t, u, v, epoch, lms), or ({"_error": str}, t_pre).
+# packed[det] = (q_t, u, v, epoch, lms), or ({"_error": str}, t_pre).  packed["_route"] names the
+# route the row took, "modes" or "lean".  cfg["hetero_ref_row"] is the row's reference: the run's fixed
+# one, or that of the row's version, which the backend passes with the row (None: lean).
 
 _EVENTS = {}
 
@@ -383,8 +387,50 @@ def _event_for(cp_, cfg):
     key = json.dumps([id(cp_._W_DATA), id(cp_._W_PSD), [float(x) for x in cfg["hetero_ref_row"]], P.fmin, P.fref,
                       P.deltaT, P.deltaF, args, {k: repr(v) for k, v in sorted(kw.items())}])
     if key not in _EVENTS:
+        while len(_EVENTS) > 1:                     # one reference per version: keep the last two
+            del _EVENTS[next(iter(_EVENTS))]
         _EVENTS[key] = ModesEvent(P, cp_._W_DATA, cp_._W_PSD, *args, waveform_kwargs=kw)
     return _EVENTS[key]
+
+
+def version_reference(run_dir, version):
+    """(key, point) of the reference for rows of ``version``: the OK row of earlier versions with the
+    largest ln L, the lowest key on a tie.  None if there is none, as for the first version.  Those
+    versions are complete before ``version`` has a lease, so every engine, restart, replay and final
+    stage reads the same row (as _sky_proposal.target_reference)."""
+    from RIFT.ledger.backends._sky_proposal import _shard_rows
+
+    return _best_row(r for r in _shard_rows(run_dir) if int(r.get("v", version)) < int(version))
+
+
+def _best_row(rows):
+    best = None
+    for r in rows:
+        lnl = r.get("lnL")
+        if r.get("status") != "OK" or lnl is None or not math.isfinite(float(lnl)):
+            continue
+        key = tuple(int(r[k]) for k in "vsi")
+        if best is None or (-float(lnl), key) < best[0]:
+            best = (-float(lnl), key), [float(x) for x in r["point"]]
+    return None if best is None else (best[0][1], best[1])
+
+
+def verify_references(rows, per_version):
+    """Check the reference each row names (``hetero_ref``) against the ledger, and count the rows of
+    each version by the route their precompute took."""
+    want, bad, routes = {}, {}, {}
+    for (v, _s, _i), r in rows.items():
+        if r.get("status") != "OK":
+            continue
+        count = routes.setdefault(str(v), {})
+        count[str(r.get("precompute"))] = count.get(str(r.get("precompute")), 0) + 1
+        if per_version:
+            if v not in want:
+                got = _best_row(x for k, x in rows.items() if k[0] < v)
+                want[v] = None if got is None else list(got[0])
+            if r.get("hetero_ref") != want[v]:
+                bad.setdefault(str(v), dict(recorded=r.get("hetero_ref"), want=want[v]))
+    return dict(routes=routes, versions_wrong=bad, ok=not bad)
 
 
 def worker(args):
@@ -399,13 +445,19 @@ def worker(args):
     t0 = time.monotonic()
     try:
         check_config(cfg)
+        ref = cfg["hetero_ref_row"]
+        if ref == "version":
+            raise ValueError("a heterodyne-modes row came without its version's reference (fail-closed)")
         P = cp_._make_waveform_params(row, cfg, cp_._W_DT, cp_._W_DF)
         if P.lambda1 or P.lambda2:
             raise ValueError("heterodyne-modes precompute has no tides, and this row has tidal deformability (fail-closed)")
-        ev = _event_for(cp_, cfg)
-        Cp, Cn, miss = ev.coefficients(P)
-        if not (miss[0] <= MAX_NODE_ERROR and miss[1] <= MAX_TAPER_ERROR):
-            return lean_precompute.worker(args)[0], float(time.monotonic() - t0)
+        miss = None
+        if ref is not None:
+            ev = _event_for(cp_, cfg)
+            Cp, Cn, miss = ev.coefficients(P)
+        if miss is None or not (miss[0] <= MAX_NODE_ERROR and miss[1] <= MAX_TAPER_ERROR):
+            packed = lean_precompute.worker(args)[0]
+            return (packed if "_error" in packed else dict(packed, _route="lean")), float(time.monotonic() - t0)
         arrays = ev.evaluate(Cp, Cn)
         order = lean_precompute._mode_order(ev.modes, arrays[ev.detectors[0]][1], cfg.get("ignore_threshold"), ev.detectors)
         ix, q_factor, packed = np.ix_(order, order), int(cfg.get("q_time_pregrid_factor", 1)), {}
@@ -417,7 +469,7 @@ def worker(args):
             if not (np.all(np.isfinite(q_t)) and np.all(np.isfinite(u)) and np.all(np.isfinite(v))):
                 return {"_error": f"Non-finite Q/U/V arrays for detector {det}"}, float(time.monotonic() - t0)
             packed[det] = (q_t, u, v, ev.epochs[det], [ev.modes[i] for i in order])
-        return packed, float(time.monotonic() - t0)
+        return dict(packed, _route="modes"), float(time.monotonic() - t0)
     except Exception as exc:
         return {"_error": f"{type(exc).__name__}: {str(exc)[:200]}"}, float(time.monotonic() - t0)
 

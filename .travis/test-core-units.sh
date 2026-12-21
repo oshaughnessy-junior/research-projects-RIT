@@ -193,6 +193,9 @@ FILES=(
   # -- heterodyned row precompute (RIFT/ledger/backends/hetero_precompute.py) against RIFT's own
   # worker on an 8 s synthetic signal held in memory.  CPU, no frames.  14 s on SPORC.
   "$C/test/ledger/test_hetero_precompute.py"
+  # -- the same for precessing IMRPhenomXPHM (hetero_modes_precompute.py), and the per-version
+  # reference it uses.  CPU, no frames.  6 s on SPORC.
+  "$C/test/ledger/test_hetero_modes_precompute.py"
   # -- hyperpipe pseudo-pipe builder (PR 181).  Every file below was run individually under a
   # runner-like import environment on CIT (IGWN conda python with htcondor/asimov/pesummary
   # blocked via a sys.meta_path finder, glue present -- pip lalsuite's closure carries
@@ -688,7 +691,8 @@ done
 # test/ledger/test_ledger_ospool.py (OSPool transport) adds 9 tests (no skips) -> PROVISIONAL 1991.
 # test/ledger (pilot CPU pinning): +2 tests; the pinning test needs taskset, which ubuntu has -> PROVISIONAL 1993.
 # test/ledger/test_ledger_osg_extr_tides.py (PR #595) adds 10 tests (no skips) -> PROVISIONAL 2003.
-EXPECTED_TESTS=2003
+# test/ledger/test_hetero_modes_precompute.py adds 7 tests (no skips) -> PROVISIONAL 2010.
+EXPECTED_TESTS=2010
 # Outcomes, not just exit status: a collection floor cannot see a test that collects, runs and
 # asserts nothing, and a pytest.skip can quietly absorb a lost gate.  The 13 skips are
 # environment legs -- cupy in test_seeding_reproducibility, device legs in
@@ -750,7 +754,8 @@ EXPECTED_TESTS=2003
 # test/ledger/test_ledger_ospool.py: +9 passes -> PROVISIONAL 1956.
 # test/ledger (pilot CPU pinning): +2 passes -> PROVISIONAL 1958.
 # test/ledger/test_ledger_osg_extr_tides.py (PR #595): +10 passes -> PROVISIONAL 1968.
-EXPECTED_PASSED=1968
+# test/ledger/test_hetero_modes_precompute.py: +7 passes -> PROVISIONAL 1975.
+EXPECTED_PASSED=1975
 # PR #382: +1 skip, the CuPy leg of test_cached_matern_gp.py (no GPU on the CI runner).
 # The six solver="gs" tests in test_td_inner_product.py need tdanalysis >= 1.1, which this
 # job does not install, so they skip here; ci.yml's time-domain likelihood step runs them
