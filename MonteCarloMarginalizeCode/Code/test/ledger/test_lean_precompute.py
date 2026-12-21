@@ -1,0 +1,85 @@
+"""Lean row precompute against RIFT's own, through the resident worker contract.
+
+RIFT's worker (``_cpu_precompute._worker_precompute_row``: lalsimutils.hlmoft and
+PrecomputeLikelihoodTerms) is the reference; the lean one shares none of its arithmetic after the
+waveform call, and for precessing IMRPhenomXPHM not the waveform call either.  CPU only.
+"""
+from __future__ import annotations
+
+import pytest
+
+pytest.importorskip("lal")
+pytest.importorskip("lalsimulation")
+
+import RIFT.ledger.backends._cpu_precompute as cpre
+import RIFT.ledger.backends.lean_precompute as lean
+from RIFT.ledger.backends.cupy_noloop import _precompute_pool_setup, cupy_settings
+from test_hetero_precompute import CFG as HETERO_CFG, FMAX, SEGLEN, SRATE, _event, _worst_relative_error
+
+CFG = dict(HETERO_CFG, l_max=4)
+L_FRAME = {"fd_alignment_postevent_time": 2, "fd_L_frame": True}
+PRECESSING = (32.0, 21.0, 0.3, 0.1, 0.2, -0.2, 0.1, -0.1)
+ALIGNED = (32.0, 21.0, 0.0, 0.0, 0.4, 0.0, 0.0, -0.3)
+
+# Roundoff.  Measured 2026-12-21 on ap41: at most 2e-14 over these cases.
+TOL = 1e-10
+
+
+@pytest.fixture(scope="module")
+def event():
+    return _event()
+
+
+@pytest.fixture
+def workers(event, monkeypatch):
+    data, psd = event
+    for name, val in (("_W_CFG", dict(CFG)), ("_W_DATA", data), ("_W_PSD", psd), ("_W_DT", 1.0 / SRATE),
+                      ("_W_DF", 1.0 / SEGLEN), ("_W_FMAX", FMAX)):
+        monkeypatch.setattr(cpre, name, val)
+    monkeypatch.setattr(lean, "_EVENTS", {})
+    return cpre._worker_precompute_row, lean.worker
+
+
+# Every approximant once, with the other settings spread over the cases.
+CASES = {
+    "XPHM-precessing": (PRECESSING, "IMRPhenomXPHM", dict(extra_waveform_kwargs=L_FRAME)),
+    "XPHM-J-frame-lmax3-pregrid": (PRECESSING, "IMRPhenomXPHM", dict(l_max=3, q_time_pregrid_factor=2)),
+    "XPHM-aligned-threshold": (ALIGNED, "IMRPhenomXPHM", dict(extra_waveform_kwargs=L_FRAME, ignore_threshold=1e-4)),
+    "XPHM-lal-args": (PRECESSING, "IMRPhenomXPHM", dict(extra_waveform_kwargs=dict(
+        L_FRAME, extra_waveform_args={"PhenomXPrecVersion": 102}))),
+    "XO4a-precessing-threshold": (PRECESSING, "IMRPhenomXO4a", dict(extra_waveform_kwargs=L_FRAME, ignore_threshold=1e-3)),
+    "XPNR-precessing": (PRECESSING, "IMRPhenomXPNR", dict(extra_waveform_kwargs=L_FRAME)),
+    "XHM-truncated-psd": (ALIGNED, "IMRPhenomXHM", dict(inv_spec_trunc_time=1.0)),
+    "HM-no-condition": (ALIGNED, "IMRPhenomHM", dict(extra_waveform_kwargs=dict(L_FRAME, no_condition=True))),
+}
+
+
+@pytest.mark.parametrize("case", sorted(CASES))
+def test_lean_worker_reproduces_stock_worker(workers, case):
+    """Protects: Q, U, V, epoch and modes of a row.  Oracle: reference (RIFT's row precompute)."""
+    stock, fast = workers
+    row, approx, over = CASES[case]
+    over = dict(over, approx=approx)
+    a, b = stock((row, over))[0], fast((row, over))[0]
+    err = _worst_relative_error(a, b)
+    print("%s relative error %.2e" % (case, err))
+    assert err < TOL
+    for det in a:
+        assert a[det][3] == b[det][3] and a[det][4] == b[det][4]        # epoch and mode order
+
+
+def test_lean_refuses_what_it_does_not_reproduce(workers):
+    _, fast = workers
+    assert "covers" in fast((ALIGNED, {"approx": "IMRPhenomD"}))[0]["_error"]
+    stray = dict(L_FRAME, fmin_backstop=5)
+    assert "fmin_backstop" in fast((ALIGNED, {"approx": "IMRPhenomXHM", "extra_waveform_kwargs": stray}))[0]["_error"]
+
+
+def test_precompute_setting_selects_the_lean_worker():
+    settings = cupy_settings({"precompute": "lean"})
+    cfg = dict(CFG, approx="IMRPhenomXPHM")
+    assert _precompute_pool_setup(settings, cfg) == (cfg, {"worker_fn": lean.worker, "worker_init_fn": lean.worker_init})
+    with pytest.raises(ValueError):
+        _precompute_pool_setup(settings, dict(CFG, approx="SEOBNRv4PHM"))       # refused when the engine starts
+    with pytest.raises(ValueError):
+        cupy_settings({"precompute": "lean", "hetero_n_bins": 5000})
