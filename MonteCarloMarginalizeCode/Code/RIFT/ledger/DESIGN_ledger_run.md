@@ -37,6 +37,16 @@ or uniform when one width is zero (a neutron star and a black hole). The mixture
 runs on whitened rows, because the variances of chirp mass and Λ̃ are too far apart for
 one covariance matrix in scipy.
 
+Use it with `block_a_coords` "mu" for low-mass binaries. On a Gaussian likelihood in (mu1,
+mu2) with tidal information, 40 "mc" runs froze at a mean efficiency of 0.18, against
+0.64 for 81 "mu" runs. Of the 28 "mc" runs that passed the tail index and n_eff, 10 missed the
+high-δ tail by more than four errors; none of the "mu" runs did. The bin and stream checks
+were not applied there. On a loud synthetic neutron-star signal, "mc" stopped uncertified at
+0.047 and "mu" certified at 0.53.
+
+λ ranges that are both narrow and far from zero leave Λ̃ a thin band that moves with δ, and
+almost every draw falls outside it. Use "prior" there.
+
 | Stage | Rule |
 |---|---|
 | Version 1 | block A from the prior |

@@ -23,6 +23,7 @@ from scipy import linalg, special, stats
 from .estimator import pareto_k
 from .proposal import FITTED, _reflect
 from .space import A_DIM
+
 K_FREEZE = 0.7
 MAX_COMPONENTS = 4
 

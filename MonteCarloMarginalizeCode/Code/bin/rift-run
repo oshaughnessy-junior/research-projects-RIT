@@ -270,6 +270,10 @@ def first_start(opts, fence=None):
     if getattr(opts, "resident_precompute", None) == "heterodyne" and box.has_tides:
         raise SystemExit("rift-run: --resident-precompute heterodyne does not support tidal priors (lambda1/lambda2)")
     header = rundir.grid_header(opts.grid_template, box=box)
+    try:
+        controller.configure(box, header, **overrides)          # before anything is written
+    except ValueError as exc:
+        raise SystemExit("rift-run: %s" % exc)
     if opts.resident_backend != "none":
         if opts.engine_command:
             raise SystemExit("rift-run: cannot combine --engine-command with --resident-backend")

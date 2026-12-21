@@ -87,6 +87,41 @@ def test_plan_weights_are_exact(name, coords):
     assert abs(val.mean() - 1.0) < 4 * err
 
 
+def test_prior_draws_are_uniform_independent_lambdas():
+    """Protects: lambda1 and lambda2 rebuilt from lambda_tilde and the position on its segment follow the
+    stated prior.  Oracle: analytic.  Each is uniform on its range, and independent of the other, of
+    delta and of the azimuth phi2, which are drawn beside it."""
+    r1, r2 = (0.0, 3000.0), (500.0, 5000.0)
+    box = space.Box([1.1, 1.4], [0.16, 0.25], 0.4, r1, r2, tidal_block="lambda_tilde")
+    g = proposal.draw_plan(proposal.PriorProposal(box, 11), box, 1, 0, 60000)["grid"]
+    l1, l2 = g[:, 8], g[:, 9]
+    for x, (lo, hi) in ((l1, r1), (l2, r2)):
+        assert stats.kstest(x, stats.uniform(lo, hi - lo).cdf).pvalue > 1e-3
+    delta, phi2 = (g[:, 0] - g[:, 1]) / (g[:, 0] + g[:, 1]), np.arctan2(g[:, 6], g[:, 5])
+    rank = {k: (stats.rankdata(x) - 1) * 10 // len(x) for k, x in dict(l1=l1, l2=l2, delta=delta, phi2=phi2).items()}
+    for a, b in (("l1", "l2"), ("l1", "delta"), ("l2", "delta"), ("l1", "phi2"), ("l2", "phi2")):
+        counts = np.histogram2d(rank[a], rank[b], bins=10)[0]
+        assert stats.chi2_contingency(counts).pvalue > 1e-3, (a, b)
+
+
+def test_a_draw_below_zero_is_outside_the_support():
+    """Protects: a proposal with half its weight below sqrt(lambda_tilde) = 0 still gives exact weights:
+    those draws count with weight zero and are not folded back.  Oracle: calibration, as in
+    test_plan_weights_are_exact, with g the prior in lambda_tilde; folded draws would give two."""
+    masses = dict(mc_range=[1.1, 1.4], eta_range=[0.16, 0.25], chi_max=0.4)
+    box = space.Box(lambda1_range=(0.0, 0.0), lambda2_range=(0.0, 300.0), tidal_block="lambda_tilde", **masses)
+    centre, sd = np.array([1.25, 0.30, 0.10, -0.12, 0.0]), np.array([0.01, 0.03, 0.02, 0.02, 8.0])
+    prop = proposal.TidalBlockProposal.from_covariances([1.0], [centre], [np.diag(sd ** 2)], centre, np.diag(4 * sd ** 2), a=0.2, seed=3)
+    n = 20000
+    pl = proposal.draw_plan(prop, box, 1, 0, n)
+    a, val = pl["a"][pl["ok"], :4], np.zeros(n)
+    assert 0.4 < np.mean(np.isnan(pl["a"][:, 4])) < 0.6
+    ln_g = np.sum(stats.norm.logpdf(a, centre[:4], 0.8 * sd[:4]), axis=1)
+    val[pl["ok"]] = np.exp(pl["ln_pq"][pl["ok"]] + ln_g - space.Box(**masses).ln_prior_A(a))
+    err = val.std(ddof=1) / np.sqrt(n)
+    assert err < 0.03 and abs(val.mean() - 1.0) < 4 * err
+
+
 def test_a_fit_at_a_loud_low_mass_posterior():
     """Protects: the fit works where the variances of chirp mass and lambda_tilde differ by ten orders of
     magnitude (scipy refused the covariance of unwhitened rows of a loud neutron-star run).
@@ -188,6 +223,12 @@ def test_the_setting_is_checked_and_the_default_is_unchanged(tmp_path):
         with pytest.raises(ValueError, match="tidal_block"):
             controller.init(str(tmp_path / ("no%d" % i)), space.Box([1.1, 1.4], [0.2, 0.25], 0.05, **kw), tidal_block=value)
         assert not os.path.exists(str(tmp_path / ("no%d" % i) / "config.json"))
+    cmd, env = _command(str(tmp_path / "cli"))                       # no tidal prior
+    for extra, said in ((["--set", "tidal_block=lambda_tilde"], "needs a tidal prior"),
+                        (["--lambda1-range", "[0,5000]", "--set", "tidal_block=lambda"], "must be one of")):
+        out = run_bounded(cmd + extra, env=env, stderr=subprocess.PIPE, text=True)
+        assert out.returncode == 1 and said in out.stderr and "Traceback" not in out.stderr
+        assert not os.path.exists(str(tmp_path / "cli" / "engine.json"))
     grids = {}
     for name, given in (("default", {}), ("old", {}), ("learned", dict(tidal_block="lambda_tilde"))):
         path = str(tmp_path / name)

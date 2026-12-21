@@ -145,8 +145,8 @@ def _coerce_cfg(default, val):
     return type(default)(val)
 
 
-def init(path, box, grid_header=None, fence=None, **overrides):
-    """Write config.json.  Refuses to replace one.  `fence` is as in write_atomic."""
+def configure(box, grid_header=None, **overrides):
+    """The configuration of a new run, or ValueError.  It writes nothing."""
     unknown = sorted(set(overrides) - set(DEFAULTS))
     if unknown:
         raise ValueError("unknown configuration keys: %s" % unknown)
@@ -164,6 +164,12 @@ def init(path, box, grid_header=None, fence=None, **overrides):
     cfg["grid_header"] = list(grid_header or default_header)
     if cfg["grid_header"][-1].split()[1:] != ["lnL", "sigma_lnL"] + list(box.grid_columns):
         raise ValueError("unsupported grid columns: %s" % cfg["grid_header"][-1])
+    return cfg
+
+
+def init(path, box, grid_header=None, fence=None, **overrides):
+    """Write config.json.  Refuses to replace one.  `fence` is as in write_atomic."""
+    cfg = configure(box, grid_header, **overrides)
     os.makedirs(path, exist_ok=True)
     if fence is not None:
         fence()                                       # else another start made the file, which is no error
