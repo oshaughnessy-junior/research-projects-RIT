@@ -1,10 +1,10 @@
-"""Ledger rows in two GPU kernels (engine setting ``integrator`` = "fused" of the CuPy backend).
+"""Ledger rows in three GPU kernels (engine setting ``integrator`` = "fused" of the CuPy backend).
 
 The tiled integrator of cupy_noloop.py evaluates a tile through about two hundred small CuPy
 kernels and keeps (draws, times) arrays between them.  Here ``RIFT/likelihood/cuda_ledger_row.cu``
 holds the whole integrand of a draw: the draw itself, the sky proposal's density, the harmonics,
-the antenna factors and the self term in one kernel, and the mode contraction, time stencil,
-distance table and time integral in a second.  Only ln L and the log prior-to-proposal ratio of
+the antenna factors and the self term in one kernel, the mode sum in a second, and the time stencil,
+distance table and time integral in a third.  Only ln L and the log prior-to-proposal ratio of
 each draw return to the host, which reduces them.
 
 What fixes a row.  Draw i of a row is a function of the row's key seed and i alone (a counter-based
@@ -36,6 +36,8 @@ KERNEL_FILE = os.path.join("likelihood", "cuda_ledger_row.cu")
 # Draws in one kernel call; more are done in several.  No effect on a row.  It bounds the memory:
 # a draw keeps 16 bytes per detector and mode, 44 MB for 65536 draws of 2 detectors and 21 modes.
 MAX_DRAWS_PER_CALL = 65536
+MIX_BYTES = 256 * 2 ** 20          # mode-summed samples held at once, between draw_mix and draw_lnL: no effect on a row
+_GROUP = 16                        # draws that share the reads of Q (GROUP in the kernel file)
 _THREADS = 128                     # threads per draw of the time integral: part of the summation order
 _SEGMENT = 512                     # time samples per piece: bounds the kernel's shared memory
 
@@ -77,7 +79,7 @@ def sky_table(prop) -> tuple[np.ndarray, dict[str, Any]]:
 
 
 class CudaKernels:
-    """The two kernels on the GPU."""
+    """The kernels on the GPU."""
 
     def __init__(self, cp):
         import RIFT
@@ -85,13 +87,16 @@ class CudaKernels:
         self.xp = cp
         with open(os.path.join(os.path.dirname(RIFT.__file__), KERNEL_FILE), encoding="utf-8") as f:
             mod = cp.RawModule(code=f.read())
-        self._setup, self._lnL = mod.get_function("draw_setup"), mod.get_function("draw_lnL")
+        self._setup, self._mix, self._lnL = (mod.get_function(n) for n in ("draw_setup", "draw_mix", "draw_lnL"))
 
     def setup(self, n_draws, *args):
         self._setup(((n_draws + 127) // 128,), (128,), args)
 
-    def lnL(self, n_draws, shared_doubles, *args):
-        self._lnL((n_draws,), (_THREADS,), args, shared_mem=8 * int(shared_doubles + _THREADS))
+    def mix(self, P, g0, n_groups, *args, ndet, nlm):
+        self._mix((n_groups * ndet,), (_THREADS,), (P, g0) + args, shared_mem=8 * 2 * _GROUP * nlm)
+
+    def lnL(self, P, e0, n_draws, *args, shared_doubles):
+        self._lnL((int(n_draws),), (_THREADS,), (P, e0) + args, shared_mem=8 * int(shared_doubles + _THREADS))
 
     def host(self, a):
         return a.get()
@@ -121,7 +126,7 @@ class FusedRows:
         self.run = np.zeros(1, dtype=RUN_DTYPE)
         dmin, dmax = float(event_cfg.get("d_min", lut["dmin"])), float(event_cfg.get("d_max", lut["dmax"]))
         self._set(ndet=len(self.detectors), npts=len(tvals), interp=taps[interp][0], ntaps=taps[interp][1],
-                  tap_first=taps[interp][2], stride=stride, nseg=max(16, _SEGMENT // stride), tval0=float(tvals[0]),
+                  tap_first=taps[interp][2], stride=stride, nseg=_SEGMENT, tval0=float(tvals[0]),
                   q_dt=q_dt, gmst_like=float(gmst_like), lut_ns=lnI.shape[0], lut_nt=lnI.shape[1],
                   lut_s0=float(s[0]), lut_smax=float(s[-1]), lut_ids=1.0 / float(s[1] - s[0]),
                   lut_t0=float(t[0]), lut_tmax=float(t[-1]), lut_idt=1.0 / float(t[1] - t[0]), bref=float(lut["bref"]),
@@ -191,9 +196,18 @@ class FusedRows:
                      xp.asarray(np.asarray(seeds, dtype=np.uint64)), self._det, up["dt"], *ylm, up["U"], up["V"],
                      ang, buf[0], buf[1], first, frac, A)
         out = xp.empty((tot, int(run["npts"][0]))) if want_kappa else buf[2]
-        nt, ns, st = int(run["ntaps"][0]), int(run["nseg"][0]), int(run["stride"][0])
-        self.k.lnL(tot, 2 * nd * nlm + nt * nd + ns * st + nt + ns, P, np.int32(nrow), np.int32(n), np.int32(up["nq"]),
-                   up["Q"], self._wt, self._lut, A, buf[1], first, frac, np.int32(want_kappa), out)
+        ntaps, npts = int(run["ntaps"][0]), int(run["npts"][0])
+        ncf, per_row = (npts - 1) * int(run["stride"][0]) + ntaps, -(-n // _GROUP)
+        some = max(1, MIX_BYTES // (8 * _GROUP * nd * ncf))
+        c = None
+        for g0 in range(0, nrow * per_row, some):
+            g1 = min(nrow * per_row, g0 + some)
+            e0, e1 = (g // per_row * n + g % per_row * _GROUP for g in (g0, g1))
+            c = xp.empty((e1 - e0, nd, ncf)) if c is None or len(c) != e1 - e0 else c
+            self.k.mix(P, np.int32(g0), np.int32(g1 - g0), np.int32(e0), np.int32(n), np.int32(up["nq"]), up["Q"], A, first, c,
+                       ndet=nd, nlm=nlm)
+            self.k.lnL(P, np.int32(e0), np.int32(e1 - e0), self._wt, self._lut, c, buf[1], frac, np.int32(want_kappa), out,
+                       shared_doubles=ntaps * nd + int(run["nseg"][0]))
         if want_kappa:
             return out, buf[1]
         got = self.k.host(buf)

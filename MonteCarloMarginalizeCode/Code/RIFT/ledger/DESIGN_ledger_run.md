@@ -150,11 +150,11 @@ The setting changes the rows.
 
 ### Fused integrator (opt-in)
 
-`--resident-integrator fused` evaluates a row in two GPU kernels
+`--resident-integrator fused` evaluates a row in three GPU kernels
 (`RIFT/likelihood/cuda_ledger_row.cu`, driven by `backends/fused_row.py`) in place of the
 tiled CuPy integrator. The first makes each draw and its sky density, harmonics, antenna
-factors and self term; the second does the mode sum, time stencil, distance table and time
-integral. ln L of a draw equals the NoLoop function's to round-off. Draw i of a row is a
+factors and self term; the second does the mode sum; the third the time stencil, distance
+table and time integral. ln L of a draw equals the NoLoop function's to round-off. Draw i of a row is a
 function of the row's key seed and i alone, and the host sums each row over its own draws,
 so a row has the same bits whatever rows share the call. `--resident-fused-rows K`
 evaluates K lease rows per call. The draws are not those of the tiled integrator: the
