@@ -696,8 +696,8 @@ done
 # test/ledger (pilot CPU pinning): +2 tests; the pinning test needs taskset, which ubuntu has -> PROVISIONAL 1993.
 # test/ledger/test_ledger_osg_extr_tides.py (PR #595) adds 10 tests (no skips) -> PROVISIONAL 2003.
 # test/ledger speedups (lean, fused, batched draws): +17 +12 +5, and the sparse heterodyne has one fewer -> PROVISIONAL 2036.
-# test/ledger/test_hetero_modes_precompute.py adds 14 tests (no skips) -> PROVISIONAL 2050.
-EXPECTED_TESTS=2050
+# test/ledger/test_hetero_modes_precompute.py adds 15 tests (no skips) -> PROVISIONAL 2051.
+EXPECTED_TESTS=2051
 # Outcomes, not just exit status: a collection floor cannot see a test that collects, runs and
 # asserts nothing, and a pytest.skip can quietly absorb a lost gate.  The 13 skips are
 # environment legs -- cupy in test_seeding_reproducibility, device legs in
@@ -760,8 +760,8 @@ EXPECTED_TESTS=2050
 # test/ledger (pilot CPU pinning): +2 passes -> PROVISIONAL 1958.
 # test/ledger/test_ledger_osg_extr_tides.py (PR #595): +10 passes -> PROVISIONAL 1968.
 # test/ledger speedups: +32 passes; the GPU-only fused test skips within MAX_SKIPPED -> PROVISIONAL 2000.
-# test/ledger/test_hetero_modes_precompute.py: +14 passes -> PROVISIONAL 2014.
-EXPECTED_PASSED=2014
+# test/ledger/test_hetero_modes_precompute.py: +15 passes -> PROVISIONAL 2015.
+EXPECTED_PASSED=2015
 # PR #382: +1 skip, the CuPy leg of test_cached_matern_gp.py (no GPU on the CI runner).
 # The six solver="gs" tests in test_td_inner_product.py need tdanalysis >= 1.1, which this
 # job does not install, so they skip here; ci.yml's time-domain likelihood step runs them

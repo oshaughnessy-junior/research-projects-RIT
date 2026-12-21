@@ -82,6 +82,19 @@ def test_ln_l_of_a_row(stock, name):
     assert b["_route"] == ("lean" if any(over) or name == "near-equal-mass" else "modes")
 
 
+def test_ln_l_and_modes_without_the_l_frame_and_with_an_ignore_threshold(stock):
+    """Protects: the frame and the mode list of a run without --internal-waveform-fd-L-frame and with
+    --internal-precompute-ignore-threshold.  Oracle: reference (RIFT's row precompute)."""
+    over = dict(ignore_threshold=1e-3, extra_waveform_kwargs={"fd_alignment_postevent_time": 2})
+    a, b = stock((ROWS["precessing"], over))[0], modes.worker((ROWS["precessing"], over))[0]
+    assert b["_route"] == "modes"
+    kept = list(a["H1"][4])
+    assert 2 < len(kept) < 21 and all(list(p[4]) == kept for d, p in b.items() if d != "_route")
+    err = np.max(np.abs(_lnl(a) - _lnl(b)))
+    print("J frame, %d modes: max |d ln L| %.4f nat" % (len(kept), err))
+    assert err < TOL_LNL
+
+
 def test_a_row_whose_tapers_differ_from_the_references_takes_lean(stock):
     """Protects: ln L where hlmoft's time tapers cut other frequencies of the row than of the reference (0.56 nat
     here).  From 15 Hz the higher modes are longer than the segment.  Oracle: lean's arrays."""
