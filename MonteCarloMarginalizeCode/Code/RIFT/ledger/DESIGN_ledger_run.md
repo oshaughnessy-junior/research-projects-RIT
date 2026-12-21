@@ -165,9 +165,10 @@ On a 512 s binary neutron star the build takes 9 s and a row 0.009 s, against 4.
 RIFT's precompute (RIFT_roboto_paper `analyses/alvey_speedups_20261219`).
 
 Tidal priors are supported for IMRPhenomD_NRTidalv2. A tidal waveform is tapered to zero
-at its merger frequency, which falls as the deformability rises, so a tidal reference has
-no support where a less deformable row does. The reference is IMRPhenomD at the
-eight-number reference point, and the ratio carries the tidal phase, amplitude and taper.
+at its merger frequency, which falls as the deformability rises, so the reference is the
+same model at zero deformability and the ratio carries the tidal phase, amplitude and
+taper. The reference point keeps its eight numbers. Rows with power above the reference's
+last frequency use RIFT's own precompute.
 `rift-run` refuses a tidal prior with any other approximant.
 
 ## Transport

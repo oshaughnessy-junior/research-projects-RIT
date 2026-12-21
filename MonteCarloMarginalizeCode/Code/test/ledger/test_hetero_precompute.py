@@ -148,7 +148,7 @@ def tidal_workers(tidal_event, monkeypatch):
     return cpre._worker_precompute_row, hetero.worker
 
 
-# The merger taper lies above the band at zero deformability and well inside it at 4000.
+# The merger taper lies above the band at zero deformability and inside it at 4000.
 @pytest.mark.parametrize("tides", [(), (0.0, 0.0), (300.0, 600.0), (0.0, 1500.0), (4000.0, 4000.0)])
 def test_tidal_rows_track_stock_worker(tidal_workers, monkeypatch, tides):
     """Protects: Q, U, V of tidal rows.  Oracle: reference (RIFT's own precompute)."""

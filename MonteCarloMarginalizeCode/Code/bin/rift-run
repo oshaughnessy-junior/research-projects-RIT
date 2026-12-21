@@ -296,7 +296,7 @@ def first_start(opts, fence=None):
             # defaults included, so a change of them (or of the code's defaults) changes the
             # engine identity; the worker reads them from there, not from its environment.
             from RIFT.ledger.backends import engine_settings
-            from RIFT.ledger.backends._cpu_precompute import HETERO_TIDAL_REFERENCE, unapplied_ile_options
+            from RIFT.ledger.backends._cpu_precompute import HETERO_TIDAL_APPROX, unapplied_ile_options
             try:
                 engine.update(engine_settings(opts.resident_backend, given))
             except ValueError as exc:
@@ -304,9 +304,9 @@ def first_start(opts, fence=None):
             if engine.get("precompute") == "heterodyne" and box.has_tides:
                 named = dict(rundir._options(tokens))
                 approx = (named.get("--approximant") or named.get("--approx") or ["none"])[0]
-                if approx not in HETERO_TIDAL_REFERENCE:
+                if approx not in HETERO_TIDAL_APPROX:
                     raise SystemExit("rift-run: --resident-precompute heterodyne supports tidal priors (lambda1/lambda2) "
-                                     "for --approximant %s only, not %s" % (", ".join(HETERO_TIDAL_REFERENCE), approx))
+                                     "for --approximant %s only, not %s" % (", ".join(HETERO_TIDAL_APPROX), approx))
             unapplied = unapplied_ile_options(tokens)
             if unapplied:                               # before the run directory is made
                 raise SystemExit("rift-run: --resident-backend %s does not apply the ILE options %s; remove "
