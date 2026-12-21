@@ -183,9 +183,10 @@ holds the hash of that file.
 
 It is an approximation whose error grows away from the reference point. It covers
 aligned-spin approximants with the (2, ±2) modes, drops a row's in-plane spin components
-and refuses inverse-spectrum truncation. On a 512 s binary neutron star it cut the
-precompute from 3.7 s to 0.10 s per row and both runs certified (RIFT_roboto_paper
-`analyses/alvey_speedups_20261219`).
+and refuses inverse-spectrum truncation. The sums are kept as sparse matrices onto a coarse
+frequency grid (a type-1 non-uniform FFT), so each worker builds its own at its first row.
+On a 512 s binary neutron star the build takes 9 s and a row 0.009 s, against 4.1 s for
+RIFT's precompute (RIFT_roboto_paper `analyses/alvey_speedups_20261219`).
 
 ## Transport
 
