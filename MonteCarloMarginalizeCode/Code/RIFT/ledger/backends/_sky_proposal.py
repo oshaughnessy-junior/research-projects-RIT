@@ -593,6 +593,7 @@ def run_pilot(
     gmst: float,
     n_draws: int | None = None,
     keep_draws: bool = False,
+    progress: Callable[[], None] | None = None,
 ):
     """Fit the run's sky proposal from pilot points ``items = [(row, payload), ...]``.
 
@@ -601,7 +602,7 @@ def run_pilot(
     ``pilot_log_weights(lnL, log_pq)``; each point's weights are normalized to sum 1, so every
     point counts equally in the fit.  The number of stages is ``settings["pilot_stages"]``
     alone.  ``eval_lnL(payload, draws)`` is the backend's likelihood of the draws.  One line per
-    evaluation goes to stdout, the lease's log in an engine.
+    evaluation goes to stdout, the lease's log in an engine, and ``progress`` is called.
 
     Returns ``(proposal or None, diagnostics, kept)``; ``kept`` holds every stage's draws with
     ``lnL`` and ``log_w`` when ``keep_draws``.  None when a stage has no finite weight."""
@@ -628,6 +629,8 @@ def run_pilot(
             # lease's first row, and an engine whose log and shard stand still is killed as hung.
             print("[sky pilot] stage %d of %d, point %d of %d: %d draws in %.1f s" % (
                 stage, int(settings["pilot_stages"]), idx + 1, len(items), n, time.monotonic() - t1), flush=True)
+            if progress is not None:
+                progress()
             if keep_draws:
                 kept_stage.append(dict(d, lnL=lnL, log_w=lw))
             fin = np.isfinite(lw)
@@ -828,6 +831,92 @@ def verify_target_refs(rows: dict, floor_range: tuple[int, int] | None = None) -
     if floor_range is not None:
         out.update(rows_unreferenced=at_floor, floor_draws=list(floor_range), versions_off_floor=floor_wrong)
     return out
+
+
+class PilotClaim:
+    """One pilot fit per proposal file among the engines of a host.  Every engine would fit the same
+    proposal, and two at once take turns on the GPU and the cores.  The engine that creates the claim
+    file beside the artifact fits; the others wait for the artifact (:meth:`wait`).
+
+    The claim is a courtesy, not a lock: an engine that waits in vain fits the proposal itself, and
+    write_json_if_absent keeps the first.  It stops waiting when the owner's process is gone, when
+    the claim, which grows at every evaluation, stands still for STALE seconds on the waiter's own
+    clock, or when the owner is on another host."""
+
+    STALE = 600.0
+    POLL = 0.2
+
+    def __init__(self, artifact: str):
+        self.artifact = artifact
+        self.path = os.path.join(os.path.dirname(artifact), "." + os.path.basename(artifact) + ".claim")
+        self.mine = False
+
+    def take(self) -> bool:
+        """True if this process now owns the claim."""
+        os.makedirs(os.path.dirname(self.path), exist_ok=True)
+        try:
+            fd = os.open(self.path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o644)
+        except FileExistsError:
+            return False
+        with os.fdopen(fd, "w") as fh:
+            fh.write("%s %d\n" % (socket.gethostname(), os.getpid()))
+        self.mine = True
+        return True
+
+    def progress(self) -> None:
+        with open(self.path, "a") as fh:
+            fh.write(".")
+
+    def release(self, force: bool = False) -> None:
+        if self.mine or force:
+            self.mine = False
+            try:
+                os.remove(self.path)
+            except OSError:
+                pass
+
+    def _owner_works(self) -> tuple[bool | None, int]:
+        """(the owner may still finish, or None for one on another host; size of the claim)."""
+        try:
+            with open(self.path) as fh:
+                text = fh.read()
+        except OSError:
+            return False, 0
+        head = text.split("\n")[0].split()
+        if "\n" not in text:                                     # created, not yet written
+            return True, 0
+        if head[0] != socket.gethostname():
+            return None, len(text)
+        try:
+            os.kill(int(head[1]), 0)
+        except ProcessLookupError:
+            return False, len(text)
+        except OSError:                                          # it exists and belongs to someone else
+            pass
+        return True, len(text)
+
+    def wait(self, cancelled: Callable[[], bool], clock: Callable[[], float] = time.monotonic) -> bool:
+        """True once the artifact exists; False if this process should fit it after all."""
+        seen, since, said = -1, clock(), None
+        while not cancelled():
+            if os.path.exists(self.artifact):
+                return True
+            works, size = self._owner_works()
+            now = clock()
+            if size != seen:
+                seen, since = size, now
+            if works is not True or now - since > self.STALE:
+                if os.path.exists(self.artifact):                # the owner finished in between
+                    return True
+                if works is not None:                            # an owner of this host is gone or stuck
+                    self.release(force=True)
+                    self.take()
+                return False
+            if said is None or now - said > 60.0:
+                print("[sky pilot] another engine fits %s; waiting" % os.path.basename(self.artifact), flush=True)
+                said = now
+            time.sleep(self.POLL)
+        return False
 
 
 def write_json_if_absent(path: str, payload: dict[str, Any]) -> None:
