@@ -1766,6 +1766,27 @@ def test_the_pilot_shows_a_sign_of_work_after_every_evaluation():
     assert len(signs) == 7 and len(set(signs)) == 7, signs
 
 
+def test_pilot_points_drawn_ahead_are_each_points_own_draws():
+    """Protects: the threads that make the pilot's draws ahead of its likelihood calls change no
+    draw: evaluation j of a stage gets point j's draws, from that point's seed and, in stage 2, from
+    the stage-1 fit, so the proposal does not depend on the number of cores.
+    Oracle: draw_pilot_point called in turn for each stage and point, with the stage-1 fit of a
+    one-stage pilot of the same seed."""
+    from RIFT.ledger.backends._sky_proposal import draw_pilot_point, pilot_draw_seed
+
+    items, got = [((float(i),), i) for i in range(6)], []
+    st = dict(PILOT_DEFAULTS, pilot_draws=2048)
+    fit = lambda stages, seen: run_pilot(
+        items, lambda i, d: seen.append((i, d)) or _toy_sphere_logL(d["ct"], d["ph"]), dict(st, pilot_stages=stages),
+        11, np.eye(3), 0.0)[0]
+    fit(2, got)
+    first = fit(1, [])
+    assert [i for i, _ in got] == list(range(6)) * 2
+    for j, (i, d) in enumerate(got):
+        want = draw_pilot_point(first if j >= 6 else None, 2048, pilot_draw_seed(11, 1 + j // 6, i, items[i][0]))
+        assert all(np.array_equal(d[n], want[n]) for n in want), j
+
+
 def test_pilot_settings_defaults_validation_and_recorded_diagnostics():
     """Protects: the pilot settings a run records are validated and their defaults are the
     measured ones; a record holding a setting name the earlier tree read fails closed instead of

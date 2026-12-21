@@ -6,6 +6,8 @@ GPU backends share one deterministic sky-proposal representation.
 """
 from __future__ import annotations
 
+from collections import deque
+from concurrent.futures import ThreadPoolExecutor
 import glob
 import hashlib
 import json
@@ -18,6 +20,8 @@ from typing import Any, Callable, Sequence
 import numpy as np
 from scipy.special import logsumexp
 from sklearn.mixture import GaussianMixture
+
+from RIFT.ledger.backends._cpu_precompute import usable_cpus
 
 _LOG_4PI = math.log(4.0 * math.pi)
 _LOG_2PI = math.log(2.0 * math.pi)
@@ -609,9 +613,15 @@ def run_pilot(
     for stage in range(1, int(settings["pilot_stages"]) + 1):
         t0 = time.monotonic()
         cts, phs, lws, kish, kept_stage = [], [], [], [], []
+        # A stage-2 point's draws and their density take longer on one core than its likelihood on a
+        # GPU, so threads make them ahead.  Each point has its own seed: the draws are the same.
+        ahead = ThreadPoolExecutor(max_workers=min(len(items), usable_cpus()))
+        drawn = deque(ahead.submit(draw_pilot_point, prop, n, pilot_draw_seed(run_seed, stage, idx, row))
+                      for idx, row in enumerate(rows))
+        ahead.shutdown(wait=False)
         for idx, (row, payload) in enumerate(items):
             t1 = time.monotonic()
-            d = draw_pilot_point(prop, n, pilot_draw_seed(run_seed, stage, idx, row))
+            d = drawn.popleft().result()
             lnL = np.asarray(eval_lnL(payload, d), dtype=np.float64)
             lw = pilot_log_weights(lnL, d["log_pq"])
             # The engine's sign of work: on one CPU core the pilot runs for over an hour before the
