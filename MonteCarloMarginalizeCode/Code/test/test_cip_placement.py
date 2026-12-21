@@ -12,7 +12,7 @@ from RIFT.misc import cip_placement
 CODE = Path(__file__).resolve().parents[1]
 
 
-def build(root, specs, staged=False, ascii_grid=False, select=None, single=False, target=False):
+def build(root, specs, staged=False, ascii_grid=False, select=None, single=False, target=False, feedback=False):
     lal = pytest.importorskip("lal")
     from RIFT import lalsimutils
     root.mkdir()
@@ -51,6 +51,13 @@ def build(root, specs, staged=False, ascii_grid=False, select=None, single=False
         (root / "puff").write_text("X --parameter mc --parameter eta --parameter s1z --parameter s2z --puff-factor 0.35\n")
         cmd += ["--cip-placement-puff", "2:3:801", "--puff-args", str(root / "puff"),
                 "--puff-cadence", "1", "--puff-max-it", "2"]
+    if feedback:
+        cmd += ["--puff-exe", str(CODE/"bin/util_ParameterPuffball.py")]
+        (root / "test").write_text("X --parameter mc --parameter eta --method lame --iteration $(macroiteration) "
+                                   "--fit-feedback veto --fit-shuffled-prefix --min-raw-fraction .25 --max-shift-mb 2")
+        (root / "puff").write_text("X --parameter mc --parameter eta --puff-factor .2 "
+                                   "--fit-puff-fraction .25 --fit-puff-min-ess-fraction .05 --random-seed 42")
+        cmd += ["--puff-args", str(root / "puff"), "--puff-cadence", "1", "--puff-max-it", "2"]
     if single:
         cmd[cmd.index("--ile-n-events-to-analyze")+1] = "1"
         cmd += ["--ile-n-events-to-analyze-first", "3"]
@@ -475,3 +482,20 @@ def test_disagreement_cannot_hide_large_likelihood_gap():
         picks, rows = choose(*args, rf + offset, gp + offset, spread, 2, 5)
         assert sorted(picks) == [0, 1]
         assert rows[2]["likelihood_factor"] == pytest.approx(np.exp(-54), abs=0)
+
+
+def test_feedback_reference_pipeline(tmp_path):
+    """Pseudo-pipe passes the native PUFF executable explicitly."""
+    from test_rf_transverse_pipeline_build import REF_INI, _build
+    ini = tmp_path / "feedback.ini"
+    ini.write_text(REF_INI.read_text().replace(
+        "internal-truncate-files-for-osg-file-transfer=True",
+        "internal-truncate-files-for-osg-file-transfer=False").replace(
+        "[rift-pseudo-pipe]", '[rift-pseudo-pipe]\n'
+        'manual-extra-test-args=" --fit-feedback report --min-raw-fraction .3 --max-shift-mb 2 --fit-shuffled-prefix "\n'
+        'manual-extra-puff-args=" --fit-puff-fraction .25 --fit-puff-min-ess-fraction .1 --random-seed 21 "'))
+    proc, root = _build(tmp_path, ini)
+    assert proc.returncode == 0, proc.stdout[-3000:]
+    assert "convergence_test_fit.py" in (root/"test.sub").read_text()
+    assert "--fit-puff-fraction" in (root/"PUFF.sub").read_text()
+    assert "--fit-limit" in (root/"fit_weights.sub").read_text()

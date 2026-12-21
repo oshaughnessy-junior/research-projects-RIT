@@ -1,5 +1,7 @@
 # Experimental terminal fit check and fair draws (O4d)
 
+For convergence and next-round placement see [measured fit feedback](fit-feedback.md).
+
 All three commands are optional. Existing pipelines, evidence, calibration
 files and exports are untouched. Use a fresh output directory for each call.
 Run with the RIFT environment used for this branch, including NumPy, SciPy

@@ -2585,6 +2585,15 @@ if opts.ile_additional_files_to_transfer or opts.internal_ile_check_good_enough:
             f.write(line + "\n")
 
 
+def _feedback_args(value):
+    # INI passthrough may retain a single pair of outer quotes around all options.
+    text = value.strip()
+    if (("--fit-feedback" in text or "--fit-puff-fraction" in text)
+            and text[0] in ("'", '"') and text[-1] == text[0]):
+        return text[1:-1]
+    return value
+
+
 #os.system("cp helper_test_args.txt args_test.txt")
 with open ("helper_test_args.txt",'r') as f:
     line = f.readline()
@@ -2592,7 +2601,7 @@ with open ("helper_test_args.txt",'r') as f:
         # We NEVER want to terminate if we're doing extrinsic at the end.  Block termination, so extrinsic occurs on schedule
         line += " --always-succeed "
     if opts.manual_extra_test_args:
-        line += " {} ".format(opts.manual_extra_test_args)  # avenue to add extra tests or change test settings
+        line += " {} ".format(_feedback_args(opts.manual_extra_test_args))  # avenue to add extra tests or change test settings
     with open("args_test.txt",'w') as g:
         g.write(line)
 
@@ -3077,7 +3086,7 @@ with open("args_puff.txt",'w') as f:
         if _wt_requested:
             puff_args += _wt_pipeline.puff_injection(_wt_ranges, _wt_reflect)
         if not(opts.manual_extra_puff_args is None):
-            puff_args += " {} ".format(opts.manual_extra_puff_args)  # embed with space on each side, avoid collisions
+            puff_args += " {} ".format(_feedback_args(opts.manual_extra_puff_args))  # embed with space on each side, avoid collisions
         from RIFT.misc import periodic_puff_pipeline
         puff_args = periodic_puff_pipeline.arguments(puff_args, opts.puff_periodic_mode)
         f.write("X " + puff_args)

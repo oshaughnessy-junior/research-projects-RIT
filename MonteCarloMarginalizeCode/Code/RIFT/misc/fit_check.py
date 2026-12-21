@@ -13,7 +13,7 @@ from pathlib import Path
 
 import numpy as np
 from scipy.spatial import cKDTree
-from scipy.spatial.distance import jensenshannon
+from scipy.special import rel_entr
 from scipy.stats import genpareto
 
 KEY = "m1 m2 a1x a1y a1z a2x a2y a2z".split()
@@ -82,7 +82,8 @@ def read_rows(path, columns, count=None):
         names = stream.readline().lstrip("#").split()
         require(len(names) == len(set(names)), "duplicate fields")
         require(not set(names).intersection(("eccentricity", "ecc", "lambda1", "lambda2",
-                                             "eos_index", "weights", "weight")),
+                                             "eos_index", "weights", "weight", "ln_weight",
+                                             "fit_weight", "log_weight", "fit_log_weight")),
                 "expected unweighted vacuum BBH input")
         return np.loadtxt(stream, usecols=[names.index(k) for k in columns],
                           max_rows=count, ndmin=2)
@@ -122,7 +123,13 @@ def diagnose(ile, delta):
         counts = np.bincount(bins)
 
         def shift(weights):
-            return float(1000 * jensenshannon(counts, np.bincount(bins, weights), base=2)**2)
+            # Direct divergence avoids sqrt of negative roundoff for equal histograms.
+            p = counts / counts.sum()
+            q = np.bincount(bins, weights)
+            q /= q.sum()
+            mid = (p + q) / 2
+            js = (rel_entr(p, mid).sum() + rel_entr(q, mid).sum()) / (2*np.log(2))
+            return float(np.maximum(0., js) * 1000)
 
         direct[name] = shift(psis)
         shifts[name] = direct[name] - float(np.median([shift(p) for p in nulls]))
@@ -154,6 +161,30 @@ def check(root, iteration, records, output):
     report["parents_sha256"] = digest(output / "parents.npz")
     (output / "report.json").write_text(json.dumps(report, allow_nan=False, indent=2))
     return report
+
+
+def load_weights(folder, sample_file):
+    """Read classic terminal or iterative weights, preserving the stored parent index.
+
+    The correction belongs to the measured proposal only. In particular the
+    resident ledger's ln_weight already incorporates the proposal density.
+    """
+    report = json.loads((folder / "report.json").read_text())
+    table = folder / "parents.npz"
+    source = {1: "posterior_sha256", "fit-feedback-v1": "grid"}.get(report["schema"])
+    require(source and report[source] == digest(sample_file)
+            and report["parents_sha256"] == digest(table), "stale fit weights")
+    with np.load(table, allow_pickle=False) as data:
+        n, ids, x = report["evaluated"], data["parent"], data["coordinates"]
+        require(0 < n <= report["retained"] and x.shape == (n, 8) and np.isfinite(x).all()
+                and ids.shape == (n,) and ids.dtype.kind in "iu" and len(np.unique(ids)) == n
+                and np.all((ids >= 0) & (ids < report["retained"])), "invalid parent indices")
+        if source == "grid":
+            require(np.array_equal(ids, np.arange(n)), "invalid measured prefix")
+        delta = data["ile"] - data["fit"]
+        require(delta.shape == (n,) and np.isfinite(delta).all()
+                and np.array_equal(delta, data["delta"]), "invalid fit correction")
+        return ids, x, delta, probabilities(delta)
 
 
 def gate(path, samples, iteration, minimum_fraction, maximum_shift):
@@ -199,7 +230,8 @@ def calibration(root, count):
         rows = pd.read_csv(path.with_suffix(".extended_posterior"), sep=" ", float_precision="round_trip")
         require(len(rows) == len(w) and (not frames or set(rows) == set(frames[0])),
                 "incompatible calibration rows")
-        require(not set(rows).intersection(("weight", "weights", "log_weight", "log_weights")),
+        require(not set(rows).intersection(("weight", "weights", "log_weight", "log_weights",
+                                           "ln_weight", "fit_weight", "fit_log_weight")),
                 "unexpected prior weighting")
         require((rows[["lambda1", "lambda2"]].to_numpy() == 0).all(), "non-vacuum input")
         diff = np.abs(rows[JOINT].to_numpy() - source[start:end])
@@ -239,12 +271,9 @@ def draw(root, report_path, count, size, seed, minimum, output):
     n = report["evaluated"]
     require(n == report["retained"] and n > 0, "partial terminal coverage")
     post = root / f"posterior_samples-{report['iteration']}.dat"
-    path = report_path.with_name("parents.npz")
-    require(report["schema"] == 1 and digest(post) == report["posterior_sha256"]
-            and digest(path) == report["parents_sha256"], "stale parent data")
-    with np.load(path, allow_pickle=False) as data:
-        coords, delta = data["coordinates"], data["delta"]
-    require(coords.shape == (n, 8) and delta.shape == (n,), "invalid parent table")
+    require(report["schema"] == 1 and report_path.name == "report.json", "expected terminal report")
+    ids, coords, delta, _ = load_weights(report_path.parent, post)
+    require(np.array_equal(match(read_rows(post, KEY), coords), ids), "misaligned terminal parents")
     rows, cal = calibration(root, count)
     parent = match(coords, rows[KEY].to_numpy())
     p, stats = combine(delta, parent, cal)
