@@ -223,13 +223,16 @@ events; in a blind test of 12 events two had 69% and 72% (RIFT_roboto_paper
 Limits of heterodyne-modes:
 
 - The taper estimate places tapers at stationary-phase times only. On heavy systems, or
-  with fmin 15 to 30 Hz, it can read 0 while a mode is off by 0.4% to 0.8%: rows err by up
-  to 0.045 nat and a version's mean row by up to +0.011.
+  with fmin 15 to 30 Hz, it can read below its limit while a mode is off by 0.4% to 0.8%:
+  rows err by up to 0.045 nat, and at fmin 15 Hz a version's mean row by +0.011. An atypical
+  reference moved a whole version by -0.027 nat on GW200220; the best-row references a run
+  picks stayed within 0.016.
 - The fast route does not use LAL's multibanding, which RIFT's modes do. At ordinary
-  settings the modes agree to 3.5e-4; at fmin 40 Hz, fref 100 Hz, q = 0.05 and mass 266
-  the row averages differ by 0.09 to 0.2 nat.
+  settings the modes agree to 3.5e-4. At fmin 40 Hz, fref 100 Hz, q = 0.05, total mass 266
+  to 273 Msun and a negative aligned primary spin, row averages differ by about 0.1 nat and
+  single draws by up to 1.4 nat.
 - On GW191204 and GW200220 the rows read 0.004 to 0.006 nat high on average. That is a
-  ln Z bias as large as a final stage's error (0.0065), and the certificate does not hold it.
+  ln Z bias comparable to a final stage's error (0.0065), and the certificate does not hold it.
 
 ### Lean precompute (opt-in)
 
