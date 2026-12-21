@@ -6,9 +6,11 @@ the distance table on the GPU from the host at least twice for each; every such 
 device.  Here the caller hands over kappa(t) of all draws after one transfer, and the arrays of a
 few hundred to a few thousand points per draw stay on the host.  The time grids are the same, so a
 time differs from theirs by round-off; the distance grid is coarser, so a distance differs by less
-than 0.02 of the width of its conditional density.  Engine setting `extrinsic_method` = "batched".
+than 0.02 of the width of its conditional density (relative change 4e-4 at most on GW150914,
+2.7e-3 seen at very low SNR, where that density is wide).  Engine setting `extrinsic_method` = "batched".
 
-Every grid size is a draw's own, so a draw does not depend on the draws computed beside it.
+Every grid size is a draw's own, so a draw does not depend on the draws computed beside it, except
+that a time can differ in its last bit (1e-17 s) with their number.
 """
 from __future__ import annotations
 

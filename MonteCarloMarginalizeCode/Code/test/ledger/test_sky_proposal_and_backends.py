@@ -1793,7 +1793,10 @@ def test_pilot_points_drawn_ahead_are_each_points_own_draws():
 def test_engines_of_a_host_fit_the_pilot_once_and_a_dead_or_stuck_owner_holds_nobody():
     """Protects: two engines that need the same sky proposal at once make one pilot, and the second
     uses the first's file; an engine never waits on an owner that is gone, that stands still, or
-    that is on another host, so a claim left by a killed engine costs no more than its own pilot.
+    that is on another host, so a claim left by a killed engine costs no more than its own pilot; it
+    does wait on a slow owner that works.  A cancelled engine leaves no claim, an engine whose claim
+    was taken over does not touch the new one, and an engine that claims just after the file was
+    finished uses the file.
     Oracle: the number of pilots run by two threads that act as the two engines, each with its own
     backend on one run directory; and, for the ways an owner can fail, a claim file written by hand:
     a reaped child's pid, this live process under a clock that jumps, and another host's name."""
@@ -1809,9 +1812,9 @@ def test_engines_of_a_host_fit_the_pilot_once_and_a_dead_or_stuck_owner_holds_no
         pilots, names = [], {}
         gate = threading.Barrier(2)
 
-        def engine(k):
+        def engine(k, on_start=lambda be: None):
             be = CupyNoLoop2DSkyBackend()
-            be._pool = types.SimpleNamespace(start_lease=lambda *a, **kw: None)
+            be._pool = types.SimpleNamespace(start_lease=lambda *a, **kw: on_start(be), cancel_lease=lambda: None)
             be._event_cfg, be._run_dir, be._R_net_cp = {}, run_dir, np.eye(3)
 
             def fit(_items, progress):
@@ -1823,15 +1826,60 @@ def test_engines_of_a_host_fit_the_pilot_once_and_a_dead_or_stuck_owner_holds_no
                 be._load_frozen_sky_proposal_if_present()
 
             be._pilot_items, be._fit_sky_proposal_from_pilot = (lambda *a: []), fit
-            gate.wait()
+            if k in (0, 1):
+                gate.wait()
             be.prepare_lease({"lease": lease, "version": 1})
-            names[k] = be._sky_prop.source_sha16
+            names[k] = getattr(be._sky_prop, "source_sha16", None)
 
         threads = [threading.Thread(target=engine, args=(k,)) for k in (0, 1)]
         [t.start() for t in threads]
         [t.join(30) for t in threads]
         assert len(pilots) == 1 and len(set(names.values())) == 1 and set(names) == {0, 1}, (pilots, names)
-        assert not glob_mod.glob(os.path.join(run_dir, "artifacts", ".*claim"))
+        claims = lambda: glob_mod.glob(os.path.join(run_dir, "artifacts", ".*claim"))
+        assert not claims()
+
+        # The file finished between this engine's look and its claim: no second pilot.
+        art = os.path.join(run_dir, "artifacts", "sky_proposal.json")
+        take = PilotClaim.take
+        text = open(art).read()
+        os.remove(art)
+
+        def take_late(self):
+            with open(art, "w") as fh:
+                fh.write(text)
+            return take(self)
+
+        try:
+            PilotClaim.take = take_late
+            engine(2)
+        finally:
+            PilotClaim.take = take
+        assert len(pilots) == 1 and names[2] == names[0] and not claims()
+        # Cancelled before the pilot (resident.py's reader thread): no pilot and no claim left.
+        os.remove(art)
+        engine(3, on_start=lambda be: be.notify_cancel())
+        assert len(pilots) == 1 and names[3] is None and not claims()
+
+        # A slow owner, 400 s of the waiter's clock an evaluation, is waited for until its file is there.
+        slow, waiter = (PilotClaim(os.path.join(run_dir, "artifacts", "sky_proposal.v06.json")) for _ in range(2))
+        assert slow.take() and not waiter.take()
+        polls, waiter.POLL = [], 0.0
+
+        def one_evaluation():
+            polls.append(1)
+            slow.progress()
+            if len(polls) == 6:
+                open(slow.artifact, "w").close()
+            return False
+
+        assert waiter.wait(one_evaluation, clock=lambda: 400.0 * len(polls)) is True and len(polls) == 6
+        # Its claim taken over meanwhile, the first owner neither feeds nor removes the new one.
+        with open(slow.path, "w") as fh:
+            fh.write("elsewhere 1\n")
+        slow.progress()
+        slow.release()
+        assert os.path.exists(slow.path) and open(slow.path).read() == "elsewhere 1\n"
+        os.remove(slow.path)
 
         gone = subprocess.Popen([sys.executable, "-c", ""])
         gone.wait()
@@ -2106,13 +2154,14 @@ def test_extrinsic_time_and_distance_draws_follow_their_conditional_posterior():
 
 def _mixed_draw_terms(k, tv, seed=4):
     """(kappa(t), rho) of k draws that need different grids: SNR parameter rho from 1 to 4000,
-    carriers to 900 Hz of the 1024 Hz Nyquist limit, envelopes of 1 to 10 ms and time peaks anywhere in the window.  The first 16 have a 900 Hz carrier at SNR 60
-    and peaks at 16 places between two samples, so screening nodes a quarter sample apart straddle a peak."""
+    carriers to 900 Hz of the 1024 Hz Nyquist limit, envelopes of 1 to 10 ms and time peaks anywhere in the window.  The first 16 have SNR 60 and
+    a carrier of period 2.375 samples under a wide envelope: where one peak lies midway between nodes a
+    quarter sample apart, and so reads 190 nats low on them, its equal neighbours lie on nodes."""
     rng = np.random.default_rng(seed)
     rho = 10.0 ** rng.uniform(0.0, 3.6, k)
     t0, s_t = rng.uniform(-0.09, 0.09, (k, 1)), 10.0 ** rng.uniform(-3.0, -2.0, (k, 1))
     x0, f_c = rng.uniform(-0.5, 6.0, k), rng.uniform(0.0, 900.0, (k, 1))
-    rho[:16], x0[:16], f_c[:16], s_t[:16] = 3600.0, 1.0, 900.0, 0.02
+    rho[:16], x0[:16], f_c[:16], s_t[:16] = 3600.0, 1.0, 2048.0 / 2.375, 0.1
     t0[:16, 0] = (np.arange(16) / 16.0 + 3.0) / 2048
     return (rho * x0)[:, None] * np.exp(-0.5 * ((tv - t0) / s_t) ** 2) * np.cos(2.0 * np.pi * f_c * (tv - t0)), rho
 
@@ -2123,7 +2172,7 @@ def test_batched_extrinsic_draws_are_the_one_at_a_time_draws():
     uniforms the times agree with the default's to round-off (in a cell where the density is nearly
     flat its inverse CDF is ill-conditioned, and 0.002 of a sample is allowed), a distance within 0.02 of the width of
     its conditional density (its grid is coarser), and the density's ln integral within 1e-4 nat;
-    alone or beside 11 others a row reads the same bits.
+    alone or beside 11 others a row reads the same, to the last bit of a time.
     Oracle: reference.  The default code, itself checked against quadrature in the test above, on 12
     rows of 8 draws (_mixed_draw_terms) that mix upsampling factors from 1 to over 64 (asserted)."""
     from RIFT.ledger import extrinsic_batch
@@ -2154,7 +2203,8 @@ def test_batched_extrinsic_draws_are_the_one_at_a_time_draws():
             be._extr_rng, be._extr_batched = gens()[r], True
             alone = be._extrinsic_draws(None)
             assert set(got[r]) == set(ref) and got[r]["ra"] == ref["ra"] == [r + 0.5] * k
-            assert {n: v for n, v in alone.items() if n != "t_s"} == {n: v for n, v in got[r].items() if n != "t_s"}
+            for name in set(alone) - {"t_s"}:                          # a time may differ in its last bit
+                assert np.allclose(alone[name], got[r][name], rtol=1e-12, atol=1e-16), name
             moved = np.abs(np.array(got[r]["tgeo"]) - ref["tgeo"])
             assert np.all(moved < 2e-3 / 2048)
             exact += int(np.sum(moved < 1e-13))

@@ -895,6 +895,18 @@ def test_resident_settings_recorded_at_first_start_and_read_from_the_record(tmp_
     else:
         raise AssertionError("a later start changed extrinsic_method")
     assert engine_settings("cupy-noloop-2dsky", {"extrinsic_draws": 4, "extrinsic_method": "batched"})["extrinsic_method"] == "batched"
+    # A final stage has its own record, so it may turn the method on; without the option it keeps the run's.
+    from RIFT.ledger import controller
+    (ext_dir / "engine.json").write_text(json.dumps(eng_x))
+    made, make_final = [], controller.make_final
+    controller.make_final = lambda parent, child, target, overrides, update: made.append(update)
+    try:
+        for extra in (["--resident-extrinsic-method", "batched"], []):
+            cli.start_final(_parse_rift_run(cli, ["final", "--run-dir", ext_dir, "--final-dir", tmp_path / "fin",
+                                                  "--target-n-eff", "5000"] + extra))
+    finally:
+        controller.make_final = make_final
+    assert made == [{"extrinsic_draws": 4, "extrinsic_method": "batched"}, {"extrinsic_draws": 4}]
     # The time quadrature is recorded; a record made before the setting existed reads as the default.
     tq_dir = tmp_path / "cupy_tq"
     cli.first_start(_parse_rift_run(cli, ["--run-dir", tq_dir, "--resident-backend", "cupy-noloop-2dsky",
