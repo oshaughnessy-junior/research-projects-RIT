@@ -3887,7 +3887,8 @@ def hlmoft(P, Lmax=2,nr_polarization_convention=False, fixed_tapering=False, sil
 
        for mode in hlmsdict:
           npts_fd_pre_resize = hlmsdict[mode].data.length
-          hlmsdict[mode] = lal.ResizeCOMPLEX16FrequencySeries(hlmsdict[mode],0, TDlen)
+          # LAL pads this grid to a power of two, with f=0 at its middle sample.  Keep f=0 at TDlen//2.
+          hlmsdict[mode] = lal.ResizeCOMPLEX16FrequencySeries(hlmsdict[mode], npts_fd_pre_resize//2 - TDlen//2, TDlen)
           if npts_fd_pre_resize > TDlen:
               # The resize above truncated the +fNyq bin from the two-sided grid but kept
               # its -fNyq partner (index 0).  Zero it so the truncation commutes with the

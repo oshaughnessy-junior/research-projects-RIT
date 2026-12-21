@@ -1014,6 +1014,17 @@ fi
 export OMP_NUM_THREADS=${OMP_NUM_THREADS:-1}
 export CUPY_CACHE_DIR="$work/cupy_cache"       # the sandbox: a pilot compiles its kernels once
 mkdir -p "$CUPY_CACHE_DIR"
+if [ -z "${CUDA_PATH:-}" ]; then
+  _nv=$("$py" -c 'import os, sys; sp = [p for p in sys.path if p and os.path.isdir(os.path.join(p, "nvidia"))]; print(os.path.join(sp[0], "nvidia") if sp else "")' 2>/dev/null || true)
+  if [ -n "$_nv" ] && [ -d "$_nv/cuda_runtime" ]; then
+    export CUDA_PATH="$_nv/cuda_runtime"
+    _nv_libs=""
+    for _d in "$_nv"/cuda_nvrtc/lib "$_nv"/cuda_runtime/lib "$_nv"/cublas/lib "$_nv"/cufft/lib "$_nv"/curand/lib; do
+      [ -d "$_d" ] && _nv_libs="${_nv_libs:+$_nv_libs:}$_d"
+    done
+    [ -n "$_nv_libs" ] && export LD_LIBRARY_PATH="$_nv_libs${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
+  fi
+fi
 # Pin the pilot, its engines and their precompute workers to PILOT_CPUS cores (request_cpus).
 # The pool holds a job that uses more CPUs than it asked for, and JAX on its CPU backend ignores
 # thread flags.  Cores are drawn at random from the allowed set: a slot without CPU affinity
