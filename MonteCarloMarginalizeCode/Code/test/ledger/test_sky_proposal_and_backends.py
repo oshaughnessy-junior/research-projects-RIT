@@ -1747,26 +1747,33 @@ def test_stage2_pilot_weights_target_the_prior_times_likelihood():
 def test_the_pilot_shows_a_sign_of_work_after_every_evaluation():
     """Protects: a slow pilot is not killed as a hung engine.  The supervisor kills an engine whose
     shard, in-flight file and log all stand still for `engine_idle` seconds; the pilot runs before
-    the lease's first row, so its log must grow with each likelihood evaluation.
-    Oracle: the supervisor's own reading, inproc.engine_signs, taken at the start of every
+    the lease's first row, so its log must grow with each point's precompute and each likelihood
+    evaluation, and the claim that other engines watch must be fed as often.
+    Oracle: the count of points and evaluations; the supervisor's own reading, inproc.engine_signs, taken at the start of every
     evaluation, with stdout on the lease log as resident.py sets it.  Regression:
     run osp1, 2026-12-20, six leases killed after 3600 s inside the pilot."""
     from RIFT.ledger.inproc import engine_signs
 
-    signs = []
+    from RIFT.ledger.backends._sky_proposal import pilot_items_for_lease
+
+    signs, fed = [], []
     with tempfile.TemporaryDirectory() as d:
         log, shard = os.path.join(d, "lease.log"), os.path.join(d, "shard.jsonl")
         keep = sys.stdout
         with open(log, "w") as fh:
             sys.stdout = fh
             try:
-                items = [((float(i),), None) for i in range(3)]
+                rows = [(float(i),) for i in range(3)]
+                look = lambda _row: signs.append(engine_signs(shard, log))
+                for lease, plan in ((rows, rows), ([(9.0,)], rows), (rows, [])):         # the three sources of points
+                    items = pilot_items_for_lease(lease, len(lease), plan, 8, look, look, lambda: False, lambda: fed.append(1))
+                assert len(fed) == 9
                 run_pilot(items, lambda _pk, dr: signs.append(engine_signs(shard, log)) or _toy_sphere_logL(dr["ct"], dr["ph"]),
-                          dict(PILOT_DEFAULTS, pilot_draws=4096, pilot_stages=2), 3, np.eye(3), 0.0)
+                          dict(PILOT_DEFAULTS, pilot_draws=4096, pilot_stages=2), 3, np.eye(3), 0.0, progress=lambda: fed.append(2))
                 signs.append(engine_signs(shard, log))
             finally:
                 sys.stdout = keep
-    assert len(signs) == 7 and len(set(signs)) == 7, signs
+    assert len(signs) == 16 and len(set(signs)) == 16 and fed == [1] * 9 + [2] * 6, (signs, fed)
 
 
 def test_pilot_points_drawn_ahead_are_each_points_own_draws():
@@ -1812,8 +1819,9 @@ def test_engines_of_a_host_fit_the_pilot_once_and_a_dead_or_stuck_owner_holds_no
         pilots, names = [], {}
         gate = threading.Barrier(2)
 
-        def engine(k, on_start=lambda be: None):
+        def engine(k, on_start=lambda be: None, refit="once"):
             be = CupyNoLoop2DSkyBackend()
+            be._sky_refit = refit
             be._pool = types.SimpleNamespace(start_lease=lambda *a, **kw: on_start(be), cancel_lease=lambda: None)
             be._event_cfg, be._run_dir, be._R_net_cp = {}, run_dir, np.eye(3)
 
@@ -1830,6 +1838,7 @@ def test_engines_of_a_host_fit_the_pilot_once_and_a_dead_or_stuck_owner_holds_no
                 gate.wait()
             be.prepare_lease({"lease": lease, "version": 1})
             names[k] = getattr(be._sky_prop, "source_sha16", None)
+            return be
 
         threads = [threading.Thread(target=engine, args=(k,)) for k in (0, 1)]
         [t.start() for t in threads]
@@ -1845,13 +1854,17 @@ def test_engines_of_a_host_fit_the_pilot_once_and_a_dead_or_stuck_owner_holds_no
         os.remove(art)
 
         def take_late(self):
-            with open(art, "w") as fh:
+            with open(self.artifact, "w") as fh:
                 fh.write(text)
             return take(self)
 
         try:
             PilotClaim.take = take_late
             engine(2)
+            by_version = CupyNoLoop2DSkyBackend()
+            by_version._sky_refit, by_version._sky_version = "version", 1
+            text = json.dumps(proposal_artifact(prop, by_version.fit_settings(), diag))
+            kept = engine(4, refit="version")
         finally:
             PilotClaim.take = take
         assert len(pilots) == 1 and names[2] == names[0] and not claims()
@@ -1859,6 +1872,11 @@ def test_engines_of_a_host_fit_the_pilot_once_and_a_dead_or_stuck_owner_holds_no
         os.remove(art)
         engine(3, on_start=lambda be: be.notify_cancel())
         assert len(pilots) == 1 and names[3] is None and not claims()
+
+        # A proposal another engine made is kept for its version: the next lease needs no file.
+        os.remove(kept._artifact_proposal_path())
+        kept.prepare_lease({"lease": lease, "version": 1})
+        assert len(pilots) == 1 and names[4] and kept._sky_prop.source_sha16 == names[4] and not claims()
 
         # A slow owner, 400 s of the waiter's clock an evaluation, is waited for until its file is there.
         slow, waiter = (PilotClaim(os.path.join(run_dir, "artifacts", "sky_proposal.v06.json")) for _ in range(2))
@@ -1881,6 +1899,23 @@ def test_engines_of_a_host_fit_the_pilot_once_and_a_dead_or_stuck_owner_holds_no
         assert os.path.exists(slow.path) and open(slow.path).read() == "elsewhere 1\n"
         os.remove(slow.path)
 
+        # A claim seen before its owner wrote its name, or half of it, is one that works.
+        for text in ("", "some-ho"):
+            half, polls = PilotClaim(os.path.join(run_dir, "artifacts", "sky_proposal.v08.json")), []
+            with open(half.path, "w") as fh:
+                fh.write(text)
+            half.POLL = 0.0
+
+            def owner_finishes():
+                polls.append(1)
+                if len(polls) == 4:
+                    open(half.artifact, "w").close()
+                return False
+
+            assert half.wait(owner_finishes, clock=lambda: 0.0) is True and len(polls) == 4 and not half.mine, text
+            os.remove(half.artifact)
+            os.remove(half.path)
+
         gone = subprocess.Popen([sys.executable, "-c", ""])
         gone.wait()
         import socket
@@ -1893,6 +1928,59 @@ def test_engines_of_a_host_fit_the_pilot_once_and_a_dead_or_stuck_owner_holds_no
             claim.POLL = 0.0
             assert claim.wait(lambda: False, clock=lambda: step * next(ticks)) is False and claim.mine is mine, (host, pid)
             os.remove(claim.path)
+
+
+def test_a_claim_that_cannot_be_written_neither_stops_the_pilot_nor_holds_the_others(monkeypatch):
+    """Protects: the claim is a courtesy.  On a full or stale file system the engine that would make it
+    fits all the same, a claim file it could not fill is removed, and a pilot under way survives a sign of
+    work it cannot write, whose claim it still removes at its end.
+    Oracle: OSError (quota, stale handle) raised where Python writes the file; the files left."""
+    import builtins
+    import errno
+
+    from RIFT.ledger.backends._sky_proposal import PilotClaim
+
+    real_open, real_fdopen = builtins.open, os.fdopen
+
+    class Full:
+        """A file whose buffered text fails when it is flushed, as over quota."""
+
+        def __init__(self, fh):
+            self.fh = fh
+
+        def __enter__(self):
+            return self
+
+        def write(self, _text):
+            pass
+
+        def __exit__(self, *_):
+            self.fh.close()
+            raise OSError(errno.EDQUOT, "Disk quota exceeded")
+
+    def stale(*_a, **_k):
+        raise OSError(errno.ESTALE, "Stale file handle")
+
+    with tempfile.TemporaryDirectory() as d:
+        claim, other = (PilotClaim(os.path.join(d, "artifacts", "sky_proposal.json")) for _ in range(2))
+        with monkeypatch.context() as m:
+            m.setattr(os, "fdopen", lambda *a, **k: Full(real_fdopen(*a, **k)))
+            assert claim.take() is True and not claim.mine and not os.path.exists(claim.path)
+        with monkeypatch.context() as m:
+            m.setattr(os, "open", stale)
+            assert claim.take() is True and not claim.mine and not os.path.exists(claim.path)
+
+        assert claim.take() is True and claim.mine
+        before = real_open(claim.path).read()
+        for fails in (lambda f, mode="r", *a, **k: Full(real_open(f, mode)) if "a" in mode else real_open(f, mode, *a, **k), stale):
+            with monkeypatch.context() as m:
+                m.setattr(builtins, "open", fails)
+                claim.progress()
+        assert real_open(claim.path).read() == before and other.take() is False
+        claim.progress()
+        assert len(real_open(claim.path).read()) == len(before) + 1
+        claim.release()
+        assert not os.path.exists(claim.path)
 
 
 def test_pilot_settings_defaults_validation_and_recorded_diagnostics():

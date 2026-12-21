@@ -95,6 +95,26 @@ def test_lean_follows_lal_where_msa_angles_fail(workers, row):
     assert _worst_relative_error(a, fast((row, over))[0]) < TOL
 
 
+def test_lean_follows_lal_where_an_angle_is_not_finite(workers, monkeypatch):
+    """Protects: a point whose precession angles come back non-finite takes LAL's own modes instead of a
+    failed or wrong row.  Oracle: reference (RIFT's row precompute, which does not call that function)."""
+    import lalsimulation as lalsim
+
+    stock, fast = workers
+    real, called = lalsim.SimIMRPhenomXPMSAAngles, []
+
+    def angles(*args):
+        out = real(*args)
+        out[1].data.data[7] = np.nan
+        called.append(1)
+        return out
+
+    monkeypatch.setattr(lalsim, "SimIMRPhenomXPMSAAngles", angles)
+    over = dict(approx="IMRPhenomXPHM", extra_waveform_kwargs=L_FRAME)
+    a, b = stock((PRECESSING, over))[0], fast((PRECESSING, over))[0]
+    assert called and "_error" not in b and _worst_relative_error(a, b) < TOL
+
+
 def _copy(series, scale=1.0, shift=0, length=None):
     """The series times ``scale`` (number or array), ``shift`` samples later, or its first ``length`` bins."""
     n = length or series.data.length

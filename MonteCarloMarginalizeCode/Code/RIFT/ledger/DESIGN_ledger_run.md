@@ -149,9 +149,11 @@ kept extrinsic draws cluster on grid times. `bandlimited` and `peak-local` remov
 The setting changes the rows.
 
 With the CuPy backend one engine of a host fits a version's sky proposal and the others wait
-for its file (`PilotClaim` in `backends/_sky_proposal.py`). Known limits: a claim left by a killed
-engine whose pid was reused holds the others for 600 s, and of three or more waiters more than
-one may then fit. Both cost time only, since every engine fits the same proposal.
+for its file (`PilotClaim` in `backends/_sky_proposal.py`). Engines of a second host that shares
+the run directory do not wait: they fit their own. Other known limits: a claim left by a killed
+engine whose pid was reused holds the others for 600 s, a point whose precompute takes longer than
+that makes the waiting engines fit too, and of three or more waiters more than one may then fit.
+All cost time only, since every engine fits the same proposal and the first file written is kept.
 
 ### Fused integrator (opt-in)
 
@@ -168,9 +170,11 @@ names other values.
 
 It covers sampled phase, time-independent U and V, the `nearest`, `cubic` (with a Q
 pregrid) and `sinc` stencils and the Simpson or trapezoid time rule, and refuses the rest.
-If a call of K rows raises an exception, the worker runs its first row alone and the rest of
-the lease one row per call, so the failure is charged to the row that caused it. A worker
-that is killed inside a call is charged to the first row of the call.
+If a call of K rows raises an exception, the worker frees that call's memory, runs its first
+row alone and the rest of the lease one row per call. A failure that belongs to one row's
+point then stops the worker at that row and is charged to it. A failure of the device or of
+memory that is still there at the retry is charged to the first row of the call, whichever row
+met it, and so is a worker killed inside a call.
 
 ### Heterodyned precompute (experimental)
 

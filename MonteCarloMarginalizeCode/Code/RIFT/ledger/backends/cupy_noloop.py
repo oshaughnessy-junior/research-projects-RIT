@@ -1252,14 +1252,15 @@ class CupyNoLoop2DSkyBackend(ResidentBackend):
                 return
             if self._cancel_requested:
                 return
-            pilot_items = self._pilot_items(rows, n_lead, lease_meta)
+            progress = claim.progress if claim is not None else None
+            pilot_items = self._pilot_items(rows, n_lead, lease_meta, progress)
             if not self._cancel_requested:
-                self._fit_sky_proposal_from_pilot(pilot_items, claim.progress if claim is not None else None)
+                self._fit_sky_proposal_from_pilot(pilot_items, progress)
         finally:
             if claim is not None:
                 claim.release()
 
-    def _pilot_items(self, rows, n_lead: int, lease_meta: dict) -> list[tuple[tuple[float, ...], dict[str, Any]]]:
+    def _pilot_items(self, rows, n_lead: int, lease_meta: dict, progress=None) -> list[tuple[tuple[float, ...], dict[str, Any]]]:
         """The pilot's points: the first keys of the pilot version's plan (see
         _sky_proposal.plan_pilot_rows), so every worker of a run fits the same proposal."""
         plan_rows: list[tuple[float, ...]] = []
@@ -1283,7 +1284,7 @@ class CupyNoLoop2DSkyBackend(ResidentBackend):
             return ahead[r].result()[0]
 
         return pilot_items_for_lease(rows, n_lead, plan_rows, self._pilot["pilot_points"], take, precompute,
-                                     lambda: self._cancel_requested)
+                                     lambda: self._cancel_requested, progress)
 
     def _sky_2d_ready(self) -> bool:
         return self._sky_prop is not None and self._sky_prop.is_fitted and self._R_net_cp is not None
