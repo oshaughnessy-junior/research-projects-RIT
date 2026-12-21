@@ -196,10 +196,12 @@ def parse():
                          "1/srate grid under-resolves a peak narrower than the spacing, which biases which "
                          "extrinsic draws are kept toward on-grid arrival times; bandlimited and peak-local refine "
                          "the grid to the peak.  It changes the rows (default: the likelihood's, simpson)")
-    ap.add_argument("--resident-precompute", choices=["heterodyne"],
-                    help="CuPy backend, first start: replace RIFT's row precompute by the heterodyned one "
-                         "(RIFT/ledger/backends/hetero_precompute.py); needs --resident-hetero-ref-row.  An "
-                         "approximation for aligned-spin (2,2) approximants; it changes the rows (default: RIFT's own)")
+    ap.add_argument("--resident-precompute", choices=["heterodyne", "lean"],
+                    help="CuPy backend, first start: replace RIFT's row precompute.  heterodyne "
+                         "(RIFT/ledger/backends/hetero_precompute.py; needs --resident-hetero-ref-row) is an "
+                         "approximation for aligned-spin (2,2) approximants; it changes the rows.  lean "
+                         "(lean_precompute.py) gives RIFT's numbers to roundoff in less time, for approximants with "
+                         "frequency-domain modes in LAL (default: RIFT's own)")
     ap.add_argument("--resident-hetero-ref-row", type=_hetero_ref_row,
                     help="with --resident-precompute heterodyne: the reference point, 'm1,m2,s1x,s1y,s1z,s2x,s2y,s2z' "
                          "as in a grid row (solar masses)")

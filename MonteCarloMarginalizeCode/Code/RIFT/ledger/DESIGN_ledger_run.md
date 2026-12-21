@@ -163,6 +163,24 @@ and refuses inverse-spectrum truncation. On a 512 s binary neutron star it cut t
 precompute from 3.7 s to 0.10 s per row and both runs certified (RIFT_roboto_paper
 `analyses/alvey_speedups_20261219`).
 
+### Lean precompute (opt-in)
+
+`--resident-precompute lean` replaces RIFT's row precompute in the CuPy backend by
+`backends/lean_precompute.py`. It returns the same Q, U, V, epoch and mode list to roundoff.
+The setting is recorded in `engine.json` and cannot change on a resume. It is a different
+setting from the default even though the numbers agree, because the last bits differ.
+
+| Configuration | Route |
+|---|---|
+| IMRPhenomXPHM, in-plane spin at least 1e-3, no extra LAL arguments | co-precessing modes and angles once, then the twist |
+| other IMRPhenomXPHM; IMRPhenomXHM, HM, XO4a, XPNR | LAL's own mode call |
+| any other approximant, `fmin_backstop`, `force_22_mode` | refused when the engine starts |
+
+LAL's precession angles are ill-conditioned: moving a mass by one unit in the last place
+moves its modes by 2e-6 of their norm at the median. The two XPHM routes can differ by a
+similar amount at such points. Measurements: RIFT_roboto_paper
+`analyses/ledger_speed_20261221/lean`.
+
 ## Transport
 
 `inproc.py` is the one-host transport: a supervisor on one host that alternates a tick

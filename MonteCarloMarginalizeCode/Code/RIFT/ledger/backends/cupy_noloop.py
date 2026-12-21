@@ -44,7 +44,7 @@ CUPY_DEFAULTS = {"cupy_tile": 4096, "sky_refit": "once", "target_sigma": None, "
                  "target_depth": None, "target_unreferenced": None, "extrinsic_draws": None,
                  "time_quadrature": None, "precompute": None, "hetero_ref_row": None, "hetero_n_bins": None}
 # Replacements for RIFT's row precompute (None: RIFT's own, PrecomputeLikelihoodTerms).
-PRECOMPUTE_CHOICES = ("heterodyne",)
+PRECOMPUTE_CHOICES = ("heterodyne", "lean")
 HETERO_N_BINS_DEFAULT = 5000
 SKY_REFIT_CHOICES = ("once", "version")
 # Rules for a row's time integral (factored_likelihood.DiscreteFactoredLogLikelihoodViaArrayVectorNoLoop).
@@ -115,7 +115,9 @@ def cupy_settings(meta: dict[str, Any] | None, first_start: bool = False) -> dic
     Q, U and V from summary data built once around the point hetero_ref_row (m1 m2 s1x s1y s1z
     s2x s2y s2z, as a grid row) with hetero_n_bins frequency bins (default 5000).  It is an
     approximation whose error grows away from the reference, covers aligned-spin (2, +-2)
-    approximants and drops a row's in-plane spin components.  It changes the rows."""
+    approximants and drops a row's in-plane spin components.  It changes the rows.  "lean" is
+    backends/lean_precompute.py: RIFT's own numbers to roundoff, without its repeated work, for
+    the approximants SimInspiralChooseFDModes covers; any other configuration is refused."""
     meta = meta or {}
     val = meta.get("cupy_tile") if meta.get("cupy_tile") is not None else CUPY_DEFAULTS["cupy_tile"]
     if isinstance(val, bool) or float(val) != int(float(val)) or int(float(val)) <= 0:
@@ -186,6 +188,11 @@ def _precompute_pool_setup(settings, event_cfg):
     ``precompute`` setting.  None gives the pool's own worker and the configuration unchanged."""
     if settings.get("precompute") is None:
         return event_cfg, {}
+    if settings["precompute"] == "lean":
+        from . import lean_precompute
+
+        lean_precompute.check_config(event_cfg)
+        return event_cfg, {"worker_fn": lean_precompute.worker, "worker_init_fn": lean_precompute.worker_init}
     from . import hetero_precompute
 
     cfg = dict(event_cfg, hetero_ref_row=list(settings["hetero_ref_row"]), hetero_n_bins=int(settings["hetero_n_bins"]))
