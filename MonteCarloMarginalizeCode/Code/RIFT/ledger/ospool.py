@@ -80,6 +80,9 @@ BAD_AFTER = 600.0          # seconds a packet may stay unmatched by its name bef
 LOG_CAP = 4 << 20          # bytes of one log a packet carries (its tail)
 REDLINE = ("--time-marginalization", "--vectorized", "--gpu", "--force-xpy")
 STATION_RESTART_DAYS = 7.0   # station.sub starts the station again on status 3 for about this long
+# DAG tries of the station node.  One try of station.sub restarts itself for STATION_RESTART_DAYS, so
+# 3 tries bound a station whose pilots node has failed for good at about three weeks.
+STATION_DAG_RETRY = 3
 
 
 def sha256_bytes(data):
@@ -1255,7 +1258,7 @@ def write_submit(run_dir, fleet, image, event_bundle=None, ship_code=False, budg
     dag_lines = [
         "# Self-contained OSG/OSPool ledger DAG: station (local) + chirp-linked GPU pilots.",
         "JOB station %s" % station_sub,
-        "RETRY station 100",
+        "RETRY station %d" % STATION_DAG_RETRY,
         "ABORT-DAG-ON station 4 RETURN 4",
         "ABORT-DAG-ON station 5 RETURN 5",
         "JOB pilots %s" % sub,

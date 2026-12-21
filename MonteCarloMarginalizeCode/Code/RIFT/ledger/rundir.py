@@ -377,7 +377,7 @@ def write_basic_ledger_workflow(
         dag_lines = [
             "# BasicIteration --ledger-run --use-osg DAG (station + chirp-linked pilots)",
             "JOB ledger_station %s" % out["station"],
-            "RETRY ledger_station 100",
+            "RETRY ledger_station %d" % ospool.STATION_DAG_RETRY,     # one try restarts itself for days
             "ABORT-DAG-ON ledger_station 4 RETURN 4",
             "ABORT-DAG-ON ledger_station 5 RETURN 5",
             "JOB ledger_pilots %s" % out["submit"],

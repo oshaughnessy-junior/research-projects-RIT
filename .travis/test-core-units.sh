@@ -693,7 +693,8 @@ done
 # test/ledger: engine count kept across a resume, station.sub restarts on 3: +2 tests (no skips) -> PROVISIONAL 1995.
 # test/ledger/test_ledger_osg_extr_tides.py (PR #595) adds 10 tests (no skips) -> PROVISIONAL 2005.
 # test_fd_mode_grid_crop.py adds 6 tests (no skips; 6 passed on ap41, IGWN python 3.12) -> PROVISIONAL 2011.
-EXPECTED_TESTS=2011
+# test/ledger: a refused start keeps the engine-count record; a bad record falls back (2 cases): +3 tests (no skips) -> PROVISIONAL 2014.
+EXPECTED_TESTS=2014
 # Outcomes, not just exit status: a collection floor cannot see a test that collects, runs and
 # asserts nothing, and a pytest.skip can quietly absorb a lost gate.  The 13 skips are
 # environment legs -- cupy in test_seeding_reproducibility, device legs in
@@ -757,7 +758,8 @@ EXPECTED_TESTS=2011
 # test/ledger: engine count across a resume, station.sub restart: +2 passes -> PROVISIONAL 1960.
 # test/ledger/test_ledger_osg_extr_tides.py (PR #595): +10 passes -> PROVISIONAL 1970.
 # test_fd_mode_grid_crop.py: +6 passes -> PROVISIONAL 1976.
-EXPECTED_PASSED=1976
+# test/ledger: refused start keeps the engine-count record; bad record falls back: +3 passes -> PROVISIONAL 1979.
+EXPECTED_PASSED=1979
 # PR #382: +1 skip, the CuPy leg of test_cached_matern_gp.py (no GPU on the CI runner).
 # The six solver="gs" tests in test_td_inner_product.py need tdanalysis >= 1.1, which this
 # job does not install, so they skip here; ci.yml's time-domain likelihood step runs them

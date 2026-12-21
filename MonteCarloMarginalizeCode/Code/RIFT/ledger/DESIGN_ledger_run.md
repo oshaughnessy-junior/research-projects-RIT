@@ -167,12 +167,18 @@ RIFT's precompute (RIFT_roboto_paper `analyses/alvey_speedups_20261219`).
 ## Transport
 
 `inproc.py` is the one-host transport: a supervisor on one host that alternates a tick
-with engine processes, one per lease, side by side when `--engines` exceeds 1. Each
-start records the engine count in `ctl/engine_count.json`, and a start without `--engines`
-uses the recorded count (1 for a new run). Rows do not depend on it, so it is not in
-`engine.json`. It stops engines when its time budget ends and exits 3; the next start resumes. It holds a
-lock on the run directory, and on start it kills engines that an earlier supervisor
-left running on the same host.
+with engine processes, one per lease, side by side when `--engines` exceeds 1. It stops
+engines when its time budget ends and exits 3; the next start resumes. It holds a lock on
+the run directory, and on start it kills engines that an earlier supervisor left running
+on the same host.
+
+A start that holds the lock records its engine count and `--engine-gpus` in
+`ctl/engine_count.json`; a start refused for the lock leaves the record. A start without
+`--engines` runs the recorded count, and without `--engine-gpus` it takes the recorded
+GPUs when its count is the recorded one; it prints one line naming what it took. A new run,
+or one whose record cannot be read, runs the given count or 1. `rift-run final` copies the
+record into the stage at its first start. Rows depend on neither, so neither is in
+`engine.json`.
 
 | Engines on one A100, public GW150914, 936 rows | Rows per GPU-hour, relative | Rows identical to one engine's |
 |---|---|---|
@@ -227,7 +233,9 @@ See `DESIGN_spool_transport.md`.
 execute nodes and a station beside the run directory on the access point (its module
 docstring). The station exits 3 after `--station-for` seconds. `station.cron` starts it
 again; so does `station.sub`, a local-universe job that restarts on that status for
-about seven days and ends on any other.
+about seven days and ends on any other. One DAG try of that job can thus last a week, so
+the DAG files that run it (`ospool/ledger_osg.dag`, and pseudo_pipe's `--use-osg` DAG) retry
+the station node 3 times.
 
 ## Hyperpipe stage
 
