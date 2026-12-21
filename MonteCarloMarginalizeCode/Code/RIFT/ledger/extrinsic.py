@@ -255,7 +255,11 @@ def posterior_table(rows_grid, recs, ln_w, n_out: int, rng: np.random.Generator,
     z_of_d = interpolate.interp1d(dv, zv)
     n_draws = [len(r["ra"]) for r in recs]
     pick, which = joint_draws(ln_w, n_draws, n_out, rng)
-    lines = ["# " + POSTERIOR_HEADER]
+    has_tides = len(rows_grid) > 0 and len(rows_grid[0]) >= 10
+    header = POSTERIOR_HEADER + (" lambda1 lambda2 lambda_tilde delta_lambda_tilde" if has_tides else "")
+    lines = ["# " + header]
+    if has_tides:
+        from .space import tidal_lambda_tilde
     for r, j in zip(pick, which):
         g, rec = rows_grid[r], recs[r]
         m1, m2 = float(g[0]), float(g[1])
@@ -272,5 +276,9 @@ def posterior_table(rows_grid, recs, ln_w, n_out: int, rng: np.random.Generator,
             float(rec["lnL_draw"][j]), 0.0, 0.0, float(n_eff), mtot, m2 / m1,
             float(P.extract_param("xi")), float(P.extract_param("chi_p")),
             m1 / (1 + z), m2 / (1 + z), mc / (1 + z), mtot / (1 + z), z]
+        if has_tides:
+            l1, l2 = float(g[8]), float(g[9])
+            lt, dlt = tidal_lambda_tilde(m1, m2, l1, l2)
+            vals += [l1, l2, float(lt), float(dlt)]
         lines.append(" ".join(repr(float(v)) for v in vals))
     return "\n".join(lines) + "\n", pick, which
