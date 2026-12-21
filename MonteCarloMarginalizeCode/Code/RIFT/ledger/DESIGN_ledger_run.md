@@ -163,7 +163,9 @@ names other values.
 
 It covers sampled phase, time-independent U and V, the `nearest`, `cubic` (with a Q
 pregrid) and `sinc` stencils and the Simpson or trapezoid time rule, and refuses the rest.
-A worker that dies inside a call of K rows is charged to the first of them.
+If a call of K rows raises an exception, the worker runs its first row alone and the rest of
+the lease one row per call, so the failure is charged to the row that caused it. A worker
+that is killed inside a call is charged to the first row of the call.
 
 ### Heterodyned precompute (experimental)
 

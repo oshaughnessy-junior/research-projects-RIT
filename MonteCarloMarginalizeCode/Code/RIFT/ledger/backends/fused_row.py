@@ -154,6 +154,7 @@ class FusedRows:
         self._ylm: dict[tuple, tuple] = {}
         self._lease: list[tuple] = []
         self._ahead: dict[tuple, Any] = {}
+        self._alone, self._fetched = False, {}      # after a failed call: one row per call, and its precompute
 
     def _set(self, **kw):
         for name, val in kw.items():
@@ -315,7 +316,7 @@ class FusedRows:
         ``keys`` replaced by the file's path."""
         from RIFT.ledger.engine import derive_key_seed
 
-        self._lease, self._ahead = [], {}
+        self.drop_lease()
         if self.rows_per_call > 1:
             keys, seed = lease_meta["keys"], lease_meta["seed"]
             if isinstance(keys, str):
@@ -328,14 +329,14 @@ class FusedRows:
                            for row, v, (s, i) in zip(rows, vers, keys)]
 
     def drop_lease(self):
-        self._lease, self._ahead = [], {}
+        self._lease, self._ahead, self._alone, self._fetched = [], {}, False, {}
 
     def batch(self, key, point_row, seed):
         """The rows to evaluate now: this one, and with rows_per_call above 1 the lease's next rows of
         the same version."""
         out = [(key, tuple(point_row), int(seed))]
         at = next((j for j, item in enumerate(self._lease) if item[0] == key), None)
-        if at is not None:
+        if at is not None and not self._alone:
             for item in self._lease[at + 1:at + self.rows_per_call]:
                 if item[0][0] != key[0]:
                     break
@@ -369,7 +370,18 @@ def integrate_row(be, key, point_row, seed, n_max, stop_rule):
     fr, key = be._fused, tuple(int(k) for k in key)
     name = (key, int(seed), int(n_max))
     if name not in fr._ahead:
-        _run_batch(be, fr.batch(key, point_row, seed), n_max, stop_rule)
+        items = fr.batch(key, point_row, seed)
+        try:
+            _run_batch(be, items, n_max, stop_rule)
+        except Exception as exc:
+            if len(items) == 1:
+                raise
+            # The worker's in-flight record names this row, so a failure may leave here only if it
+            # is this row's: run it alone, and the rest of the lease one by one when asked for.
+            print("[fused] a call of %d rows failed, now one row per call to the lease's end: %s: %s"
+                  % (len(items), type(exc).__name__, exc), flush=True)
+            fr._alone = True
+            _run_batch(be, items[:1], n_max, stop_rule)
     res = fr._ahead.pop(name)
     if "kept" in res:
         be._extr_slots, be._extr_rng, be._row_uploaded = res["kept"], res["rng"], res["up"]
@@ -388,7 +400,9 @@ def _run_batch(be, items, n_max, stop_rule):
     for item in items:
         if ready and be._cancel_requested:
             break
-        ready.append((item, *be._fetch_packed(item[1])))
+        if item[0] not in fr._fetched:
+            fr._fetched[item[0]] = be._fetch_packed(item[1])
+        ready.append((item, *fr._fetched[item[0]]))
     good = [(item, pk, t) for item, pk, t in ready if "_error" not in pk]
     t0 = time.monotonic()
     states = fr.begin([pk for _, pk, _ in good], [item[2] for item, _, _ in good], n_first) if good else []
@@ -426,6 +440,8 @@ def _run_batch(be, items, n_max, stop_rule):
         fr._ahead[(item[0], item[2], int(n_max))] = res
     if done and getattr(be, "_extr_batched", False):
         _draw_time_and_distance(be, done)
+    for item, _, _ in ready:                        # kept only for a retry of a failed call
+        del fr._fetched[item[0]]
 
 
 def _draw_time_and_distance(be, done):
