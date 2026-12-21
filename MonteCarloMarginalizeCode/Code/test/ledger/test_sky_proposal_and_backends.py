@@ -1741,6 +1741,31 @@ def test_stage2_pilot_weights_target_the_prior_times_likelihood():
     assert abs(_z_of_mean(w_mut, 1.0)) > 4.0, "the weight check cannot see a missing p/q factor"
 
 
+def test_the_pilot_shows_a_sign_of_work_after_every_evaluation():
+    """Protects: a slow pilot is not killed as a hung engine.  The supervisor kills an engine whose
+    shard, in-flight file and log all stand still for `engine_idle` seconds; the pilot runs before
+    the lease's first row, so its log must grow with each likelihood evaluation.
+    Oracle: the supervisor's own reading, inproc.engine_signs, taken at the start of every
+    evaluation, with stdout on the lease log as resident.py sets it.  Regression:
+    run osp1, 2026-12-20, six leases killed after 3600 s inside the pilot."""
+    from RIFT.ledger.inproc import engine_signs
+
+    signs = []
+    with tempfile.TemporaryDirectory() as d:
+        log, shard = os.path.join(d, "lease.log"), os.path.join(d, "shard.jsonl")
+        keep = sys.stdout
+        with open(log, "w") as fh:
+            sys.stdout = fh
+            try:
+                items = [((float(i),), None) for i in range(3)]
+                run_pilot(items, lambda _pk, dr: signs.append(engine_signs(shard, log)) or _toy_sphere_logL(dr["ct"], dr["ph"]),
+                          dict(PILOT_DEFAULTS, pilot_draws=4096, pilot_stages=2), 3, np.eye(3), 0.0)
+                signs.append(engine_signs(shard, log))
+            finally:
+                sys.stdout = keep
+    assert len(signs) == 7 and len(set(signs)) == 7, signs
+
+
 def test_pilot_settings_defaults_validation_and_recorded_diagnostics():
     """Protects: the pilot settings a run records are validated and their defaults are the
     measured ones; a record holding a setting name the earlier tree read fails closed instead of

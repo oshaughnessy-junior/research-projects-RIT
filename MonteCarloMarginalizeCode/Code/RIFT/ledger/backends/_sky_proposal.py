@@ -596,7 +596,8 @@ def run_pilot(
     fit (whose prior component keeps p/q <= 1/w_prior) and refits.  Every draw is weighted by
     ``pilot_log_weights(lnL, log_pq)``; each point's weights are normalized to sum 1, so every
     point counts equally in the fit.  The number of stages is ``settings["pilot_stages"]``
-    alone.  ``eval_lnL(payload, draws)`` is the backend's likelihood of the draws.
+    alone.  ``eval_lnL(payload, draws)`` is the backend's likelihood of the draws.  One line per
+    evaluation goes to stdout, the lease's log in an engine.
 
     Returns ``(proposal or None, diagnostics, kept)``; ``kept`` holds every stage's draws with
     ``lnL`` and ``log_w`` when ``keep_draws``.  None when a stage has no finite weight."""
@@ -609,9 +610,14 @@ def run_pilot(
         t0 = time.monotonic()
         cts, phs, lws, kish, kept_stage = [], [], [], [], []
         for idx, (row, payload) in enumerate(items):
+            t1 = time.monotonic()
             d = draw_pilot_point(prop, n, pilot_draw_seed(run_seed, stage, idx, row))
             lnL = np.asarray(eval_lnL(payload, d), dtype=np.float64)
             lw = pilot_log_weights(lnL, d["log_pq"])
+            # The engine's sign of work: on one CPU core the pilot runs for over an hour before the
+            # lease's first row, and an engine whose log and shard stand still is killed as hung.
+            print("[sky pilot] stage %d of %d, point %d of %d: %d draws in %.1f s" % (
+                stage, int(settings["pilot_stages"]), idx + 1, len(items), n, time.monotonic() - t1), flush=True)
             if keep_draws:
                 kept_stage.append(dict(d, lnL=lnL, log_w=lw))
             fin = np.isfinite(lw)
