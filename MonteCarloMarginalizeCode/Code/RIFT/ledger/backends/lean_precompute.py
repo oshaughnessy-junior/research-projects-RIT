@@ -105,9 +105,9 @@ def xphm_modes(P, l_max, f_low, f_nyq):
         h_lm(f > 0)   = sum_m' C_{l,-m'} exp(i m' gamma) exp(-i m alpha) d^l_{m,-m'}(beta),
         h_l,-m(-f)    = sum_m' (-1)^(l+m+m') conj[term m' of h_lm(f)].
 
-    The formulas are LAL's.  LAL's angles are ill-conditioned: changing one mass by one unit in
-    the last place moves its modes by 2e-6 (median) to 1e-3 of their norm, and the two routes
-    differ by no more than that."""
+    The formulas are LAL's.  LAL's angles are ill-conditioned: changing one input by one unit in
+    the last place moves its modes by 2e-6 of their norm at the median, and the two routes can
+    differ by a similar amount.  Raises RuntimeError where the MSA angles do not exist."""
     import lal
     import lalsimulation as lalsim
 
@@ -131,8 +131,13 @@ def xphm_modes(P, l_max, f_low, f_nyq):
     mirror = slice(N - a, N - b, -1) if a > 0 else None
     if mirror is None:
         raise ValueError("IMRPhenomXPHM modes reach zero frequency (fail-closed)")
+    # Version 222 is LAL's default (223) without its fallback.  Where the MSA system cannot be set
+    # up, LAL's modes switch to NNLO angles; this function would return meaningless ones under 223
+    # and raises under 222, and the caller then takes LAL's own modes.
+    strict = lal.CreateDict()
+    lalsim.SimInspiralWaveformParamsInsertPhenomXPrecVersion(strict, 222)
     for mp in sorted({mp for _, mp in C}):
-        alpha, gamma, cosbeta = lalsim.SimIMRPhenomXPMSAAngles(freqs, *spins, P.incl, P.fref, mp, lal.CreateDict())
+        alpha, gamma, cosbeta = lalsim.SimIMRPhenomXPMSAAngles(freqs, *spins, P.incl, P.fref, mp, strict)
         if not np.isfinite(alpha.data.sum() + gamma.data.sum() + cosbeta.data.sum()):
             raise FloatingPointError("non-finite IMRPhenomXPHM angles")
         c = np.sqrt(np.abs(1.0 + cosbeta.data) / 2.0)
