@@ -301,3 +301,31 @@ def test_an_event_bundle_carries_the_files_the_engine_reads(tmp_path):
     engine["ile_args"][2] = str(src / "local.cache")
     with pytest.raises(SystemExit):
         ospool.build_event_bundle(engine, str(tmp_path / "out2"))
+
+
+@pytest.mark.skipif(not hasattr(os, "sched_getaffinity") or len(getattr(os, "sched_getaffinity", lambda p: ())(0)) < 2
+                    or subprocess.run(["sh", "-c", "command -v taskset"], stdout=subprocess.DEVNULL).returncode,
+                    reason="needs taskset and at least two allowed cores")
+def test_a_pilot_runs_on_no_more_cores_than_it_requests(tmp_path):
+    """Protects: a pilot from ospool-submit, its engines and their precompute workers run on
+    request_cpus cores; the pool holds a job that uses more, and JAX ignores thread flags.
+    Oracle: the affinity set the pilot's python sees, against the pilot.sub request."""
+    run = tmp_path / "run"
+    run.mkdir()
+    (run / "engine.json").write_text(json.dumps(dict(mode="resident", backend="fake", ile_args=[])))
+    bundle = tmp_path / "event.tar.gz"
+    bundle.write_bytes(b"")
+    ospool.write_submit(str(run), fleet=1, image="vanilla", event_bundle=str(bundle), request_cpus=1, gpus=False)
+    sub = (run / "ospool" / "pilot.sub").read_text()
+    env = [x for x in sub.splitlines() if x.startswith("environment")][0]
+    assert "PILOT_CPUS=1" in env
+    fake_py = tmp_path / "py"            # runs the pilot's own python -c; for the pilot itself, reports affinity
+    fake_py.write_text('#!/bin/sh\nif [ "$1" = "-c" ]; then exec "%s" "$@"; fi\n'
+                       'exec "%s" -c "import os; print(len(os.sched_getaffinity(0)))" > "$PWD/cores"\n'
+                       % (sys.executable, sys.executable))
+    fake_py.chmod(0o755)
+    work = tmp_path / "work"
+    work.mkdir()
+    subprocess.run(["bash", str(run / "ospool" / "pilot.sh"), str(bundle), "-", "60", "1", "1", str(fake_py)],
+                   cwd=str(work), env=dict(os.environ, PILOT_CPUS="1"), timeout=60, check=True)
+    assert (work / "cores").read_text().split() == ["1"]

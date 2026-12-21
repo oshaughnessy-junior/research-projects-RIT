@@ -135,3 +135,20 @@ def test_adaptive_and_legacy_use_their_respective_local_envelope_names(tmp_path)
     old_name.write_bytes(contents)
     _run(args, tmp_path)
     assert (tmp_path / "reweighting_resume.dat").is_file()
+
+
+def test_staged_asimov_basic_iteration(tmp_path, monkeypatch, osg_inputs):
+    """Generate real EXTR and calibration submits with the Asimov staging switch."""
+    monkeypatch.setenv("RIFT_ASIMOV_STAGE_BILBY", "1")
+    original = osg_inputs["ini"].read_text()
+    run = _osg_build(tmp_path, osg_inputs, "BasicIteration", "ini", adaptive=False)
+    assert (run / "ILE_extr.sub").is_file()
+    assert original == osg_inputs["ini"].read_text()
+    private = run / "bilby-calibration.ini"
+    assert str(private) in (run / "Bilby_pickle.sub").read_text()
+    assert str(run / "cal_envelopes/H1.txt") in private.read_text()
+    submit = (run / "Calib_reweight.sub").read_text()
+    assert _submit_field(submit, "arguments").count("--use_local_cal_files") == 1
+    assert "./cal_envelopes" in _submit_field(submit, "transfer_input_files")
+    assert _submit_field(submit, "transfer_output_files") == "weight_files"
+    assert "weight_files/" in (run / "CAL_REWEIGHT_COMBINE.sub").read_text()

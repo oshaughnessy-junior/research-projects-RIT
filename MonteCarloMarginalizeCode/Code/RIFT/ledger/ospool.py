@@ -1014,8 +1014,22 @@ fi
 export OMP_NUM_THREADS=${OMP_NUM_THREADS:-1}
 export CUPY_CACHE_DIR="$work/cupy_cache"       # the sandbox: a pilot compiles its kernels once
 mkdir -p "$CUPY_CACHE_DIR"
-echo "pilot start $(date +%s) host $(hostname) gpu ${CUDA_VISIBLE_DEVICES:-none}"
-"$py" -u -m RIFT.ledger.ospool pilot --work "$work" --event-bundle "$(basename "$1")" \\
+# Pin the pilot, its engines and their precompute workers to PILOT_CPUS cores (request_cpus).
+# The pool holds a job that uses more CPUs than it asked for, and JAX on its CPU backend ignores
+# thread flags.  Cores are drawn at random from the allowed set: a slot without CPU affinity
+# allows the whole machine, and pilots that share a machine should not all take its first cores.
+pin=
+if [ "${PILOT_CPUS:-0}" -gt 0 ] 2>/dev/null; then
+  if command -v taskset > /dev/null; then
+    pin=$("$py" -c 'import os, random
+a = sorted(os.sched_getaffinity(0))
+print(",".join(map(str, sorted(random.sample(a, min(int(os.environ["PILOT_CPUS"]), len(a)))))))') || pin=
+  else
+    echo "pilot: no taskset on $(hostname); running unpinned" >&2
+  fi
+fi
+echo "pilot start $(date +%s) host $(hostname) gpu ${CUDA_VISIBLE_DEVICES:-none} cpus ${pin:-unpinned}"
+${pin:+taskset -c $pin} "$py" -u -m RIFT.ledger.ospool pilot --work "$work" --event-bundle "$(basename "$1")" \\
     --budget "$3" --engines "$4" --poll "$5"
 rc=$?
 echo "pilot end $(date +%s) rc $rc cupy_cache_files $(ls "$CUPY_CACHE_DIR" | wc -l)"
@@ -1147,7 +1161,7 @@ def write_submit(run_dir, fleet, image, event_bundle=None, ship_code=False, budg
         "require_gpus            = %s" % eff_require_gpus,
     ] if gpus else []) + [
         # CPU pilots: JAX on its CPU backend (the JAX resident backend accepts it only when told)
-        "environment             = \"OMP_NUM_THREADS=1%s\"" % ("" if gpus else " JAX_PLATFORMS=cpu"),
+        "environment             = \"OMP_NUM_THREADS=1 PILOT_CPUS=%d%s\"" % (int(request_cpus), "" if gpus else " JAX_PLATFORMS=cpu"),
         "request_cpus            = %d" % int(request_cpus),
         "request_memory          = %s" % request_memory,
         "request_disk            = %s" % request_disk,

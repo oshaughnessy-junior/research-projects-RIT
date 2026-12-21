@@ -1,7 +1,8 @@
 #!/usr/bin/env bash
 # LISA gate on a cupy-capable host.
 #
-# The LISA likelihood is host numpy, but it calls helpers in
+# Run EMRI AET projection and likelihood parity on physical CUDA as well.
+# The legacy LISA likelihood is host numpy, but it calls helpers in
 # RIFT/likelihood/SphericalHarmonics_gpu.py whose backend used to default to cupy
 # on any host where cupy merely IMPORTS -- no GPU work intended or wanted.  That
 # combination raised `TypeError: Unsupported type <class 'numpy.ndarray'>` on
@@ -50,8 +51,10 @@ if sh.xpy_default is not cupy:
 print(f"LISA GPU preflight OK: cupy={cupy.__version__}, cuda_devices={n_devices}")
 PY
 
-"$PY" -m pytest -q \
+RIFT_EMRI_GPU_TEST=1 "$PY" -m pytest -q \
   MonteCarloMarginalizeCode/Code/test/test_lisa_operational_synthetic.py \
+  MonteCarloMarginalizeCode/Code/test/test_emri_kerr.py \
+  MonteCarloMarginalizeCode/Code/test/test_emri_tfwaves.py \
   MonteCarloMarginalizeCode/Code/test/test_spherical_harmonics_backend.py
 
 echo "LISA GPU-host gate: PASS"

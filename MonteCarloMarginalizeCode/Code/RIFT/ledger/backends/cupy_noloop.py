@@ -42,7 +42,10 @@ _LOG_4PI = float(math.log(4.0 * math.pi))
 # so the tile size changes the rows.  An engine.json key (bin/rift-run --resident-cupy-tile).
 CUPY_DEFAULTS = {"cupy_tile": 4096, "sky_refit": "once", "target_sigma": None, "target_min_draws": None,
                  "target_depth": None, "target_unreferenced": None, "extrinsic_draws": None,
-                 "time_quadrature": None}
+                 "time_quadrature": None, "precompute": None, "hetero_ref_row": None, "hetero_n_bins": None}
+# Replacements for RIFT's row precompute (None: RIFT's own, PrecomputeLikelihoodTerms).
+PRECOMPUTE_CHOICES = ("heterodyne",)
+HETERO_N_BINS_DEFAULT = 5000
 SKY_REFIT_CHOICES = ("once", "version")
 # Rules for a row's time integral (factored_likelihood.DiscreteFactoredLogLikelihoodViaArrayVectorNoLoop).
 TIME_QUADRATURE_CHOICES = ("simpson", "trapezoid", "bandlimited", "peak-local")
@@ -106,7 +109,13 @@ def cupy_settings(meta: dict[str, Any] | None, first_start: bool = False) -> dic
     default, Simpson on the 1/srate grid.  Under Simpson a peak narrower than the grid spacing
     weights a draw by where its arrival time falls on the grid, so kept extrinsic draws cluster
     on the grid; "bandlimited" and "peak-local" refine the grid to the peak and remove that.  It
-    changes the rows."""
+    changes the rows.
+
+    precompute: None is RIFT's own row precompute.  "heterodyne" is backends/hetero_precompute.py:
+    Q, U and V from summary data built once around the point hetero_ref_row (m1 m2 s1x s1y s1z
+    s2x s2y s2z, as a grid row) with hetero_n_bins frequency bins (default 5000).  It is an
+    approximation whose error grows away from the reference, covers aligned-spin (2, +-2)
+    approximants and drops a row's in-plane spin components.  It changes the rows."""
     meta = meta or {}
     val = meta.get("cupy_tile") if meta.get("cupy_tile") is not None else CUPY_DEFAULTS["cupy_tile"]
     if isinstance(val, bool) or float(val) != int(float(val)) or int(float(val)) <= 0:
@@ -139,7 +148,24 @@ def cupy_settings(meta: dict[str, Any] | None, first_start: bool = False) -> dic
         unref = "floor"
     if unref is not None and unref not in TARGET_UNREFERENCED_CHOICES:
         raise ValueError(f"target_unreferenced must be one of {TARGET_UNREFERENCED_CHOICES}, got {unref!r} (fail-closed)")
-    return {"cupy_tile": int(float(val)), "sky_refit": str(refit),
+    pre, ref, nb = meta.get("precompute"), meta.get("hetero_ref_row"), meta.get("hetero_n_bins")
+    if pre is not None and pre not in PRECOMPUTE_CHOICES:
+        raise ValueError(f"precompute must be one of {PRECOMPUTE_CHOICES} or None, got {pre!r} (fail-closed)")
+    if pre != "heterodyne" and (ref is not None or nb is not None):
+        raise ValueError("hetero_ref_row and hetero_n_bins need precompute 'heterodyne' (fail-closed)")
+    if pre == "heterodyne":
+        try:
+            ref = [float(x) for x in ref]
+        except (TypeError, ValueError):
+            raise ValueError(f"precompute 'heterodyne' needs hetero_ref_row, eight numbers, got {ref!r} (fail-closed)") from None
+        if len(ref) != 8 or not all(math.isfinite(x) for x in ref) or min(ref[0], ref[1]) <= 0.0:
+            raise ValueError(f"hetero_ref_row must be m1 m2 s1x s1y s1z s2x s2y s2z with positive masses, got {ref!r} (fail-closed)")
+        nb = HETERO_N_BINS_DEFAULT if nb is None else nb
+        if isinstance(nb, bool) or float(nb) != int(float(nb)) or int(float(nb)) < 16:
+            raise ValueError(f"hetero_n_bins must be an integer of at least 16, got {nb!r} (fail-closed)")
+        nb = int(float(nb))
+    return {"precompute": pre, "hetero_ref_row": ref, "hetero_n_bins": nb,
+            "cupy_tile": int(float(val)), "sky_refit": str(refit),
             "target_sigma": None if tgt is None else float(tgt), "target_min_draws": mind,
             "target_depth": None if depth is None else float(depth), "target_unreferenced": unref,
             "extrinsic_draws": validate_draws(meta.get("extrinsic_draws")),
@@ -152,6 +178,18 @@ def _validate_time_quadrature(val):
     if val not in TIME_QUADRATURE_CHOICES:
         raise ValueError(f"time_quadrature must be one of {TIME_QUADRATURE_CHOICES} or None, got {val!r} (fail-closed)")
     return str(val)
+
+
+
+def _precompute_pool_setup(settings, event_cfg):
+    """The event configuration and the worker arguments of SpawnPrecomputePool for the run's
+    ``precompute`` setting.  None gives the pool's own worker and the configuration unchanged."""
+    if settings.get("precompute") is None:
+        return event_cfg, {}
+    from . import hetero_precompute
+
+    cfg = dict(event_cfg, hetero_ref_row=list(settings["hetero_ref_row"]), hetero_n_bins=int(settings["hetero_n_bins"]))
+    return cfg, {"worker_fn": hetero_precompute.worker, "worker_init_fn": hetero_precompute.worker_init}
 
 
 class _PVec:
@@ -437,9 +475,11 @@ class CupyNoLoop2DSkyBackend(ResidentBackend):
 
         # Spawn CPU precompute workers BEFORE touching CuPy / CUDA.
         n_workers = self._meta.get("precompute_workers")
+        pool_cfg, pool_kw = _precompute_pool_setup(cupy_settings(self._meta), self._event_cfg)
         self._pool = SpawnPrecomputePool(
-            self._event_cfg,
+            pool_cfg,
             n_workers=int(n_workers) if n_workers is not None else None,
+            **pool_kw,
         )
 
         if gpu is not None:
@@ -494,6 +534,7 @@ class CupyNoLoop2DSkyBackend(ResidentBackend):
             "target_depth": self._target_depth,
             "target_unreferenced": cupy_settings(self._meta)["target_unreferenced"],
             "extrinsic_draws": self._extr_k,
+            "precompute": cupy_settings(self._meta)["precompute"],
             "pilot": dict(self._pilot),
             "run_seed": int(self._run_seed),
             "phase_marginalization": bool(self._phase_marginalization),

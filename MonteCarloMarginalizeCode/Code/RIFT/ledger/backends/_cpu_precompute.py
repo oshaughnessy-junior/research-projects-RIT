@@ -607,6 +607,16 @@ def _worker_precompute_row(args: tuple[Sequence[float], dict[str, Any]]) -> tupl
         return {"_error": f"{type(exc).__name__}: {str(exc)[:200]}"}, float(time.monotonic() - t0)
 
 
+def usable_cpus() -> int:
+    """Cores this process may run on: its CPU affinity set where the OS reports one (Linux),
+    else os.cpu_count().  On a shared node os.cpu_count() counts the whole machine, so a job
+    pinned to its slot's cores (taskset, a batch system's affinity) must be sized from the set."""
+    try:
+        return max(1, len(os.sched_getaffinity(0)))
+    except (AttributeError, OSError):
+        return max(1, os.cpu_count() or 1)
+
+
 class SpawnPrecomputePool:
     """Bounded-prefetch ``spawn`` ProcessPoolExecutor for CPU LAL precompute."""
 
@@ -620,7 +630,7 @@ class SpawnPrecomputePool:
         self.event_cfg = dict(event_cfg)
         if n_workers is None:
             env_val = os.environ.get("RIFT_RESIDENT_PRECOMPUTE_WORKERS")
-            default_n = min(4, max(1, os.cpu_count() or 1))
+            default_n = min(4, usable_cpus())
             n_workers = int(env_val) if env_val else default_n
         self.n_workers = max(1, int(n_workers))
         self._max_inflight = 2 * self.n_workers

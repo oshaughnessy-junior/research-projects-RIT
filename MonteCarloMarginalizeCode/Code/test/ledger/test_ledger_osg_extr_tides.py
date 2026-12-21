@@ -35,7 +35,7 @@ def test_tidal_box_grid_and_lambda_tilde_parity():
     np.testing.assert_allclose(s["delta_lambda_tilde"], ref_dlt, rtol=1e-12, atol=1e-12)
 
 
-def test_rundir_parses_tidal_cip_options_and_refuses_missing_bounds():
+def test_rundir_parses_tidal_cip_options_and_defaults():
     base = [
         "--mc-range", "[1.15,1.25]", "--eta-range", "[0.20,0.25]", "--chi-max", "0.05",
         "--use-precessing", "--parameter", "mc", "--parameter", "delta_mc",
@@ -43,14 +43,18 @@ def test_rundir_parses_tidal_cip_options_and_refuses_missing_bounds():
         "--parameter", "cos_theta2", "--parameter", "phi1", "--parameter", "phi2",
         "--parameter", "lambda1", "--parameter", "lambda2",
     ]
+    # Default CIP tidal bounds: lambda_min=0.01, lambda_max=4000
+    dflt = rundir.box_from_cip_tokens(base)
+    assert dflt.has_tides and dflt.lambda1_range == (0.01, 4000.0) and dflt.lambda2_range == (0.01, 4000.0)
+
     box = rundir.box_from_cip_tokens(base + ["--lambda-max", "5000", "--lambda-small-max", "4000"])
-    assert box.has_tides and box.lambda1_range == (0.0, 5000.0) and box.lambda2_range == (0.0, 4000.0)
+    assert box.has_tides and box.lambda1_range == (0.01, 5000.0) and box.lambda2_range == (0.01, 4000.0)
+
+    explicit = rundir.box_from_cip_tokens(base + ["--lambda-min", "0", "--lambda-max", "5000"])
+    assert explicit.lambda1_range == (0.0, 5000.0) and explicit.lambda2_range == (0.0, 5000.0)
 
     nsbh = rundir.box_from_cip_tokens(base + ["--lambda1-range", "[0,0]", "--lambda2-range", "[0,5000]"])
     assert nsbh.has_tides and nsbh.lambda1_range == (0.0, 0.0) and nsbh.lambda2_range == (0.0, 5000.0)
-
-    with pytest.raises(SystemExit, match="lambda1 needs"):
-        rundir.box_from_cip_tokens(base)
 
     # BasicIteration synthesized header (path=None) matches box columns
     hdr = rundir.grid_header(None, box=box)
@@ -168,7 +172,7 @@ def test_review_regressions_pilot_10col_nsbh_bundle_and_refusals(tmp_path):
         "--parameter", "cos_theta2", "--parameter", "phi1", "--parameter", "phi2",
     ]
     nsbh_box = rundir.box_from_cip_tokens(common + ["--input-tides", "--parameter", "lambda2", "--lambda-max", "5000"])
-    assert nsbh_box.has_tides and nsbh_box.lambda1_range == (0.0, 0.0) and nsbh_box.lambda2_range == (0.0, 5000.0)
+    assert nsbh_box.has_tides and nsbh_box.lambda1_range == (0.0, 0.0) and nsbh_box.lambda2_range == (0.01, 5000.0)
     bbh_box = rundir.box_from_cip_tokens(common + ["--lambda-max", "5000"])
     assert not bbh_box.has_tides
 
@@ -247,13 +251,15 @@ def test_pseudo_pipe_basic_iteration_ledger_with_extrinsic_and_osg(tmp_path):
     assert out1.returncode == 0, out1.stdout[-3000:]
     eng = json.load(open(run1 / "ledger" / "engine.json"))
     assert eng["backend"] == "cupy-noloop-2dsky" and eng["extrinsic_draws"] == 4
+    cfg = json.load(open(run1 / "ledger" / "config.json"))
+    assert cfg["extrinsic_required"] is True
     pilot_sub = open(run1 / "ledger" / "ospool" / "pilot.sub").read()
     assert "rift-cuda128.sif" in pilot_sub and "+POOLS                  = \"IGWN\"" in pilot_sub
     dag = open(run1 / "marginalize_intrinsic_parameters_BasicIterationWorkflow.dag").read()
     assert "JOB ledger_station" in dag and "JOB ledger_pilots" in dag
     assert "ABORT-DAG-ON ledger_station 4 RETURN 4" in dag and "ABORT-DAG-ON ledger_station 5 RETURN 5" in dag
 
-    # 2. Hyperpipe + --add-extrinsic (non-OSG) injects resident extrinsic draws and skips legacy extrinsic stage
+    # 2. Hyperpipe + --add-extrinsic (non-OSG) injects resident extrinsic draws and extrinsic_required
     run2 = tmp_path / "hp_extr"
     out2 = run_bounded(base + ["--use-rundir", str(run2), "--pipeline-builder", "Hyperpipe", "--add-extrinsic"],
                        cwd=str(tmp_path), env=env, text=True, stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
@@ -262,3 +268,76 @@ def test_pseudo_pipe_basic_iteration_ledger_with_extrinsic_and_osg(tmp_path):
     assert [s["name"] for s in stages] == ["ledger_run"]
     assert "--resident-backend cupy-noloop-2dsky" in stages[0]["args"]
     assert "--resident-extrinsic-draws 4" in stages[0]["args"]
+    assert "--set extrinsic_required=true" in stages[0]["args"]
+
+    # 3. --use-osg-public does not force +POOLS = "IGWN" even when LIGO_ACCOUNTING is set
+    run3 = tmp_path / "public_osg"
+    out3 = run_bounded(base + ["--use-rundir", str(run3), "--pipeline-builder", "BasicIteration", "--use-osg-public"],
+                       cwd=str(tmp_path), env=env, text=True, stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
+    assert out3.returncode == 0, out3.stdout[-3000:]
+    pub_sub = open(run3 / "ledger" / "ospool" / "pilot.sub").read()
+    assert '+POOLS                  = "IGWN"' not in pub_sub
+
+
+def test_osg_resume_refuses_mismatched_config(tmp_path):
+    work = tmp_path / "work"
+    work.mkdir()
+    ile = work / "args_ile.txt"
+    ile.write_text("--time-marginalization --vectorized --gpu --force-xpy --sampler-method AV --cache-file local.cache\n")
+    cip = work / "args_cip_list.txt"
+    cip_base = (
+        "1 --mc-range {mc} --eta-range [0.20,0.25] --chi-max 0.05 --use-precessing "
+        "--parameter mc --parameter delta_mc --parameter chi1 --parameter chi2 "
+        "--parameter cos_theta1 --parameter cos_theta2 --parameter phi1 --parameter phi2\n"
+    )
+    cip.write_text(cip_base.format(mc="[1.15,1.25]"))
+    kw = dict(ile_args_file=str(ile), prior_args_file=str(cip), ile_exe=ILE_EXE,
+              use_osg=True, add_extrinsic=True, raw_args="--resident-backend fake",
+              singularity_image="vanilla")
+    # Override add_extrinsic=False for fake backend in first check, then test real cupy backend
+    kw["add_extrinsic"] = False
+    rundir.write_basic_ledger_workflow(str(work), **kw)
+    # Re-building with identical settings succeeds
+    rundir.write_basic_ledger_workflow(str(work), **kw)
+    # Changing chirp-mass range must fail closed
+    cip.write_text(cip_base.format(mc="[1.15,1.35]"))
+    with pytest.raises(SystemExit, match="incompatible.*box"):
+        rundir.write_basic_ledger_workflow(str(work), **kw)
+    # Restoring mc-range and changing extrinsic_required must fail closed
+    cip.write_text(cip_base.format(mc="[1.15,1.25]"))
+    with pytest.raises(SystemExit, match="incompatible.*extrinsic_required"):
+        rundir.write_basic_ledger_workflow(str(work), **{**kw, "add_extrinsic": True, "raw_args": ""})
+
+
+def test_extrinsic_required_blocks_certification_when_sidecars_missing_or_corrupt(tmp_path):
+    run_dir = tmp_path / "extr_req"
+    env = dict(os.environ, PYTHONPATH=CODE, OMP_NUM_THREADS="1")
+    cmd = [
+        sys.executable, os.path.join(CODE, "bin", "rift-run"),
+        "--run-dir", str(run_dir), "--resident-backend", "fake",
+        "--mc-range", "[21.4,42.0]", "--eta-range", "[0.0454,0.25]", "--chi-max", "0.99",
+        "--set", "learn_per_stream=40", "--set", "frozen_per_stream=60",
+        "--set", "target_n_eff=80", "--set", "lnz_tol=0.2", "--set", "min_bin_n_eff=0",
+    ]
+    out = run_bounded(cmd, cwd=str(tmp_path), env=env, text=True, stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
+    assert out.returncode == 0, out.stdout[-2000:]
+    # With extrinsic_required=True and no sidecars, controller must refuse certification
+    run = controller.Run(str(run_dir))
+    run.cfg["extrinsic_required"] = True
+    rows, stat = run.ledger()
+    hist = controller.load_history(run, run.artifacts(), rows)
+    cert, tables = controller.certificate(run, hist, rows, stat)
+    assert cert["stop"] is True
+    assert extrinsic.EXTRINSIC_TABLE not in tables
+    assert cert["certified"] is False
+    # Corrupt/truncated sidecar must also fail to certify
+    extr_path = run_dir / "ledger" / "extr-v02-n0001.jsonl"
+    extr_path.write_text("{not valid json\n")
+    cert2, tables2 = controller.certificate(run, hist, rows, stat)
+    assert extrinsic.EXTRINSIC_TABLE not in tables2
+    assert cert2["certified"] is False
+    # resolve_ledger_run_args propagates --set extrinsic_required=true and refuses false
+    _, extr_toks = rundir.resolve_ledger_run_args("", add_extrinsic=True, use_osg=False, pilots=1)
+    assert "--set" in extr_toks and "extrinsic_required=true" in extr_toks
+    with pytest.raises(SystemExit, match="extrinsic_required=false"):
+        rundir.resolve_ledger_run_args("--set extrinsic_required=false", add_extrinsic=True, use_osg=False, pilots=1)

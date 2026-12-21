@@ -163,3 +163,15 @@ def selection_schedule(specs, placements):
             raise ValueError("--cip-placement-select needs an RF and GP pair and one valid budget per iteration")
         selected[it] = Placement(it, "selected", count, 0)
     return selected
+
+
+def puff_schedule(specs, start, stop):
+    requests = {}
+    for spec in specs:
+        if not re.fullmatch(r"[0-9]+:[0-9]+:[0-9]+", spec):
+            raise ValueError(f"invalid --cip-placement-puff {spec}")
+        it, count, seed = map(int, spec.split(":"))
+        if it in requests or not start + 2 <= it < stop or count < 1:
+            raise ValueError("targeted puff needs one positive budget after a measured CIP grid")
+        requests[it] = Placement(it, "puff", count, 0), seed
+    return requests
