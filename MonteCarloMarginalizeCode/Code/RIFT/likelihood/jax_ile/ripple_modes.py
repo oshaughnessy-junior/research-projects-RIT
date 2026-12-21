@@ -91,7 +91,11 @@ class RippleXPHMModes:
 
     def modes_at(self, fpos, m1, m2, chi1, chi2):
         """(h_lm(+f), h_lm(-f)) at positive frequencies fpos, each (K, len(fpos))."""
-        X = self._X
+        seeds = self.coprecessing_seeds(fpos, m1, m2, chi1, chi2)
+        return self.twist_seeds(fpos, m1, m2, chi1, chi2, seeds)
+
+    def coprecessing_seeds(self, fpos, m1, m2, chi1, chi2):
+        """Positive-frequency co-precessing seeds in Ripple twistup order."""
         Mf = fpos * self._msec(m1, m2)
         Mtot = m1 + m2
         amp0 = Mtot * self._MRSUN * Mtot * self._MTSUN / (self.dist_mpc * self._MPC)
@@ -102,7 +106,12 @@ class RippleXPHMModes:
         pwf = self._pwf22(m1, m2, chi1[2], chi2[2], self.fref, msa_SAv2=msa[15],
                           msa_S1L_pav=msa[32], msa_S2L_pav=msa[33])
         hd = self._gethlm(Mf, pwf, phi0=0.0, ell_mm_pairs=pairs)
-        seeds = jnp.stack([(-1 if l % 2 else 1) * hd[(l, m)] for (l, m) in pairs]) * amp0
+        return jnp.stack([(-1 if l % 2 else 1) * hd[(l, m)] for (l, m) in pairs]) * amp0
+
+    def twist_seeds(self, fpos, m1, m2, chi1, chi2, seeds):
+        """Inertial modes from resident seeds, including the native view rotation."""
+        X = self._X
+        Mf = fpos * self._msec(m1, m2)
         # One-hot harmonics keyed on a traced mode index J, vmapped over J: the
         # precession angles do not depend on J, so they are computed once.
         code = {lm: k for k, lm in enumerate(self.lms)}
@@ -150,3 +159,27 @@ def reduce_qvu(h, data_fd, weights, delta_f, n_shift, n_window):
     u = 2.0 * delta_f * (jnp.conj(h) @ hw.T)
     v = 2.0 * delta_f * (jnp.conj(conj_modes(h)) @ hw.T)
     return q.T, u, v
+
+def reduce_rotated_qvu(h, rotation, data_fd, weights, delta_f, n_shift, n_window, radius):
+    """Rotate reduced quantities on an even, centered grid with compact PSD support.
+
+    radius (static bins) defines the inclusive band around DC. Weights outside
+    this interval must be zero. The caller supplies a frequency-independent
+    linear mode map including any complex scale. Q has shape (n_window, K).
+    """
+    n = h.shape[-1]
+    if n % 2 or not 0 <= radius < n // 2 or not 0 < n_window <= n:
+        raise ValueError("need even FFT length, interior radius and valid window")
+    mid = n // 2
+    band = slice(mid - radius, mid + radius + 1)
+    rows = h[:, band]
+    weighted = rows * weights[None, band]
+    u = rows.conj() @ weighted.T
+    # V uses the frequency reflection without conjugation. DC is its own partner.
+    v = rows[:, ::-1] @ weighted.T
+    full = jnp.fft.ifft(2.0 * h.conj() * data_fd * weights, axis=-1)
+    idx = (n_shift + jnp.arange(n_window)) % n
+    q = full[:, idx].T * ((1 - 2 * (idx & 1)) * (n * delta_f))[:, None]
+    return (q @ rotation.conj().T,
+            (2.0 * delta_f) * rotation.conj() @ u @ rotation.T,
+            (2.0 * delta_f) * rotation @ v @ rotation.T)

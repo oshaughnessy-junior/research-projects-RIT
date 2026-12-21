@@ -11,6 +11,8 @@ set -euo pipefail
 # scheduler.resource profile drives; it needs pyyaml, not asimov.
 python -m pytest -q \
     MonteCarloMarginalizeCode/Code/test/asimov_integration \
+    MonteCarloMarginalizeCode/Code/test/test_asimov_calibration_stage.py \
+    MonteCarloMarginalizeCode/Code/test/test_asimov_staged_submit.py \
     MonteCarloMarginalizeCode/Code/test/test_asimov_compatibility.py \
     MonteCarloMarginalizeCode/Code/test/test_asimov_bootstrap_source.py \
     MonteCarloMarginalizeCode/Code/test/test_eccentric_bootstrap.py \

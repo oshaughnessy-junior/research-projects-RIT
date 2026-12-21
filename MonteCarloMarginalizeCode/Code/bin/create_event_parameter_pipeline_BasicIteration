@@ -72,20 +72,22 @@ import json
 from RIFT.misc.dag_utils_generic import pipeline
 
 import RIFT.misc.dag_utils_generic as dag_utils
-from RIFT.misc import cip_pipeline
+from RIFT.misc import cip_pipeline, cip_placement
 from RIFT.misc import extrinsic_stage
 from RIFT.misc.dag_utils_generic import mkdir
 from RIFT.misc.dag_utils_generic import which
 
 
-def add_batch_ILE_nodes_to_dag(my_dag,my_ile_job,my_parent_node, my_child_node, n_max, n_group, it, n_retries=3,it_start=0,convert_psd_node_list=[],node_list_dict={},extra_parent_nodes=None):
+def add_batch_ILE_nodes_to_dag(my_dag,my_ile_job,my_parent_node, my_child_node, n_max, n_group, it, n_retries=3,it_start=0,convert_psd_node_list=[],node_list_dict={},extra_parent_nodes=None,n_points=None,seed_prefixes=None):
     if extra_parent_nodes is None:
         extra_parent_nodes = []
     for event in np.arange(n_max): 
         ile_node = pipeline.CondorDAGNode(my_ile_job)
         ile_node.set_retry(n_retries)
         ile_node.add_macro("macroevent", event*n_group)
-        ile_node.add_macro("macrongroup", n_group)
+        if seed_prefixes is not None:
+            ile_node.add_macro("macroplacementseed", next(seed_prefixes))
+        ile_node.add_macro("macrongroup", n_group if n_points is None else min(n_group, n_points - event*n_group))
         ile_node.add_macro("macroiteration", it)
         ile_node.add_macro("macroiterationprev", it-1)   # Option C cal-pilot seed path
         if not(my_parent_node is None):
@@ -239,6 +241,14 @@ parser.add_argument("--working-directory",default="./")
 parser.add_argument("--input-grid",default="overlap-grid.xml.gz")
 parser.add_argument("--cip-args",default=None,help="filename of args_cip.txt file  which holds CIP arguments.  Should NOT conflict with arguments auto-set by this DAG ... in particular, i/o arguments will be modified. ")
 parser.add_argument("--cip-args-list",default=None,help="filename of args_cip_list.file, which holds CIP arguments.  Overrides cip-args if present. One CIP_n.sub file is created for each line in the file, which is used for an integer m iterations, where m is the first item of each line (normally 'X' in CIP)")
+parser.add_argument("--cip-placement-puff", action="append", default=[], metavar="ITER:COUNT:SEED",
+                    help="Add residual-targeted BBH puff children from the preceding measured primary grid")
+parser.add_argument("--cip-placement-select", action="append", default=[], metavar="ITER:COUNT",
+                    help="Select COUNT new ILE points jointly from bounded RF and GP placement grids")
+parser.add_argument("--cip-placement-training-box", action="store_true",
+                    help="Restrict auxiliary draws to each fit coordinate's observed range")
+parser.add_argument("--cip-placement", action="append", default=[],
+                    metavar="ITER:MODEL:COUNT[:RANK]", help=cip_placement.HELP)
 parser.add_argument("--cip-explode-jobs",default=None,type=int,help="Number of CIP jobs to use to use in parallel to produce posterior samples for each iteration. Code will generate a fit first, save it, use this number of workers in parallel to generate samples, and then consolidates the samples together. Note that --n-output-samples and --n-eff are NOT adjusted ... if the user wants to adaptively fix the resolution, that needs to be controlled at a higher level")
 parser.add_argument("--cip-explode-jobs-last",default=None,type=int,help="Like cip_explode_jobs, but ONLY for last batch. Only applies if using --cip-args-list. Note does NOT adjust control settinggs like n-eff, n-max, so you will need to do this in outside control tools")
 parser.add_argument("--cip-n-eff-last",default=None,type=int,help="If set, the --n-eff of the final-iteration CIP workers when --last-iteration-extrinsic is set. Replaces the default, last_iteration_extrinsic_nsamples/cip_explode_jobs_last; --n-output-samples per worker keeps that default. pseudo_pipe passes --internal-cip-neff-internal-last here. Default unset (no change).")
@@ -375,6 +385,13 @@ parser.add_argument("--use-bw-psd",action='store_true',help="Use BW PSD, attempt
 parser.add_argument("--use-full-submit-paths",action='store_true',help="DAG created has full paths to submit files generated. Note this is implemented on a per-file/as-needed basis, mainly to facilitate using this dag as an external subdag")
 parser.add_argument("--auto-fit-config", default=None, help="Original production INI containing the optional [rift-auto-fit] terminal compression block")
 opts=  parser.parse_args()
+if opts.cip_placement_select and not opts.cip_placement:
+    parser.error("--cip-placement-select requires --cip-placement")
+if opts.cip_placement_training_box and not opts.cip_placement:
+    parser.error("--cip-placement-training-box requires --cip-placement")
+placement_enabled = bool(opts.cip_placement or opts.cip_placement_puff)
+if placement_enabled:
+    opts.working_directory = os.path.abspath(opts.working_directory)
 from RIFT.compression.workflow import preflight as auto_fit_preflight
 auto_fit_settings = auto_fit_preflight(opts.auto_fit_config, opts.working_directory,
     extrinsic=opts.last_iteration_extrinsic, distance_reweighting=opts.comov_distance_reweighting)
@@ -463,9 +480,10 @@ os.chdir(opts.working_directory)
 # working_dir_inside_local is for jobs on local nodes
 if opts.use_singularity or opts.use_osg:
     working_dir_inside = "./" # all files on the remote machine are in the current directory
-    if opts.use_osg_cip:
-        working_dir_inside_cip = "./"
-        out_dir_inside_cip = "./"
+# CIP may use the OSG sandbox independently of the ILE pool.
+if opts.use_osg_cip:
+    working_dir_inside_cip = "./"
+    out_dir_inside_cip = "./"
 
 singularity_image = None
 if opts.use_singularity:
@@ -567,7 +585,14 @@ ile_args = ' '.join(ile_args.split(' ')[1:])
 ile_args=ile_args.rstrip()
 if opts.request_gpu_ILE or opts.request_xpu_ILE:
     ile_args+=" --vectorized --gpu "  # append this
-if opts.ile_n_events_to_analyze > 1:
+if placement_enabled:
+    # Keep both sets of likelihoods on the same NoLoop implementation
+    # even on workers where CuPy cannot load.
+    try:
+        ile_args = cip_placement.check_ile(ile_args)
+    except ValueError as exc:
+        parser.error(str(exc))
+if opts.ile_n_events_to_analyze > 1 or (placement_enabled and (opts.ile_n_events_to_analyze_first or 1) > 1):
     ile_args+= " --n-events-to-analyze  $(macrongroup) " # + str(opts.ile_n_events_to_analyze)
 #ile_args += ' --soft-fail-event-range '  #important in case event is out of range. Simply exit NO ...not backwards compatible
 print("ILE", ile_args)
@@ -870,7 +895,7 @@ if opts.ile_condor_commands and os.path.exists(opts.ile_condor_commands):
     # reset to None if none provided
     if len(ile_condor_commands) < 1:
         ile_condor_commands = None
-if (opts.ile_n_events_to_analyze > 1) and (exe is None):
+if ile_exe is None and (placement_enabled or opts.ile_n_events_to_analyze > 1 or _use_hpip_pipeline):
     ile_exe = dag_utils.which("integrate_likelihood_extrinsic_batchmode")
 output_file_names = None
 request_disk=opts.ile_request_disk
@@ -991,7 +1016,7 @@ if  (opts.last_iteration_extrinsic):
         transfer_file_names_extr.append('../overlap-grid-$(macroiteration).{}'.format(grid_suffix))
     if opts.use_singularity or opts.use_osg:
         transfer_file_names_extr = [name.replace('../'+ordinary_grid_base+'-$(macroiteration).{}'.format(grid_suffix), '../overlap-grid-$(macroiteration).{}'.format(grid_suffix)) for name in transfer_file_names_extr]
-    ileExtr_job, ileExtr_job_name = dag_utils.write_ILE_sub_simple(tag='ILE_extr',log_dir=None,arg_str=ile_args_extr,output_file="EXTR_out.xml",simple_unique=True,ncopies=1,exe=ile_exe,transfer_files=transfer_file_names_extr,request_memory=opts.request_memory_ILE*2,request_gpu=opts.request_gpu_ILE,request_cross_platform=opts.request_xpu_ILE,use_cvmfs_frames=opts.use_cvmfs_frames,request_disk=request_disk,use_singularity=opts.use_singularity,singularity_image=singularity_image,use_osg=opts.use_osg,simple_osg_requirements=opts.use_osg_simple_requirements,use_oauth_files=opts.use_oauth_files,frames_dir=opts.frames_dir,cache_file=opts.cache_file)
+    ileExtr_job, ileExtr_job_name = dag_utils.write_ILE_sub_simple(tag='ILE_extr',log_dir=None,arg_str=ile_args_extr,output_file="EXTR_out.xml",simple_unique=True,ncopies=1,exe=ile_exe,transfer_files=transfer_file_names_extr,request_memory=opts.request_memory_ILE*2,request_gpu=opts.request_gpu_ILE,request_cross_platform=opts.request_xpu_ILE,use_cvmfs_frames=opts.use_cvmfs_frames,request_disk=request_disk,use_singularity=opts.use_singularity,singularity_image=singularity_image,use_osg=opts.use_osg,simple_osg_requirements=opts.use_osg_simple_requirements,use_oauth_files=opts.use_oauth_files,frames_dir=opts.frames_dir,cache_file=opts.cache_file,condor_commands=ile_condor_commands)
     ileExtr_job.add_condor_cmd("initialdir",opts.working_directory+"/iteration_$(macroiteration)_ile")
     ileExtr_job.set_log_file(opts.working_directory+"/iteration_$(macroiteration)_ile/logs/ILEextr-$(macroevent)-$(cluster)-$(process).log")
     ileExtr_job.set_stderr_file(opts.working_directory+"/iteration_$(macroiteration)_ile/logs/ILEextr-$(macroevent)-$(cluster)-$(process).err")
@@ -1294,8 +1319,17 @@ ln -sf "${target}" "${alias}"
     alias_grid_job.write_sub_file()
 
 
+try:
+    puff_requests = cip_placement.puff_schedule(opts.cip_placement_puff, it_start, opts.n_iterations)
+except ValueError as exc:
+    parser.error(str(exc))
+if puff_requests and (not puff_args or opts.ile_deduplicate_grid or opts.use_eccentricity
+                      or opts.use_hyperbolic or opts.use_tabular_eos_file):
+    parser.error("--cip-placement-puff requires ordinary puff arguments and unmodified vacuum BBH grids")
+freeze_args = "".join(f" --internal-puff-grid {it-1}" for it in puff_requests)
+
 ##   Fit job: default case
-cip_args_base = cip_args
+cip_args_base = cip_args + freeze_args
 cip_request_disk=opts.general_request_disk
 if opts.cip_request_disk:
     cip_request_disk = opts.cip_request_disk
@@ -1337,7 +1371,7 @@ if opts.cip_explode_jobs:
     print(" Exploding stage 1, with  ",opts.cip_explode_jobs, " workers producing samples ")
     # The saved stage can request its own fit output. Only the builder's
     # shared fit should turn into a worker input.
-    cip_args_base = cip_args
+    cip_args_base = cip_args + freeze_args
     if not opts.cip_explode_jobs_flat:
         cip_args_base += " --fit-load-gp " + out_dir_inside_cip + "/my_fit.pkl"
     n_explode =opts.cip_explode_jobs
@@ -1513,7 +1547,7 @@ else:
     cip_job_list = []
     for indx in np.arange(len(cip_args_lines)):
 #        out_dir_base = opts.working_directory
-        cip_args_extra = ""
+        cip_args_extra = freeze_args
         cip_args_truncate=''
         # If we are a 'G' iteration, flag to use other executable
         cip_exe_here = None
@@ -1628,6 +1662,164 @@ else:
             cip_args_for_iteration += [None]
             cip_stage_for_iteration += [int(indx)]
 print(" ===> Iteration size ", len(cip_job_list), opts.n_iterations)
+
+
+try:
+    if placement_enabled and opts.ile_post_exe:
+        parser.error("--cip-placement cannot share adaptive ILE postscript counts")
+    placements = cip_placement.schedule(opts.cip_placement, it_start, opts.n_iterations)
+    selections = cip_placement.selection_schedule(opts.cip_placement_select, placements)
+    if placement_enabled:
+        placement_ile_args, placement_seeds = cip_placement.seeded_ile(ile_args_orig, opts.n_copies)
+except ValueError as exc:
+    parser.error(str(exc))
+
+
+if placement_enabled:
+    # Batchmode treats an empty slice as success. Check once before fan-out
+    # and preserve the producer status even when a retry left files behind.
+    check_placement = os.path.join(opts.working_directory, "check_placement.sh")
+    with open(check_placement, "w") as check:
+        check.write("""#!/bin/sh
+[ "$1" = 0 ] || exit 1
+[ -s "$2" ] || { echo "Missing placement grid $2" >&2; exit 1; }
+awk -v n="$4" '
+    !/^#/ && NF { rows++; if ($1 != n || $2 != n) bad=1 }
+    END { exit (rows != 1 || bad) }
+' "$3" || { echo "Expected $4 placement draws in $3" >&2; exit 1; }
+""")
+    os.chmod(check_placement, 0o755)
+
+
+def write_placement_fit(lane):
+    source = lane.iteration - 1
+    if (source >= len(cip_args_for_iteration) or cip_args_for_iteration[source] is None
+            or (cip_args_lines is not None and cip_stage_for_iteration[source] in creating_G_list)):
+        parser.error("--cip-placement needs a preceding ordinary CIP stage")
+    try:
+        args = cip_placement.arguments(cip_args_for_iteration[source], lane,
+                                       training_box=opts.cip_placement_training_box or lane.iteration in selections)
+        if lane.iteration in selections:
+            args += " --internal-placement-committee"
+    except ValueError as exc:
+        parser.error(str(exc))
+
+    # Keep annotations, samples and even incidental files outside all worker
+    # joins, evidence collectors and overlap-grid/posterior globs.
+    directory = os.path.join(opts.working_directory, lane.name)
+    os.makedirs(directory, exist_ok=True)
+    gpus = max(int(lane.model.endswith("-cupy")), opts.request_gpus_CIP)
+    fit, _ = dag_utils.write_CIP_sub(
+        tag="CIP_" + lane.name, log_dir=None, arg_str=args, exe=cip_exe,
+        input_net=working_dir_inside_cip + "/all.net", transfer_files=["../all.net"],
+        output=lane.name, out_dir="." if opts.use_osg_cip else directory,
+        request_memory=opts.request_memory_CIP, request_gpus=gpus,
+        require_gpus=opts.require_gpus_CIP, universe=local_worker_universe_cip,
+        no_grid=cip_no_grid, use_osg=opts.use_osg_cip,
+        use_singularity=opts.use_osg_cip and opts.use_singularity,
+        singularity_image=cip_singularity_image, use_simple_osg_requirements=opts.use_osg_cip,
+        use_oauth_files=opts.use_oauth_files)
+    fit.add_condor_cmd("request_disk", cip_request_disk)
+    grid = os.path.join(directory, lane.name + "." + grid_suffix)
+    write_placement_submit(fit, directory, directory + "/cip")
+    return fit, grid
+
+
+def write_placement_measure(lane, grid):
+    grid_arg = os.path.basename(grid) if opts.use_osg or opts.use_singularity else grid
+    measure, _ = dag_utils.write_ILE_sub_simple(
+        tag="ILE_" + lane.name, log_dir=None,
+        arg_str=f"{placement_ile_args} {sim_grid_flag} {grid_arg} ",
+        output_file="CME_" + lane.name + "_out.xml", ncopies=opts.n_copies, exe=ile_exe,
+        transfer_files=list(transfer_file_names_ile_base) + [grid],
+        request_memory=opts.request_memory_ILE, request_disk=request_disk,
+        request_gpu=opts.request_gpu_ILE, request_cross_platform=opts.request_xpu_ILE,
+        use_singularity=opts.use_singularity, singularity_image=singularity_image,
+        use_osg=opts.use_osg, simple_osg_requirements=opts.use_osg_simple_requirements,
+        frames_dir=opts.frames_dir, cache_file=opts.cache_file,
+        use_cvmfs_frames=opts.use_cvmfs_frames, use_oauth_files=opts.use_oauth_files,
+        max_runtime_minutes=opts.ile_runtime_max_minutes,
+        condor_commands=ile_condor_commands, ile_profiles=True)
+    ile_dir = opts.working_directory + "/iteration_$(macroiteration)_ile"
+    write_placement_submit(measure, ile_dir, ile_dir + "/logs/" + lane.name + "-$(macroevent)")
+    return measure
+
+
+def write_placement_submit(job, cwd, log):
+    job.add_condor_cmd("initialdir", cwd)
+    prefix = log + "-$(cluster)-$(process)"
+    job.set_log_file(prefix + ".log")
+    job.set_stderr_file(prefix + ".err")
+    job.set_stdout_file(prefix + ".out")
+    if opts.use_full_submit_paths:
+        job.set_sub_file(os.path.join(opts.working_directory, job.get_sub_file()))
+    _add_hpip_condor_env(job)
+    job.write_sub_file()
+
+
+def targeted_puff(lane, seed, parent):
+    it = int(lane.iteration)
+    for source in (it - 2, it - 1):
+        if (cip_args_for_iteration[source] is None or
+                (cip_args_lines is not None and cip_stage_for_iteration[source] in creating_G_list)):
+            parser.error("targeted puff requires ordinary CIP stages")
+    args = shlex.split(puff_stage_args[cip_stage_for_iteration[it-1]] if puff_stage_args else puff_args)
+    reserved = ("--inj-file", "--inj-file-out", "--covariance-inj-file", "--random-seed")
+    for token in args:
+        flag = token.partition("=")[0]
+        if flag.startswith("--") and any(option.startswith(flag) for option in reserved):
+            parser.error("targeted puff controls its own input, output and seed")
+    directory = os.path.join(opts.working_directory, lane.name)
+    os.makedirs(directory, exist_ok=True)
+    grid = os.path.join(directory, lane.name + "." + grid_suffix)
+    # The ordinary ILE may evaluate only an interleaved prefix of all
+    # worker exports. Its last batch uses the full group size.
+    group = opts.ile_n_events_to_analyze
+    limit = len(cip_pipeline.worker_partition(opts.n_samples_per_job, group)) * group
+    config = os.path.join(directory, "puff_config.json")
+    exe = which("util_TargetPuffBatch.py")
+    native = opts.puff_exe or which("util_ParameterPuffball.py")
+    if not exe or not native:
+        parser.error("targeted puff requires util_TargetPuffBatch.py and util_ParameterPuffball.py")
+    with open(config, "w") as stream:
+        json.dump(dict(root=opts.working_directory, output=grid, suffix=grid_suffix,
+                       iteration=it, count=lane.count, seed=seed, limit=limit, digits=opts.clean_ile_intrinsic_digits,
+                       workers=bool(opts.cip_explode_jobs), copies=opts.n_copies, exe=native, args=args), stream)
+    return placement_node(lane, grid, exe, " --config " + config, [parent])
+
+
+def selected_proposal(lane, proposals):
+    root = opts.working_directory
+    directory = os.path.join(root, lane.name)
+    os.makedirs(directory, exist_ok=True)
+    grid = os.path.join(directory, lane.name + "." + grid_suffix)
+    args = (f" --archive {root}/all.net --primary {root}/overlap-grid-{lane.iteration}.{grid_suffix}"
+            f" --output {grid} --count {lane.count} --digits {opts.clean_ile_intrinsic_digits}")
+    for source, _, path in proposals:
+        args += f" --{source.model.split('-')[0]} {path} --{source.model.split('-')[0]}-count {source.count}"
+    exe = which('util_SelectPlacement.py')
+    if not exe:
+        raise RuntimeError("Missing util_SelectPlacement.py")
+    return placement_node(lane, grid, exe, args, [parent for _, parent, _ in proposals])
+
+
+def placement_node(lane, grid, exe, args, parents):
+    root = opts.working_directory
+    directory = os.path.dirname(grid)
+    job, _ = dag_utils.write_convert_sub(tag=lane.name, exe=exe, file_input='', arg_str=args,
+        out_dir=root, universe=local_worker_universe, no_grid=no_worker_grid)
+    job.add_condor_cmd("request_memory", opts.request_memory_CIP)
+    if opts.condor_containerize_nonworker and singularity_image:
+        job.add_condor_cmd('+SingularityImage','"'+nonworker_singularity_image+'"')
+    write_placement_submit(job, directory, directory + "/select")
+    node = pipeline.CondorDAGNode(job)
+    for parent in parents:
+        node.add_parent(parent)
+    node.set_retry(opts.general_retries)
+    dag.add_node(node)
+    return lane, node, grid
+
+
 
 # Dedicated terminal prior-normalization job.  It reuses the final iteration's
 # physical CIP arguments but runs independently with L=1.  Only the terminal
@@ -1847,6 +2039,7 @@ if opts.calibration_reweighting:
     # OSG options
     if opts.calibration_reweighting_osg:
         extra_args_dict['use_osg'] =  opts.use_osg
+        extra_args_dict['transfer_files'] = []  # even without optional HDF5 inputs
         extra_args_dict['use_singularity'] =  opts.use_singularity
         extra_args_dict['singularity_image'] = singularity_image
         extra_args_dict['universe'] = 'vanilla'
@@ -1860,12 +2053,18 @@ if opts.calibration_reweighting:
         
     calibration_job, calibration_job_name = dag_utils.write_calibration_uncertainty_reweighting_sub(tag='Calib_reweight',log_dir=None,posterior_file=opts.working_directory+"/extrinsic_posterior_samples.dat",exe=opts.calibration_reweighting_exe,ile_args=ile_args,n_cal=opts.calibration_reweighting_count,use_oauth_files=opts.use_oauth_files,**extra_args_dict)
         
-    if opts.calibration_reweighting_initial_extra_args:
-        # properly handle quoted extra arguments, such as dictionaries of waveform arguments
-        add_str = opts.calibration_reweighting_initial_extra_args
-        add_str = dag_utils.quote_arguments(shlex.split(add_str))
-        calibration_job.add_arg(add_str)
-    if not(opts.calibration_reweighting_batchsize): # single run
+    cal_args = shlex.split(opts.calibration_reweighting_initial_extra_args or "")
+    if opts.calibration_reweighting_osg and opts.use_osg and os.path.isdir("cal_envelopes"):
+        # The transfer writer already supplies the flag for staged envelopes.
+        cal_args = [arg for arg in cal_args if arg != "--use_local_cal_files"]
+    if cal_args:
+        calibration_job.add_arg(dag_utils.quote_arguments(cal_args))
+    if not opts.calibration_reweighting_batchsize:
+        if opts.calibration_reweighting_osg and opts.use_osg:
+            outputs = "weights.dat,reweighted_posterior_samples.dat"
+            if "--dump_cal_realization" in cal_args:
+                outputs += ",weights.extended_posterior"
+            calibration_job.add_condor_cmd("transfer_output_files", outputs)
         calibration_job.set_log_file(opts.working_directory+"/calmarg/logs/calibration-$(cluster)-$(process).log")
         calibration_job.set_stderr_file(opts.working_directory+"/calmarg/logs/calibration-$(cluster)-$(process).err")
         calibration_job.set_stdout_file(opts.working_directory+"/calmarg/logs/calibration-$(cluster)-$(process).out")
@@ -2186,6 +2385,41 @@ for it in np.arange(it_start,opts.n_iterations):
         #     dag.add_node(ile_node)
         #     ile_node_list_per_iteration[it].append(ile_node)
         
+    # Run only after the previous convergence barrier. Unify cannot
+    # overwrite all.net until every placement ILE has joined consolidation.
+    proposals = []
+    for lane in placements.get(it, ()):
+        fit, grid = write_placement_fit(lane)
+        proposal = pipeline.CondorDAGNode(fit)
+        proposal.add_parent(parent_fit_node)
+        proposal.add_macro("macroiteration", it - 1)
+        proposal.add_macro("macroiterationnext", it)
+        proposal.set_retry(opts.general_retries)
+        dag.add_node(proposal)
+        status = {"htcondor": "$RETURN", "glue": "$RETURN", "local": "$(RETURN)"}
+        backend = dag_utils.current_backend_name()
+        if backend in status:
+            annotation = grid[:-len(grid_suffix) - 1] + "+annotation_export.dat"
+            dag.add_script_post(proposal, check_placement, status[backend], grid,
+                                annotation, str(lane.count))
+        proposals.append((lane, proposal, grid))
+    if it in selections:
+        proposals = [selected_proposal(selections[it], proposals)]
+    if it in puff_requests:
+        proposals.append(targeted_puff(*puff_requests[it], parent_fit_node))
+    for lane, proposal, grid in proposals:
+        measure = write_placement_measure(lane, grid)
+        barriers = []
+        if calpilot_job:
+            barriers.append(calpilot_node_per_iteration.get(it - 1))
+        if extrconsolidate_job:
+            barriers.append(extrconsolidate_node_per_iteration.get(it - 1))
+        batches = cip_pipeline.worker_partition(lane.count, n_group_here)
+        add_batch_ILE_nodes_to_dag(
+            dag, measure, proposal, con_node, len(batches), n_group_here, it,
+            n_retries=opts.ile_retries, node_list_dict=ile_node_list_per_iteration,
+            extra_parent_nodes=barriers, n_points=lane.count, seed_prefixes=placement_seeds)
+
     if fetch_args:
       if not(it==it_start and opts.first_iteration_jumpstart):   # if on first iteration ,don't do this for jumpstart 
         print(" Fetching active for iteration ", it)  # must fetch before we can do the job

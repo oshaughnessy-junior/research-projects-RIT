@@ -9,6 +9,7 @@ import stat
 import subprocess
 import shutil
 import tempfile
+from urllib.parse import unquote, urlparse
 from pathlib import Path
 
 from ligo.gracedb.rest import HTTPError
@@ -502,7 +503,158 @@ class Rift(Pipeline):
         self.production.meta["job id"] = int(cluster)
         self.production.status = "processing"
 
+    def _stage_calibration(self):
+        return self.production.meta.get("scheduler", {}).get("stage calibration") is True
+
+    def _scheduler_environment(self):
+        """Scope the complete scheduler environment to each builder or DAGMan invocation."""
+        scheduler = self.production.meta.get("scheduler", {})
+        env = os.environ.copy()
+        user = self.production.meta.get("user")
+        if user:
+            env["LIGO_USER_NAME"] = str(user)
+        if "accounting group" in scheduler:
+            env["LIGO_ACCOUNTING"] = str(scheduler["accounting group"])
+        if "avoid hosts" in scheduler:
+            env["RIFT_AVOID_HOSTS"] = ",".join(scheduler["avoid hosts"])
+        if "gpu architectures" in scheduler:
+            env["RIFT_REQUIRE_GPUS"] = "&&".join(
+                '(DeviceName=!="{}")'.format(name) for name in scheduler["gpu architectures"])
+        if "extra condor require true" in scheduler:
+            env["RIFT_BOOLEAN_LIST"] = ",".join(scheduler["extra condor require true"])
+        if "singularity image" in scheduler:
+            env["SINGULARITY_RIFT_IMAGE"] = str(scheduler["singularity image"])
+            env["SINGULARITY_BASE_EXE_DIR"] = str(scheduler["singularity base exe directory"])
+        for key, value in scheduler.get("environment variables", {}).items():
+            if not isinstance(key, str) or not key or "=" in key or "\0" in key + str(value):
+                raise PipelineException("Invalid scheduler environment variable",
+                                        production=self.production.name)
+            env[key] = str(value)
+        env.pop("RIFT_ASIMOV_STAGE_BILBY", None)
+        if self._stage_calibration():
+            env["RIFT_ASIMOV_STAGE_BILBY"] = "1"
+        return env
+
+    def _configure_staged_calibration(self):
+        """Use an explicit input or the one Bilby analysis selected by needs."""
+        meta = self.production.meta
+        scheduler = meta["scheduler"]
+        cal = meta.get("sampler", {}).get("likelihood", {}).get("calibration", {})
+        if not (scheduler.get("osg") is True and
+                scheduler.get("pipeline", {}).get("calibration-reweighting-osg") is True
+                and cal and cal.get("sample") is True):
+            raise PipelineException("Staged calibration requires OSG calibration and sampling",
+                                    production=self.production.name)
+        try:
+            if cal.get("bilby ini file"):
+                source = Path(cal["bilby ini file"])
+            else:
+                needs = self.production.dependencies
+                upstream, = [item for item in self.production.event.productions
+                             if item.name in needs and "bilby" in item.name.lower()]
+                # Bilby uses a flat INI. Asimov's get_configuration() would
+                # parse it as a sectioned ConfigParser file and reject it.
+                if upstream.meta.get("ini"):
+                    source = Path(upstream.meta["ini"])
+                else:
+                    location, = self.production.event.repository.find_prods(
+                        upstream.name, upstream.category)
+                    source = Path(location)
+            if not source.is_file() or not source.stat().st_size:
+                raise ValueError("missing or empty INI: {}".format(source))
+            cal["bilby ini file"] = str(source.resolve())
+        except (OSError, ValueError, TypeError, IndexError) as exc:
+            raise PipelineException("Expected one readable Bilby dependency INI or an explicit "
+                                    "bilby ini file: {}".format(exc),
+                                    production=self.production.name) from exc
+
+    def _check_staged_calibration(self, bind=False):
+        """Bind only on a fresh build. Validate again without rewriting on retries."""
+        if not self._stage_calibration():
+            return
+        root = Path(self.production.rundir).resolve()
+        try:
+            detectors = set(self.production.meta.get("interferometers", []))
+            frames = {}
+            for line in (root / "local.cache").read_text().splitlines():
+                ifo, _, _, _, url = line.split()
+                parsed = urlparse(url)
+                frame = Path(unquote(parsed.path)).resolve(strict=True)
+                if (parsed.scheme not in ("file", "") or parsed.netloc not in ("", "localhost")
+                        or frame.parent != root / "frames_dir" or ifo in frames
+                        or not frame.name.startswith(ifo + "-") or frame.suffix != ".gwf"
+                        or not frame.is_file() or not frame.stat().st_size):
+                    raise ValueError("ambiguous or invalid staged frame: {}".format(line))
+                frames[ifo] = frame
+            if not frames or set(frames) != detectors:
+                raise ValueError("staged frames do not match the interferometers")
+            for ifo in detectors:
+                envelope = root / "cal_envelopes" / (ifo + ".txt")
+                if envelope.resolve() != envelope or not envelope.is_file() or not envelope.stat().st_size:
+                    raise ValueError("missing staged envelope for {}".format(ifo))
+                if not bind and not (root / (ifo + "-psd.xml.gz")).stat().st_size:
+                    raise ValueError("empty staged PSD for {}".format(ifo))
+            ini = root / "bilby-calibration.ini"
+            if ini.is_symlink() or ini.stat().st_nlink != 1:
+                raise ValueError("expected a private calibration INI")
+            pickle_job = (root / "Bilby_pickle.sub").read_text()
+            if str(ini) not in pickle_job.replace('"', ' ').split() or "--data-dict" in pickle_job:
+                raise ValueError("Bilby job must use the staged INI without overriding data-dict")
+            job = (root / "Calib_reweight.sub").read_text()
+
+            def field(name):
+                value, = re.findall(r"(?im)^" + re.escape(name) + r"[ \t]*=[ \t]*(.*)$", job)
+                if not value.strip():
+                    raise ValueError("empty calibration field " + name)
+                return value.strip()
+
+            transfers = [Path(item.strip()) for item in field("transfer_input_files").split(",")]
+            inputs = {item.name for item in transfers}
+            envelopes = [item for item in transfers if item.name == "cal_envelopes"]
+            if len(envelopes) != 1 or (root / envelopes[0]).resolve() != root / "cal_envelopes":
+                raise ValueError("incorrect calibration envelope transfer")
+            expected = {"cal_envelopes", "calmarg_data_dump.pickle", "extrinsic_posterior_samples.dat"}
+            if (not expected.issubset(inputs) or field("should_transfer_files").upper() != "YES"
+                    or "--use_local_cal_files" not in field("arguments").split()):
+                raise ValueError("incomplete calibration sandbox")
+            if field("universe").lower() == "container":
+                field("container_image")
+            else:
+                field("MY.SingularityImage")
+            args = field("arguments").replace('"', ' ').split()
+            outputs = {name.strip() for name in field("transfer_output_files").split(",")}
+            merge = root / "CAL_REWEIGHT_COMBINE.sub"
+            if "--start_index" in args or "--end_index" in args:
+                if (not {"--start_index", "--end_index"}.issubset(args)
+                        or outputs != {"weight_files"} or "weight_files/" not in merge.read_text()):
+                    raise ValueError("missing calibration batch or weight merge")
+            else:
+                required = {"weights.dat", "reweighted_posterior_samples.dat"}
+                if "--dump_cal_realization" in args:
+                    required.add("weights.extended_posterior")
+                if outputs != required or merge.exists():
+                    raise ValueError("invalid single-job calibration outputs")
+            data = ",".join("{}:{}".format(k, frames[k]) for k in sorted(frames))
+            original = ini.read_text()
+            staged = {ifo + ":" + str(root / "cal_envelopes" / (ifo + ".txt")) for ifo in detectors}
+            mappings = re.findall(r"(?im)^[ \t]*spline-calibration-envelope-dict[ \t]*=[ \t]*\{([^\n]*)\}$", original)
+            if len(mappings) != 1 or sorted(mappings[0].split(",")) != sorted(staged):
+                raise ValueError("expected exactly the staged calibration envelopes")
+            updated, count = re.subn(r"(?im)^[ \t]*data-dict[ \t]*=[^\n]*$",
+                                     lambda _: "data-dict={ " + data + ", }", original)
+            if count != 1 or (not bind and original != updated):
+                raise ValueError("expected one data-dict matching the staged frames")
+            if bind:
+                ini.write_text(updated)
+        except (OSError, ValueError) as exc:
+            raise PipelineException("RIFT staged calibration: {}".format(exc),
+                                    production=self.production.name) from exc
+
     def before_submit(self):
+        # The builder already truncated and staged these frames for OSG. Never
+        # replace their cache with a dependency's original frame paths.
+        if self._stage_calibration():
+            return
         # Check for dependencies (mainly for cache files from gwdata)
         productions = {}
         if self.production.dependencies:
@@ -846,12 +998,12 @@ class Rift(Pipeline):
             raise PipelineException("Cannot read {}: {}".format(ini, error),
                                     production=self.production.name) from error
 
-    def _family_image(self, ini):
+    def _family_image(self, ini, env=None):
         """The image setting pseudo_pipe will use: the environment, else ``ini``."""
-        image = os.environ.get("SINGULARITY_RIFT_IMAGE")
+        image = (os.environ if env is None else env).get("SINGULARITY_RIFT_IMAGE")
         return self._ini_pseudo_pipe_setting(ini, "singularity_rift_image") if image is None else image
 
-    def _apply_resource_profile(self, ini, dryrun=False):
+    def _apply_resource_profile(self, ini, dryrun=False, env=None):
         """Plan ILE matching from the resource profile; return (ini to build from, plan).
 
         Sets RIFT_REQUIRE_GPUS to the planned expression ANDed with any
@@ -872,7 +1024,7 @@ class Rift(Pipeline):
         # check_built_run tests the result; this says why before any build.
         overrides = [key for key in (ile.get("condor commands") or {})
                      if re.sub(r"^(\+|my\.)|_", "", str(key).strip().lower()) in ("requestmemory", "requiregpus")]
-        image = self._family_image(ini)
+        image = self._family_image(ini, env)
         if container_manifest.is_container_manifest(image):
             # pseudo_pipe resolves a relative manifest from the run directory, which
             # does not exist yet, so resolve the path before testing it.
@@ -898,7 +1050,7 @@ class Rift(Pipeline):
         except resource_profile.ResourceProfileError as error:
             raise PipelineException("Resource profile: {}".format(error),
                                     production=self.production.name) from error
-        user = os.environ.get("RIFT_REQUIRE_GPUS")
+        user = (os.environ if env is None else env).get("RIFT_REQUIRE_GPUS")
         if user is None:
             # pseudo_pipe reads the ini requirement only when the environment has none.
             user = self._ini_pseudo_pipe_setting(ini, "ile_require_gpus")
@@ -1026,7 +1178,9 @@ class Rift(Pipeline):
                 self.logger.info(f"Saved at {saveloc}")
         # calmarg: find bilby ini file if needed
         self.logger.info(" About to check for calmarg ")
-        if 'likelihood' in self.production.meta['sampler']:
+        if self._stage_calibration():
+            self._configure_staged_calibration()
+        elif 'likelihood' in self.production.meta['sampler']:
                 if 'calibration' in self.production.meta['sampler']['likelihood']:
                     if 'sample' in self.production.meta['sampler']['likelihood']['calibration'] and not('bilby ini file' in self.production.meta['sampler']['likelihood']['calibration']):
                         
@@ -1144,54 +1298,11 @@ class Rift(Pipeline):
 
         self._validate_builder_paths(ini)
 
-        if self.production.get_meta("user"):
-            user = self.production.get_meta("user")
-        else:
-            user = config.get("condor", "user")
-            self.production.set_meta("user", user)
+        if not self.production.get_meta("user"):
+            self.production.set_meta("user", config.get("condor", "user"))
+        build_env = self._scheduler_environment()
 
-        os.environ["LIGO_USER_NAME"] = f"{user}"
-        os.environ[
-            "LIGO_ACCOUNTING"
-        ] = f"{self.production.meta['scheduler']['accounting group']}"
-        if 'avoid hosts' in self.production.meta['scheduler']:
-            val = ""
-            for name in self.production.meta['scheduler']['avoid hosts']:
-                val += "{},".format(name)
-            if len(val)>0:
-                val = val[:-1] # remove last comma
-            os.environ['RIFT_AVOID_HOSTS'] = val
-        if 'gpu architectures' in self.production.meta['scheduler']:
-            val =""
-            for name in self.production.meta['scheduler']['gpu architectures']:
-                val += '(DeviceName=!="{}")&&'.format(name)
-            if len(val)>0:
-                val = val[:-2] # remove last two and
-            os.environ['RIFT_REQUIRE_GPUS'] = val
-        if 'extra condor require true' in self.production.meta['scheduler']:
-            val =""
-            for name in self.production.meta['scheduler']['extra condor require true']:
-                val += "{},".format(name)
-            if len(val)>0:
-                val = val[:-1] # remove last comma
-            os.environ['RIFT_BOOLEAN_LIST'] = val
-            
-        if "singularity image" in self.production.meta["scheduler"]:
-            # Collect the correct information for the singularity image
-            os.environ[
-                "SINGULARITY_RIFT_IMAGE"
-            ] = f"{self.production.meta['scheduler']['singularity image']}"
-            os.environ[
-                "SINGULARITY_BASE_EXE_DIR"
-            ] = f"{self.production.meta['scheduler']['singularity base exe directory']}"
-
-        if 'environment variables' in self.production.meta['scheduler']:
-            dict_like = self.production.meta['scheduler']['environment variables']
-            print(" rift.py :adding environment variables before starting pipeline ", dict_like,type(dict_like))
-            for key in dict_like:
-                os.environ[key] = '{}'.format(dict_like[key])
-
-        ini, resource_plan = self._apply_resource_profile(ini, dryrun=dryrun)
+        ini, resource_plan = self._apply_resource_profile(ini, dryrun=dryrun, env=build_env)
                         
         try:
             calibration = config.get("general", "calibration")
@@ -1340,7 +1451,7 @@ class Rift(Pipeline):
             else:
                 raise PipelineException(
                     f"Unable to find the bootstrapping production for {self.production.name}.",
-                    issue=self.production.event.issue_object,
+                    issue=getattr(self.production.event, "issue_object", None),
                     production=self.production.name,
                 )
 
@@ -1360,12 +1471,11 @@ class Rift(Pipeline):
 
             project_cwd = os.getcwd()
             with set_directory(self.production.event.work_dir):
-                builder = {}
                 if resource_plan is not None:
                     # Builder only: one asimov process builds many productions.
-                    builder["env"] = dict(os.environ, RIFT_REQUIRE_GPUS=resource_plan["require gpus composed"])
+                    build_env["RIFT_REQUIRE_GPUS"] = resource_plan["require gpus composed"]
                 pipe = subprocess.Popen(
-                    command, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, **builder
+                    command, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, env=build_env
                 )
                 out, err = pipe.communicate()
                 # very large amount of information for asimov log !
@@ -1402,6 +1512,7 @@ class Rift(Pipeline):
                     # Capture only after a successful build. Asimov can resolve
                     # a relative project root from the caller's working directory.
                     with set_directory(project_cwd):
+                        self._check_staged_calibration(bind=True)
                         self._capture_build_environment()
                     if resource_plan is not None:
                         shutil.copy(os.path.join(os.path.dirname(resource_plan["ini"]), "resource-plan.json"),
@@ -1461,7 +1572,8 @@ class Rift(Pipeline):
         PipelineException
            This will be raised if the pipeline fails to submit the job.
         """
-        self.before_submit()
+        if not dryrun:
+            self.before_submit()
 
         command = [
             "condor_submit_dag",
@@ -1480,12 +1592,14 @@ class Rift(Pipeline):
             print(" ".join(command))
         else:
             self._stage_xml_psds()
+            self._check_staged_calibration()
+            submit_env = self._scheduler_environment()
 
             try:
                 with set_directory(self.production.rundir):
 
                     dagman = subprocess.Popen(
-                        command, stdout=subprocess.PIPE, stderr=subprocess.STDOUT
+                        command, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, env=submit_env
                     )
                     self.logger.info(command) #, production=self.production)
             except FileNotFoundError as exception:
@@ -1496,17 +1610,16 @@ class Rift(Pipeline):
 
             stdout, stderr = dagman.communicate()
 
-            if "submitted to cluster" in str(stdout):
-                cluster = re.search(
-                    r"submitted to cluster ([\d]+)", str(stdout)
-                ).groups()[0]
+            receipt = re.search(r"submitted to cluster ([0-9]+)", str(stdout))
+            if dagman.returncode == 0 and receipt:
+                cluster = receipt.group(1)
                 self.production.status = "running"
                 self.production.job_id = int(cluster)
                 return cluster, PipelineLogger(stdout)
             else:
                 raise PipelineException(
                     f"The DAG file could not be submitted.\n\n{stdout}\n\n{stderr}",
-                    issue=self.production.event.issue_object,
+                    issue=getattr(self.production.event, "issue_object", None),
                     production=self.production.name,
                 )
 
@@ -1585,7 +1698,7 @@ class Rift(Pipeline):
         else:
             raise PipelineException(
                 "This job was resurrected too many times.",
-                issue=self.production.event.issue_object,
+                issue=getattr(self.production.event, "issue_object", None),
                 production=self.production.name,
             )
 

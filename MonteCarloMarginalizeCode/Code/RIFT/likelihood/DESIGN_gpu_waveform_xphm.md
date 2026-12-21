@@ -232,3 +232,81 @@ See "Remaining gaps" in the stage-2 section. Later: device-side
 The module is a translation of GPL-2.0-or-later LALSuite code, so it carries
 that licence. The rest of RIFT is MIT. The maintainer should confirm that this
 is acceptable before merge.
+
+## Stage 3 experiment · all inertial modes for NNLO precession
+
+`gpu_waveform_xphm_hm.imrphenomxphm_nnlo_modes` generates
+(2,2), (2,1), (3,3), (3,2), (4,4) in the co-precessing frame and returns
+all 21 inertial modes through l=4 in LMS order. Its two-sided API matches
+stage 1. Setup uses host NumPy and the stage 2 libm fits. The chosen array
+backend evaluates the grid and rotates the modes. There is no Ripple or
+LAL waveform generation in this provider.
+
+Install the precessing remnant and zero co-precessing phase before computing
+the aligned and higher-mode fits. Evaluate the angle series at 2f/k for
+each co-precessing index k. Share the reference offsets for k=2 across
+all k, following the assignments in LALSimIMRPhenomX_precession.c.
+Changing those offsets separately for each k fails mode parity.
+The two frequency signs use opposite Wigner columns and the odd-l parity
+factor. Keep them separate until the final packing.
+
+`lal_precessing_modes.conditioned_modes` accepts an explicit precessing
+RIFT fixture with positive reference frequency. It returns H, the transform
+of the conjugated time series, and the epoch in seconds. It uses the ordinary
+0.9 centering, integer roll, high-pass taper on the centered grid and the
+default end taper cap. Its three explicit selections are
+
+* NNLO102 for the native implementation above.
+* SpinTaylor320 for dense LAL XPHM with numerical angles.
+* XPNR for LALSimulation 7.0.1 with the antisymmetric contribution enabled.
+  LALSuite 8.0.2 changed the antisymmetric phase relative to 7.26.
+  Use RIFT's tuned opening angle at the reference frequency.
+
+For the last two choices LAL generates and twists the modes on the host.
+CuPy can then condition them, rotate J to L and form both arrays on device.
+Never infer the second frequency sign by assuming equatorial symmetry.
+These narrow interfaces omit arbitrary waveform options and are outside
+production dispatch. They do not provide native SpinTaylor or XPNR evolution.
+
+### Manual checks
+
+Run from Code with Code first on PYTHONPATH. Use x64, one visible GPU and
+one fresh process per command. The Ripple inspection temporarily replaces
+a module function at trace time and requires an isolated process. Each
+benchmark checks its reference before timing. The first call includes any
+JIT compilation. Warm rows give seconds per twelve points for seeds or
+waveform generation, twist (XPHM only), device return and total. Inputs
+start on the host. XP returns two polarizations, XHM returns five
+independent aligned modes and XPHM returns both signs of all 21 modes.
+All use the same bins from 20 Hz up to 800 Hz exclusive on a 4096 Hz grid.
+The native implementation evaluates the unused low bins too. XP and XPHM
+compare distinct precession prescriptions, each checked against matching
+LAL settings. Only XHM compares the same aligned model.
+
+```sh
+export GW_SURROGATE='' JAX_ENABLE_X64=1 XLA_PYTHON_CLIENT_PREALLOCATE=false
+W=test/waveforms
+for t in 8 16; do
+    JAX_PLATFORMS=cuda "$RIPPLE_PY" -u "$W/benchmark_native_resident.py" ripple "$t" xphm xp xhm
+    "$LAL802_PY" -u "$W/benchmark_native_resident.py" native "$t" xp xhm xphm
+done
+"$LAL802_PY" -u "$W/profile_native_xphm.py"
+"$LAL802_PY" -u "$W/check_resident_lframe.py"
+"$LAL802_PY" -m pytest -q "$W/test_gpu_waveform_xphm.py" "$W/test_gpu_waveform_xhm.py"
+```
+
+For a version comparison, use a new scratch directory with at least 2 GiB
+free. Keep the two environments separate. The second command reads the
+first command's arrays. The last checks transfers and raw Q/U/V against a
+time-domain conjugation control. Its rows include CPU mode generation,
+H to device, GPU pairing and reduction, return of Q/U/V, and total. The
+L-frame test above independently compares conditioned arrays and CuPy
+NoLoop against RIFT's CPU calculation on common synthetic draws. These
+tests do not establish astrophysical or evidence accuracy.
+
+```sh
+scratch=$(mktemp -d)
+"$LAL726_PY" "$W/compare_lal_versions.py" "$scratch"
+"$LAL802_PY" "$W/compare_lal_versions.py" "$scratch"
+"$LAL802_PY" "$W/benchmark_lal_resident.py" "$scratch"
+```

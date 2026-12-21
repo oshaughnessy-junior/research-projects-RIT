@@ -296,6 +296,9 @@ parser.add_argument("--gp-predict-backend",default="sklearn",choices=["sklearn",
 parser.add_argument("--gp-predict-batch-size",default=4096,type=int,help="Maximum queries per cached CuPy GP prediction block. Also bounds projected training blocks.")
 parser.add_argument("--gp-matern-max-train-points",default=4800,type=int,help="Opt-in gp-matern: deterministic balanced training bound; rho1/lnL strata when available, otherwise lnL strata. Fresh exact float64 fit on CPU.")
 parser.add_argument("--gp-matern-optimizer-maxiter",default=25,type=int,help="gp-matern: bounded single L-BFGS-B start; numerical convergence is not interpolation validation.")
+parser.add_argument("--internal-puff-grid", action="append", type=int, default=[], help=argparse.SUPPRESS)
+parser.add_argument("--internal-placement-committee", action="store_true", help=argparse.SUPPRESS)
+parser.add_argument("--internal-placement-training-box", action="store_true", help=argparse.SUPPRESS)
 parser.add_argument("--gp-matern-projection", choices=["numpy","cupy"], help="Experimental gp-matern fit and prediction. Use --gp-matern-max-train-points as inducing rank and --gp-predict-batch-size for both stages. All retained rows contribute.")
 parser.add_argument("--gp-matern-seed",default=25062842,type=int,help="gp-matern: deterministic row selection and sklearn seed, independent of sampler randomness.")
 parser.add_argument("--gp-torch-device",default="auto",help="gp-torch device: auto chooses CUDA when available, otherwise CPU; cpu or cuda[:index] selects explicitly.")
@@ -555,6 +558,17 @@ if opts.gp_matern_projection:
         # Both DAG builders clone the last CIP arguments for normalization.
         print("Prior normalization skips --gp-matern-projection")
         opts.gp_matern_projection = None
+if opts.internal_placement_committee and opts.fit_method == "gp-matern" and not opts.gp_matern_projection:
+    parser.error("placement committee requires a projected GP")
+if opts.internal_placement_committee and not opts.internal_placement_training_box:
+    parser.error("committee requires isolated training-box placement")
+if opts.internal_placement_training_box:
+    # A truncated proposal has no valid posterior or evidence interpretation.
+    if (opts.integrate_prior or opts.fit_load_gp or opts.fit_load_quadratic is not None
+            or opts.fit_save_gp or opts.fit_save_jax or opts.fit_method not in ("rf", "gp-matern")
+            or opts.fname_output_samples != opts.fname_output_integral
+            or not os.path.basename(opts.fname_output_samples).startswith("placement_")):
+        parser.error("training-box restriction is for isolated placement jobs only")
 bad_lnL_methods = ['default']
 if opts.internal_use_lnL and (opts.sampler_method  in bad_lnL_methods ):
   print(" OPTION MISMATCH : --internal-use-lnL not compatible with", opts.sampler_method, " can only use ", ok_lnL_methods)
@@ -1991,7 +2005,9 @@ def fit_gp_matern(x,y,y_errors=None,rho1=None):
         print("Fresh/loaded cached CUDA Matérn means: float64")
     predictor = lambda values:model.predict(values)+prediction_offset
     if opts.protect_coordinate_conversions:
-        return lalsimutils.RangeProtectReduce(predictor,-np.inf)
+        predictor = lalsimutils.RangeProtectReduce(predictor,-np.inf)
+    if opts.internal_placement_committee:
+        predictor.placement_model = model
     return predictor
 
 def fit_gp(x,y,x0=None,symmetry_list=None,y_errors=None,hypercube_rescale=False,fname_export="gp_fit"):
@@ -2303,6 +2319,8 @@ def fit_rf(x,y,y_errors=None,fname_export='nn_fit',verbose=False):
     print( " Demonstrating RF")   # debugging
     residuals = rf.predict(x)-y
     print( "    std ", np.std(residuals), np.max(y), np.max(fn_return(x)))
+    if opts.internal_placement_committee:
+        fn_return.placement_model = rf
     return fn_return
 
 def fit_rf_pca(x,y,y_errors=None,fname_export='nn_fit'):
@@ -3479,6 +3497,16 @@ else:
     sys.exit(55)
 
 
+
+if opts.internal_placement_training_box:
+    from RIFT.misc.cip_placement import limit_to_training_box
+    if opts.internal_placement_committee:
+        if _extra_fit_names or eos_affine_central:
+            raise ValueError("committee requires self-contained waveform coordinates")
+        placement_model = my_fit.placement_model
+        placement_training = np.array(X, copy=True)
+    my_fit = limit_to_training_box(my_fit, X)
+    print("Placement only: restricting proposals to observed fit-coordinate ranges")
 
 # Sort for later convenience (scatterplots, etc)
 indx = Y.argsort()#[::-1]
@@ -5132,6 +5160,22 @@ if _use_hpip:
                                  extra_columns=_extra_output_columns(_extra_out[:n_output_size]))
 else:
     lalsimutils.ChooseWaveformParams_array_to_xml(P_list[:n_output_size],fname=opts.fname_output_samples,fref=P.fref)
+if opts.internal_placement_committee:
+    from RIFT.misc.placement_selection import snapshot
+    draws = [[extract_fit_param(point, name) / (lal.MSUN_SI if name in ("mc", "mtot", "m1", "m2") else 1)
+              for name in coord_names] for point in P_list[:n_output_size]]
+    snapshot(placement_model, opts.fname_output_samples + (".dat" if _use_hpip else ".xml.gz"),
+             opts.fname, coord_names, placement_training, draws, lnL_shift)
+if opts.internal_puff_grid and not opts.integrate_prior:
+    from RIFT.misc.puff_batch import freeze
+    stem = os.path.basename(opts.fname_output_samples)
+    if any(stem == f"overlap-grid-{i}" or stem.startswith(f"overlap-grid-{i}-")
+           for i in opts.internal_puff_grid):
+        if (opts.input_tides or opts.use_eccentricity or opts.supplementary_likelihood_factor_code
+                or opts.fit_uncertainty_added or _extra_fit_names):
+            raise ValueError("targeted puff requires vacuum BBH likelihoods without extra factors")
+        freeze(opts.fname_output_samples + (".dat" if _use_hpip else ".xml.gz"),
+               lnL_list[:n_output_size], lnL_shift, opts.lnL_downscale_factor or 1.)
 np.savetxt(opts.fname_output_samples+"_lnL.dat", lnL_list)
 if eos_affine_central:
     # sim_inspiral XML has no branch column: sidecar aligned row-for-row with the XML export.

@@ -37,6 +37,8 @@ lsctables.use_in(ligolw.LIGOLWContentHandler)
 
 parser = argparse.ArgumentParser()
 parser.add_argument("--inj-file", help="Name of XML file")
+parser.add_argument("--covariance-inj-file", help="Full parent grid for multivariate Gaussian puff covariance "
+                    "(adds 1%% of its diagonal). Only --inj-file rows seed proposals.")
 parser.add_argument("--inj-file-out", default="output-puffball", help="Name of XML file")
 parser.add_argument("--puff-factor", default=1,type=float)
 parser.add_argument("--fail-if-empty", action='store_true', help="Fail if the output file is empty. Useflu diagnostic to stop runs with undesired behavior which otherwise quietly have no puff input")
@@ -95,6 +97,15 @@ log_coord_names = ['lambda1', 'lambda2', 'LambdaTilde']
     
 # Extract parameter names
 coord_names = opts.parameter # Used  in fit
+if opts.covariance_inj_file is not None:
+    if not opts.inj_file or not opts.covariance_inj_file:
+        parser.error('--covariance-inj-file requires both seed and covariance XML paths')
+    if (opts.puff_coordinate_system or opts.eccentric_phase_coordinates or opts.unwrap_parameter
+            or len(coord_names or []) < 2 or len(set(coord_names)) != len(coord_names)):
+        parser.error('--covariance-inj-file requires two or more distinct ordinary --parameter coordinates '
+                     'without mu mode, phase transforms or unwrapping')
+    if not np.isfinite(opts.puff_factor) or opts.puff_factor <= 0:
+        parser.error('--covariance-inj-file requires a positive finite --puff-factor')
 if opts.puff_coordinate_system:
     incompatible = [name for name in (
         'parameter', 'no_correlation', 'random_parameter',
@@ -158,6 +169,12 @@ if not(opts.no_correlation is None):
 # Named extra columns (lambda) of a Hyperpipe --inj-file: carried beside P (never stored on it),
 # puffed like any coordinate when given with --parameter, else passed through unchanged.
 from RIFT.misc import hyperpipeline_io as _hpio
+if opts.covariance_inj_file is not None:
+    if _hpio.sniff(opts.inj_file) != _hpio.sniff(opts.covariance_inj_file):
+        parser.error("seed and covariance grids must share the same format")
+    if _hpio.sniff(opts.inj_file) and any(tuple(_hpio.read_header(f)) != tuple(_hpio.build_column_list())
+            for f in (opts.inj_file, opts.covariance_inj_file)):
+        parser.error("reference covariance requires vacuum BBH ASCII grids")
 _extra_all = ()
 if opts.inj_file and (_hpio.is_active() or _hpio.sniff(opts.inj_file)):
     _extra_all = _hpio.extra_column_names(_hpio.read_header(opts.inj_file), known=lalsimutils.valid_params)
@@ -298,8 +315,20 @@ if opts.puff_coordinate_system:
     sys.exit(0)
 
 # extract parameters to measure the coordinates. 
+# Apply the same units, frequency overrides and log transforms to both clouds.
+# Keep P_list unchanged so only the selected centers reach the output loop.
+covariance_points = []
+if opts.covariance_inj_file is not None:
+    if _hpip_in:
+        covariance_points, _ = _hpio.read_grid_to_P_list(
+            opts.covariance_inj_file, lalsimutils.ChooseWaveformParams,
+            lal_module=lal, valid_params=lalsimutils.valid_params)
+    else:
+        covariance_points = lalsimutils.xml_to_ChooseWaveformParams_array(opts.covariance_inj_file)
+    if len(P_list) == 0 or len(covariance_points) < 2:
+        parser.error('--covariance-inj-file needs at least two reference rows and one seed')
 dat_out = []
-for P in P_list:
+for P in itertools.chain(P_list, covariance_points):
     # Force override of fmin, fref ... not always correctly populated. DANGEROUS, relies on helper to pass correct arguments
     if not(opts.fmin is None):
         P.fmin = opts.fmin
@@ -359,11 +388,20 @@ for name, period in unwrap_dict.items():
 
 # Measure covariance matrix and generate random errors
 if len(coord_names) >1:
-    cov_in = np.cov(X.T)
+    if opts.covariance_inj_file is not None:
+        if not np.all(np.isfinite(X)):
+            parser.error('--covariance-inj-file requires finite seed and reference coordinates')
+        X, reference = X[:len(P_list)], X[len(P_list):]
+        cov_in = np.cov(reference.T)
+        if not np.all(np.isfinite(cov_in)) or np.any(np.diag(cov_in) <= 0):
+            parser.error('--covariance-inj-file needs finite, nonzero variance in every puff coordinate')
+        cov_in += 0.01 * np.diag(np.diag(cov_in))
+    else:
+        cov_in = np.cov(X.T)
     cov = cov_in*opts.puff_factor*opts.puff_factor
 
     # Check for singularities
-    if np.min(np.linalg.eig(cov)[0])<1e-10 and not ((opts.eccentric_phase_coordinates or unwrap_dict) and opts.puff_factor==0):
+    if opts.covariance_inj_file is None and np.min(np.linalg.eig(cov)[0])<1e-10 and not ((opts.eccentric_phase_coordinates or unwrap_dict) and opts.puff_factor==0):
         print(" ===> WARNING: SINGULAR MATRIX: are you sure you varied this parameters? <=== ")
         icov_pseudo = np.linalg.pinv(cov)
         # Prior range for each parameter is 1000, so icov diag terms are 10^(-6)
@@ -613,7 +651,10 @@ if opts.force_away > 0:
 
 #print X_out
 cov_out = np.cov(X_out.T)
-print(" Covariance change: The following two matrices should be (A) and (1+puff^2)A, where puff= ", opts.puff_factor)
+if opts.covariance_inj_file is not None:
+    print(" Reference-based displacement covariance and surviving output covariance:")
+else:
+    print(" Covariance change: The following two matrices should be (A) and (1+puff^2)A, where puff= ", opts.puff_factor)
 print(cov)
 print(cov_out)
 if len(coord_names)>1:

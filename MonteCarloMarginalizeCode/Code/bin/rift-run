@@ -50,6 +50,16 @@ import shutil
 import sys
 
 
+def _hetero_ref_row(text):
+    try:
+        vals = [float(x) for x in text.replace(",", " ").split()]
+    except ValueError:
+        vals = []
+    if len(vals) != 8:
+        raise argparse.ArgumentTypeError("expected eight numbers m1,m2,s1x,s1y,s1z,s2x,s2y,s2z, got %r" % text)
+    return vals
+
+
 def parse():
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("command", nargs="?", default="run",
@@ -77,7 +87,8 @@ def parse():
                     "before it stops its engines and exits 3 (default 8 h)")
     og.add_argument("--request-memory", default="16GB", help="ospool-submit")
     og.add_argument("--request-disk", default="8GB", help="ospool-submit")
-    og.add_argument("--request-cpus", type=int, default=4, help="ospool-submit")
+    og.add_argument("--request-cpus", type=int, default=4, help="ospool-submit: each pilot is pinned to this many cores "
+                    "(taskset), and its precompute pool is sized from them")
     og.add_argument("--require-gpus", default="(GlobalMemoryMb >= 15000) && (Capability >= 7.0)",
                     help="ospool-submit: condor require_gpus expression")
     og.add_argument("--project", help="ospool-submit: +ProjectName")
@@ -182,6 +193,15 @@ def parse():
                          "1/srate grid under-resolves a peak narrower than the spacing, which biases which "
                          "extrinsic draws are kept toward on-grid arrival times; bandlimited and peak-local refine "
                          "the grid to the peak.  It changes the rows (default: the likelihood's, simpson)")
+    ap.add_argument("--resident-precompute", choices=["heterodyne"],
+                    help="CuPy backend, first start: replace RIFT's row precompute by the heterodyned one "
+                         "(RIFT/ledger/backends/hetero_precompute.py); needs --resident-hetero-ref-row.  An "
+                         "approximation for aligned-spin (2,2) approximants; it changes the rows (default: RIFT's own)")
+    ap.add_argument("--resident-hetero-ref-row", type=_hetero_ref_row,
+                    help="with --resident-precompute heterodyne: the reference point, 'm1,m2,s1x,s1y,s1z,s2x,s2y,s2z' "
+                         "as in a grid row (solar masses)")
+    ap.add_argument("--resident-hetero-n-bins", type=int,
+                    help="with --resident-precompute heterodyne: frequency bins of the summary data (default 5000)")
     ap.add_argument("--replay-keys", type=int, default=64)
     ap.add_argument("--final-dir", help="final: the final stage's run directory (made at the first call)")
     ap.add_argument("--target-n-eff", type=float, help="final: the n_eff the extended frozen round must reach")
@@ -198,7 +218,8 @@ _SETTING_OPTION = {
     "sky_refit": "--resident-sky-refit", "target_sigma": "--resident-target-sigma",
     "target_min_draws": "--resident-target-min-draws", "target_depth": "--resident-target-depth",
     "target_unreferenced": "--resident-target-unreferenced", "extrinsic_draws": "--resident-extrinsic-draws",
-    "time_quadrature": "--resident-time-quadrature",
+    "time_quadrature": "--resident-time-quadrature", "precompute": "--resident-precompute",
+    "hetero_ref_row": "--resident-hetero-ref-row", "hetero_n_bins": "--resident-hetero-n-bins",
 }
 
 

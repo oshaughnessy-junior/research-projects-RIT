@@ -189,6 +189,9 @@ FILES=(
   # stand-in backend, and the sky proposal in NumPy.  No GPU, no jax, no cupy.
   "$C/test/ledger/test_resident_engine.py"
   "$C/test/ledger/test_sky_proposal_and_backends.py"
+  # -- heterodyned row precompute (RIFT/ledger/backends/hetero_precompute.py) against RIFT's own
+  # worker on an 8 s synthetic signal held in memory.  CPU, no frames.  14 s on SPORC.
+  "$C/test/ledger/test_hetero_precompute.py"
   # -- hyperpipe pseudo-pipe builder (PR 181).  Every file below was run individually under a
   # runner-like import environment on CIT (IGWN conda python with htcondor/asimov/pesummary
   # blocked via a sys.meta_path finder, glue present -- pip lalsuite's closure carries
@@ -682,8 +685,9 @@ done
 # test/ledger (PR #562) adds 39 tests in the two resident-engine files, 2 of them GPU-only -> PROVISIONAL 1978.
 # test/ledger (PR #567) adds 4 tests (no skips) -> PROVISIONAL 1982.
 # test/ledger/test_ledger_ospool.py (OSPool transport) adds 9 tests (no skips) -> PROVISIONAL 1991.
-# test/ledger: engine count kept across a resume, station.sub restarts on 3: +2 tests (no skips) -> PROVISIONAL 1993.
-EXPECTED_TESTS=1993
+# test/ledger (pilot CPU pinning): +2 tests; the pinning test needs taskset, which ubuntu has -> PROVISIONAL 1993.
+# test/ledger: engine count kept across a resume, station.sub restarts on 3: +2 tests (no skips) -> PROVISIONAL 1995.
+EXPECTED_TESTS=1995
 # Outcomes, not just exit status: a collection floor cannot see a test that collects, runs and
 # asserts nothing, and a pytest.skip can quietly absorb a lost gate.  The 13 skips are
 # environment legs -- cupy in test_seeding_reproducibility, device legs in
@@ -743,8 +747,9 @@ EXPECTED_TESTS=1993
 # test/ledger (PR #562): +37 passes; the 2 GPU-only tests skip within MAX_SKIPPED -> PROVISIONAL 1943.
 # test/ledger (PR #567): +4 passes -> PROVISIONAL 1947.
 # test/ledger/test_ledger_ospool.py: +9 passes -> PROVISIONAL 1956.
-# test/ledger: engine count across a resume, station.sub restart: +2 passes -> PROVISIONAL 1958.
-EXPECTED_PASSED=1958
+# test/ledger (pilot CPU pinning): +2 passes -> PROVISIONAL 1958.
+# test/ledger: engine count across a resume, station.sub restart: +2 passes -> PROVISIONAL 1960.
+EXPECTED_PASSED=1960
 # PR #382: +1 skip, the CuPy leg of test_cached_matern_gp.py (no GPU on the CI runner).
 # The six solver="gs" tests in test_td_inner_product.py need tdanalysis >= 1.1, which this
 # job does not install, so they skip here; ci.yml's time-domain likelihood step runs them
