@@ -764,7 +764,7 @@ class CupyNoLoop2DSkyBackend(ResidentBackend):
             )
 
         prop, diag, _ = run_pilot(valid_items, eval_lnL, self._pilot, self._run_seed, self._R_net, self._gmst,
-                                  progress=progress)
+                                  progress=progress, direct=self._fused is not None)
         self._pilot_diagnostics = diag
         print("[cupy-noloop] pilot %s" % json.dumps(diag, sort_keys=True), flush=True)
         if prop is None:
@@ -1266,8 +1266,14 @@ class CupyNoLoop2DSkyBackend(ResidentBackend):
             self._pilot_cache.setdefault(tuple(rows[idx]), deque()).append((packed_i, t_pre_i))
             return packed_i
 
-        return pilot_items_for_lease(rows, n_lead, plan_rows, self._pilot["pilot_points"], take,
-                                     lambda r: self._pool.precompute_one(r, lease_overrides=self._lease_overrides)[0],
+        ahead: dict[tuple[float, ...], Any] = {}
+
+        def precompute(r):                                       # all of them at the first call, one worker each
+            if not ahead:
+                ahead.update({p: self._pool.submit_one(p, self._lease_overrides) for p in plan_rows})
+            return ahead[r].result()[0]
+
+        return pilot_items_for_lease(rows, n_lead, plan_rows, self._pilot["pilot_points"], take, precompute,
                                      lambda: self._cancel_requested)
 
     def _sky_2d_ready(self) -> bool:

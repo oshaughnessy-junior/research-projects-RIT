@@ -360,6 +360,9 @@ def test_sky_proposal_2d_gauss_legendre_quadrature_interior_seam_pole_wide():
         integral = _quad_2d_sky_integral(prop.log_q)
         err = abs(integral - 1.0)
         assert err < 1e-8, f"Case {name} failed normalization: integral={integral:.12f}, err={err:.3e}"
+        # The plain sum that a pilot of the fused integrator uses is the same density.
+        ct_p, ph_p, lw_p = prop.sample_network(3000, np.random.default_rng(5), direct=True)
+        assert np.allclose(-math.log(4.0 * math.pi) - lw_p, prop.log_q(ct_p, ph_p), rtol=0, atol=1e-11), name
 
     # Mutation check: truncating image offsets to (-1, 0, 1) on the wide lobe breaks normalization.
     ct_n, ct_w = np.polynomial.legendre.leggauss(64)

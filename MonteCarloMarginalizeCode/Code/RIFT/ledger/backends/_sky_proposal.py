@@ -438,8 +438,35 @@ class Defensive2DNetworkSkyProposal:
         out = out.reshape(orig_shape)
         return float(out) if orig_ndim == 0 else out
 
-    def sample_network(self, n: int, rng=None) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
-        """Draw ``n`` samples in network coordinates ``(cos_theta_n, phi_n, log_w_sky)``."""
+    def log_q_direct(self, cos_theta, phi) -> np.ndarray:
+        """log_q of 1-D arrays from the plain sum of the mixture's densities, about ten times faster
+        and equal to round-off.  No logarithms of the parts are needed: the prior component keeps the
+        sum above w_prior / (4 pi), so a fitted proposal without one is refused."""
+        if not self.is_fitted or self.w_prior <= 0.0:
+            raise ValueError("log_q_direct needs a fitted proposal with a prior component")
+        ct_all = np.clip(np.asarray(cos_theta, dtype=np.float64), -1.0, 1.0)
+        ph_all = np.mod(np.mod(np.asarray(phi, dtype=np.float64), 2.0 * np.pi) - self.phi_shift, 2.0 * np.pi)
+        m_r, s_r, m_g, s_g, j_g = self.image_offsets()
+        ring_a = self.w_ring * self.ring_w / (self.ring_sd * math.sqrt(2.0 * math.pi) * 2.0 * math.pi)
+        gmm_a = self.w_gmm * self.gmm_w * np.exp(self.gmm_lnorm)
+        out = np.empty(len(ct_all))
+        for s0 in range(0, len(out), 1024):
+            ct, ph = ct_all[s0:s0 + 1024], ph_all[s0:s0 + 1024]
+            z = (np.multiply.outer(s_r, ct) + 2.0 * m_r[:, None] - self.ring_mu[:, None, None]) / self.ring_sd[:, None, None]
+            q = self.w_prior / (4.0 * math.pi) + ring_a @ np.sum(np.exp(-0.5 * z * z), axis=1)
+            dc = np.multiply.outer(s_g, ct) + 2.0 * m_g[:, None] - self.gmm_mu[:, 0, None, None]
+            dp = 2.0 * np.pi * j_g[:, None] + ph - self.gmm_mu[:, 1, None, None]
+            inv = self.gmm_inv[:, :, :, None, None]
+            e_c, e_p = inv[:, 0, 0] * dc * dc, inv[:, 1, 1] * dp * dp
+            qf = e_c[:, :, None] + (2.0 * inv[:, 0, 1] * dc)[:, :, None] * dp[:, None] + e_p[:, None]
+            qf *= -0.5
+            q += gmm_a @ np.sum(np.exp(qf, out=qf), axis=(1, 2))
+            out[s0:s0 + 1024] = np.log(q)
+        return out
+
+    def sample_network(self, n: int, rng=None, direct: bool = False) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+        """Draw ``n`` samples in network coordinates ``(cos_theta_n, phi_n, log_w_sky)``.  ``direct``:
+        the density by log_q_direct."""
         n = int(n)
         if n < 0:
             raise ValueError(f"Sample count must be non-negative, got {n}")
@@ -485,7 +512,7 @@ class Defensive2DNetworkSkyProposal:
         perm = gen.permutation(n)
         ct = np.asarray(ct[perm], dtype=np.float64)
         ph_n = np.asarray(ph_n[perm], dtype=np.float64)
-        log_w_sky = -_LOG_4PI - self.log_q(ct, ph_n)
+        log_w_sky = -_LOG_4PI - (self.log_q_direct if direct else self.log_q)(ct, ph_n)
         return ct, ph_n, log_w_sky
 
     def sample(self, n: int, rng=None) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
@@ -561,7 +588,7 @@ class Defensive2DNetworkSkyProposal:
 # ---------------------------------------------------------------------------------------
 # The pilot, shared by both GPU backends: they supply only the likelihood of the draws.
 # ---------------------------------------------------------------------------------------
-def draw_pilot_point(prev: Defensive2DNetworkSkyProposal | None, n: int, seed: int) -> dict[str, np.ndarray]:
+def draw_pilot_point(prev: Defensive2DNetworkSkyProposal | None, n: int, seed: int, direct: bool = False) -> dict[str, np.ndarray]:
     """``n`` pilot draws of one point: network sky from the prior (``prev`` None, stage 1) or
     from the previous stage's mixture, then isotropic orientation.  ``log_pq`` is
     log(p_sky / q_sky): 0 for prior draws, ``-log(4 pi) - log q`` for mixture draws."""
@@ -572,7 +599,7 @@ def draw_pilot_point(prev: Defensive2DNetworkSkyProposal | None, n: int, seed: i
         ph = rng.uniform(0.0, 2.0 * np.pi, n)
         log_pq = np.zeros(n, dtype=np.float64)
     else:
-        ct, ph, log_pq = prev.sample_network(n, rng)
+        ct, ph, log_pq = prev.sample_network(n, rng, direct=direct)
     incl = np.arccos(rng.uniform(-1.0, 1.0, n))
     phi_orb = rng.uniform(0.0, 2.0 * np.pi, n)
     psi = rng.uniform(0.0, np.pi, n)
@@ -594,6 +621,7 @@ def run_pilot(
     n_draws: int | None = None,
     keep_draws: bool = False,
     progress: Callable[[], None] | None = None,
+    direct: bool = False,
 ):
     """Fit the run's sky proposal from pilot points ``items = [(row, payload), ...]``.
 
@@ -603,6 +631,7 @@ def run_pilot(
     point counts equally in the fit.  The number of stages is ``settings["pilot_stages"]``
     alone.  ``eval_lnL(payload, draws)`` is the backend's likelihood of the draws.  One line per
     evaluation goes to stdout, the lease's log in an engine, and ``progress`` is called.
+    ``direct`` takes the draws' proposal density from log_q_direct: the fit moves by round-off.
 
     Returns ``(proposal or None, diagnostics, kept)``; ``kept`` holds every stage's draws with
     ``lnL`` and ``log_w`` when ``keep_draws``.  None when a stage has no finite weight."""
@@ -617,7 +646,7 @@ def run_pilot(
         # A stage-2 point's draws and their density take longer on one core than its likelihood on a
         # GPU, so threads make them ahead.  Each point has its own seed: the draws are the same.
         ahead = ThreadPoolExecutor(max_workers=min(len(items), usable_cpus()))
-        drawn = deque(ahead.submit(draw_pilot_point, prop, n, pilot_draw_seed(run_seed, stage, idx, row))
+        drawn = deque(ahead.submit(draw_pilot_point, prop, n, pilot_draw_seed(run_seed, stage, idx, row), direct)
                       for idx, row in enumerate(rows))
         ahead.shutdown(wait=False)
         for idx, (row, payload) in enumerate(items):
