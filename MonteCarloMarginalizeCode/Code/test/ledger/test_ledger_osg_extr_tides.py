@@ -146,6 +146,8 @@ def test_ospool_write_submit_supports_container_manifest_and_igwn_classads(tmp_p
     assert 'TARGET.Machine =!= "node508.cluster.ldas.cit"' in sub
     dag_text = open(out["dag"]).read()
     assert os.path.isfile(out["dag"]) and "JOB station" in dag_text and "ABORT-DAG-ON station 5 RETURN 5" in dag_text
+    pilot_sh = open(out["wrapper"]).read()
+    assert "CUDA_PATH" in pilot_sh and "cuda_nvrtc/lib" in pilot_sh and "LD_LIBRARY_PATH" in pilot_sh
 
 
 def test_review_regressions_pilot_10col_nsbh_bundle_and_refusals(tmp_path):

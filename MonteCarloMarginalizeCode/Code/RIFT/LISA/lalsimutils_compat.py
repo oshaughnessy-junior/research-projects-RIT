@@ -98,7 +98,8 @@ def hlmoff_for_LISA(
         out = {}
         for mode, hlm in hlmsdict.items():
             truncated = hlm.data.length > TDlen
-            hlm = lal.ResizeCOMPLEX16FrequencySeries(hlm, 0, TDlen)
+            # LAL pads this grid to a power of two, with f=0 at its middle sample.  Keep f=0 at TDlen//2.
+            hlm = lal.ResizeCOMPLEX16FrequencySeries(hlm, hlm.data.length // 2 - TDlen // 2, TDlen)
             if truncated:
                 hlm.data.data[0] = 0
             out[mode] = hlm
