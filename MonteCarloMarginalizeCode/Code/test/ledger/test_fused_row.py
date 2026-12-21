@@ -1,4 +1,4 @@
-"""Tests of integrator "fused" (RIFT/ledger/backends/fused_row.py).  The two kernels are compiled for
+"""Tests of integrator "fused" (RIFT/ledger/backends/fused_row.py).  The kernels are compiled for
 the host from the CUDA source, so they run without a GPU; test_same_checks_on_the_gpu repeats them with
 cupy."""
 import ctypes
@@ -50,11 +50,17 @@ class HostKernels:
     def setup(self, _n, *args):
         self._call(self._lib.draw_setup, args)
 
-    def lnL(self, _n, _shared, *args):
+    def mix(self, *args, ndet, nlm):
+        self._call(self._lib.draw_mix, args)
+
+    def lnL(self, *args, shared_doubles):
         self._call(self._lib.draw_lnL, args)
 
     def host(self, a):
         return a
+
+    def stack(self, arrs):
+        return np.stack(arrs)
 
 
 def _kernels():
@@ -209,11 +215,12 @@ def test_a_row_does_not_depend_on_the_rows_beside_it(world):
     alone = [_rows(fr, [p], [s], n)[0] for p, s in zip(packs, seeds)]
     assert _rows(fr, packs, seeds, n) == alone
     assert _rows(fr, packs[::-1], seeds[::-1], n) == alone[::-1]
-    old, fused_row.MAX_DRAWS_PER_CALL = fused_row.MAX_DRAWS_PER_CALL, 1500
+    old = fused_row.MAX_DRAWS_PER_CALL, fused_row.MIX_BYTES
     try:
+        fused_row.MAX_DRAWS_PER_CALL, fused_row.MIX_BYTES = 1500, 2 ** 20      # groups of draws cut elsewhere, and short ones
         assert _rows(fr, packs, seeds, n) == alone
     finally:
-        fused_row.MAX_DRAWS_PER_CALL = old
+        fused_row.MAX_DRAWS_PER_CALL, fused_row.MIX_BYTES = old
     # draws: the same key repeats them, another key shares none
     a = [fr.k.host(fr.evaluate(fr.upload(packs[:2]), sd, 0, 512)[2]).reshape(2, 512, 5) for sd in ([11, 12], [12, 11])]
     assert np.array_equal(a[0][0], a[1][1]) and np.array_equal(a[0][1], a[1][0])

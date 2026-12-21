@@ -3,13 +3,15 @@
    draw_setup  one thread per draw.  Makes the draw from its row's key and its own number
                (Philox counters), or takes given angles; evaluates the sky proposal's density,
                the harmonics, antenna factors, arrival times and the self term.
-   draw_lnL    one block of threads per draw.  Contracts Q over the modes, applies the
-               time stencil, sums the detectors, looks up the distance table and integrates over
-               time.
+   draw_mix    one block of threads per detector and GROUP draws of a row.  Contracts Q over the
+               modes, c(t) = Re sum_lm A_lm Q_lm(t), at the samples each draw's window needs.  The
+               draws of a group share the reads of Q, which are most of the memory traffic.
+   draw_lnL    one block of threads per draw.  Applies the time stencil to c, sums the detectors,
+               looks up the distance table and integrates over time.
 
    The formulas are those of factored_likelihood.DiscreteFactoredLogLikelihoodViaArrayVectorNoLoop
    for n_cal = 1, sampled phase and time-independent U and V, with the backend's distance table and
-   sky proposal (cupy_noloop.py).  No quantity is shared between draws, so a draw's value does not
+   sky proposal (cupy_noloop.py).  A draw's arithmetic uses no other draw, so its value does not
    depend on which draws or rows are in the call.
 
    The bodies are plain C: a host compiler builds them with one thread per draw (LEDGER_HOST),
@@ -38,6 +40,7 @@ typedef unsigned long long u64;
 #define MAXDET 6
 #define MAXLM 80
 #define MAXPOW 18
+#define GROUP 16
 
 /* Sizes and constants of the run, the same for every row. */
 typedef struct {
@@ -219,17 +222,51 @@ FN void tap_weights(const Run *P, double u, double *w) {
   for (int k = 0; k < P->ntaps; ++k) w[k] /= tot;
 }
 
-/* ln of the time integral of one draw.  Thread tid of nt; sh is the threads' shared scratch:
-   A (2 ndet nlm), w (ntaps), c (nseg stride + ntaps), k (nseg), red (nt).  The window is done in
-   pieces of nseg samples, which bounds sh whatever the window's length.  With kout, the summed
-   data term kappa(t) at the reference distance goes there instead and nothing is integrated. */
-FN double lnL_one(const Run *P, int tid, int nt, double *sh, const cplx *Q, const double *wt, const double *lut, int nq,
-                  const cplx *A, double rho, const int *ifirst, const double *frac, double *kout) {
-  const int n = P->nlm, st = P->stride;
-  cplx *As = (cplx *)sh;
-  double *w = sh + 2 * P->ndet * n, *c = w + P->ntaps * P->ndet, *kap = c + P->nseg * st + P->ntaps, *red = kap + P->nseg;
-  for (int j = tid; j < P->ndet * n; j += nt) As[j] = A[j];
+/* c(t) of the nd draws whose A and ifirst start here, for detector d: c[draw][ndet][ncf] with
+   ncf = (npts - 1) stride + ntaps, from sample ifirst + tap_first on; zero outside the buffer.
+   Q is the detector's.  sh holds A (2 GROUP nlm). */
+FN void mix_group(const Run *P, int tid, int nt, double *sh, const cplx *Q, int nq, int nd, int d, const cplx *A,
+                  const int *ifirst, double *c) {
+  const int n = P->nlm, ncf = (P->npts - 1) * P->stride + P->ntaps;
+  for (int j = tid; j < GROUP * n; j += nt) {       /* sh[j][draw]: the order of the loop below */
+    const int g = j % GROUP, lm = j / GROUP;
+    sh[2 * j] = (g < nd) ? A[(size_t)(g * P->ndet + d) * n + lm].x : 0.0;
+    sh[2 * j + 1] = (g < nd) ? A[(size_t)(g * P->ndet + d) * n + lm].y : 0.0;
+  }
+  int first[GROUP], lo = ifirst[d], hi = ifirst[d];
+  for (int g = 0; g < nd; ++g) {
+    first[g] = ifirst[g * P->ndet + d];
+    if (first[g] < lo) lo = first[g];
+    if (first[g] > hi) hi = first[g];
+  }
+  BARRIER;
+  for (int iq = lo + P->tap_first + tid; iq < hi + P->tap_first + ncf; iq += nt) {
+    double v[GROUP];
+    for (int g = 0; g < GROUP; ++g) v[g] = 0.0;
+    if (iq >= 0 && iq < nq) {
+      const cplx *q = Q + (size_t)iq * n;
+      for (int lm = 0; lm < n; ++lm) {
+        const double x = q[lm].x, y = q[lm].y, *a = sh + 2 * GROUP * lm;
+        for (int g = 0; g < GROUP; ++g) v[g] += a[2 * g] * x - a[2 * g + 1] * y;
+      }
+    }
+    for (int g = 0; g < nd; ++g) {
+      const int i = iq - first[g] - P->tap_first;
+      if (i >= 0 && i < ncf) c[(size_t)(g * P->ndet + d) * ncf + i] = v[g];
+    }
+  }
+}
+
+/* ln of the time integral of one draw, from its c[ndet][ncf].  Thread tid of nt; sh is the threads'
+   shared scratch: w (ndet ntaps), kap (nseg), red (nt).  The window is done in pieces of nseg
+   samples, which bounds sh whatever the window's length.  With kout, the summed data term kappa(t)
+   at the reference distance goes there instead and nothing is integrated. */
+FN double lnL_one(const Run *P, int tid, int nt, double *sh, const double *wt, const double *lut, const double *c,
+                  double rho, const double *frac, double *kout) {
+  const int st = P->stride, ncf = (P->npts - 1) * st + P->ntaps;
+  double *w = sh, *kap = w + P->ntaps * P->ndet, *red = kap + P->nseg;
   if (tid == 0) for (int d = 0; d < P->ndet; ++d) tap_weights(P, frac[d], w + d * P->ntaps);
+  BARRIER;
   /* the distance table's row for this rho; its two neighbours in t are fixed for the draw */
   const double b = rho, t = asinh(fmax(b, 0.0) / P->bref), jm = (t - P->lut_t0) * P->lut_idt;
   const double jlo = floor(jm), jhi = ceil(jm);
@@ -239,27 +276,14 @@ FN double lnL_one(const Run *P, int tid, int nt, double *sh, const cplx *Q, cons
   const double *Tl = lut + (size_t)jl * P->lut_ns, *Th = lut + (size_t)jh * P->lut_ns;
   double M = -INFINITY, S = 0.0;
   for (int s0 = 0; (row_ok || kout) && s0 < P->npts; s0 += P->nseg) {
-    const int ns = (P->npts - s0 < P->nseg) ? P->npts - s0 : P->nseg, nc = (ns - 1) * st + P->ntaps;
-    for (int d = 0; d < P->ndet; ++d) {
-      const cplx *Qd = Q + (size_t)d * nq * n, *Ad = As + d * n;
-      const double *wd = w + d * P->ntaps;
-      const int base = ifirst[d] + P->tap_first + s0 * st;
-      BARRIER;
-      for (int i = tid; i < nc; i += nt) {
-        const int iq = base + i;
-        double r = 0.0;
-        if (iq >= 0 && iq < nq) {                   /* zero outside the buffer */
-          const cplx *qq = Qd + (size_t)iq * n;
-          for (int j = 0; j < n; ++j) r += Ad[j].x * qq[j].x - Ad[j].y * qq[j].y;
-        }
-        c[i] = r;
+    const int ns = (P->npts - s0 < P->nseg) ? P->npts - s0 : P->nseg;
+    for (int i = tid; i < ns; i += nt) {
+      double r = 0.0;
+      for (int d = 0; d < P->ndet; ++d) {
+        const double *wd = w + d * P->ntaps, *cd = c + (size_t)d * ncf + (size_t)(s0 + i) * st;
+        for (int k = 0; k < P->ntaps; ++k) r += wd[k] * cd[k];
       }
-      BARRIER;
-      for (int i = tid; i < ns; i += nt) {
-        double r = 0.0;
-        for (int k = 0; k < P->ntaps; ++k) r += wd[k] * c[i * st + k];
-        kap[i] = (d == 0) ? r : kap[i] + r;
-      }
+      kap[i] = r;
     }
     if (kout) {
       for (int i = tid; i < ns; i += nt) kout[s0 + i] = kap[i];
@@ -311,7 +335,16 @@ FN double lnL_one(const Run *P, int tid, int nt, double *sh, const cplx *Q, cons
 /* Array layouts, with nrow rows of n draws each, e = r n + i:
    key[r], dt[r][ndet], nq samples per detector, Q[r][ndet][nq][nlm], U,V[r][ndet][nlm][nlm];
    ang[e][5], lw[e], rho[e], ifirst[e][ndet], frac[e][ndet], A[e][ndet][nlm]; out[e], or with
-   want_kappa out[e][npts]. */
+   want_kappa out[e][npts].
+   draw_mix and draw_lnL do a stretch of the draws at a time: the groups from g0 on, whose first draw
+   is e0, with c[e - e0][ndet][ncf].  A row's draws are cut into groups from its first draw. */
+FN void mix_of(const Run *P, int tid, int nt, double *sh, int g, int d, int n, int nq, int e0, const cplx *Q, const cplx *A,
+               const int *ifirst, double *c) {
+  const int per_row = (n + GROUP - 1) / GROUP, r = g / per_row, i = (g % per_row) * GROUP, e = r * n + i;
+  const int ncf = (P->npts - 1) * P->stride + P->ntaps;
+  mix_group(P, tid, nt, sh, Q + (size_t)(r * P->ndet + d) * nq * P->nlm, nq, (n - i < GROUP) ? n - i : GROUP, d,
+            A + (size_t)e * P->ndet * P->nlm, ifirst + (size_t)e * P->ndet, c + (size_t)(e - e0) * P->ndet * ncf);
+}
 #ifdef LEDGER_HOST
 #include <stdlib.h>
 void draw_setup(const Run *P, int nrow, int n, int i0, int given, const double *sky, const double *R, const u64 *key,
@@ -323,12 +356,17 @@ void draw_setup(const Run *P, int nrow, int n, int i0, int given, const double *
               ang + 5 * e, lw + e, rho + e, ifirst + e * P->ndet, frac + e * P->ndet, A + (size_t)e * P->ndet * P->nlm);
   }
 }
-void draw_lnL(const Run *P, int nrow, int n, int nq, const cplx *Q, const double *wt, const double *lut, const cplx *A,
-              const double *rho, const int *ifirst, const double *frac, int want_kappa, double *out) {
-  double *sh = (double *)malloc(sizeof(double) * (2 * MAXDET * MAXLM + MAXDET * 64 + (size_t)P->nseg * (P->stride + 1) + 128));
-  for (int e = 0; e < nrow * n; ++e) {
-    const double v = lnL_one(P, 0, 1, sh, Q + (size_t)(e / n) * P->ndet * nq * P->nlm, wt, lut, nq, A + (size_t)e * P->ndet * P->nlm,
-                             rho[e], ifirst + e * P->ndet, frac + e * P->ndet, want_kappa ? out + (size_t)e * P->npts : NULL);
+void draw_mix(const Run *P, int g0, int ng, int e0, int n, int nq, const cplx *Q, const cplx *A, const int *ifirst, double *c) {
+  double sh[2 * GROUP * MAXLM];
+  for (int g = g0; g < g0 + ng; ++g) for (int d = 0; d < P->ndet; ++d) mix_of(P, 0, 1, sh, g, d, n, nq, e0, Q, A, ifirst, c);
+}
+void draw_lnL(const Run *P, int e0, int ne, const double *wt, const double *lut, const double *c, const double *rho,
+              const double *frac, int want_kappa, double *out) {
+  const size_t ncf = (P->npts - 1) * P->stride + P->ntaps;
+  double *sh = (double *)malloc(sizeof(double) * (MAXDET * 64 + P->nseg + 1));
+  for (int e = e0; e < e0 + ne; ++e) {
+    const double v = lnL_one(P, 0, 1, sh, wt, lut, c + (e - e0) * P->ndet * ncf, rho[e], frac + e * P->ndet,
+                             want_kappa ? out + (size_t)e * P->npts : NULL);
     if (!want_kappa) out[e] = v;
   }
   free(sh);
@@ -345,13 +383,17 @@ __global__ void draw_setup(const Run *P, int nrow, int n, int i0, int given, con
   setup_one(P, given, sky, R, key[r], (u32)(i0 + e % n), det, dt + r * P->ndet, ylm_n, ylm_m, ylm_t, U + nn, V + nn,
             ang + 5 * (size_t)e, lw + e, rho + e, ifirst + e * P->ndet, frac + e * P->ndet, A + (size_t)e * P->ndet * P->nlm);
 }
-__global__ void draw_lnL(const Run *P, int nrow, int n, int nq, const cplx *Q, const double *wt, const double *lut,
-                         const cplx *A, const double *rho, const int *ifirst, const double *frac, int want_kappa,
-                         double *out) {
-  extern __shared__ cplx sh[];
-  const int e = blockIdx.x;
-  const double v = lnL_one(P, threadIdx.x, blockDim.x, (double *)sh, Q + (size_t)(e / n) * P->ndet * nq * P->nlm, wt, lut, nq,
-                           A + (size_t)e * P->ndet * P->nlm, rho[e], ifirst + e * P->ndet, frac + e * P->ndet,
+__global__ void draw_mix(const Run *P, int g0, int e0, int n, int nq, const cplx *Q, const cplx *A, const int *ifirst,
+                         double *c) {
+  extern __shared__ double sh[];
+  mix_of(P, threadIdx.x, blockDim.x, sh, g0 + blockIdx.x / P->ndet, blockIdx.x % P->ndet, n, nq, e0, Q, A, ifirst, c);
+}
+__global__ void draw_lnL(const Run *P, int e0, const double *wt, const double *lut, const double *c, const double *rho,
+                         const double *frac, int want_kappa, double *out) {
+  extern __shared__ double sh[];
+  const int e = e0 + blockIdx.x;
+  const size_t ncf = (P->npts - 1) * P->stride + P->ntaps;
+  const double v = lnL_one(P, threadIdx.x, blockDim.x, sh, wt, lut, c + (e - e0) * P->ndet * ncf, rho[e], frac + e * P->ndet,
                            want_kappa ? out + (size_t)e * P->npts : 0);
   if (threadIdx.x == 0 && !want_kappa) out[e] = v;
 }

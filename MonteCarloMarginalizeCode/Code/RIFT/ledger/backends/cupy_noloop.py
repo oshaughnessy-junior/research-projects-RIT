@@ -131,7 +131,7 @@ def cupy_settings(meta: dict[str, Any] | None, first_start: bool = False) -> dic
     the approximants SimInspiralChooseFDModes covers; any other configuration is refused.
 
     integrator: None is the tiled integrator of this module.  "fused" is backends/fused_row.py: the
-    same likelihood and sky proposal in two GPU kernels, with draws from a counter-based generator.
+    same likelihood and sky proposal in three GPU kernels, with draws from a counter-based generator.
     It changes the rows.  fused_rows (default 1) is how many lease rows one call evaluates; a row
     has the same bits for any value."""
     meta = meta or {}
