@@ -18,6 +18,8 @@ import RIFT.ledger.backends.hetero_precompute as hetero
 from RIFT.ledger.backends.cupy_noloop import _precompute_pool_setup, cupy_settings
 
 EVENT_TIME = 1400000000.0
+# Each detector has its own noise curve, so a row that mixes detectors up differs from RIFT's.
+PSD_TILT = {"H1": lambda x: 1.0, "L1": lambda x: 1.3 * x ** 0.5, "V1": lambda x: 9.0 * x ** -0.5}
 SEGLEN, SRATE, FMIN, FMAX = 8.0, 2048.0, 30.0, 900.0
 REF_ROW = (14.0, 12.0, 0.0, 0.0, 0.05, 0.0, 0.0, -0.03)
 # In-plane components are present on purpose: the heterodyned worker drops them.
@@ -55,7 +57,7 @@ def _event():
     grid = np.unique(np.concatenate([np.geomspace(5.0, fv[-1], 2000), [fv[-1]]]))
     vals = np.array([lalsim.SimNoisePSDaLIGOZeroDetHighPower(x) for x in grid])
     data, psd = {}, {}
-    for det in ("H1", "L1"):
+    for det in ("H1", "L1", "V1"):
         Pd = P.manual_copy()
         Pd.detector = det
         Pd.radec = True
@@ -63,6 +65,7 @@ def _event():
         assert data[det].data.length == N
         s = lal.CreateREAL8FrequencySeries("psd", lal.LIGOTimeGPS(0), 0.0, P.deltaF, lal.DimensionlessUnit, N // 2 + 1)
         s.data.data[:] = np.exp(np.interp(np.log(np.maximum(fv, 5.0)), np.log(grid), np.log(vals)))
+        s.data.data[:] *= PSD_TILT[det](np.maximum(fv, 5.0) / 100.0)
         psd[det] = s
     return data, psd
 
@@ -191,15 +194,26 @@ def test_reference_that_ends_below_fmax(workers, monkeypatch):
         ev.ratios_from_sequence(params(lighter), generator=_cut_generator)
     # through the worker, a row the reference cannot represent takes RIFT's own precompute
     monkeypatch.setattr(hetero, "lal_sequence_22", _cut_generator)
-    assert _worst_relative_error(stock((lighter, {}))[0], het((lighter, {}))[0]) == 0.0
+    in_plane = (lighter[0], lighter[1], 0.3, -0.2, lighter[4], 0.1, 0.4, lighter[7])
+    assert _worst_relative_error(stock((lighter, {}))[0], het((in_plane, {}))[0]) == 0.0
 
 
-def test_sequence_ratio_uses_the_configured_reference_frequency(workers):
+@pytest.mark.parametrize("over", [{"reference_freq": 100.0}, {"fmin_template": 45.0}, {"q_time_pregrid_factor": 4}])
+def test_row_follows_the_lease_settings(workers, over):
+    # the first row builds summary data for the run's settings; the second must not reuse them
     stock, het = workers
-    over = {"reference_freq": 100.0}
+    assert "_error" not in het((NEAR_ROW, {}))[0]
     err = _worst_relative_error(stock((_aligned(NEAR_ROW), over))[0], het((NEAR_ROW, over))[0])
-    print("near-reference relative error at fref 100 Hz %.3e" % err)
+    print("near-reference relative error with %s %.3e" % (over, err))
     assert err < TOL_NEAR
+
+
+@pytest.mark.parametrize("approx", ["TaylorF2", "IMRPhenomXHM", "IMRPhenomPv2"])
+def test_unchecked_approximants_are_refused(workers, approx):
+    with pytest.raises(ValueError, match="supports the approximants"):
+        _precompute_pool_setup(cupy_settings({"precompute": "heterodyne", "hetero_ref_row": list(REF_ROW)}),
+                               dict(CFG, approx=approx))
+    assert "supports the approximants" in workers[1]((REF_ROW, {"approx": approx}))[0]["_error"]
 
 
 def test_heterodyned_worker_refuses_extra_waveform_arguments(workers):
@@ -226,14 +240,14 @@ def test_heterodyned_worker_refuses_inverse_spectrum_truncation(workers):
 
 
 def test_precompute_setting_selects_the_worker_and_carries_its_settings():
-    base = {"l_max": 2}
+    base = {"l_max": 2, "approx": "IMRPhenomD"}
     assert _precompute_pool_setup(cupy_settings({}), base) == (base, {})
     st = cupy_settings({"precompute": "heterodyne", "hetero_ref_row": list(REF_ROW)})
     assert st["hetero_n_bins"] == 5000 and st["hetero_ref_row"] == list(REF_ROW)
     cfg, kw = _precompute_pool_setup(st, base)
     assert kw == {"worker_fn": hetero.worker, "worker_init_fn": hetero.worker_init}
-    assert cfg == {"l_max": 2, "hetero_ref_row": list(REF_ROW), "hetero_n_bins": 5000}
-    assert base == {"l_max": 2}
+    assert cfg == {"l_max": 2, "approx": "IMRPhenomD", "hetero_ref_row": list(REF_ROW), "hetero_n_bins": 5000}
+    assert base == {"l_max": 2, "approx": "IMRPhenomD"}
     for bad in ({"precompute": "relbin", "hetero_ref_row": list(REF_ROW)}, {"precompute": "heterodyne"},
                 {"hetero_ref_row": list(REF_ROW)}, {"hetero_n_bins": 5000},
                 {"precompute": "heterodyne", "hetero_ref_row": list(REF_ROW[:7])},

@@ -499,6 +499,13 @@ def _resolve_taper(taper_val: Any, lalsim_mod) -> int:
     return int(lalsim_mod.SIM_INSPIRAL_TAPER_NONE)
 
 
+# Approximants the heterodyned precompute accepts (backends/hetero_precompute.py): those whose rows
+# were compared with RIFT's.  Others fail in two ways.  A model with more modes, or with no
+# frequency-sequence generator, fails every row; TaylorF2 gives rows wrong by a percent.
+HETERO_APPROX = ("IMRPhenomD", "IMRPhenomXAS", "IMRPhenomD_NRTidalv2", "IMRPhenomXAS_NRTidalv2",
+                 "IMRPhenomXAS_NRTidalv3")
+
+
 def _resolve_approx(approx_val: Any, lalsim_mod) -> int:
     if isinstance(approx_val, (int, np.integer)):
         return int(approx_val)
