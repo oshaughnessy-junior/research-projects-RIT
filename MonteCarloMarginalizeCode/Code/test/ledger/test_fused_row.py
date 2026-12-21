@@ -193,7 +193,8 @@ def test_for_backend_carries_the_run_s_settings(world, monkeypatch):
     implement (a phase-marginalized table, refined time rules).  Oracle: reference (the same backend's
     tiled path at the same draws, to 1e-9 nat, where changing the setting moves ln L by far more); for the
     depth rule, a row far below its reference makes the floor's draws and one at its reference makes all."""
-    monkeypatch.setattr(fused_row, "CudaKernels", lambda _cp: _kernels())
+    kernels = _kernels()                            # made first: on a GPU this is the class replaced below
+    monkeypatch.setattr(fused_row, "CudaKernels", lambda _cp: kernels)
     raw, ang = _packed(3), _angles(200, 6)
     fine = {d: (np.ascontiguousarray(fl.build_reflected_q_pregrid(v[0].T, factor=2, xpy=np)[0].T), *v[1:]) for d, v in raw.items()}
     seen = {}
