@@ -19,6 +19,7 @@ engine.json.  Supported: n_cal = 1, sampled phase, time-independent U and V, the
 """
 from __future__ import annotations
 
+import copy
 import json
 import math
 import os
@@ -336,8 +337,8 @@ def integrate_row(be, key, point_row, seed, n_max, stop_rule):
     """One row for CupyNoLoop2DSkyBackend.integrate_point: (ln Z, sigma, n_eff, integration seconds,
     draws made, precompute seconds, error).  Honours the backend's target sigma, depth rule and kept
     extrinsic draws as its tiled integrator does.  The kept draws, their generator and the row's upload
-    are left where _extrinsic_draws looks for them, or, from a backend with _extrinsic_draws_rows, the
-    finished draws in ``_row_extr``."""
+    are left where _extrinsic_draws looks for them, or, with extrinsic_method "batched", the finished
+    draws in ``_row_extr``."""
     fr, key = be._fused, tuple(int(k) for k in key)
     name = (key, int(seed), int(n_max))
     if name not in fr._ahead:
@@ -396,13 +397,15 @@ def _run_batch(be, items, n_max, stop_rule):
                 done.append((res, state["batch"]))
         res["row"] = (lnZ, sigma, neff, t_call + time.monotonic() - t0, n, t_pre, None)
         fr._ahead[(item[0], item[2], int(n_max))] = res
-    if done and hasattr(be, "_extrinsic_draws_rows"):
+    if done and getattr(be, "_extr_batched", False):
         _draw_time_and_distance(be, done)
 
 
 def _draw_time_and_distance(be, done):
     """Finish the kept draws of the rows ``done`` = [(result, batch upload)] together,
-    through the backend's _extrinsic_draws_rows(slots_by_row, rngs, kappa, rho)."""
+    through the backend's _extrinsic_draws_rows(slots_by_row, rngs, kappa, rho).  If that fails, each
+    row's own _extrinsic_draws runs instead, from the same generator state, so one row's failure stays
+    its own."""
     fr, res = be._fused, [d[0] for d in done]
     try:
         up = done[0][1]
@@ -411,8 +414,10 @@ def _draw_time_and_distance(be, done):
         else:                                       # a row without draws, or rows that did not stack
             got = [fr.kappa_rho(x["up"], [x["kept"]]) for x in res]
             kappa, rho = (fr.xp.concatenate(v) for v in zip(*got))
-        out = be._extrinsic_draws_rows([x["kept"] for x in res], [x["rng"] for x in res], kappa, rho)
-    except Exception as exc:                        # the rows stand; their draws are recorded as failed
-        out = [{"error": "%s: %s" % (type(exc).__name__, exc)}] * len(res)
+        out = be._extrinsic_draws_rows([x["kept"] for x in res], [copy.deepcopy(x["rng"]) for x in res], kappa, rho)
+    except Exception as exc:
+        print("[fused] extrinsic draws of %d rows together failed, now row by row: %s: %s"
+              % (len(res), type(exc).__name__, exc), flush=True)
+        return
     for x, extr in zip(res, out):
         x["extr"] = extr

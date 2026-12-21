@@ -252,7 +252,7 @@ def _backend(fr, packs, tile, target=None, floor=0, k=None):
                      kappa=kappa[r * k:(r + 1) * k].tolist(), rho=rho[r * k:(r + 1) * k].tolist())
                 for r, (sl, rng) in enumerate(zip(slots_by_row, rngs))]
 
-    be._extrinsic_draws_rows = rows_extr
+    be._extrinsic_draws_rows, be._extr_batched = rows_extr, True
     return be
 
 
