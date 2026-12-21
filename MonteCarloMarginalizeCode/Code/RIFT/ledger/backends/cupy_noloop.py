@@ -15,6 +15,7 @@ import numpy as np
 from RIFT.ledger.backends._cpu_precompute import SpawnPrecomputePool, parse_ile_event_config, parse_lease_header
 from RIFT.ledger.backends._sky_proposal import (
     Defensive2DNetworkSkyProposal,
+    PilotClaim,
     build_network_frame,
     pilot_settings,
     proposal_artifact,
@@ -732,7 +733,8 @@ class CupyNoLoop2DSkyBackend(ResidentBackend):
             )
         return out
 
-    def _fit_sky_proposal_from_pilot(self, pilot_items: list[tuple[tuple[float, ...], dict[str, Any]]]) -> None:
+    def _fit_sky_proposal_from_pilot(self, pilot_items: list[tuple[tuple[float, ...], dict[str, Any]]],
+                                     progress=None) -> None:
         if self._R_net_cp is None or not pilot_items:
             return
         cp = self._cp
@@ -761,7 +763,8 @@ class CupyNoLoop2DSkyBackend(ResidentBackend):
                 )
             )
 
-        prop, diag, _ = run_pilot(valid_items, eval_lnL, self._pilot, self._run_seed, self._R_net, self._gmst)
+        prop, diag, _ = run_pilot(valid_items, eval_lnL, self._pilot, self._run_seed, self._R_net, self._gmst,
+                                  progress=progress, direct=self._fused is not None)
         self._pilot_diagnostics = diag
         print("[cupy-noloop] pilot %s" % json.dumps(diag, sort_keys=True), flush=True)
         if prop is None:
@@ -1230,9 +1233,20 @@ class CupyNoLoop2DSkyBackend(ResidentBackend):
             and self._R_net_cp is not None
             and (self._sky_prop is None or not self._sky_prop.is_fitted)
         ):
-            pilot_items = self._pilot_items(rows, n_lead, lease_meta)
-            if not self._cancel_requested:
-                self._fit_sky_proposal_from_pilot(pilot_items)
+            art = self._artifact_proposal_path()
+            claim = PilotClaim(art) if art else None
+            if claim is not None and not claim.take() and claim.wait(lambda: self._cancel_requested):
+                self._load_frozen_sky_proposal_if_present()
+                if self._sky_version is not None:
+                    self._sky_by_version[self._sky_version] = self._sky_prop
+            elif not self._cancel_requested:
+                try:
+                    pilot_items = self._pilot_items(rows, n_lead, lease_meta)
+                    if not self._cancel_requested:
+                        self._fit_sky_proposal_from_pilot(pilot_items, claim.progress if claim and claim.mine else None)
+                finally:
+                    if claim is not None:
+                        claim.release()
         if self._sky_proposal_mode == "network-2d" and not self._cancel_requested:
             self._require_2d_sky("prepare_lease")
 
@@ -1252,8 +1266,14 @@ class CupyNoLoop2DSkyBackend(ResidentBackend):
             self._pilot_cache.setdefault(tuple(rows[idx]), deque()).append((packed_i, t_pre_i))
             return packed_i
 
-        return pilot_items_for_lease(rows, n_lead, plan_rows, self._pilot["pilot_points"], take,
-                                     lambda r: self._pool.precompute_one(r, lease_overrides=self._lease_overrides)[0],
+        ahead: dict[tuple[float, ...], Any] = {}
+
+        def precompute(r):                                       # all of them at the first call, one worker each
+            if not ahead:
+                ahead.update({p: self._pool.submit_one(p, self._lease_overrides) for p in plan_rows})
+            return ahead[r].result()[0]
+
+        return pilot_items_for_lease(rows, n_lead, plan_rows, self._pilot["pilot_points"], take, precompute,
                                      lambda: self._cancel_requested)
 
     def _sky_2d_ready(self) -> bool:

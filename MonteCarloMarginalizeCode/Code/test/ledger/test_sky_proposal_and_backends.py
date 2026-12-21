@@ -360,6 +360,9 @@ def test_sky_proposal_2d_gauss_legendre_quadrature_interior_seam_pole_wide():
         integral = _quad_2d_sky_integral(prop.log_q)
         err = abs(integral - 1.0)
         assert err < 1e-8, f"Case {name} failed normalization: integral={integral:.12f}, err={err:.3e}"
+        # The plain sum that a pilot of the fused integrator uses is the same density.
+        ct_p, ph_p, lw_p = prop.sample_network(3000, np.random.default_rng(5), direct=True)
+        assert np.allclose(-math.log(4.0 * math.pi) - lw_p, prop.log_q(ct_p, ph_p), rtol=0, atol=1e-11), name
 
     # Mutation check: truncating image offsets to (-1, 0, 1) on the wide lobe breaks normalization.
     ct_n, ct_w = np.polynomial.legendre.leggauss(64)
@@ -1785,6 +1788,63 @@ def test_pilot_points_drawn_ahead_are_each_points_own_draws():
     for j, (i, d) in enumerate(got):
         want = draw_pilot_point(first if j >= 6 else None, 2048, pilot_draw_seed(11, 1 + j // 6, i, items[i][0]))
         assert all(np.array_equal(d[n], want[n]) for n in want), j
+
+
+def test_engines_of_a_host_fit_the_pilot_once_and_a_dead_or_stuck_owner_holds_nobody():
+    """Protects: two engines that need the same sky proposal at once make one pilot, and the second
+    uses the first's file; an engine never waits on an owner that is gone, that stands still, or
+    that is on another host, so a claim left by a killed engine costs no more than its own pilot.
+    Oracle: the number of pilots run by two threads that act as the two engines, each with its own
+    backend on one run directory; and, for the ways an owner can fail, a claim file written by hand:
+    a reaped child's pid, this live process under a clock that jumps, and another host's name."""
+    import threading
+
+    from RIFT.ledger.backends import cupy_noloop as cn
+    from RIFT.ledger.backends._sky_proposal import PilotClaim
+
+    prop, diag, _ = _toy_pilot(1, 5)
+    with tempfile.TemporaryDirectory() as run_dir:
+        lease = os.path.join(run_dir, "lease.dat")
+        _controller_lease_file(lease, _lease_grid(3))
+        pilots, names = [], {}
+        gate = threading.Barrier(2)
+
+        def engine(k):
+            be = CupyNoLoop2DSkyBackend()
+            be._pool = types.SimpleNamespace(start_lease=lambda *a, **kw: None)
+            be._event_cfg, be._run_dir, be._R_net_cp = {}, run_dir, np.eye(3)
+
+            def fit(_items, progress):
+                pilots.append(k)
+                time.sleep(0.5)
+                progress()
+                be._sky_prop = prop
+                cn.write_json_if_absent(be._artifact_proposal_path(), proposal_artifact(prop, be.fit_settings(), diag))
+                be._load_frozen_sky_proposal_if_present()
+
+            be._pilot_items, be._fit_sky_proposal_from_pilot = (lambda *a: []), fit
+            gate.wait()
+            be.prepare_lease({"lease": lease, "version": 1})
+            names[k] = be._sky_prop.source_sha16
+
+        threads = [threading.Thread(target=engine, args=(k,)) for k in (0, 1)]
+        [t.start() for t in threads]
+        [t.join(30) for t in threads]
+        assert len(pilots) == 1 and len(set(names.values())) == 1 and set(names) == {0, 1}, (pilots, names)
+        assert not glob_mod.glob(os.path.join(run_dir, "artifacts", ".*claim"))
+
+        gone = subprocess.Popen([sys.executable, "-c", ""])
+        gone.wait()
+        import socket
+        for host, pid, step, mine in ((socket.gethostname(), gone.pid, 0.0, True),
+                                      (socket.gethostname(), os.getpid(), 400.0, True), ("elsewhere", os.getpid(), 0.0, False)):
+            claim = PilotClaim(os.path.join(run_dir, "artifacts", "sky_proposal.v07.json"))
+            with open(claim.path, "w") as fh:
+                fh.write("%s %d\n" % (host, pid))
+            ticks = iter(range(10))
+            claim.POLL = 0.0
+            assert claim.wait(lambda: False, clock=lambda: step * next(ticks)) is False and claim.mine is mine, (host, pid)
+            os.remove(claim.path)
 
 
 def test_pilot_settings_defaults_validation_and_recorded_diagnostics():
