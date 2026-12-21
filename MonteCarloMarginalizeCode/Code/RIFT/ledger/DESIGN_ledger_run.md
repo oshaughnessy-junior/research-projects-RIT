@@ -173,8 +173,13 @@ setting from the default even though the numbers agree, because the last bits di
 | Configuration | Route |
 |---|---|
 | IMRPhenomXPHM, in-plane spin at least 1e-3, no extra LAL arguments | co-precessing modes and angles once, then the twist |
+| the same, on rows where LAL cannot set up its MSA angles (up to 0.6% of rows) | LAL's own mode call, which uses NNLO angles there |
 | other IMRPhenomXPHM; IMRPhenomXHM, HM, XO4a, XPNR | LAL's own mode call |
-| any other approximant, `fmin_backstop`, `force_22_mode` | refused when the engine starts |
+| any other approximant, `fmin_backstop`, `force_22_mode`, a tidal prior | refused when the engine starts |
+| nonzero lambda1 or lambda2, a sample count that is not a power of two | the row fails |
+
+Replay and `verify` compare the code with itself. They do not show that this precompute agrees with
+RIFT's; `test/ledger/test_lean_precompute.py` does.
 
 LAL's precession angles are ill-conditioned: moving a mass by one unit in the last place
 moves its modes by 2e-6 of their norm at the median. The two XPHM routes can differ by a
