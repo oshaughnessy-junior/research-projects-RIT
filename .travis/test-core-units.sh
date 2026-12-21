@@ -690,10 +690,12 @@ done
 # test/ledger (PR #567) adds 4 tests (no skips) -> PROVISIONAL 1982.
 # test/ledger/test_ledger_ospool.py (OSPool transport) adds 9 tests (no skips) -> PROVISIONAL 1991.
 # test/ledger (pilot CPU pinning): +2 tests; the pinning test needs taskset, which ubuntu has -> PROVISIONAL 1993.
-# test/ledger: engine count kept across a resume, station.sub restarts on 3: +2 tests (no skips) -> PROVISIONAL 1995.
-# test/ledger/test_ledger_osg_extr_tides.py (PR #595) adds 10 tests (no skips) -> PROVISIONAL 2005.
-# test_fd_mode_grid_crop.py adds 6 tests (no skips; 6 passed on ap41, IGWN python 3.12) -> PROVISIONAL 2011.
-EXPECTED_TESTS=2011
+# test/ledger/test_ledger_osg_extr_tides.py (PR #595) adds 10 tests (no skips) -> PROVISIONAL 2003.
+# test_fd_mode_grid_crop.py adds 6 tests (no skips; 6 passed on ap41, IGWN python 3.12) -> PROVISIONAL 2009.
+# test/ledger/test_hetero_precompute.py (tidal rows): +6 tests -> PROVISIONAL 2015.
+# test/ledger/test_hetero_precompute.py (lease settings, refused approximants): +5 tests -> PROVISIONAL 2020.
+# test/ledger: engine count kept across a resume, station.sub restarts on 3: +2 tests (no skips) -> PROVISIONAL 2022.
+EXPECTED_TESTS=2022
 # Outcomes, not just exit status: a collection floor cannot see a test that collects, runs and
 # asserts nothing, and a pytest.skip can quietly absorb a lost gate.  The 13 skips are
 # environment legs -- cupy in test_seeding_reproducibility, device legs in
@@ -754,10 +756,12 @@ EXPECTED_TESTS=2011
 # test/ledger (PR #567): +4 passes -> PROVISIONAL 1947.
 # test/ledger/test_ledger_ospool.py: +9 passes -> PROVISIONAL 1956.
 # test/ledger (pilot CPU pinning): +2 passes -> PROVISIONAL 1958.
-# test/ledger: engine count across a resume, station.sub restart: +2 passes -> PROVISIONAL 1960.
-# test/ledger/test_ledger_osg_extr_tides.py (PR #595): +10 passes -> PROVISIONAL 1970.
-# test_fd_mode_grid_crop.py: +6 passes -> PROVISIONAL 1976.
-EXPECTED_PASSED=1976
+# test/ledger/test_ledger_osg_extr_tides.py (PR #595): +10 passes -> PROVISIONAL 1968.
+# test_fd_mode_grid_crop.py: +6 passes -> PROVISIONAL 1974.
+# test/ledger/test_hetero_precompute.py (tidal rows): +6 passes -> PROVISIONAL 1980.
+# test/ledger/test_hetero_precompute.py (lease settings, refused approximants): +5 passes -> PROVISIONAL 1985.
+# test/ledger: engine count across a resume, station.sub restart: +2 passes -> PROVISIONAL 1987.
+EXPECTED_PASSED=1987
 # PR #382: +1 skip, the CuPy leg of test_cached_matern_gp.py (no GPU on the CI runner).
 # The six solver="gs" tests in test_td_inner_product.py need tdanalysis >= 1.1, which this
 # job does not install, so they skip here; ci.yml's time-domain likelihood step runs them
