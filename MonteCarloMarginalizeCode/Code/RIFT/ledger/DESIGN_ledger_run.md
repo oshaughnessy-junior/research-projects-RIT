@@ -194,10 +194,12 @@ for precessing IMRPhenomXPHM with l_max up to 4. An inertial mode has no smooth 
 reference, because precession mixes the coprecessing modes. Each inertial mode is written as
 a sum over coprecessing reference modes with smooth coefficients, held at
 `--resident-hetero-n-bins` + 1 nodes (default 257) and joined by a cubic spline. Two error
-estimates come with every row, and a row over either limit takes the `lean` precompute.
+estimates come with every row, and a row over either limit takes the `lean` precompute. So
+does a row with mass ratio above 0.99: LAL's precession angles can swing there within 1 Hz,
+between two nodes.
 
-The reference is new for each version: the row with the largest ln L of the earlier
-versions, which are complete before the version has a lease. Every engine, restart, replay
+The reference is new for each version: the row with the largest ln L and a mass ratio up to
+0.99 of the earlier versions, which are complete before the version has a lease. Every engine, restart, replay
 and final stage reads the same row. The first version has none and runs on `lean`.
 `--resident-hetero-ref-row` fixes one reference for the whole run instead. Each row records
 its route (`precompute`: `modes` or `lean`) and the key of its reference (`hetero_ref`).

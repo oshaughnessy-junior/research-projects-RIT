@@ -21,10 +21,13 @@ from test_hetero_precompute import CFG as HETERO_CFG, EVENT_TIME, FMAX, SEGLEN, 
 REF_ROW = (14.0, 12.0, 0.1, 0.05, 0.05, -0.1, 0.0, -0.03)
 CFG = dict(HETERO_CFG, approx="IMRPhenomXPHM", l_max=4, hetero_ref_row=list(REF_ROW), hetero_n_bins=256,
            extra_waveform_kwargs={"fd_alignment_postevent_time": 2, "fd_L_frame": True})
-# Chirp mass within a posterior width of the reference, spins far from it; then a row 35% off in mass.
+# Chirp mass within a posterior width of the reference, spins far from it; the last row is 35% off in mass.
 ROWS = {"precessing": (15.5, 10.85, 0.5, -0.3, 0.1, 0.2, 0.6, -0.2),
         "no-msa-angles": (15.642, 10.802, -0.037, 0.071, -0.044, -0.184, -0.112, -0.032),    # LAL uses NNLO ones here
         "aligned": (14.1, 11.92, 0.0, 0.0, 0.07, 0.0, 0.0, -0.02),
+        # LAL's precession angle swings between two nodes here; before this row took lean it was off by 0.67 nat
+        "near-equal-mass": (12.9736, 12.9443, 0.3724, 0.5234, 0.6872, 0.3405, -0.0224, -0.8197),
+        "node limit": (17.533, 15.154, 0.416, -0.264, -0.639, 0.007, -0.014, 0.374),        # 0.17 nat off without it
         "unresolved": (19.0, 16.0, 0.5, -0.3, 0.1, 0.2, 0.6, -0.2)}
 TOL_LNL = 0.05      # nat, the line set for the method; peak ln L here is a few hundred
 
@@ -44,7 +47,7 @@ def stock(event, monkeypatch):
     return cpre._worker_precompute_row
 
 
-def _lnl(packed):
+def _lnl(packed, pregrid=1):
     """Time-marginalized ln L at 32 extrinsic points about the synthetic signal's, by RIFT's NoLoop."""
     assert "_error" not in packed, packed
     packed = {d: p for d, p in packed.items() if d != "_route"}
@@ -56,7 +59,9 @@ def _lnl(packed):
         radec=True, tref=EVENT_TIME, deltaT=1.0 / SRATE)
     t = np.arange(-int(0.05 * SRATE), int(0.05 * SRATE) + 1) / SRATE
     arrays = [{d: np.ascontiguousarray(p[i].T) if i == 0 else np.asarray(p[i]) for d, p in packed.items()} for i in (4, 0, 1, 2, 3)]
-    return fl.DiscreteFactoredLogLikelihoodViaArrayVectorNoLoop(t, P, *arrays, Lmax=4, xpy=np, array_output=True)
+    return fl.DiscreteFactoredLogLikelihoodViaArrayVectorNoLoop(t, P, *arrays, Lmax=4, xpy=np, array_output=True,
+                                                           q_deltaT=1.0 / SRATE / pregrid,
+                                                           time_interp="nearest" if pregrid == 1 else "cubic")
 
 
 @pytest.mark.parametrize("name", sorted(ROWS))
@@ -68,18 +73,85 @@ def test_ln_l_of_a_row(stock, name):
     assert np.max(np.abs(La - Lb)) < TOL_LNL
     for det in a:
         assert abs(a[det][3] - b[det][3]) < 1e-9 and list(a[det][4]) == list(b[det][4])     # epoch, mode order
-    # the last row is here to exercise the lean route, and the others must not take it
-    assert b["_route"] == ("lean" if name == "unresolved" else "modes")
+    # which of the two error limits a row passes, and the route it takes for that or for its mass ratio
+    P = cpre._make_waveform_params(ROWS[name], CFG, 1.0 / SRATE, 1.0 / SEGLEN)
+    node, taper = modes._event_for(cpre, CFG).coefficients(P)[2]
+    over = (node > modes.MAX_NODE_ERROR, taper > modes.MAX_TAPER_ERROR)
+    if name not in ("near-equal-mass", "unresolved"):
+        assert over == (name == "node limit", False)
+    assert b["_route"] == ("lean" if any(over) or name == "near-equal-mass" else "modes")
+
+
+def test_a_row_whose_tapers_differ_from_the_references_takes_lean(stock):
+    """Protects: ln L where hlmoft's time tapers cut other frequencies of the row than of the reference (0.56 nat
+    here).  From 15 Hz the higher modes are longer than the segment.  Oracle: lean's arrays."""
+    row, over = (16.688, 10.462, 0.165, -0.243, 0.224, -0.075, 0.253, -0.246), dict(fmin_template=15.0, reference_freq=15.0)
+    cfg = dict(CFG, **over)
+    node, taper = modes._event_for(cpre, cfg).coefficients(cpre._make_waveform_params(row, cfg, 1.0 / SRATE, 1.0 / SEGLEN))[2]
+    assert node < modes.MAX_NODE_ERROR and taper > modes.MAX_TAPER_ERROR
+    got = modes.worker((row, over))[0]
+    assert got["_route"] == "lean" and np.array_equal(got["H1"][0], lean.worker((row, over))[0]["H1"][0])
+
+
+def test_two_references_in_one_process(stock):
+    """Protects: a row uses its own version's summary data when a worker holds two.  Oracle: reference (RIFT's
+    row precompute), and the first answer again after the second reference."""
+    row, refs = ROWS["precessing"], [list(REF_ROW), [15.0, 11.2, 0.3, 0.0, 0.1, 0.0, 0.2, 0.1]]
+    want = _lnl(stock((row, {}))[0])
+    got = [modes.worker((row, {"hetero_ref_row": ref}))[0] for ref in refs + refs[:1]]
+    assert all(p["_route"] == "modes" and np.max(np.abs(_lnl(p) - want)) < TOL_LNL for p in got)
+    assert not np.array_equal(got[0]["H1"][0], got[1]["H1"][0]) and np.array_equal(got[0]["H1"][0], got[2]["H1"][0])
+
+
+def test_three_unequal_detectors_with_a_q_pregrid(stock, event, monkeypatch):
+    """Protects: each detector keeps its own strain, PSD and first sample.  Oracle: reference (RIFT's row
+    precompute) on three detectors that differ in all three, with the Q grid twice as fine."""
+    data, psd = {}, {}
+    for det, source, scale, slope, late in (("H1", "H1", 1.0, 0.0, 0), ("L1", "L1", 1.7, 0.4, 5), ("V1", "H1", 3.0, -0.3, 11)):
+        d, p = event[0][source], event[1][source]
+        data[det] = lal.CreateCOMPLEX16FrequencySeries("d", d.epoch + late / SRATE, d.f0, d.deltaF, d.sampleUnits, d.data.length)
+        data[det].data.data = d.data.data * (1.0 if det != "V1" else np.exp(0.7j))
+        psd[det] = lal.CreateREAL8FrequencySeries("p", p.epoch, p.f0, p.deltaF, p.sampleUnits, p.data.length)
+        f = np.maximum(np.arange(p.data.length) * p.deltaF, 1.0)
+        psd[det].data.data = p.data.data * scale * (f / 100.0) ** slope
+    monkeypatch.setattr(cpre, "_W_DATA", data)
+    monkeypatch.setattr(cpre, "_W_PSD", psd)
+    over = {"q_time_pregrid_factor": 2}
+    a, b = stock((ROWS["precessing"], over))[0], modes.worker((ROWS["precessing"], over))[0]
+    assert b["_route"] == "modes" and [a[d][3] for d in a] == pytest.approx([b[d][3] for d in a], abs=1e-9)
+    assert np.max(np.abs(_lnl(a, 2) - _lnl(b, 2))) < TOL_LNL
+    for det in a:                                               # and each detector alone
+        assert np.max(np.abs(_lnl({det: a[det]}, 2) - _lnl({det: b[det]}, 2))) < TOL_LNL
+
+
+def test_a_failure_of_the_fast_route_takes_lean(stock, monkeypatch):
+    """Protects: a row is not lost to a numerical failure of the approximation.  Oracle: lean's arrays."""
+    def fail(*_):
+        raise FloatingPointError("no coefficients")
+    monkeypatch.setattr(modes.ModesEvent, "coefficients", fail)
+    got = modes.worker((ROWS["precessing"], {}))[0]
+    assert got["_route"] == "lean"
+    assert np.array_equal(got["H1"][0], lean.worker((ROWS["precessing"], {}))[0]["H1"][0])
+
+
+def test_a_near_equal_mass_reference_does_not_shift_the_rows(stock):
+    """Protects: ln L of a version's rows against its reference's precession angles, which were once part
+    of the reference phase (1.24 nat here).  Oracle: reference (RIFT's row precompute)."""
+    ref = [12.9673, 12.9372, -0.3797, 0.0642, 0.715, 0.2667, 0.3921, -0.7795]
+    b = modes.worker((ROWS["precessing"], {"hetero_ref_row": ref}))[0]
+    assert b["_route"] == "modes"
+    assert np.max(np.abs(_lnl(b) - _lnl(stock((ROWS["precessing"], {}))[0]))) < TOL_LNL
 
 
 def test_reference_is_the_best_row_of_earlier_versions(tmp_path):
     """Protects: a version's reference is the same row for every engine, restart and replay, and verify
-    sees a row that used another.  Oracle: the rule written out by hand on ten rows."""
+    sees a row that used another.  Oracle: the rule written out by hand on eleven rows."""
     rows = [dict(v=v, s=s, i=i, status=st, lnL=x, point=[10.0 + v, 5.0 + i] + [0.0] * 6, precompute="modes")
             for v, s, i, st, x in [(1, 0, 0, "OK", -30.0), (1, 1, 0, "OK", -12.0), (1, 0, 1, "OK", -12.0),
                                    (1, 1, 1, "FAILED", None), (2, 0, 0, "OK", 4.0), (2, 1, 0, "OK", 3.0),
                                    (2, 0, 1, "FAILED", None), (3, 0, 0, "OK", 90.0), (3, 1, 0, "OK", -5.0),
                                    (3, 0, 1, "OK", 1.0)]]
+    rows.append(dict(rows[5], i=2, lnL=50.0, point=[11.0, 10.95] + [0.0] * 6))      # near equal masses: never a reference
     (tmp_path / "ledger").mkdir()
     for n, part in enumerate((rows[5:], rows[:5])):             # the order of shards and lines does not matter
         (tmp_path / "ledger" / ("shard-v01-n%04d.jsonl" % n)).write_text("".join(json.dumps(r) + "\n" for r in part))
@@ -89,31 +161,54 @@ def test_reference_is_the_best_row_of_earlier_versions(tmp_path):
         if want[r["v"]] is not None:
             r["hetero_ref"] = list(want[r["v"]][0])
     ledger = {(r["v"], r["s"], r["i"]): r for r in rows}
-    assert modes.verify_references(ledger, True) == dict(routes={"1": {"modes": 3}, "2": {"modes": 2}, "3": {"modes": 3}},
+    assert modes.verify_references(ledger, True) == dict(routes={"1": {"modes": 3}, "2": {"modes": 3}, "3": {"modes": 3}},
                                                          versions_wrong={}, ok=True)
     rows[8]["hetero_ref"] = [1, 0, 1]
     assert list(modes.verify_references(ledger, True)["versions_wrong"]) == ["3"]
 
 
-def test_rows_of_a_mixed_lease_use_their_own_versions_reference(tmp_path):
-    """Protects: replay, whose lease mixes versions, repeats rows exactly.  Oracle: version_reference."""
-    from RIFT.ledger.backends.base import LEASE_PATH_KEY
+def _echo_reference(args):
+    return {"_route": json.dumps(args[1]["hetero_ref_row"])}, 0.0
+
+
+def _no_init(_cfg):
+    pass
+
+
+def test_rows_of_a_mixed_lease_use_and_record_their_own_versions_reference(tmp_path):
+    """Protects: replay, whose lease mixes versions, repeats rows exactly.  The lease goes through
+    resident.execute_lease and the real process pool, whose workers answer with the reference they were
+    given.  Oracle: version_reference."""
     from RIFT.ledger.backends.cupy_noloop import CupyNoLoop2DSkyBackend
+    from RIFT.ledger.resident import execute_lease
 
     (tmp_path / "ledger").mkdir()
     old = [dict(v=v, s=0, i=0, status="OK", lnL=float(v), point=[10.0 + v, 5.0] + [0.0] * 6) for v in (1, 2)]
     (tmp_path / "ledger" / "shard-v01-n0000.jsonl").write_text("".join(json.dumps(r) + "\n" for r in old))
-    lease = tmp_path / "lease.dat"
-    np.savetxt(lease, [[0.0, 0.0, 20.0 + j, 10.0] + [0.0] * 6 for j in range(4)])
-    sent = {}
+    versions = [3, 1, 2, 3, 2, 3, 1]                            # more rows than the pool has in flight
+    grid = [[20.0 + j, 10.0] + [0.0] * 6 for j in range(len(versions))]
+    np.savetxt(tmp_path / "lease.dat", [[0.0, 0.0] + g for g in grid])
+    (tmp_path / "lease.json").write_text(json.dumps(dict(version=0, versions=versions, seed=1, n_max_samples=64,
+                                                         keys=[[0, i] for i in range(len(versions))])))
     be = CupyNoLoop2DSkyBackend()
-    be._run_dir, be._event_cfg, be._hetero_refs, be._sky_proposal_mode = str(tmp_path), {}, {}, "none"
-    be._pool = types.SimpleNamespace(start_lease=lambda rows, **kw: sent.update(kw))
-    be.prepare_lease({LEASE_PATH_KEY: str(lease), "versions": [3, 1, 2, 3]})
-    assert [o["hetero_ref_row"] for o in sent["row_overrides"]] == [old[1]["point"], None, old[0]["point"], old[1]["point"]]
+    be._run_dir, be._event_cfg, be._hetero_refs = str(tmp_path), {"manual_logarithm_offset": 0.0}, {}
+    be._sky_proposal_mode, be._integrate_av_tiled = "none", lambda *_: (1.0, 0.1, 50.0, 0.0)
+    be._cp = types.SimpleNamespace(cuda=types.SimpleNamespace(Stream=types.SimpleNamespace(
+        null=types.SimpleNamespace(synchronize=lambda: None))))
+    be._pool = cpre.SpawnPrecomputePool({}, n_workers=2, worker_init_fn=_no_init, worker_fn=_echo_reference)
+    try:
+        execute_lease(be, str(tmp_path / "lease.dat"), str(tmp_path / "lease.json"), str(tmp_path / "rows.jsonl"))
+        again = json.loads(be._fetch_packed(grid[2])[0]["_route"])                  # a row asked for a second time
+    finally:
+        be._pool.close()
+    rows = [json.loads(x) for x in (tmp_path / "rows.jsonl").read_text().splitlines()]
+    want = {1: None, 2: old[0], 3: old[1]}
+    assert [json.loads(r["precompute"]) for r in rows] == [want[v] and want[v]["point"] for v in versions]
+    assert [r.get("hetero_ref") for r in rows] == [want[v] and [want[v][k] for k in "vsi"] for v in versions]
+    assert again == old[0]["point"]
 
 
-def test_setting_selects_the_worker_and_refuses_other_configurations(stock):
+def test_setting_selects_the_worker_and_refuses_other_configurations(stock, monkeypatch):
     assert cupy_settings({"precompute": "heterodyne-modes"})["hetero_ref_row"] == "version"
     settings = cupy_settings({"precompute": "heterodyne-modes", "hetero_ref_row": REF_ROW})
     assert settings["hetero_n_bins"] == 256 and settings["hetero_ref_row"] == list(REF_ROW)
@@ -128,3 +223,6 @@ def test_setting_selects_the_worker_and_refuses_other_configurations(stock):
     assert "without its version" in modes.worker((ROWS["precessing"], {"hetero_ref_row": "version"}))[0]["_error"]
     assert modes.worker((ROWS["precessing"], {"hetero_ref_row": None}))[0]["_route"] == "lean"
     assert "no tides" in modes.worker((ROWS["precessing"] + (400.0, 0.0), {}))[0]["_error"]
+    odd = types.SimpleNamespace(data=types.SimpleNamespace(length=3 * 2 ** 12))
+    monkeypatch.setattr(cpre, "_W_DATA", {"H1": odd})
+    assert "power of two" in modes.worker((ROWS["precessing"], {}))[0]["_error"]

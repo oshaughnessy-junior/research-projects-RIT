@@ -922,7 +922,8 @@ def replay_lease(run, n):
             break
         if ok[j] not in want:
             want.append(ok[j])
-    want = [k for k in dict.fromkeys(want) if k in rows and rows[k]["status"] == "OK"]
+    want = sorted((k for k in dict.fromkeys(want) if k in rows and rows[k]["status"] == "OK"),
+                  key=lambda k: k[0])               # version by version: an engine keeps few versions' set-up
     grid = []
     for v, s, i in want:
         pl = hist[v - 1]["plan"]

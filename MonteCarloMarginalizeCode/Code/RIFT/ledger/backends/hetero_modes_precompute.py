@@ -38,10 +38,13 @@ import numpy as np
 from RIFT.ledger.backends.lean_precompute import _XPHM_MIN_INPLANE, _XPHM_MODES as COPREC, _wigner_terms
 
 N_BINS_DEFAULT = 256
-# Rows above either limit take the lean route.  Set on 442 rows of three events to hold ln L within
-# about 0.05 nat; an error e in the modes moves ln L by about e times the SNR, or more far from the peak.
-MAX_NODE_ERROR = 0.01
+# Rows above either limit take the lean route.  They hold ln L within 0.05 nat, but for a few rows in 1000;
+# an error e in the modes moves ln L by about e times the SNR, or more far from the peak.
+MAX_NODE_ERROR = 0.003
 MAX_TAPER_ERROR = 0.002
+# Above this mass ratio LAL's precession angles can swing within 1 Hz, between the nodes, where the
+# error estimate does not see it: such rows take the lean route, and none is a version's reference.
+MAX_MASS_RATIO = 0.99
 FLOOR = 1e-2                        # of the reference amplitude's power law
 _BLOCK = 16                         # nodes; a cardinal spline falls by 0.27 per node
 
@@ -185,10 +188,7 @@ class ModesEvent(object):
         starts, fine_bins = lo - kmin, types.SimpleNamespace(lo_node=np.arange(nf - 1), n_nodes=nf)
         # reference modes on the full grid from the generator's start frequency, with hlmoft's tapers
         ks = np.arange(int(np.ceil(P.fmin * self.kw.get("fd_standoff_factor", 0.9) / df - 1e-9)), half)
-        ref, self.ref_nodes = self._reference(P, ks * df)
-        # arrival time of each reference mode at the nodes (stationary phase), s
-        self.t_ref = np.array([np.interp(self.f_nodes, ks * df, -np.gradient(np.unwrap(np.angle(r)), df) / (2 * np.pi))
-                               for r in ref])
+        ref, self.ref_nodes, self.t_ref = self._reference(P, ks * df)
         self._taper_cache = {}
         ref = self._taper(P, ref, ks)[:, kmin - ks[0]:kmax - ks[0]]
         self.w_ref = self._window(P)[self._time_index(self.t_ref)]
@@ -242,34 +242,42 @@ class ModesEvent(object):
         return P
 
     def _reference(self, P, f):
-        """Reference modes at f and at the nodes: the phase of the strongest J-frame mode each
-        coprecessing pair makes, and the (2, 2) amplitude at the same orbital frequency.  Neither
-        has a zero; the (2, 1) and (3, 2) amplitudes can.  The model stops at a cutoff frequency
-        that falls with total mass.  Above it the phase goes on linearly and the amplitude as a
+        """Reference modes at f and at the nodes, and their arrival times at the nodes.
+
+        The reference of the pair (l, m') is made from the coprecessing (2, 2) mode alone, at the same
+        orbital frequency: its amplitude, and m'/2 times its phase.  It has no precession angles, which
+        can swing within 1 Hz near equal masses, and no zero, which the (2, 1), (3, 3) and (3, 2) modes
+        can have.  Above the model's cutoff frequency the phase goes on linearly and the amplitude as a
         power law small beside the merger's, so that a lighter trial's ratio stays smooth there."""
         import lal
         import lalsimulation as lalsim
+        from scipy.interpolate import CubicSpline
 
-        full, nodes = [], []
+        lo, hi = f[0] / 2, 2 * f[-1]                    # 2 f / m' for every pair
+        mc = (P.m1 * P.m2) ** 0.6 / (P.m1 + P.m2) ** 0.2 / lal.MSUN_SI * lal.MTSUN_SI
+        # enough points to unwrap the phase: 4 per half cycle of twice the leading phase plus 0.4 s of delay
+        x = np.geomspace(lo, hi, 20000)
+        cycles = (2 * 3.0 / 128 * ((np.pi * mc * lo) ** (-5.0 / 3) - (np.pi * mc * x) ** (-5.0 / 3)) / np.pi + 0.8 * (x - lo))
+        g = np.interp(np.linspace(0, cycles[-1], int(4 * cycles[-1]) + 2000), cycles, x)
         params = lal.CreateDict()
         lalsim.SimInspiralWaveformParamsInsertPhenomXPHMPrecModes(params, 1)
-        g = np.geomspace(f[0] / 2, 2 * f[-1], 6000)     # twice the orbital frequency of every mode at f
-        a22 = np.abs(lalsim.SimIMRPhenomXPHMFrequencySequenceOneMode(
-            _vector(g), 2, -2, *_spins(P), P.dist, P.incl, P.phiref, P.fref, params)[0].data.data)
-        a22 = a22 / np.interp(self.f_nodes[0], g, a22)
-        for c in self.co:
-            h = np.abs(jframe_from_lal(P, self.f_nodes, c))
-            live = h.any(axis=0)
-            m = int(np.argmax(np.min(h[:, live] / np.linalg.norm(h[:, live], axis=0), axis=1))) - c[0]
-            for x, out in ((f, full), (self.f_nodes, nodes)):
-                h = jframe_from_lal(P, x, c, ms=[m])[0]
-                if x is f:
-                    last = np.flatnonzero(h)[-1]
-                    f_last, phase_last = f[last], np.angle(h[last])
-                    slope = np.angle(h[last] * np.conj(h[last - 1])) / (f[last] - f[last - 1])
-                phase = np.where(x > f_last, phase_last + slope * (x - f_last), np.angle(h))
-                out.append(np.hypot(np.interp(2. * x / c[1], g, a22), FLOOR * (x / self.f_nodes[0]) ** (-7. / 6)) * np.exp(1j * phase))
-        return np.array(full), np.array(nodes)
+        h = lalsim.SimIMRPhenomXPHMFrequencySequenceOneMode(
+            _vector(g), 2, -2, *_spins(P), P.dist, P.incl, P.phiref, P.fref, params)[0].data.data
+        last = np.flatnonzero(h)[-1]
+        amplitude = np.abs(h) / np.interp(self.f_nodes[0], g, np.abs(h))
+        phase = CubicSpline(g[:last + 1], np.unwrap(np.angle(h[:last + 1])))
+        slope = phase.derivative()
+
+        def at(x, m):
+            y = 2.0 * x / m
+            z = np.minimum(y, g[last])
+            total = 0.5 * m * (phase(z) + slope(g[last]) * (y - z))
+            return (np.hypot(np.interp(y, g, amplitude), FLOOR * (x / self.f_nodes[0]) ** (-7. / 6)) * np.exp(1j * total),
+                    -slope(z) / (2 * np.pi))
+
+        full = [at(f, m)[0] for _, m in self.co]
+        nodes, times = zip(*(at(self.f_nodes, m) for _, m in self.co))
+        return np.array(full), np.array(nodes), np.array(times)
 
     def _window(self, P):
         """hlmoft's start and end tapers for P, on the model's time axis: zero at index 0, periodic."""
@@ -395,7 +403,7 @@ def _event_for(cp_, cfg):
 
 def version_reference(run_dir, version):
     """(key, point) of the reference for rows of ``version``: the OK row of earlier versions with the
-    largest ln L, the lowest key on a tie.  None if there is none, as for the first version.  Those
+    largest ln L and mass ratio up to MAX_MASS_RATIO, the lowest key on a tie.  None if there is none, as for the first version.  Those
     versions are complete before ``version`` has a lease, so every engine, restart, replay and final
     stage reads the same row (as _sky_proposal.target_reference)."""
     from RIFT.ledger.backends._sky_proposal import _shard_rows
@@ -403,11 +411,15 @@ def version_reference(run_dir, version):
     return _best_row(r for r in _shard_rows(run_dir) if int(r.get("v", version)) < int(version))
 
 
+def _near_equal_mass(point):
+    return min(point[:2]) > MAX_MASS_RATIO * max(point[:2])
+
+
 def _best_row(rows):
     best = None
     for r in rows:
         lnl = r.get("lnL")
-        if r.get("status") != "OK" or lnl is None or not math.isfinite(float(lnl)):
+        if r.get("status") != "OK" or lnl is None or not math.isfinite(float(lnl)) or _near_equal_mass(r["point"]):
             continue
         key = tuple(int(r[k]) for k in "vsi")
         if best is None or (-float(lnl), key) < best[0]:
@@ -451,14 +463,21 @@ def worker(args):
         P = cp_._make_waveform_params(row, cfg, cp_._W_DT, cp_._W_DF)
         if P.lambda1 or P.lambda2:
             raise ValueError("heterodyne-modes precompute has no tides, and this row has tidal deformability (fail-closed)")
-        miss = None
-        if ref is not None:
-            ev = _event_for(cp_, cfg)
-            Cp, Cn, miss = ev.coefficients(P)
-        if miss is None or not (miss[0] <= MAX_NODE_ERROR and miss[1] <= MAX_TAPER_ERROR):
+        N = cp_._W_DATA[next(iter(cp_._W_DATA))].data.length
+        if N & (N - 1):                             # as lean, or a run would mix refused rows with others
+            raise ValueError(f"heterodyne-modes precompute needs a power of two samples, got {N} (fail-closed)")
+        arrays = None
+        if ref is not None and not _near_equal_mass(row):
+            try:
+                ev = _event_for(cp_, cfg)
+                Cp, Cn, miss = ev.coefficients(P)
+                if miss[0] <= MAX_NODE_ERROR and miss[1] <= MAX_TAPER_ERROR:
+                    arrays = ev.evaluate(Cp, Cn)
+            except (ArithmeticError, LookupError, RuntimeError, ValueError) as exc:
+                print("[heterodyne-modes] %s: %s; this row takes lean" % (type(exc).__name__, str(exc)[:200]), flush=True)
+        if arrays is None:
             packed = lean_precompute.worker(args)[0]
             return (packed if "_error" in packed else dict(packed, _route="lean")), float(time.monotonic() - t0)
-        arrays = ev.evaluate(Cp, Cn)
         order = lean_precompute._mode_order(ev.modes, arrays[ev.detectors[0]][1], cfg.get("ignore_threshold"), ev.detectors)
         ix, q_factor, packed = np.ix_(order, order), int(cfg.get("q_time_pregrid_factor", 1)), {}
         for det, (Q, U, V) in arrays.items():
