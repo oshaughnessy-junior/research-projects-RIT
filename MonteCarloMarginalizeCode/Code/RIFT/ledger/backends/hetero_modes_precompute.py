@@ -95,12 +95,14 @@ def jframe_from_twist(P, freqs, cs):
     import lal
     import lalsimulation as lalsim
 
-    v, params = _vector(freqs), lal.CreateDict()
+    v, params, strict = _vector(freqs), lal.CreateDict(), lal.CreateDict()
     lalsim.SimInspiralWaveformParamsInsertPhenomXPHMPrecModes(params, 1)
+    # raises where the MSA angles do not exist, instead of returning meaningless ones (see xphm_modes)
+    lalsim.SimInspiralWaveformParamsInsertPhenomXPrecVersion(strict, 222)
     angles, out = {}, []
     for l, mp in cs:
         if mp not in angles:
-            a, g, cb = [x.data for x in lalsim.SimIMRPhenomXPMSAAngles(v, *_spins(P), P.incl, P.fref, mp, lal.CreateDict())]
+            a, g, cb = [x.data for x in lalsim.SimIMRPhenomXPMSAAngles(v, *_spins(P), P.incl, P.fref, mp, strict)]
             if not np.isfinite(a.sum() + g.sum() + cb.sum()):
                 raise FloatingPointError("non-finite IMRPhenomXPHM angles")
             powers = [np.cumprod(np.vstack([np.ones(len(cb))] + [np.sqrt(np.abs(1 + s * cb) / 2)] * 8), axis=0)

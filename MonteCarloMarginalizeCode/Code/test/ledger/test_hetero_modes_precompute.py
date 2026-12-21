@@ -22,6 +22,7 @@ CFG = dict(HETERO_CFG, approx="IMRPhenomXPHM", l_max=4, hetero_ref_row=list(REF_
            extra_waveform_kwargs={"fd_alignment_postevent_time": 2, "fd_L_frame": True})
 # Chirp mass within a posterior width of the reference, spins far from it; then a row 35% off in mass.
 ROWS = {"precessing": (15.5, 10.85, 0.5, -0.3, 0.1, 0.2, 0.6, -0.2),
+        "no-msa-angles": (15.642, 10.802, -0.037, 0.071, -0.044, -0.184, -0.112, -0.032),    # LAL uses NNLO ones here
         "aligned": (14.1, 11.92, 0.0, 0.0, 0.07, 0.0, 0.0, -0.02),
         "unresolved": (19.0, 16.0, 0.5, -0.3, 0.1, 0.2, 0.6, -0.2)}
 TOL_LNL = 0.05      # nat, the line set for the method; peak ln L here is a few hundred
@@ -67,7 +68,7 @@ def test_ln_l_of_a_row(stock, name):
         assert abs(a[det][3] - b[det][3]) < 1e-9 and list(a[det][4]) == list(b[det][4])     # epoch, mode order
     ev, = modes._EVENTS.values()
     P = cpre._make_waveform_params(ROWS[name], CFG, 1.0 / SRATE, 1.0 / SEGLEN)
-    # the third row is here to exercise the lean route, and the first two must not take it
+    # the last row is here to exercise the lean route, and the others must not take it
     limits = modes.MAX_NODE_ERROR, modes.MAX_TAPER_ERROR
     assert any(e > x for e, x in zip(ev.coefficients(P)[2], limits)) == (name == "unresolved")
 
