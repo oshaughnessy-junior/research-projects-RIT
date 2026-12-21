@@ -383,6 +383,11 @@ def _inputs_fingerprint(data_dict, psd_dict):
 def _aligned(row):
     """The row with in-plane spin components set to zero: the fast path is aligned-spin."""
     r = [float(x) for x in row]
+    if len(r) != 8:
+        raise ValueError(
+            "heterodyned precompute supports 8-column BBH rows only (got %d columns; tidal rows are not supported)"
+            % len(r)
+        )
     return (r[0], r[1], 0.0, 0.0, r[4], 0.0, 0.0, r[7])
 
 

@@ -32,18 +32,19 @@ def read_lease(path: str) -> tuple[list[str], np.ndarray]:
         warnings.simplefilter("ignore", UserWarning)        # header-only lease: no rows
         raw = np.loadtxt(path, comments="#", ndmin=2)
     if raw.size == 0:
-        return header, np.zeros((0, 8))
+        n_cols = len(header[-1].split()[1:]) - LEASE_LEADING_COLUMNS if header else 8
+        return header, np.zeros((0, max(n_cols, 8)))
     return header, raw[:, LEASE_LEADING_COLUMNS:]
 
 
 def lease_rows_from_meta(lease_meta: dict) -> tuple[list[tuple[float, ...]], list[str]]:
-    """Rows (8-tuples, the backends' row keys) and header lines of the lease named by
+    """Rows (8- or 10-tuples, the backends' row keys) and header lines of the lease named by
     ``lease_meta[LEASE_PATH_KEY]``.  Raises ``ValueError`` if the key is missing."""
     path = (lease_meta or {}).get(LEASE_PATH_KEY)
     if not path:
         raise ValueError(f"prepare_lease needs the lease file path under key {LEASE_PATH_KEY!r}")
     header, grid = read_lease(str(path))
-    return [tuple(float(x) for x in g[:8]) for g in grid], header
+    return [tuple(float(x) for x in g) for g in grid], header
 
 # Top-level import names that make up each GPU stack.
 GPU_STACK_ROOTS = {

@@ -1246,7 +1246,7 @@ if opts.pipeline_builder == "Hyperpipe":
         (opts.calmarg_pilot, "--calmarg-pilot"),
         (opts.extrinsic_handoff, "--extrinsic-handoff"),
         (opts.external_fetch_native_from is not None, "--external-fetch-native-from"),
-        (opts.add_extrinsic and not opts.add_extrinsic_time_resampling,
+        (opts.add_extrinsic and not opts.add_extrinsic_time_resampling and not opts.ledger_run,
          "--add-extrinsic without --add-extrinsic-time-resampling"),
         (opts.batch_extrinsic and not opts.add_extrinsic_time_resampling,
          "--batch-extrinsic without --add-extrinsic-time-resampling"),
@@ -1274,19 +1274,12 @@ if opts.pipeline_builder == "Hyperpipe":
          "--export-distance-slices without --add-extrinsic"),
         (opts.ile_zero_likelihood_data_free and opts.add_extrinsic,
          "--ile-zero-likelihood-data-free with --add-extrinsic"),
-        # A ledger run has no final iteration grid for the extrinsic fan-out
-        # to read, and no stage yet turns its weighted rows into one.
-        (opts.ledger_run and opts.add_extrinsic,
-         "--ledger-run with --add-extrinsic"),
         (opts.ledger_run and opts.use_jax_ile,
          "--ledger-run with --use-jax-ile"),
         (opts.ledger_run and opts.ile_sampler_method != "AV",
          "--ledger-run without --ile-sampler-method AV"),
         (opts.ledger_run and opts.ile_zero_likelihood_data_free,
          "--ledger-run with --ile-zero-likelihood-data-free"),
-        (opts.ledger_run and opts.use_osg,
-         "--ledger-run with --use-osg (a ledger run's engines need the run "
-         "directory on a filesystem they share)"),
         (opts.ledger_run_pilots < 1 or (opts.ledger_run_pilots > 1 and not opts.ledger_run),
          "--ledger-run-pilots needs --ledger-run and a count of at least 1"),
     ]
@@ -1350,15 +1343,40 @@ if _wt_requested:
         opts.internal_ile_supplementary_waveform_transform_code, _wt_names))
 
 if ((opts.ledger_run or opts.ledger_run_args)
-        and opts.pipeline_builder != "Hyperpipe"):
-    # Same reasoning as --terminal-stage-extra-file below: the other builders
-    # would build their usual pipeline without the stage and exit zero.
+        and opts.pipeline_builder not in (None, "BasicIteration", "Hyperpipe")):
     raise SystemExit(
-        "pseudo_pipe: --ledger-run requires --pipeline-builder Hyperpipe")
+        "pseudo_pipe: --ledger-run requires --pipeline-builder BasicIteration or Hyperpipe")
 if opts.ledger_run_args and not opts.ledger_run:
     raise SystemExit("pseudo_pipe: --ledger-run-args requires --ledger-run")
 if opts.ledger_run_pilots != 1 and not opts.ledger_run:
     raise SystemExit("pseudo_pipe: --ledger-run-pilots requires --ledger-run")
+if opts.ledger_run:
+    _ledger_bad = [
+        label for active, label in (
+            (opts.use_subdags, "--ledger-run with --use-subdags"),
+            (opts.use_ile_subdags, "--ledger-run with --use-ile-subdags"),
+            (opts.internal_use_amr, "--ledger-run with --internal-use-amr"),
+            (opts.ile_sampler_method != "AV", "--ledger-run without --ile-sampler-method AV"),
+            (opts.use_jax_ile, "--ledger-run with --use-jax-ile"),
+            (opts.ile_zero_likelihood_data_free, "--ledger-run with --ile-zero-likelihood-data-free"),
+            (opts.ledger_run_pilots < 1, "--ledger-run-pilots must be at least 1"),
+            (opts.calibration_reweighting, "--ledger-run with --calibration-reweighting"),
+            (opts.distance_reweighting, "--ledger-run with --distance-reweighting"),
+            (opts.archive_pesummary_label is not None, "--ledger-run with --archive-pesummary-label"),
+            (opts.export_marginal_distance_grid, "--ledger-run with --export-marginal-distance-grid"),
+            (bool(opts.export_distance_slices), "--ledger-run with --export-distance-slices"),
+            (opts.extrinsic_handoff, "--ledger-run with --extrinsic-handoff"),
+            (opts.calmarg_pilot, "--ledger-run with --calmarg-pilot"),
+            (bool(opts.terminal_stage_extra_file) and (opts.use_osg or opts.use_osg_public),
+             "--ledger-run --use-osg with --terminal-stage-extra-file"),
+        ) if active
+    ]
+    if _ledger_bad:
+        raise SystemExit("pseudo_pipe: refusing unsupported options: {}".format(", ".join(_ledger_bad)))
+    from RIFT.ledger import rundir as _ledger_rundir
+    _ledger_rundir.resolve_ledger_run_args(
+        opts.ledger_run_args, add_extrinsic=bool(opts.add_extrinsic),
+        use_osg=bool(opts.use_osg or opts.use_osg_public), pilots=int(opts.ledger_run_pilots))
 
 if (opts.terminal_stage_extra_file
         and opts.pipeline_builder != "Hyperpipe"):
@@ -3817,8 +3835,7 @@ if opts.pipeline_builder == "Hyperpipe":
 
     terminal_stage_spec_path = None
     terminal_stages = []
-    if opts.add_extrinsic:
-        # The maintained pseudo-pipe path uses ILE's time-resampled fairdraw
+    if opts.add_extrinsic and not opts.ledger_run:
         # mode. Express it as generic terminal indexed-grid fan-out followed
         # by a command-stage collector; the low-level writer remains unaware
         # of ILE/extrinsic executable names and postprocessing policy.  This
@@ -4193,45 +4210,64 @@ if opts.pipeline_builder == "Hyperpipe":
                             os.getcwd(), output)),
                 }, **terminal_command_common))
     if opts.ledger_run:
-        # One command stage replaces the iteration loop.  rift-run reads the
-        # ILE argument line and the prior of the last posterior line from the
-        # files this build wrote, and refuses at start what it cannot honour.
-        # It keeps its whole state under ledger/, so a retry resumes the run.
-        ledger_log_dir = os.path.abspath("ledger_logs")
-        os.makedirs(ledger_log_dir, exist_ok=True)
-        # With several pilots the stage is that many nodes of one command.  Each
-        # is a whole pilot (RIFT/ledger/spool.py): they divide the run through
-        # files under ledger/, and a pilot that is retried rejoins it.
+        from RIFT.ledger import rundir as _ledger_rundir
         ledger_pilots = int(opts.ledger_run_pilots)
-        terminal_stages.append({
-            "name": "ledger_run",
-            "kind": "command-v1",
-            "exe": shutil.which("rift-run") or "rift-run",
-            # one pilot is the one-host run, built as it was before pilots existed
-            **({"instances": [{"pilot": k} for k in range(ledger_pilots)]} if ledger_pilots > 1 else {}),
-            "args": " ".join([
-                "--transport inproc" if ledger_pilots == 1 else
-                "--transport spool --fleet {}".format(ledger_pilots),
-                "--run-dir", os.path.abspath("ledger"),
-                "--ile-args-file", os.path.abspath("args_ile.txt"),
-                "--prior-args-file", os.path.abspath("args_cip_list.txt"),
-                "--grid-template", os.path.abspath("proposed-grid.dat"),
-                "--ile-exe", hyperpipe_ile_exe,
-                opts.ledger_run_args]).strip(),
-            "initial_dir": os.getcwd(),
-            "log_dir": ledger_log_dir,
-            "universe": "vanilla",
-            "no_grid": bool(opts.condor_nogrid_nonworker),
-            "execution": {
-                "request_memory": int(ile_mem),
-                "request_disk": general_request_disk,
-                "request_gpu": not opts.ile_no_gpu,
-                "retries": int(opts.general_retries),
-                # The default removes a command job after two hours; a ledger
-                # run is the whole analysis.  A retry resumes it.
-                "max_runtime_minutes": 2880,
-            },
-        })
+        _ledger_transport, _ledger_extra = _ledger_rundir.resolve_ledger_run_args(
+            opts.ledger_run_args, add_extrinsic=bool(opts.add_extrinsic),
+            use_osg=bool(opts.use_osg), pilots=ledger_pilots)
+        if opts.use_osg:
+            _osg_disk = opts.internal_ile_request_disk or opts.internal_general_request_disk or "8G"
+            _osg_pools = (os.environ.get("RIFT_LEDGER_OSG_POOLS")
+                          or ("IGWN" if (not opts.use_osg_public and os.environ.get("LIGO_ACCOUNTING")) else None))
+            _ledger_rundir.write_basic_ledger_workflow(
+                os.getcwd(),
+                ile_args_file="args_ile.txt",
+                prior_args_file="args_cip_list.txt",
+                ile_exe=hyperpipe_ile_exe,
+                pilots=ledger_pilots,
+                raw_args=opts.ledger_run_args,
+                add_extrinsic=bool(opts.add_extrinsic),
+                use_osg=True,
+                request_memory=int(ile_mem),
+                request_disk=_osg_disk,
+                request_gpu=not opts.ile_no_gpu,
+                retries=int(opts.general_retries),
+                grid_template="proposed-grid.dat",
+                singularity_image=os.environ.get("SINGULARITY_RIFT_IMAGE"),
+                accounting_group=os.environ.get("LIGO_ACCOUNTING"),
+                accounting_group_user=os.environ.get("LIGO_USER_NAME"),
+                pools=_osg_pools,
+                flock_local=(False if _osg_pools == "IGWN" else None),
+            )
+        else:
+            ledger_log_dir = os.path.abspath("ledger_logs")
+            os.makedirs(ledger_log_dir, exist_ok=True)
+            terminal_stages.append({
+                "name": "ledger_run",
+                "kind": "command-v1",
+                "exe": shutil.which("rift-run") or "rift-run",
+                **({"instances": [{"pilot": k} for k in range(ledger_pilots)]} if ledger_pilots > 1 else {}),
+                "args": " ".join([
+                    "--transport", _ledger_transport,
+                    *(["--fleet", str(ledger_pilots)] if _ledger_transport == "spool" else []),
+                    "--run-dir", os.path.abspath("ledger"),
+                    "--ile-args-file", os.path.abspath("args_ile.txt"),
+                    "--prior-args-file", os.path.abspath("args_cip_list.txt"),
+                    "--grid-template", os.path.abspath("proposed-grid.dat"),
+                    "--ile-exe", hyperpipe_ile_exe,
+                ] + _ledger_extra).strip(),
+                "initial_dir": os.getcwd(),
+                "log_dir": ledger_log_dir,
+                "universe": "vanilla",
+                "no_grid": bool(opts.condor_nogrid_nonworker),
+                "execution": {
+                    "request_memory": int(ile_mem),
+                    "request_disk": general_request_disk,
+                    "request_gpu": not opts.ile_no_gpu,
+                    "retries": int(opts.general_retries),
+                    "max_runtime_minutes": 2880,
+                },
+            })
     # The user's stages come last and are never reordered among themselves, so
     # a manifest read on its own runs in the order it is written.  They are
     # merged outside the --add-extrinsic block on purpose: a stage that only
@@ -4360,8 +4396,37 @@ if opts.pipeline_builder == "Hyperpipe":
                              "stages would not carry the extra parameters {}: {}".format(
                                  _wt_pipeline.PREFIX, _wt_names, "; ".join(_wt_bad)))
         print(" Extra parameters through CIP/PUFF: {}".format(_wt_treat))
-    print(" ".join(shlex.quote(item) for item in hyperpipe_cmd))
-    subprocess.run(hyperpipe_cmd, check=True, env=os.environ.copy())
+    if not (opts.ledger_run and opts.use_osg):
+        print(" ".join(shlex.quote(item) for item in hyperpipe_cmd))
+        subprocess.run(hyperpipe_cmd, check=True, env=os.environ.copy())
+elif opts.ledger_run:
+    from RIFT.ledger import rundir as _ledger_rundir
+    _ile_name = opts.ile_exe or "integrate_likelihood_extrinsic_batchmode"
+    _ile_exe = shutil.which(_ile_name) or _ile_name
+    _ledger_mem = int(opts.internal_ile_request_memory or 4096)
+    _ledger_disk = opts.internal_ile_request_disk or opts.internal_general_request_disk or "8G"
+    _osg_pools = (os.environ.get("RIFT_LEDGER_OSG_POOLS")
+                  or ("IGWN" if (opts.use_osg and not opts.use_osg_public and os.environ.get("LIGO_ACCOUNTING")) else None))
+    _ledger_rundir.write_basic_ledger_workflow(
+        os.getcwd(),
+        ile_args_file="args_ile.txt",
+        prior_args_file="args_cip_list.txt",
+        ile_exe=_ile_exe,
+        pilots=int(opts.ledger_run_pilots),
+        raw_args=opts.ledger_run_args,
+        add_extrinsic=bool(opts.add_extrinsic),
+        use_osg=bool(opts.use_osg),
+        request_memory=_ledger_mem,
+        request_disk=_ledger_disk,
+        request_gpu=not opts.ile_no_gpu,
+        retries=int(opts.general_retries),
+        grid_template=None,
+        singularity_image=os.environ.get("SINGULARITY_RIFT_IMAGE"),
+        accounting_group=os.environ.get("LIGO_ACCOUNTING"),
+        accounting_group_user=os.environ.get("LIGO_USER_NAME"),
+        pools=_osg_pools,
+        flock_local=(False if _osg_pools == "IGWN" else None),
+    )
 else:
     print(cmd)
     # os.system() discards the child's exit status, so a builder that died with

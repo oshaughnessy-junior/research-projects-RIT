@@ -511,12 +511,17 @@ def _make_waveform_params(row: Sequence[float], cfg: dict[str, Any], deltaT: flo
     import RIFT.lalsimutils as lalsimutils
     import RIFT.likelihood.factored_likelihood as fl
 
-    m1, m2, s1x, s1y, s1z, s2x, s2y, s2z = [float(x) for x in row]
+    vals = [float(x) for x in row]
+    if len(vals) not in (8, 10):
+        raise ValueError(f"expected 8 or 10 intrinsic grid columns, got {len(vals)}")
+    m1, m2, s1x, s1y, s1z, s2x, s2y, s2z = vals[:8]
     P = lalsimutils.ChooseWaveformParams()
     P.m1 = m1 * lal.MSUN_SI
     P.m2 = m2 * lal.MSUN_SI
     P.s1x, P.s1y, P.s1z = s1x, s1y, s1z
     P.s2x, P.s2y, P.s2z = s2x, s2y, s2z
+    if len(vals) == 10:
+        P.lambda1, P.lambda2 = vals[8], vals[9]
     P.approx = _resolve_approx(cfg["approx"], lalsim)
     P.ampO = int(cfg["ampO"])
     P.phaseO = int(cfg["phaseO"])
