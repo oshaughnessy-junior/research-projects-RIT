@@ -283,8 +283,9 @@ def first_start(opts, fence=None):
                   lambda1_range=l1, lambda2_range=l2)
     else:
         raise SystemExit("rift-run: give --prior-args-file, or --mc-range --eta-range --chi-max")
-    if getattr(opts, "resident_precompute", None) == "heterodyne" and box.has_tides:
-        raise SystemExit("rift-run: --resident-precompute heterodyne does not support tidal priors (lambda1/lambda2)")
+    if getattr(opts, "resident_precompute", None) in ("heterodyne", "lean") and box.has_tides:
+        raise SystemExit("rift-run: --resident-precompute %s does not support tidal priors (lambda1/lambda2)"
+                         % opts.resident_precompute)
     header = rundir.grid_header(opts.grid_template, box=box)
     if opts.resident_backend != "none":
         if opts.engine_command:
