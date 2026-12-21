@@ -64,7 +64,7 @@ rounds without a heavy draw and made the certified ln Z worse.
 | `ledger/shard-vNN-nK*.jsonl` | one line per finished key |
 | `certificate.json` | the estimate, checks, proposals, plan hashes and configuration; from format 3 the CPU model of the host that wrote it (`certified_on`). On another model `verify` compares what is not a floating-point number, builds the weighted table again, reports the largest difference between the numbers, and exits 2 with nothing differing |
 | `posterior_weighted.dat`, `posterior_samples.dat` | the frozen round as hyperpipeline grids: every weighted row, and equal-weight draws |
-| `ledger/extr-vNN-nK*.jsonl`, `extrinsic_posterior_samples.dat` | with `--resident-extrinsic-draws K` (CuPy): K extrinsic draws per frozen-round row; joint samples in the production extrinsic file's columns (`extrinsic.py`) |
+| `ledger/extr-vNN-nK*.jsonl`, `extrinsic_posterior_samples.dat` | with `--resident-extrinsic-draws K` (CuPy): K extrinsic draws per frozen-round row; joint samples in the production extrinsic file's columns (`extrinsic.py`). `--resident-extrinsic-method batched` draws the time and distance of a row's K draws together after one read of the GPU (`extrinsic_batch.py`): the same times to round-off, distances within a grid cell |
 | final stage (`rift-run final`, its own directory) | a copy of a certified run, `final_of` in its config; it draws the extrinsic samples its frozen rows lack and extends that round to a larger `target_n_eff`. Without `extrinsic_posterior_samples.dat` it ends FAILED (exit 4). `--set` takes only `FINAL_SETTINGS`, the keys of how the round grows |
 
 The controller (`controller.py`) is a function of these files. One tick reads them and
@@ -138,7 +138,8 @@ include that term.
 that persists across leases and evaluates each point through a backend (`backends/`).
 `cupy-noloop-2dsky` is the NoLoop likelihood in CuPy. Its settings are the
 `--resident-pilot-*`, `--resident-sky-*`, `--resident-cupy-tile`, `--resident-target-*`,
-`--resident-extrinsic-draws` and `--resident-time-quadrature` options of `rift-run`. They
+`--resident-extrinsic-draws`, `--resident-time-quadrature`, `--resident-integrator` and
+`--resident-fused-rows` options of `rift-run`. They
 are written to `engine.json`, defaults included, at the first start. `cupy_settings` in
 `backends/cupy_noloop.py` documents the CuPy ones; `rift-run --help` documents the pilot
 ones. One of them, `--resident-time-quadrature`, sets
@@ -146,6 +147,23 @@ the rule for each draw's time integral. Under the default, Simpson on the 1/srat
 peak narrower than the grid spacing weights a draw by where its arrival time falls, so
 kept extrinsic draws cluster on grid times. `bandlimited` and `peak-local` remove that.
 The setting changes the rows.
+
+### Fused integrator (opt-in)
+
+`--resident-integrator fused` evaluates a row in three GPU kernels
+(`RIFT/likelihood/cuda_ledger_row.cu`, driven by `backends/fused_row.py`) in place of the
+tiled CuPy integrator. The first makes each draw and its sky density, harmonics, antenna
+factors and self term; the second does the mode sum; the third the time stencil, distance
+table and time integral. ln L of a draw equals the NoLoop function's to round-off. Draw i of a row is a
+function of the row's key seed and i alone, and the host sums each row over its own draws,
+so a row has the same bits whatever rows share the call. `--resident-fused-rows K`
+evaluates K lease rows per call. The draws are not those of the tiled integrator: the
+setting changes the rows, and both options are engine settings, refused on a resume that
+names other values.
+
+It covers sampled phase, time-independent U and V, the `nearest`, `cubic` (with a Q
+pregrid) and `sinc` stencils and the Simpson or trapezoid time rule, and refuses the rest.
+A worker that dies inside a call of K rows is charged to the first of them.
 
 ### Heterodyned precompute (experimental)
 
@@ -159,9 +177,10 @@ holds the hash of that file.
 
 It is an approximation whose error grows away from the reference point. It covers
 aligned-spin approximants with the (2, ±2) modes, drops a row's in-plane spin components
-and refuses inverse-spectrum truncation. On a 512 s binary neutron star it cut the
-precompute from 3.7 s to 0.10 s per row and both runs certified (RIFT_roboto_paper
-`analyses/alvey_speedups_20261219`).
+and refuses inverse-spectrum truncation. The sums are kept as sparse matrices onto a coarse
+frequency grid (a type-1 non-uniform FFT), so each worker builds its own at its first row.
+On a 512 s binary neutron star the build takes 9 s and a row 0.009 s, against 4.1 s for
+RIFT's precompute (RIFT_roboto_paper `analyses/alvey_speedups_20261219`).
 
 `--resident-precompute heterodyne-modes` (`backends/hetero_modes_precompute.py`) does the same
 for precessing IMRPhenomXPHM with l_max up to 4. An inertial mode has no smooth ratio to a

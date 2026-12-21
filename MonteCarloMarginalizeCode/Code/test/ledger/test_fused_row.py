@@ -1,0 +1,346 @@
+"""Tests of integrator "fused" (RIFT/ledger/backends/fused_row.py).  The kernels are compiled for
+the host from the CUDA source, so they run without a GPU; test_same_checks_on_the_gpu repeats them with
+cupy."""
+import ctypes
+import importlib.util
+import json
+import math
+import os
+import shutil
+import subprocess
+import sys
+import tempfile
+from pathlib import Path
+
+import numpy as np
+import pytest
+
+lal = pytest.importorskip("lal")
+
+import test_sky_proposal_and_backends as T
+import RIFT.likelihood.factored_likelihood as fl
+from RIFT.ledger import resident
+from RIFT.ledger.backends import cupy_noloop, fused_row
+from RIFT.ledger.engine import derive_key_seed
+from RIFT.ledger.extrinsic import sidecar_path
+
+DETS, TREF, SRATE = ("H1", "L1", "V1"), 1126259462.391, 1024.0
+MODES = [(l, m) for l in (2, 3, 4) for m in range(-l, l + 1)]
+
+
+class HostKernels:
+    """The CUDA source built by the host's C compiler, one thread per draw."""
+    xp = np
+
+    def __init__(self):
+        cc = shutil.which("cc") or shutil.which("gcc") or shutil.which("clang")
+        if cc is None:
+            pytest.skip("no C compiler")
+        src = (Path(fused_row.__file__).resolve().parents[2] / fused_row.KERNEL_FILE).read_text()
+        self._dir = tempfile.TemporaryDirectory()
+        c, so = os.path.join(self._dir.name, "k.c"), os.path.join(self._dir.name, "k.so")
+        Path(c).write_text(src)
+        subprocess.run([cc, "-O2", "-shared", "-fPIC", "-DLEDGER_HOST", c, "-o", so, "-lm"], check=True)
+        self._lib = ctypes.CDLL(so)
+
+    def _call(self, fn, args):
+        fn.restype = None
+        fn(*[ctypes.c_int(int(a)) if isinstance(a, np.int32) else ctypes.c_void_p(a.ctypes.data) for a in args])
+
+    def setup(self, _n, *args):
+        self._call(self._lib.draw_setup, args)
+
+    def mix(self, *args, ndet, nlm):
+        self._call(self._lib.draw_mix, args)
+
+    def lnL(self, *args, shared_doubles):
+        self._call(self._lib.draw_lnL, args)
+
+    def host(self, a):
+        return a
+
+    def stack(self, arrs):
+        return np.stack(arrs)
+
+
+def _kernels():
+    if os.environ.get("RIFT_FUSED_ROW_TEST_GPU"):
+        import cupy
+        return fused_row.CudaKernels(cupy)
+    return HostKernels()
+
+
+def test_same_checks_on_the_gpu():
+    """Protects: every claim of this file for the CUDA build.  Oracle: the other tests of this file, run
+    by cupy in a fresh interpreter.  Skips where cupy or a GPU is missing."""
+    if os.environ.get("RIFT_FUSED_ROW_TEST_GPU") or importlib.util.find_spec("cupy") is None:
+        pytest.skip("already on the GPU, or no cupy")
+    env = dict(os.environ, RIFT_FUSED_ROW_TEST_GPU="1")
+    if subprocess.run([sys.executable, "-c", "import cupy; cupy.arange(3).sum().get()"], env=env, capture_output=True).returncode:
+        pytest.skip("no GPU")
+    out = subprocess.run([sys.executable, "-m", "pytest", "-q", "-x", __file__], env=env, capture_output=True, text=True)
+    assert out.returncode == 0, out.stdout[-4000:]
+
+
+def _packed(seed, n_time=400):
+    """A synthetic intrinsic point: Q a sum of band-limited bursts in 21 modes, U Hermitian positive,
+    V symmetric, in the layout of the precompute workers."""
+    rng = np.random.default_rng(seed)
+    out, n = {}, len(MODES)
+    t = np.arange(n_time) / SRATE
+    for k, d in enumerate(DETS):
+        amp = (rng.normal(size=n) + 1j * rng.normal(size=n)) * np.where(np.abs([m for _, m in MODES]) == 2, 6.0, 1.0)
+        f = rng.uniform(40.0, 200.0, n)
+        env = np.exp(-0.5 * ((t - t[-1] / 2 - 0.004 * k) / 0.01) ** 2)
+        q = env[:, None] * amp * np.exp(2j * np.pi * f * t[:, None])
+        h = rng.normal(size=(n, n)) + 1j * rng.normal(size=(n, n))
+        s = rng.normal(size=(n, n)) + 1j * rng.normal(size=(n, n))
+        out[d] = (np.ascontiguousarray(q), h @ h.conj().T / n + 2.0 * np.eye(n), 0.05 * (s + s.T),
+                  TREF - 0.5 * n_time / SRATE, list(MODES))
+    return out
+
+
+@pytest.fixture(scope="module")
+def world():
+    d = tempfile.mkdtemp(prefix="fused_")
+    cfg = {"distance_marginalization": True, "distance_marginalization_lookup_table": os.path.join(d, "lut.npz"),
+           "d_min": 10.0, "d_max": 1500.0, "l_max": 4}
+    T._build_synthetic_distmarg_lut(cfg["distance_marginalization_lookup_table"], dmin=10.0, dmax=1500.0)
+    lut = cupy_noloop.validate_cupy_event_config(cfg)
+    yield cfg, lut
+    shutil.rmtree(d, ignore_errors=True)
+
+
+def _fused(world, interp="sinc", pregrid=1, half=0.05, rows_per_call=1, prop=None):
+    cfg, lut = dict(world[0], time_interp=interp), world[1]
+    tv = fl.marginalization_time_grid(half, 1.0 / SRATE, xpy=np)
+    w = fl._simps_weights(fl.time_quadrature_rule("simpson", np), len(tv), 1.0 / SRATE, np)
+    fr = fused_row.FusedRows(_kernels(), DETS, {d: fl._detector_geometry(d, np) for d in DETS}, cfg, lut, TREF,
+                             lal.GreenwichMeanSiderealTime(TREF), tv, 1.0 / SRATE, 1.0 / SRATE / pregrid, w, fl.distMpcRef,
+                             fl.SINC_HALFWIDTH_DEFAULT, rows_per_call=rows_per_call)
+    prop = prop or _prop()
+    fr.set_sky(prop, prop.R, prop.gmst)
+    return fr
+
+
+def _given(fr, pk, ang):
+    return np.asarray(fr.k.host(fr.eval_given(pk, *fr.xp.asarray(ang).T)))
+
+
+def _prop():
+    p = T._blob_ring_proposal()
+    p.gmst = float(lal.GreenwichMeanSiderealTime(TREF))
+    return p
+
+
+def _noloop(world, pk, ang, interp, pregrid=1, half=0.05, **extra):
+    """ln L of the draws from the NumPy path of the NoLoop likelihood, called as the backend calls it."""
+    cfg, lut = dict(world[0], time_interp=interp), world[1]
+    be = cupy_noloop.CupyNoLoop2DSkyBackend()
+    be._cp, be._fl, be._detectors, be._tref, be._deltaT, be._event_cfg = np, fl, DETS, TREF, 1.0 / SRATE, cfg
+    be._q_delta_t = 1.0 / SRATE / pregrid if pregrid > 1 else None
+    be._ref_dist_si = float(fl.distMpcRef) * 1e6 * float(lal.PC_SI)
+    be._tvals_cp = fl.marginalization_time_grid(half, 1.0 / SRATE, xpy=np)
+    be._distmarg_fn = cupy_noloop._build_distmarg_cupy(lut, cfg, float(fl.distMpcRef), np)
+    return be._eval_uploaded_tile(be._upload_packed_once(pk), *ang.T, **extra)
+
+
+def _weaker(pk, a):
+    """The point with its signal, and so its SNR, scaled by ``a``."""
+    return {d: (a * v[0], *v[1:]) for d, v in pk.items()}
+
+
+def _angles(n, seed):
+    rng = np.random.default_rng(seed)
+    return np.stack([rng.uniform(0, 2 * np.pi, n), np.arcsin(rng.uniform(-1, 1, n)), rng.uniform(0, 2 * np.pi, n),
+                     np.arccos(rng.uniform(-1, 1, n)), rng.uniform(0, np.pi, n)], axis=1)
+
+
+@pytest.mark.parametrize("interp,pregrid,half", [("sinc", 1, 0.05), ("cubic", 1, 0.05), ("cubic", 2, 0.05),
+                                                 ("nearest", 1, 0.05), ("sinc", 1, 0.32)])
+def test_fused_lnL_is_the_noloop_likelihood(world, interp, pregrid, half):
+    """Protects: the fused kernel's ln L of a draw is that of the NoLoop likelihood with the backend's
+    distance table.  Oracle: reference (DiscreteFactoredLogLikelihoodViaArrayVectorNoLoop on NumPy) at 300
+    isotropic draws and three detectors, to 1e-9 nat.  half = 0.32 is a window longer than one segment of
+    the kernel and longer than the Q buffer, so the zero extension is covered."""
+    pk, ang = _packed(3), _angles(300, 5)
+    if pregrid > 1:
+        pk = {d: (np.ascontiguousarray(fl.build_reflected_q_pregrid(v[0].T, factor=pregrid, xpy=np)[0].T), *v[1:]) for d, v in pk.items()}
+    want = np.asarray(_noloop(world, pk, ang, interp, pregrid, half))
+    got = _given(_fused(world, interp=interp, pregrid=pregrid, half=half), pk, ang)
+    fin = np.isfinite(want)
+    assert fin.sum() > 250 and np.ptp(want[fin]) > 5.0
+    assert np.array_equal(fin, np.isfinite(got)) and np.max(np.abs(got[fin] - want[fin])) < 1e-9
+
+
+def _rows(fr, packs, seeds, n, tile=2048):
+    return [fr.finish(st, n, tile) for st in fr.begin(packs, seeds, n)]
+
+
+def test_row_integral_is_the_prior_average_of_the_likelihood(world):
+    """Protects: a fused row's evidence is the average of the likelihood over the isotropic prior, so
+    the draws, the sky proposal's density and the row sum agree with each other.  Oracle: calibration,
+    40 rows of 4096 draws against 4e5 isotropic draws of the same likelihood, within 4 standard errors;
+    and E_q[p/q] = 1 with E_q[f p/q] = E_p[f] for sky and orientation functions f, as in
+    test_cupy_sky_draw_matches_numpy_density."""
+    fr = _fused(world)
+    pk = _weaker(_packed(3), 0.35)                  # weak enough for prior draws to integrate
+    flat = np.concatenate([_given(fr, pk, _angles(100000, 100 + i)) for i in range(4)])
+    L = np.where(np.isfinite(flat), np.exp(flat), 0.0)
+    want, se_w = L.mean(), L.std() / math.sqrt(len(L))
+    lnz = np.array([r[0] for r in _rows(fr, [pk] * 40, list(range(40)), 4096)])
+    got, se = np.exp(lnz).mean(), np.exp(lnz).std(ddof=1) / math.sqrt(40)
+    assert se < 0.05 * want and abs(got - want) < 4.0 * math.hypot(se, se_w), (got, want, se, se_w)
+
+    up = fr.upload([pk])
+    _, lpq, ang = fr.evaluate(up, [12345], 0, 200000)
+    ra, dec, phi, incl, psi = fr.k.host(ang).T
+    prop = fr._sky_of
+    th, ph = T.equatorial_to_network(ra, dec, prop.R, prop.gmst)
+    assert np.max(np.abs(-math.log(4 * math.pi) - prop.log_q(np.cos(th), ph) - lpq[0])) < 1e-9
+    w = np.exp(lpq[0])
+    for f, mean in ((1.0, 1.0), (np.sin(ph), 0.0), (np.cos(ph), 0.0), (np.cos(th), 0.0), ((ph < np.pi) * 1.0, 0.5),
+                    (np.cos(incl), 0.0), (np.sin(phi), 0.0), (np.sin(2 * psi), 0.0), (np.cos(2 * psi) * np.cos(ph), 0.0)):
+        x = w * f
+        assert abs(x.mean() - mean) < 4.0 * x.std() / math.sqrt(len(x)), mean
+
+
+def test_a_row_does_not_depend_on_the_rows_beside_it(world):
+    """Protects: a row is fixed by its seed, its point and its draw count: the rows of a call, their
+    number and order, the pieces it was evaluated in, and rows evaluated ahead change no bit, so replay
+    of one key reproduces a row made in a batch; and rows of different keys use different draws.
+    Oracle: metamorphic, bit for bit against the row evaluated alone."""
+    fr = _fused(world)
+    packs, seeds, n = [_packed(s) for s in range(5)], [11, 12, 13, 14, 15], 4096
+    alone = [_rows(fr, [p], [s], n)[0] for p, s in zip(packs, seeds)]
+    assert _rows(fr, packs, seeds, n) == alone
+    assert _rows(fr, packs[::-1], seeds[::-1], n) == alone[::-1]
+    old = fused_row.MAX_DRAWS_PER_CALL, fused_row.MIX_BYTES
+    try:
+        fused_row.MAX_DRAWS_PER_CALL, fused_row.MIX_BYTES = 1500, 2 ** 20      # groups of draws cut elsewhere, and short ones
+        assert _rows(fr, packs, seeds, n) == alone
+    finally:
+        fused_row.MAX_DRAWS_PER_CALL, fused_row.MIX_BYTES = old
+    # draws: the same key repeats them, another key shares none
+    a = [fr.k.host(fr.evaluate(fr.upload(packs[:2]), sd, 0, 512)[2]).reshape(2, 512, 5) for sd in ([11, 12], [12, 11])]
+    assert np.array_equal(a[0][0], a[1][1]) and np.array_equal(a[0][1], a[1][0])
+    assert not np.isin(a[0][0], a[0][1]).any()
+
+
+class _Pool:
+    """A precompute pool that serves made-up points and records the order they were taken in."""
+
+    def __init__(self, packs):
+        self.packs, self.taken = packs, []
+
+    def start_lease(self, rows, lease_overrides=None):
+        self.rows = list(rows)
+
+    def get_row(self, idx):
+        self.taken.append(idx)
+        return self.packs[self.rows[idx]], 0.5
+
+
+def _backend(fr, packs, tile, target=None, floor=0, k=None):
+    """The CuPy backend after initialize, with the kernels of ``fr`` and points from ``packs``."""
+    be = cupy_noloop.CupyNoLoop2DSkyBackend()
+    be._cp, be._event_cfg, be._pool, be._fused, be._b_tile = T._NumpyAsCupy(), {"manual_logarithm_offset": 0.0}, _Pool(packs), fr, tile
+    be._sky_prop = fr._sky_of
+    be._R_net, be._R_net_cp, be._gmst = be._sky_prop.R, be._sky_prop.R, be._sky_prop.gmst
+    be._target_sigma, be._target_min_draws, be._extr_k, be._extr_kinds = target, floor, k, {1: True, 2: True}
+    be._run_dir = "unused" if k else None
+    be._load_frozen_sky_proposal_if_present = lambda: None
+
+    def rows_extr(slots_by_row, rngs, kappa, rho):
+        """Each row's draws as the time and distance step sees them: its slots, its uniforms, its terms."""
+        kappa, rho, n = fr.k.host(kappa), fr.k.host(rho), len(slots_by_row)
+        assert kappa.shape == (n * k, fr.run["npts"][0]) and rho.shape == (n * k,) and len(rngs) == n
+        return [dict({m: v.tolist() for m, v in sl.items()}, u=rng.random((k, 2)).tolist(),
+                     kappa=kappa[r * k:(r + 1) * k].tolist(), rho=rho[r * k:(r + 1) * k].tolist())
+                for r, (sl, rng) in enumerate(zip(slots_by_row, rngs))]
+
+    be._extrinsic_draws_rows, be._extr_batched = rows_extr, True
+    return be
+
+
+def _run_lease(be, packs, versions, n_max, tmp, index=None):
+    """The lease of points ``packs`` through resident.execute_lease: its shard rows and extrinsic lines."""
+    pts, index = list(packs), index or list(range(len(packs)))
+    dat, keys, shard = (os.path.join(tmp, "lease" + e) for e in (".dat", ".json", ".jsonl"))
+    T._controller_lease_file(dat, np.array(pts))
+    Path(keys).write_text(json.dumps(dict(version=versions[0], versions=versions, seed=99, n_max_samples=n_max, keys=[[0, i] for i in index])))
+    resident.execute_lease(be, dat, keys, shard)
+    rows, extr = ([json.loads(x) for x in open(f)] if os.path.exists(f) else [] for f in (shard, sidecar_path(shard)))
+    for f in (shard, sidecar_path(shard)):
+        if os.path.exists(f):
+            os.remove(f)
+    return [{k: v for k, v in r.items() if k not in ("t_pre", "t_int", "t_like")} for r in rows], extr
+
+
+_TARGET = 0.11
+
+
+def test_lease_rows_ahead_target_sigma_and_failures(world, tmp_path):
+    """Protects: a lease run with several rows per call writes the shard lines, and hands the extrinsic
+    step the kept draws, terms and uniforms, of one row per call bit for bit; it does call the kernels for
+    several rows, takes each row's precompute once and in order, never mixes versions in a call, and keeps
+    a failed precompute to its own row; with a target sigma a row is the fixed row cut at its first tile
+    end past the floor within target.  Oracle: metamorphic (one row per call; the fixed row at n_max = the
+    draws made), through resident.execute_lease and the backend."""
+    pts = [(30.0 + j, 20.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0) for j in range(7)]
+    packs = {p: _weaker(_packed(j % 4), 0.2 + 0.05 * j) for j, p in enumerate(pts)}
+    packs[pts[3]] = {"_error": "bad point"}
+    vers, tmp = [1, 1, 1, 1, 1, 2, 2], str(tmp_path)
+    sd = [derive_key_seed(99, v, 0, j) for j, v in enumerate(vers)]
+    out = {}
+    for k in (1, 3):
+        fr = _fused(world, rows_per_call=k)
+        calls = []
+        begin = fr.begin
+        fr.begin = lambda p, s, n: (calls.append(list(s)), begin(p, s, n))[1]
+        for name, tgt, floor in (("fixed", None, 0), ("target", _TARGET, 2048)):
+            calls.clear()
+            be = _backend(fr, packs, 512, tgt, floor, k=3)
+            out[k, name] = _run_lease(be, packs, vers, 4096, tmp)
+            assert be._pool.taken == list(range(7)) and not fr._ahead
+            assert calls == ([[x] for j, x in enumerate(sd) if j != 3] if k == 1 else [sd[:3], sd[4:5], sd[5:]])
+    for name in ("fixed", "target"):
+        rows, extr = out[1, name]
+        assert (rows, extr) == out[3, name]
+        assert [r["status"] for r in rows] == ["OK"] * 3 + ["FAILED"] + ["OK"] * 3 and rows[3]["reason"] == "bad point"
+        assert [r["key_seed"] for r in rows] == sd
+        assert [x["i"] for x in extr] == [0, 1, 2, 4, 5, 6] and not any("error" in x for x in extr)
+    made = [r["ntotal"] for r in out[1, "target"][0] if r["status"] == "OK"]
+    assert 2048 == min(made) < max(made)
+    early = [_rows(_fused(world), [packs[p]], [s], 1536, 512)[0] for p, s in zip(pts, sd) if p != pts[3]]
+    assert any(cupy_noloop.target_sigma_met(sw, sw2, 1536, _TARGET)[0] for _, sw, sw2, _ in early)      # the floor binds
+    for j, r in enumerate(out[1, "target"][0]):
+        if r["status"] == "OK":
+            again = _run_lease(_backend(_fused(world), packs, 512), {pts[j]: 0}, [vers[j]], r["ntotal"], tmp, index=[j])[0][0]
+            assert (again["lnL"], again["sigma"], again["effsamp"]) == (r["lnL"], r["sigma"], r["effsamp"])
+            assert r["ntotal"] == 4096 or r["sigma"] <= _TARGET
+
+
+def test_kept_extrinsic_draws_follow_the_row_weights(world):
+    """Protects: the draws a fused row keeps are its own draws, chosen in proportion to their weights.
+    Oracle: reference: each kept point's ln L from the row's likelihood at the kept angles, and the kept
+    points' mean of cos(incl) against the row's weighted mean, within 4 standard errors (4000 slots);
+    kappa(t) and rho at kept points, which their time and distance draws start from, against the NoLoop
+    likelihood's to 1e-10."""
+    fr, pk = _fused(world), _packed(2)
+    be = _backend(fr, None, 1024, k=4000)
+    be._fetch_packed, be._extr_rng = lambda _row: (pk, 0.0), np.random.default_rng(0)
+    fused_row.integrate_row(be, (1, 0, 0), (0.0,), 77, 8192, cupy_noloop.target_sigma_met)
+    s = be._extr_slots
+    assert np.allclose(_given(fr, pk, np.stack([s[k] for k in ("ra", "dec", "phiorb", "incl", "psi")], axis=1)), s["lnL_marg"], atol=1e-12)
+    # the two terms of ln L(t, D) that the time and distance draws start from
+    sl = {n: v[:50] for n, v in s.items()}
+    kappa, rho = (np.asarray(fr.k.host(a)) for a in fr.kappa_rho(be._row_uploaded, [sl]))
+    got = {}
+    _noloop(world, pk, np.stack([sl[n] for n in ("ra", "dec", "phiorb", "incl", "psi")], axis=1), "sinc",
+            loglikelihood=lambda k, r: got.update(kappa=np.array(k), rho=np.array(r[:, 0])) or k, return_lnLt=True)
+    assert np.allclose(kappa, got["kappa"], rtol=0, atol=1e-10) and np.allclose(rho, got["rho"], rtol=1e-12)
+    ln, lw, ang = fr.evaluate(fr.upload([pk]), [77], 0, 8192)
+    w = np.exp(ln[0] + lw[0] - np.max(ln[0] + lw[0]))
+    x, y = np.cos(fr.k.host(ang)[:, 3]), np.cos(s["incl"])
+    assert abs(y.mean() - np.sum(w * x) / w.sum()) < 4.0 * y.std() / math.sqrt(4000)
