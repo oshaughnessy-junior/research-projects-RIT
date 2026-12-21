@@ -9,11 +9,12 @@ detector.  Here the trial mode is written as a reference mode times a smooth rat
 and r is taken piecewise linear between a few thousand frequency nodes.  The sums over
 the full grid then depend only on the reference and are done once per event:
 
-    Q_lm(t_j)  = sum_e conj(r_e) T[e, j]                    (one matrix product)
+    Q_lm(t_j)  = FFT over g of sum_e S[g, e] conj(r_e)       (one sparse product, one FFT)
     U_AB       = sum_b quadratic form of (rA, rB) on bin b   (three numbers per bin)
 
-The arrival-time axis stays in T, so Q(t) keeps RIFT's full time resolution: the time
-shift is never absorbed in the ratio.
+S spreads the full grid onto a coarse frequency grid g, about two points per time sample of
+the short arrival-time window (a type-1 non-uniform FFT, _WindowNUFFT).  Its relative error is
+near 1e-13, so Q(t) keeps RIFT's full time resolution and only the ratio is approximated.
 
 Conventions are RIFT's: two-sided arrays packed [-N/2 df, ..., (N/2-1) df], inner product
 2 df sum conj(a) b w, overlap time series from lal.COMPLEX16FreqTimeFFT.
@@ -26,13 +27,14 @@ Use with the resident ledger engine: ``rift-run --resident-precompute heterodyne
 --resident-hetero-ref-row ...`` (engine settings precompute, hetero_ref_row, hetero_n_bins).
 Measurements: RIFT_roboto_paper analyses/alvey_speedups_20261219.
 """
-import fcntl
 import hashlib
 import json
-import os
 import time
 
 import numpy as np
+import scipy.fft
+import scipy.sparse
+import scipy.special
 import lal
 import RIFT.lalsimutils as lsu
 import RIFT.likelihood.factored_likelihood as fl
@@ -87,12 +89,62 @@ class _Bins(object):
         self.u = (k - self.k_lo[which]) / (self.k_hi[which] - self.k_lo[which]).astype(float)
         self.starts = np.concatenate([[0], np.cumsum(self.stop - self.k_lo)[:-1]])
 
-    def to_nodes(self, per_bin_lo, per_bin_hi):
-        """Add bin sums weighted by (1-u) and u onto their low and high nodes."""
-        out = np.zeros((self.n_nodes,) + per_bin_lo.shape[1:], dtype=per_bin_lo.dtype)
-        np.add.at(out, self.lo_node, per_bin_lo)
-        np.add.at(out, self.lo_node + 1, per_bin_hi)
-        return out
+
+class _WindowNUFFT(object):
+    """sum_k c_k exp(2 pi i k n / N) at n_window consecutive n, for many c on few nodes.
+
+    Type-1 non-uniform FFT: Kaiser-Bessel kernel of WIDTH grid points, a grid of at least
+    2 n_window points.  n = n_first + j, taken about the window centre.
+    """
+
+    WIDTH = 16
+    TERMS = 18      # Chebyshev terms of the kernel between two grid points
+
+    def __init__(self, N, n_first, n_window):
+        self.N, self.n_window = N, n_window
+        self.n_mid = n_first + n_window // 2
+        self.G = scipy.fft.next_fast_len(max(2 * n_window, 4 * self.WIDTH))
+        w = self.WIDTH
+        self.beta = np.pi * np.sqrt((w * 0.75) ** 2 - 0.8)
+        m = np.arange(n_window) - n_window // 2
+        a = np.sqrt(self.beta ** 2 - (np.pi * w * m / float(self.G)) ** 2)
+        # one over the Fourier transform of the kernel I0(beta sqrt(1 - (2z/w)^2)) / exp(beta)
+        self.scale = a / (w * np.sinh(a) * np.exp(-self.beta))
+        self.pick = m % self.G
+        # kernel[i, p]: Chebyshev coefficients of the kernel at grid point i of the w a point reaches
+        t = np.cos(np.pi * (np.arange(self.TERMS) + 0.5) / self.TERMS)
+        z = np.arange(w)[:, None] + (t + 1) / 2 - w / 2.0
+        z = np.sqrt(np.maximum(0.0, 1 - (2 * z / w) ** 2))
+        values = scipy.special.ive(0, self.beta * z) * np.exp(self.beta * (z - 1))
+        self.kernel = np.polynomial.chebyshev.chebfit(t, values.T, self.TERMS - 1).T
+
+    def node_matrix(self, k, c, bins, bin_of_k, u):
+        """Sparse S with S @ v = the spread grid of c_k v(k), v linear between its node values.
+
+        k: signed frequency indices in increasing order; bin_of_k, u: their bin and position.
+        """
+        w, G = self.WIDTH, self.G
+        c = c * np.exp(2j * np.pi * ((k * self.n_mid) % self.N) / float(self.N))
+        x = k * (G / float(self.N)) - w / 2.0
+        first = np.ceil(x).astype(np.int64)                   # lowest of the w grid points k reaches
+        t = 2 * (first - x) - 1                               # in [-1, 1)
+        # k is sorted, so points sharing a bin and a first grid point are contiguous
+        run = np.flatnonzero(np.r_[True, (bin_of_k[1:] != bin_of_k[:-1]) | (first[1:] != first[:-1])])
+        ends = np.stack([c * (1 - u), c * u])                 # weights on the low and high node
+        moments = np.empty((self.TERMS, 2, len(run)), dtype=complex)
+        t_old, t_now = t, np.ones_like(t)                     # Chebyshev recurrence, T_1 and T_0
+        for p in range(self.TERMS):
+            moments[p] = np.add.reduceat(ends * t_now, run, axis=1)
+            t_old, t_now = t_now, 2 * t * t_now - t_old
+        spread = np.einsum("tp,pen->etn", self.kernel, moments)               # end, grid point, run
+        rows = (first[run] + np.arange(w)[:, None]) % G
+        lo = np.broadcast_to(bins.lo_node[bin_of_k[run]], rows.shape)
+        return scipy.sparse.csr_matrix(
+            (spread.ravel(), (np.r_[rows.ravel(), rows.ravel()], np.r_[lo.ravel(), lo.ravel() + 1])),
+            shape=(G, bins.n_nodes))
+
+    def series(self, grid):
+        return self.G * scipy.fft.ifft(grid)[self.pick] * self.scale
 
 
 class HeteroEvent(object):
@@ -103,9 +155,8 @@ class HeteroEvent(object):
     """
 
     def __init__(self, P_ref, data_dict, psd_dict, Lmax, fMax, event_time_geo, t_window,
-                 n_bins=1000, ignore_threshold=1e-4, hlm_kwargs=None, chunk=1 << 13, xp=np, summary=None):
+                 n_bins=1000, ignore_threshold=1e-4, hlm_kwargs=None):
         self.hlm_kwargs = dict(hlm_kwargs or {})
-        self.xp = xp
         self.Lmax, self.fMax, self.t_window = Lmax, fMax, t_window
         self.event_time_geo = event_time_geo
         self.detectors = list(data_dict.keys())
@@ -129,9 +180,8 @@ class HeteroEvent(object):
         self.f_nodes = (b.nodes - self.N // 2) * self.deltaF
         self.h0_nodes = {m: h0[m].data.data[b.nodes].copy() for m in self.modes}
         self.h0c_nodes = {m: h0c[m].data.data[b.nodes].copy() for m in self.modes}
-        fk = (b.k - self.N // 2) * self.deltaF
         self.N_window = int(2 * t_window / P.deltaT)
-        self.T, self.U3, self.V3, self.N_shift, self.rho_epoch = {}, {}, {}, {}, {}
+        self.S, self.U3, self.V3, self.N_shift, self.rho_epoch, self.nufft = {}, {}, {}, {}, {}, {}
         for det in self.detectors:
             ip = lsu.ComplexIP(P.fmin, fMax, self.fNyq, self.deltaF, psd_dict[det], False, False, 0.0)
             w = ip.weights2side[b.k]
@@ -140,48 +190,17 @@ class HeteroEvent(object):
             rho_epoch = data.epoch - h0[self.modes[0]].epoch
             N_shift = int(float(float(t_det) - float(t_window) - float(rho_epoch)) / P.deltaT + 0.5)
             self.N_shift[det], self.rho_epoch[det] = N_shift, rho_epoch
-            n = (np.arange(self.N_window) + N_shift) % self.N
+            nu = self.nufft[det] = _WindowNUFFT(self.N, N_shift, self.N_window)
             dk = data.data.data[b.k]
-            self.T[det] = {}
-            if summary is not None:
-                # summary data saved by another process for the same event, reference and bins
-                for m in self.modes:
-                    self.T[det][m] = xp.asarray(summary["T|%s|%d|%d" % (det, m[0], m[1])])
-                self.U3[det] = {(a, c): summary["U|%s|%d|%d|%d|%d" % (det, a[0], a[1], c[0], c[1])]
-                                for a in self.modes for c in self.modes}
-                self.V3[det] = {(a, c): summary["V|%s|%d|%d|%d|%d" % (det, a[0], a[1], c[0], c[1])]
-                                for a in self.modes for c in self.modes}
-                assert self.T[det][self.modes[0]].shape == (b.n_nodes, self.N_window)
-                continue
+            self.S[det] = {}
             for m in self.modes:
                 # overlap integrand of ComplexOverlap.ip, times deltaF from the reverse FFT
                 I = 2 * np.conj(h0[m].data.data[b.k]) * dk * w * self.deltaF
-                self.T[det][m] = self._node_sums(I, n, chunk)
+                live = np.flatnonzero(I != 0)
+                self.S[det][m] = None if not len(live) else nu.node_matrix(
+                    b.k[live] - self.N // 2, I[live], b, b.bin_of_k[live], b.u[live])
             self.U3[det] = self._pair_sums(h0, h0, w)
             self.V3[det] = self._pair_sums(h0c, h0, w)
-
-    def _node_sums(self, I, n, chunk):
-        """T[e, j] = sum_k hat_e(k) I[k] exp(2 pi i f_k t_j), on self.xp (numpy or cupy)."""
-        xp, b = self.xp, self.bins
-        T = xp.zeros((b.n_nodes, self.N_window), dtype=complex)
-        live = np.flatnonzero(I != 0)
-        n_x = xp.asarray(n, dtype=float)
-        for s in range(0, len(live), chunk):
-            idx = live[s:s + chunk]
-            kk = xp.asarray((b.k[idx] - self.N // 2) / float(self.N))
-            X = xp.asarray(I[idx])[:, None] * xp.exp(2j * np.pi * xp.outer(kk, n_x))
-            bins = b.bin_of_k[idx]
-            b0 = bins[0]
-            nb = bins[-1] - b0 + 1
-            W = np.zeros((2, nb, len(idx)))
-            W[0, bins - b0, np.arange(len(idx))] = 1 - b.u[idx]
-            W[1, bins - b0, np.arange(len(idx))] = b.u[idx]
-            W = xp.asarray(W)
-            lo_nodes = b.lo_node[b0:b0 + nb]
-            # bins in one chunk are consecutive, but may straddle the two sides: index explicitly
-            T[lo_nodes] += W[0] @ X
-            T[lo_nodes + 1] += W[1] @ X
-        return T
 
     def modes_fd(self, P):
         """RIFT's own mode generator on the full grid: the reference, and the test truth."""
@@ -195,6 +214,9 @@ class HeteroEvent(object):
             a = np.conj(hA[mA].data.data[b.k])
             for mB in self.modes:
                 c = 2 * self.deltaF * a * hB[mB].data.data[b.k] * w
+                if not np.any(c):
+                    out[(mA, mB)] = None        # modes on opposite sides of zero frequency
+                    continue
                 out[(mA, mB)] = np.stack([np.add.reduceat(c * (1 - u) ** 2, b.starts),
                                           np.add.reduceat(c * u * (1 - u), b.starts),
                                           np.add.reduceat(c * u ** 2, b.starts)])
@@ -248,35 +270,6 @@ class HeteroEvent(object):
         rc = {(2, 2): r[(2, -2)], (2, -2): r[(2, 2)]}
         return r, rc
 
-    # ---- batched evaluation on the device -----------------------------------------
-    def pack(self):
-        """Stack summary data as arrays on self.xp for evaluate_batch."""
-        xp = self.xp
-        self.T_all = xp.stack([xp.stack([self.T[d][m] for m in self.modes]) for d in self.detectors])
-        pairs = [(a, c) for a in self.modes for c in self.modes]
-        self.U_all = xp.asarray(np.stack([np.stack([self.U3[d][p] for p in pairs]) for d in self.detectors]))
-        self.V_all = xp.asarray(np.stack([np.stack([self.V3[d][p] for p in pairs]) for d in self.detectors]))
-        self.iA = xp.asarray([self.modes.index(a) for a, c in pairs])
-        self.iB = xp.asarray([self.modes.index(c) for a, c in pairs])
-        self.lo_x = xp.asarray(self.bins.lo_node)
-
-    def evaluate_batch(self, R, Rc):
-        """R, Rc: [points, modes, nodes] on self.xp.  Returns Q[p, det, mode, t],
-        U[p, det, pair], V[p, det, pair] with pair = modes x modes in row order."""
-        xp = self.xp
-        Rs = xp.conj(R)
-        Q = xp.stack([xp.stack([Rs[:, m] @ self.T_all[d, m] for m in range(len(self.modes))], axis=1)
-                      for d in range(len(self.detectors))], axis=1)
-        lo = self.lo_x
-
-        def quad(S, A, B):
-            a_lo, a_hi = xp.conj(A[:, self.iA][:, :, lo]), xp.conj(A[:, self.iA][:, :, lo + 1])
-            b_lo, b_hi = B[:, self.iB][:, :, lo], B[:, self.iB][:, :, lo + 1]
-            return (xp.einsum('dqb,pqb->pdq', S[:, :, 0], a_lo * b_lo)
-                    + xp.einsum('dqb,pqb->pdq', S[:, :, 1], a_lo * b_hi + a_hi * b_lo)
-                    + xp.einsum('dqb,pqb->pdq', S[:, :, 2], a_hi * b_hi))
-        return Q, quad(self.U_all, R, R), quad(self.V_all, Rc, R)
-
     # ---- evaluation ---------------------------------------------------------------
     def evaluate(self, r, rc):
         """Return rholms, crossTerms, crossTermsV in the layout of PrecomputeLikelihoodTerms."""
@@ -285,8 +278,8 @@ class HeteroEvent(object):
         for det in self.detectors:
             rholms[det] = {}
             for m in self.modes:
-                q = self.xp.conj(self.xp.asarray(r[m])) @ self.T[det][m]
-                q = q.get() if hasattr(q, 'get') else q
+                S = self.S[det][m]
+                q = 0.0 if S is None else self.nufft[det].series(S @ np.conj(r[m]))
                 ts = lal.CreateCOMPLEX16TimeSeries("rho", self.rho_epoch[det] + self.N_shift[det] * self.deltaT,
                                                    0.0, self.deltaT, lal.DimensionlessUnit, self.N_window)
                 ts.data.data[:] = q
@@ -298,6 +291,9 @@ class HeteroEvent(object):
     def _pair_eval(self, S, rA, rB):
         lo, out = self.bins.lo_node, {}
         for (mA, mB), s in S.items():
+            if s is None:
+                out[(mA, mB)] = 0j
+                continue
             a_lo, a_hi = np.conj(rA[mA][lo]), np.conj(rA[mA][lo + 1])
             b_lo, b_hi = rB[mB][lo], rB[mB][lo + 1]
             out[(mA, mB)] = np.sum(s[0] * a_lo * b_lo + s[1] * (a_lo * b_hi + a_hi * b_lo) + s[2] * a_hi * b_hi)
@@ -351,33 +347,10 @@ def exact_on_reference_grid(ev, hfull, data_dict, psd_dict):
 #
 # The reference point and the bin count are the run's engine settings hetero_ref_row and
 # hetero_n_bins; the backend passes them in the event configuration.  They change the rows.
-# RIFT_RESIDENT_HETERO_CACHE is a path prefix and changes no value: summary data are built once
-# and shared through <prefix>.<key>.npz, keyed by the waveform settings, reference, bins and a hash of the strain and PSD arrays.
+# Each worker process builds its own summary data at its first row, in a few seconds.
 
-_EVS = {}       # summary data by waveform-settings key
+_EVS = {}       # summary data by waveform-settings key, for the strain and PSDs this process holds
 _CFG = None
-_INPUTS = None  # (ids of the worker's data and PSD dictionaries, their fingerprint)
-
-
-def _inputs_fingerprint(data_dict, psd_dict):
-    """Hash of the strain and PSD arrays the worker holds, as loaded.
-
-    The summary data are sums over these arrays.  The PSD here already carries the window
-    factor and the per-detector low-frequency cut, so the hash covers those settings too.
-    """
-    global _INPUTS
-    ids = (id(data_dict), id(psd_dict))
-    if _INPUTS is not None and _INPUTS[0] == ids:
-        return _INPUTS[1]
-    h = hashlib.sha256()
-    for det in sorted(data_dict):
-        d, p = data_dict[det], psd_dict[det]
-        h.update(repr((det, int(d.epoch.gpsSeconds), int(d.epoch.gpsNanoSeconds), float(d.f0), float(d.deltaF),
-                       int(d.data.length), float(p.f0), float(p.deltaF), int(p.data.length))).encode())
-        h.update(np.ascontiguousarray(d.data.data).tobytes())
-        h.update(np.ascontiguousarray(p.data.data).tobytes())
-    _INPUTS = (ids, h.hexdigest())
-    return _INPUTS[1]
 
 
 def _aligned(row):
@@ -386,25 +359,14 @@ def _aligned(row):
     return (r[0], r[1], 0.0, 0.0, r[4], 0.0, 0.0, r[7])
 
 
-def _summary_arrays(ev):
-    out = {}
-    for d in ev.detectors:
-        for m in ev.modes:
-            out["T|%s|%d|%d" % (d, m[0], m[1])] = ev.T[d][m]
-        for name, S in (("U", ev.U3[d]), ("V", ev.V3[d])):
-            for (a, c), v in S.items():
-                out["%s|%s|%d|%d|%d|%d" % (name, d, a[0], a[1], c[0], c[1])] = v
-    return out
-
-
 def worker_init(event_cfg):
-    """RIFT's worker initialisation (frames, PSDs).  Summary data are built or loaded at the
+    """RIFT's worker initialisation (frames, PSDs).  Summary data are built at the
     first row, for the waveform settings that row is evaluated with."""
-    global _CFG, _INPUTS
+    global _CFG
     import RIFT.ledger.backends._cpu_precompute as cp_
     cp_._worker_init(event_cfg)
     _CFG = dict(event_cfg)
-    _INPUTS = None
+    _EVS.clear()
 
 
 def _event_for(cfg):
@@ -426,27 +388,11 @@ def _event_for(cfg):
             float(cfg["internal_data_storage_window_half"]))
     sig = (int(P_ref.approx), int(P_ref.ampO), int(P_ref.phaseO), int(P_ref.taper), float(P_ref.fmin), float(P_ref.fref),
            float(P_ref.deltaT), float(P_ref.deltaF), args[3:], json.dumps(kw, sort_keys=True), n_bins, ref,
-           sorted(cp_._W_DATA), float(cfg["data_start_time"]), float(cfg["data_end_time"]),
-           _inputs_fingerprint(cp_._W_DATA, cp_._W_PSD))
+           sorted(cp_._W_DATA), float(cfg["data_start_time"]), float(cfg["data_end_time"]))
     key = hashlib.sha256(repr(sig).encode()).hexdigest()[:12]
     if key in _EVS:
         return _EVS[key]
-    base = os.environ.get("RIFT_RESIDENT_HETERO_CACHE")
-    if not base:
-        ev = HeteroEvent(*args, n_bins=n_bins, ignore_threshold=0.0, hlm_kwargs=kw)
-    else:
-        cache = "%s.%s.npz" % (base, key)
-        with open(cache + ".lock", "w") as lock:
-            fcntl.flock(lock, fcntl.LOCK_EX)       # one process builds; the others wait, then load
-            if not os.path.exists(cache):
-                ev = HeteroEvent(*args, n_bins=n_bins, ignore_threshold=0.0, hlm_kwargs=kw)
-                tmp = cache + ".tmp.%d.npz" % os.getpid()
-                np.savez(tmp, **_summary_arrays(ev))
-                os.replace(tmp, cache)
-            else:
-                ev = HeteroEvent(*args, n_bins=n_bins, ignore_threshold=0.0, hlm_kwargs=kw, summary=np.load(cache))
-            fcntl.flock(lock, fcntl.LOCK_UN)
-    ev.cache_key = key
+    ev = HeteroEvent(*args, n_bins=n_bins, ignore_threshold=0.0, hlm_kwargs=kw)
     _EVS[key] = ev
     return ev
 
