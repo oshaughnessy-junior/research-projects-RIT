@@ -499,6 +499,11 @@ def _resolve_taper(taper_val: Any, lalsim_mod) -> int:
     return int(lalsim_mod.SIM_INSPIRAL_TAPER_NONE)
 
 
+# Tidal approximants the heterodyned precompute covers, and the point-particle model its
+# reference waveform uses (backends/hetero_precompute.py).
+HETERO_TIDAL_REFERENCE = {"IMRPhenomD_NRTidalv2": "IMRPhenomD"}
+
+
 def _resolve_approx(approx_val: Any, lalsim_mod) -> int:
     if isinstance(approx_val, (int, np.integer)):
         return int(approx_val)

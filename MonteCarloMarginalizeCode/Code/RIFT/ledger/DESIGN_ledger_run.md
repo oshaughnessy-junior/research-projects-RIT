@@ -164,6 +164,12 @@ frequency grid (a type-1 non-uniform FFT), so each worker builds its own at its 
 On a 512 s binary neutron star the build takes 9 s and a row 0.009 s, against 4.1 s for
 RIFT's precompute (RIFT_roboto_paper `analyses/alvey_speedups_20261219`).
 
+Tidal priors are supported for IMRPhenomD_NRTidalv2. A tidal waveform is tapered to zero
+at its merger frequency, which falls as the deformability rises, so a tidal reference has
+no support where a less deformable row does. The reference is IMRPhenomD at the
+eight-number reference point, and the ratio carries the tidal phase, amplitude and taper.
+`rift-run` refuses a tidal prior with any other approximant.
+
 ## Transport
 
 `inproc.py` is the one-host transport: a supervisor on one host that alternates a tick
