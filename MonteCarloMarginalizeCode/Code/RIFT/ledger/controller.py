@@ -726,10 +726,15 @@ def status(run):
     arts, head = run.artifacts(), run.head()
     rows, stat = run.ledger()
     out = dict(head=head, versions=len(arts), ledger=stat, fits=[a["fit"] for a in arts if a["fit"]])
-    by_v = {}
-    for (v, _, _), _r in rows.items():
+    by_v, routes = {}, {}
+    for (v, _, _), r in rows.items():
         by_v[v] = by_v.get(v, 0) + 1
+        if r.get("precompute"):
+            n = routes.setdefault(v, {})
+            n[r["precompute"]] = n.get(r["precompute"], 0) + 1
     out["rows_by_version"] = by_v
+    if routes:
+        out["precompute_routes_by_version"] = routes        # heterodyne-modes: rows on its fast path, and on lean
     if os.path.exists(run.p("certificate.json")):
         c = json.load(open(run.p("certificate.json")))
         out["certificate"] = dict(estimate=c["estimate"], checks=c["checks"], group_chi2=c["group_chi2"],
@@ -917,7 +922,8 @@ def replay_lease(run, n):
             break
         if ok[j] not in want:
             want.append(ok[j])
-    want = [k for k in dict.fromkeys(want) if k in rows and rows[k]["status"] == "OK"]
+    want = sorted((k for k in dict.fromkeys(want) if k in rows and rows[k]["status"] == "OK"),
+                  key=lambda k: k[0])               # version by version: an engine keeps few versions' set-up
     grid = []
     for v, s, i in want:
         pl = hist[v - 1]["plan"]

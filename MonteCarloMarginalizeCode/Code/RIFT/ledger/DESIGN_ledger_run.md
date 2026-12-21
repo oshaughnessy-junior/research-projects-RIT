@@ -189,6 +189,24 @@ frequency grid (a type-1 non-uniform FFT), so each worker builds its own at its 
 On a 512 s binary neutron star the build takes 9 s and a row 0.009 s, against 4.1 s for
 RIFT's precompute (RIFT_roboto_paper `analyses/alvey_speedups_20261219`).
 
+`--resident-precompute heterodyne-modes` (`backends/hetero_modes_precompute.py`) does the same
+for precessing IMRPhenomXPHM with l_max up to 4. An inertial mode has no smooth ratio to a
+reference, because precession mixes the coprecessing modes. Each inertial mode is written as
+a sum over coprecessing reference modes with smooth coefficients, held at
+`--resident-hetero-n-bins` + 1 nodes (default 257) and joined by a cubic spline. Two error
+estimates come with every row, and a row over either limit takes the `lean` precompute. So
+does a row with mass ratio above 0.99: LAL's precession angles can swing there within 1 Hz,
+between two nodes.
+
+The reference is new for each version: the row with the largest ln L and a mass ratio up to
+0.99 of the earlier versions, which are complete before the version has a lease. Every engine, restart, replay
+and final stage reads the same row. The first version has none and runs on `lean`.
+`--resident-hetero-ref-row` fixes one reference for the whole run instead. Each row records
+its route (`precompute`: `modes` or `lean`) and the key of its reference (`hetero_ref`).
+`rift-run status` counts the routes by version, and `rift-run verify` checks the references.
+In four events 97% or more of the frozen version's rows took the fast path (RIFT_roboto_paper
+`analyses/ledger_speed_20261221/prechet`).
+
 ### Lean precompute (opt-in)
 
 `--resident-precompute lean` replaces RIFT's row precompute in the CuPy backend by
