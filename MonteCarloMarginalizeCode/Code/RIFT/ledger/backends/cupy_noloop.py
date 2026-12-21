@@ -1232,12 +1232,13 @@ class CupyNoLoop2DSkyBackend(ResidentBackend):
             self._pool.cancel_lease()
             return
 
-        per_row = None
+        per_row = {}
         if self._hetero_refs is not None:
-            per_row = [self._reference_override(int(v))
-                       for v in lease_meta.get("versions") or [lease_meta["version"]] * len(rows)]
-            self._row_overrides, self._routes = dict(zip(rows, per_row)), {}
-        self._pool.start_lease(rows, lease_overrides=self._lease_overrides, row_overrides=per_row)
+            over = [self._reference_override(int(v))
+                    for v in lease_meta.get("versions") or [lease_meta["version"]] * len(rows)]
+            self._row_overrides, self._routes = dict(zip(rows, over)), {}
+            per_row = {"row_overrides": over}
+        self._pool.start_lease(rows, lease_overrides=self._lease_overrides, **per_row)
         for idx, row in enumerate(rows):
             self._row_idx_queue.setdefault(row, deque()).append(idx)
         if self._fused is not None:
