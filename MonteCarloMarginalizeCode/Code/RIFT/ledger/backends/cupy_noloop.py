@@ -188,6 +188,7 @@ def _precompute_pool_setup(settings, event_cfg):
         return event_cfg, {}
     from . import hetero_precompute
 
+    hetero_precompute.check_config(event_cfg)
     cfg = dict(event_cfg, hetero_ref_row=list(settings["hetero_ref_row"]), hetero_n_bins=int(settings["hetero_n_bins"]))
     return cfg, {"worker_fn": hetero_precompute.worker, "worker_init_fn": hetero_precompute.worker_init}
 

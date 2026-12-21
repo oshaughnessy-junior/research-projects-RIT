@@ -686,7 +686,8 @@ done
 # test/ledger (PR #567) adds 4 tests (no skips) -> PROVISIONAL 1982.
 # test/ledger/test_ledger_ospool.py (OSPool transport) adds 9 tests (no skips) -> PROVISIONAL 1991.
 # test/ledger (pilot CPU pinning): +2 tests; the pinning test needs taskset, which ubuntu has -> PROVISIONAL 1993.
-EXPECTED_TESTS=1993
+# test/ledger/test_hetero_precompute.py (lease settings, refused approximants): +5 tests -> PROVISIONAL 1998.
+EXPECTED_TESTS=1998
 # Outcomes, not just exit status: a collection floor cannot see a test that collects, runs and
 # asserts nothing, and a pytest.skip can quietly absorb a lost gate.  The 13 skips are
 # environment legs -- cupy in test_seeding_reproducibility, device legs in
@@ -747,7 +748,8 @@ EXPECTED_TESTS=1993
 # test/ledger (PR #567): +4 passes -> PROVISIONAL 1947.
 # test/ledger/test_ledger_ospool.py: +9 passes -> PROVISIONAL 1956.
 # test/ledger (pilot CPU pinning): +2 passes -> PROVISIONAL 1958.
-EXPECTED_PASSED=1958
+# test/ledger/test_hetero_precompute.py (lease settings, refused approximants): +5 passes -> PROVISIONAL 1963.
+EXPECTED_PASSED=1963
 # PR #382: +1 skip, the CuPy leg of test_cached_matern_gp.py (no GPU on the CI runner).
 # The six solver="gs" tests in test_td_inner_product.py need tdanalysis >= 1.1, which this
 # job does not install, so they skip here; ci.yml's time-domain likelihood step runs them

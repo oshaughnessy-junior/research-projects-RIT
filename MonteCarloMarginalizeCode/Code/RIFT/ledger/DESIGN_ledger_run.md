@@ -164,6 +164,14 @@ frequency grid (a type-1 non-uniform FFT), so each worker builds its own at its 
 On a 512 s binary neutron star the build takes 9 s and a row 0.009 s, against 4.1 s for
 RIFT's precompute (RIFT_roboto_paper `analyses/alvey_speedups_20261219`).
 
+`rift-run` accepts only the approximants whose rows were compared with RIFT's
+(`HETERO_APPROX`). Each row keeps the reference's epoch, while RIFT places every
+waveform's peak at t = 0 to the nearest sample. A row can therefore arrive a whole number
+of samples from RIFT's, which moves kept geocentre times by the same amount. Use
+`--resident-time-quadrature peak-local` or `bandlimited` with the heterodyne: under the
+default an odd offset can change a row by up to ln 2 when the peak is narrower than a
+sample.
+
 ## Transport
 
 `inproc.py` is the one-host transport: a supervisor on one host that alternates a tick
