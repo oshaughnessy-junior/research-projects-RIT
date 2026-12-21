@@ -138,7 +138,8 @@ include that term.
 that persists across leases and evaluates each point through a backend (`backends/`).
 `cupy-noloop-2dsky` is the NoLoop likelihood in CuPy. Its settings are the
 `--resident-pilot-*`, `--resident-sky-*`, `--resident-cupy-tile`, `--resident-target-*`,
-`--resident-extrinsic-draws` and `--resident-time-quadrature` options of `rift-run`. They
+`--resident-extrinsic-draws`, `--resident-time-quadrature`, `--resident-integrator` and
+`--resident-fused-rows` options of `rift-run`. They
 are written to `engine.json`, defaults included, at the first start. `cupy_settings` in
 `backends/cupy_noloop.py` documents the CuPy ones; `rift-run --help` documents the pilot
 ones. One of them, `--resident-time-quadrature`, sets
@@ -146,6 +147,23 @@ the rule for each draw's time integral. Under the default, Simpson on the 1/srat
 peak narrower than the grid spacing weights a draw by where its arrival time falls, so
 kept extrinsic draws cluster on grid times. `bandlimited` and `peak-local` remove that.
 The setting changes the rows.
+
+### Fused integrator (opt-in)
+
+`--resident-integrator fused` evaluates a row in two GPU kernels
+(`RIFT/likelihood/cuda_ledger_row.cu`, driven by `backends/fused_row.py`) in place of the
+tiled CuPy integrator. The first makes each draw and its sky density, harmonics, antenna
+factors and self term; the second does the mode sum, time stencil, distance table and time
+integral. ln L of a draw equals the NoLoop function's to round-off. Draw i of a row is a
+function of the row's key seed and i alone, and the host sums each row over its own draws,
+so a row has the same bits whatever rows share the call. `--resident-fused-rows K`
+evaluates K lease rows per call. The draws are not those of the tiled integrator: the
+setting changes the rows, and both options are engine settings, refused on a resume that
+names other values.
+
+It covers sampled phase, time-independent U and V, the `nearest`, `cubic` (with a Q
+pregrid) and `sinc` stencils and the Simpson or trapezoid time rule, and refuses the rest.
+A worker that dies inside a call of K rows is charged to the first of them.
 
 ### Heterodyned precompute (experimental)
 

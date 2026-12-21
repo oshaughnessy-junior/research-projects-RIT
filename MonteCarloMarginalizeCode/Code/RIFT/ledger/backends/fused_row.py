@@ -19,6 +19,7 @@ engine.json.  Supported: n_cal = 1, sampled phase, time-independent U and V, the
 """
 from __future__ import annotations
 
+import json
 import math
 import os
 import time
@@ -281,13 +282,20 @@ class FusedRows:
 
     # -- lease rows ahead of the one asked for ------------------------------------------------
     def set_lease(self, rows, lease_meta):
-        """The lease's rows in order with their seeds, for calls that take ``rows_per_call`` of them."""
+        """The lease's rows in order with their seeds, for calls that take ``rows_per_call`` of them.
+        ``lease_meta`` is what resident.execute_lease gives prepare_lease: the lease's keys file with
+        ``keys`` replaced by the file's path."""
         from RIFT.ledger.engine import derive_key_seed
 
         self._lease, self._ahead = [], {}
-        keys, seed = lease_meta.get("keys"), lease_meta.get("seed")
-        if self.rows_per_call > 1 and isinstance(keys, (list, tuple)) and seed is not None and len(keys) == len(rows):
-            vers = lease_meta.get("versions") or [lease_meta.get("version")] * len(rows)
+        if self.rows_per_call > 1:
+            keys, seed = lease_meta["keys"], lease_meta["seed"]
+            if isinstance(keys, str):
+                with open(keys, encoding="utf-8") as fh:
+                    keys = json.load(fh)["keys"]
+            if len(keys) != len(rows):
+                raise ValueError(f"lease has {len(rows)} rows and {len(keys)} keys (fail-closed)")
+            vers = lease_meta.get("versions") or [lease_meta["version"]] * len(rows)
             self._lease = [((int(v), int(s), int(i)), tuple(row), derive_key_seed(seed, int(v), int(s), int(i)))
                            for row, v, (s, i) in zip(rows, vers, keys)]
 

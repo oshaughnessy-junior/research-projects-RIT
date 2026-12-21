@@ -3,6 +3,7 @@ the host from the CUDA source, so they run without a GPU; test_same_checks_on_th
 cupy."""
 import ctypes
 import importlib.util
+import json
 import math
 import os
 import shutil
@@ -18,8 +19,10 @@ lal = pytest.importorskip("lal")
 
 import test_sky_proposal_and_backends as T
 import RIFT.likelihood.factored_likelihood as fl
+from RIFT.ledger import resident
 from RIFT.ledger.backends import cupy_noloop, fused_row
 from RIFT.ledger.engine import derive_key_seed
+from RIFT.ledger.extrinsic import sidecar_path
 
 DETS, TREF, SRATE = ("H1", "L1", "V1"), 1126259462.391, 1024.0
 MODES = [(l, m) for l in (2, 3, 4) for m in range(-l, l + 1)]
@@ -217,83 +220,98 @@ def test_a_row_does_not_depend_on_the_rows_beside_it(world):
     assert not np.isin(a[0][0], a[0][1]).any()
 
 
-class _Rec:
-    """The parts of the backend integrate_row uses, with the lease's rows served by a dict."""
-    _EXTR_NAMES = cupy_noloop.CupyNoLoop2DSkyBackend._EXTR_NAMES
-    _EXTR_STREAM = cupy_noloop.CupyNoLoop2DSkyBackend._EXTR_STREAM
+class _Pool:
+    """A precompute pool that serves made-up points and records the order they were taken in."""
 
-    def __init__(self, fr, packs, tile, target=None, floor=0, k=None):
-        self._fused, self._b_tile, self._target_sigma, self._target_min_draws = fr, tile, target, floor
-        self._sky_prop, self._R_net, self._gmst = fr._sky_of, fr._sky_of.R, fr._sky_of.gmst
-        self._row_ref_raw = self._target_depth = self._extr_slots = None
-        self._extr_k, self._extr_rng = k, None if k is None else np.random.default_rng(5)
-        self._cancel_requested, self.fetched = False, []
-        self._packs = packs
+    def __init__(self, packs):
+        self.packs, self.taken = packs, []
 
-    def _extrinsic_draws_rows(self, slots_by_row, rngs, kappa, rho):
+    def start_lease(self, rows, lease_overrides=None):
+        self.rows = list(rows)
+
+    def get_row(self, idx):
+        self.taken.append(idx)
+        return self.packs[self.rows[idx]], 0.5
+
+
+def _backend(fr, packs, tile, target=None, floor=0, k=None):
+    """The CuPy backend after initialize, with the kernels of ``fr`` and points from ``packs``."""
+    be = cupy_noloop.CupyNoLoop2DSkyBackend()
+    be._cp, be._event_cfg, be._pool, be._fused, be._b_tile = T._NumpyAsCupy(), {"manual_logarithm_offset": 0.0}, _Pool(packs), fr, tile
+    be._sky_prop = fr._sky_of
+    be._R_net, be._R_net_cp, be._gmst = be._sky_prop.R, be._sky_prop.R, be._sky_prop.gmst
+    be._target_sigma, be._target_min_draws, be._extr_k, be._extr_kinds = target, floor, k, {1: True, 2: True}
+    be._run_dir = "unused" if k else None
+    be._load_frozen_sky_proposal_if_present = lambda: None
+
+    def rows_extr(slots_by_row, rngs, kappa, rho):
         """Each row's draws as the time and distance step sees them: its slots, its uniforms, its terms."""
-        k, (kappa, rho) = len(slots_by_row[0]["ra"]), (self._fused.k.host(a) for a in (kappa, rho))
-        assert len(kappa) == len(rho) == k * len(slots_by_row) == k * len(rngs)
-        return [dict({n: v.tolist() for n, v in sl.items()}, u=rng.random((k, 2)).tolist(),
+        kappa, rho, n = fr.k.host(kappa), fr.k.host(rho), len(slots_by_row)
+        assert kappa.shape == (n * k, fr.run["npts"][0]) and rho.shape == (n * k,) and len(rngs) == n
+        return [dict({m: v.tolist() for m, v in sl.items()}, u=rng.random((k, 2)).tolist(),
                      kappa=kappa[r * k:(r + 1) * k].tolist(), rho=rho[r * k:(r + 1) * k].tolist())
                 for r, (sl, rng) in enumerate(zip(slots_by_row, rngs))]
 
-    def _fetch_packed(self, row):
-        self.fetched.append(row)
-        return self._packs[row], 0.5
+    be._extrinsic_draws_rows = rows_extr
+    return be
 
 
-def _run_lease(be, seeds_of, n_max):
-    out, extr = [], []
-    for key, row, seed in seeds_of:
-        out.append(fused_row.integrate_row(be, key, row, seed, n_max, cupy_noloop.target_sigma_met))
-        extr.append(be._row_extr)
-    return out, extr
+def _run_lease(be, packs, versions, n_max, tmp, index=None):
+    """The lease of points ``packs`` through resident.execute_lease: its shard rows and extrinsic lines."""
+    pts, index = list(packs), index or list(range(len(packs)))
+    dat, keys, shard = (os.path.join(tmp, "lease" + e) for e in (".dat", ".json", ".jsonl"))
+    T._controller_lease_file(dat, np.array(pts))
+    Path(keys).write_text(json.dumps(dict(version=versions[0], versions=versions, seed=99, n_max_samples=n_max, keys=[[0, i] for i in index])))
+    resident.execute_lease(be, dat, keys, shard)
+    rows, extr = ([json.loads(x) for x in open(f)] if os.path.exists(f) else [] for f in (shard, sidecar_path(shard)))
+    for f in (shard, sidecar_path(shard)):
+        if os.path.exists(f):
+            os.remove(f)
+    return [{k: v for k, v in r.items() if k not in ("t_pre", "t_int", "t_like")} for r in rows], extr
 
 
 _TARGET = 0.11
 
 
-def test_lease_rows_ahead_target_sigma_and_failures(world):
-    """Protects: a lease run with several rows per call gives the rows of one per call bit for bit,
-    fetches each row's precompute once and in order, never mixes versions in a call, and keeps a failed
-    precompute to its own row; with a target sigma a row is the fixed row cut at its first tile end past
-    the floor within target.  Oracle: metamorphic (the fixed row at n_max = the draws made)."""
-    packs = {(float(j),): _weaker(_packed(j % 4), 0.2 + 0.05 * j) for j in range(7)}
-    packs[(3.0,)] = {"_error": "bad point"}
-    vers = [1, 1, 1, 1, 1, 2, 2]
-    meta = dict(keys=[[0, j] for j in range(7)], versions=vers, seed=99)
-    out, kept = {}, {}
+def test_lease_rows_ahead_target_sigma_and_failures(world, tmp_path):
+    """Protects: a lease run with several rows per call writes the shard lines, and hands the extrinsic
+    step the kept draws, terms and uniforms, of one row per call bit for bit; it does call the kernels for
+    several rows, takes each row's precompute once and in order, never mixes versions in a call, and keeps
+    a failed precompute to its own row; with a target sigma a row is the fixed row cut at its first tile
+    end past the floor within target.  Oracle: metamorphic (one row per call; the fixed row at n_max = the
+    draws made), through resident.execute_lease and the backend."""
+    pts = [(30.0 + j, 20.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0) for j in range(7)]
+    packs = {p: _weaker(_packed(j % 4), 0.2 + 0.05 * j) for j, p in enumerate(pts)}
+    packs[pts[3]] = {"_error": "bad point"}
+    vers, tmp = [1, 1, 1, 1, 1, 2, 2], str(tmp_path)
+    sd = [derive_key_seed(99, v, 0, j) for j, v in enumerate(vers)]
+    out = {}
     for k in (1, 3):
         fr = _fused(world, rows_per_call=k)
-        fr.set_lease(list(packs), meta)
-        items = [((v, 0, j), (float(j),), derive_key_seed(99, v, 0, j))
-                 for j, v in enumerate(vers)]
+        calls = []
+        begin = fr.begin
+        fr.begin = lambda p, s, n: (calls.append(list(s)), begin(p, s, n))[1]
         for name, tgt, floor in (("fixed", None, 0), ("target", _TARGET, 2048)):
-            be = _Rec(fr, packs, 512, tgt, floor, k=3)
-            calls = []
-            begin, fr.begin = fr.begin, lambda p, s, n: (calls.append(list(s)), begin(p, s, n))[1]
-            out[k, name], kept[k, name] = _run_lease(be, items, 4096)
-            fr.begin = begin
-            assert be.fetched == list(packs) and not fr._ahead
-            sd = [seed for _, _, seed in items]
+            calls.clear()
+            be = _backend(fr, packs, 512, tgt, floor, k=3)
+            out[k, name] = _run_lease(be, packs, vers, 4096, tmp)
+            assert be._pool.taken == list(range(7)) and not fr._ahead
             assert calls == ([[x] for j, x in enumerate(sd) if j != 3] if k == 1 else [sd[:3], sd[4:5], sd[5:]])
     for name in ("fixed", "target"):
-        a, b = out[1, name], out[3, name]
-        assert [r[:3] + (r[4], r[6]) for r in a] == [r[:3] + (r[4], r[6]) for r in b]
-        # what each row's extrinsic step receives, too: the kept draws, their terms and uniforms
-        assert kept[1, name] == kept[3, name] and [x is None for x in kept[1, name]] == [False] * 3 + [True] + [False] * 3
-        assert not any("error" in x for x in kept[1, name] if x)
-        assert [r[6] for r in a] == [None] * 3 + ["bad point"] + [None] * 3
-    n_made = [r[4] for r in out[1, "target"] if r[6] is None]
-    assert 2048 == min(n_made) < max(n_made)
-    early = [_rows(_fused(world), [packs[row]], [seed], 1536, 512)[0] for _, row, seed in items if row != (3.0,)]
+        rows, extr = out[1, name]
+        assert (rows, extr) == out[3, name]
+        assert [r["status"] for r in rows] == ["OK"] * 3 + ["FAILED"] + ["OK"] * 3 and rows[3]["reason"] == "bad point"
+        assert [r["key_seed"] for r in rows] == sd
+        assert [x["i"] for x in extr] == [0, 1, 2, 4, 5, 6] and not any("error" in x for x in extr)
+    made = [r["ntotal"] for r in out[1, "target"][0] if r["status"] == "OK"]
+    assert 2048 == min(made) < max(made)
+    early = [_rows(_fused(world), [packs[p]], [s], 1536, 512)[0] for p, s in zip(pts, sd) if p != pts[3]]
     assert any(cupy_noloop.target_sigma_met(sw, sw2, 1536, _TARGET)[0] for _, sw, sw2, _ in early)      # the floor binds
-    fr = _fused(world)
-    for (key, row, seed), r in zip(items, out[1, "target"]):
-        if r[6] is None:
-            assert r[:3] == fused_row.integrate_row(_Rec(fr, packs, 512), key, row, seed, r[4], cupy_noloop.target_sigma_met)[:3]
-            assert r[4] == 4096 or r[1] <= _TARGET
+    for j, r in enumerate(out[1, "target"][0]):
+        if r["status"] == "OK":
+            again = _run_lease(_backend(_fused(world), packs, 512), {pts[j]: 0}, [vers[j]], r["ntotal"], tmp, index=[j])[0][0]
+            assert (again["lnL"], again["sigma"], again["effsamp"]) == (r["lnL"], r["sigma"], r["effsamp"])
+            assert r["ntotal"] == 4096 or r["sigma"] <= _TARGET
 
 
 def test_kept_extrinsic_draws_follow_the_row_weights(world):
@@ -302,19 +320,20 @@ def test_kept_extrinsic_draws_follow_the_row_weights(world):
     points' mean of cos(incl) against the row's weighted mean, within 4 standard errors (4000 slots);
     kappa(t) and rho at kept points, which their time and distance draws start from, against the NoLoop
     likelihood's to 1e-10."""
-    fr, packs = _fused(world), {(0.0,): _packed(2)}
-    be = _Rec(fr, packs, 1024, k=4000)
+    fr, pk = _fused(world), _packed(2)
+    be = _backend(fr, None, 1024, k=4000)
+    be._fetch_packed, be._extr_rng = lambda _row: (pk, 0.0), np.random.default_rng(0)
     fused_row.integrate_row(be, (1, 0, 0), (0.0,), 77, 8192, cupy_noloop.target_sigma_met)
     s = be._extr_slots
-    assert np.allclose(_given(fr, packs[(0.0,)], np.stack([s[k] for k in ("ra", "dec", "phiorb", "incl", "psi")], axis=1)), s["lnL_marg"], atol=1e-12)
+    assert np.allclose(_given(fr, pk, np.stack([s[k] for k in ("ra", "dec", "phiorb", "incl", "psi")], axis=1)), s["lnL_marg"], atol=1e-12)
     # the two terms of ln L(t, D) that the time and distance draws start from
     sl = {n: v[:50] for n, v in s.items()}
     kappa, rho = (np.asarray(fr.k.host(a)) for a in fr.kappa_rho(be._row_uploaded, [sl]))
     got = {}
-    _noloop(world, packs[(0.0,)], np.stack([sl[n] for n in ("ra", "dec", "phiorb", "incl", "psi")], axis=1), "sinc",
+    _noloop(world, pk, np.stack([sl[n] for n in ("ra", "dec", "phiorb", "incl", "psi")], axis=1), "sinc",
             loglikelihood=lambda k, r: got.update(kappa=np.array(k), rho=np.array(r[:, 0])) or k, return_lnLt=True)
     assert np.allclose(kappa, got["kappa"], rtol=0, atol=1e-10) and np.allclose(rho, got["rho"], rtol=1e-12)
-    ln, lw, ang = fr.evaluate(fr.upload([packs[(0.0,)]]), [77], 0, 8192)
+    ln, lw, ang = fr.evaluate(fr.upload([pk]), [77], 0, 8192)
     w = np.exp(ln[0] + lw[0] - np.max(ln[0] + lw[0]))
     x, y = np.cos(fr.k.host(ang)[:, 3]), np.cos(s["incl"])
     assert abs(y.mean() - np.sum(w * x) / w.sum()) < 4.0 * y.std() / math.sqrt(4000)
