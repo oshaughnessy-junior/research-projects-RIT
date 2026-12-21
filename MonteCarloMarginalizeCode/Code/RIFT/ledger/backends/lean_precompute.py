@@ -15,7 +15,12 @@ operations, arranged so that each is done once:
 - Weights, weighted data and tapers are built once per process and configuration.
 
 The part after the waveform call takes the array module (numpy, or cupy) and leading batch axes.
-A configuration outside ``check_config`` is refused; there is no silent fallback.
+A configuration outside ``check_config`` is refused.
+
+Precessing IMRPhenomXPHM takes the shorter waveform route ``xphm_modes``.  LAL's own call serves
+every other approximant, and IMRPhenomXPHM with extra LAL arguments (so any precession version
+other than the default), with in-plane spin below 1e-3, or where LAL gives no MSA angles.  The
+choice depends on the row and the configuration only.
 
 Use with the resident ledger engine: ``rift-run --resident-precompute lean``.
 Measurements: RIFT_roboto_paper analyses/ledger_speed_20261221/lean.
@@ -29,9 +34,9 @@ from typing import Any
 
 import numpy as np
 
-# The approximants of lalsimutils.hlmoft's SimInspiralChooseFDModes branch.
-FD_MODE_APPROXIMANTS = ("IMRPhenomHM", "IMRPhenomXHM", "IMRPhenomXPHM", "IMRPhenomXO4a", "IMRPhenomXPNR",
-                        "SEOBNRv4HM_ROM")
+# The approximants of lalsimutils.hlmoft's SimInspiralChooseFDModes branch that were compared with
+# it.  SEOBNRv4HM_ROM takes that branch too and is left out: its data file was not at hand to test.
+FD_MODE_APPROXIMANTS = ("IMRPhenomHM", "IMRPhenomXHM", "IMRPhenomXPHM", "IMRPhenomXO4a", "IMRPhenomXPNR")
 _L_FRAME = ("IMRPhenomXPHM", "IMRPhenomXO4a", "IMRPhenomXPNR")
 # Waveform options of that branch that this module applies.
 _KWARGS = {"fd_standoff_factor", "no_condition", "fd_L_frame", "fd_centering_factor",
