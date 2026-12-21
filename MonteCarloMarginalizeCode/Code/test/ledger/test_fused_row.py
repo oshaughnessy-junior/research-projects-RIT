@@ -59,6 +59,9 @@ class HostKernels:
     def host(self, a):
         return a
 
+    def stack(self, arrs):
+        return np.stack(arrs)
+
 
 def _kernels():
     if os.environ.get("RIFT_FUSED_ROW_TEST_GPU"):

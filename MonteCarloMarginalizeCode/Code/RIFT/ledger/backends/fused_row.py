@@ -84,7 +84,7 @@ class CudaKernels:
     def __init__(self, cp):
         import RIFT
 
-        self.xp = cp
+        self.xp, self._pinned = cp, None
         with open(os.path.join(os.path.dirname(RIFT.__file__), KERNEL_FILE), encoding="utf-8") as f:
             mod = cp.RawModule(code=f.read())
         self._setup, self._mix, self._lnL = (mod.get_function(n) for n in ("draw_setup", "draw_mix", "draw_lnL"))
@@ -100,6 +100,21 @@ class CudaKernels:
 
     def host(self, a):
         return a.get()
+
+    def stack(self, arrs):
+        """np.stack of complex host arrays, on the device, through one page-locked buffer kept for the
+        purpose: a fresh one for each call costs more in page faults than the copy."""
+        shape = (len(arrs),) + arrs[0].shape
+        size = int(np.prod(shape))
+        if self._pinned is None or len(self._pinned) < size:
+            mem = self.xp.cuda.alloc_pinned_memory(16 * size)
+            self._pinned = np.frombuffer(mem, dtype=np.complex128, count=size)
+        host = self._pinned[:size].reshape(shape)
+        np.stack(arrs, out=host)
+        out = self.xp.empty(shape, dtype=np.complex128)
+        out.set(host)
+        self.xp.cuda.get_current_stream().synchronize()       # the buffer is written again right away
+        return out
 
 
 class FusedRows:
@@ -152,14 +167,12 @@ class FusedRows:
             self._R = self.xp.asarray(np.ascontiguousarray(np.asarray(R, dtype=np.float64)))
             self._set(gmst_sky=float(gmst), **scal)
 
-    def _stack(self, packs, part, dtype):
-        """Entry ``part`` of every row and detector as one array [row][detector]...."""
+    def _stack(self, packs, part):
+        """Entry ``part`` of every row and detector as one array [row and detector]...."""
         arrs = [pk[d][part] for pk in packs for d in self.detectors]
-        if any(hasattr(a, "get") for a in arrs):
-            out = self.xp.stack([self.xp.asarray(a, dtype=dtype) for a in arrs])
-        else:
-            out = self.xp.asarray(np.stack([np.asarray(a, dtype=dtype) for a in arrs]))
-        return self.xp.ascontiguousarray(out)
+        if any(hasattr(a, "get") for a in arrs):    # already on the device
+            return self.xp.stack([self.xp.asarray(a, dtype=np.complex128) for a in arrs])
+        return self.k.stack(arrs)
 
     def upload(self, packs):
         """The rows' Q, U, V and epochs as the kernels take them.  Every row and detector must have
@@ -174,8 +187,8 @@ class FusedRows:
                 raise ValueError("integrator 'fused' takes at most 80 modes, up to l = 8 (fail-closed)")
             self._ylm[modes[0]] = (tuple(self.xp.asarray(x) for x in (cnt, m, tab)), len(cnt), nterm)
         dt = np.array([[self.tref - float(pk[d][3]) for d in self.detectors] for pk in packs], dtype=np.float64)
-        return dict(nrow=len(packs), nq=nq.pop(), modes=modes[0], Q=self._stack(packs, 0, np.complex128), U=self._stack(packs, 1, np.complex128),
-                    V=self._stack(packs, 2, np.complex128), dt=self.xp.asarray(dt))
+        return dict(nrow=len(packs), nq=nq.pop(), modes=modes[0], Q=self._stack(packs, 0), U=self._stack(packs, 1),
+                    V=self._stack(packs, 2), dt=self.xp.asarray(dt))
 
     def evaluate(self, up, seeds, i0, n, angles=None, want_kappa=False):
         """(ln L, log p/q of the sky, angles) of draws i0 .. i0 + n - 1 of each row, or of the given
