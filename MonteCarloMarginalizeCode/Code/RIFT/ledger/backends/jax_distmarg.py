@@ -1001,7 +1001,7 @@ class JaxDistMarg2DSkyBackend(ResidentBackend):
             )
 
     def _fetch_packed(self, point_row: Sequence[float]) -> tuple[dict[str, Any], float]:
-        row_key = tuple(float(x) for x in point_row[:8])
+        row_key = tuple(float(x) for x in point_row)
         cached_q = self._pilot_cache.get(row_key)
         if cached_q:
             return cached_q.popleft()

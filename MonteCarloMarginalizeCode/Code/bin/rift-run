@@ -91,6 +91,11 @@ def parse():
     og.add_argument("--require-gpus", default="(GlobalMemoryMb >= 15000) && (Capability >= 7.0)",
                     help="ospool-submit: condor require_gpus expression")
     og.add_argument("--project", help="ospool-submit: +ProjectName")
+    og.add_argument("--accounting-group", help="ospool-submit: HTCondor accounting_group")
+    og.add_argument("--accounting-group-user", help="ospool-submit: HTCondor accounting_group_user")
+    og.add_argument("--pools", help="ospool-submit: +POOLS attribute (e.g. IGWN)")
+    og.add_argument("--flock-local", choices=["true", "false"], help="ospool-submit: MY.flock_local")
+    og.add_argument("--avoid-host", action="append", default=[], help="ospool-submit: TARGET.Machine != host (repeatable)")
     og.add_argument("--pilot-python", default="python3", help="ospool-submit: the pilots' interpreter, for example "
                     "the IGWN conda environment on CVMFS, which has cupy, lalsuite and htchirp (default python3)")
     og.add_argument("--pilot-no-gpu", action="store_true", help="ospool-submit, testing: CPU pilots (fake backend)")
@@ -109,6 +114,8 @@ def parse():
     ap.add_argument("--mc-range", help="[low,high]; with --eta-range and --chi-max, replaces --prior-args-file")
     ap.add_argument("--eta-range")
     ap.add_argument("--chi-max", type=float)
+    ap.add_argument("--lambda1-range", help="optional [low,high] tidal deformability range for component 1")
+    ap.add_argument("--lambda2-range", help="optional [low,high] tidal deformability range for component 2")
     ap.add_argument("--ile-exe", default="integrate_likelihood_extrinsic_batchmode")
     ap.add_argument("--ile-n-chunk", type=int, help="replace --n-chunk in the ILE arguments")
     ap.add_argument("--engine-command", help="shell template replacing the ILE engine: any program that reads a lease "
@@ -251,18 +258,23 @@ def first_start(opts, fence=None):
         check_resident_settings(opts, {})               # before the run directory is made
     engine = dict(cwd=os.getcwd())
     overrides = dict(kv.split("=", 1) for kv in opts.set)
-    header = rundir.grid_header(opts.grid_template) if opts.grid_template else None
     if opts.prior_args_file:
         box = rundir.box_from_cip_tokens(rundir.read_args_line(opts.prior_args_file))
     elif opts.mc_range and opts.eta_range and opts.chi_max:
-        box = Box(rundir._pair(opts.mc_range), rundir._pair(opts.eta_range), opts.chi_max)
+        l1 = rundir._pair(opts.lambda1_range) if opts.lambda1_range else None
+        l2 = rundir._pair(opts.lambda2_range) if opts.lambda2_range else None
+        box = Box(rundir._pair(opts.mc_range), rundir._pair(opts.eta_range), opts.chi_max,
+                  lambda1_range=l1, lambda2_range=l2)
     else:
         raise SystemExit("rift-run: give --prior-args-file, or --mc-range --eta-range --chi-max")
+    if getattr(opts, "resident_precompute", None) == "heterodyne" and box.has_tides:
+        raise SystemExit("rift-run: --resident-precompute heterodyne does not support tidal priors (lambda1/lambda2)")
+    header = rundir.grid_header(opts.grid_template, box=box)
     if opts.resident_backend != "none":
         if opts.engine_command:
             raise SystemExit("rift-run: cannot combine --engine-command with --resident-backend")
-        if opts.resident_backend != "fake" and not (opts.ile_args_file and opts.grid_template):
-            raise SystemExit("rift-run: give --ile-args-file and --grid-template for --resident-backend %s" % opts.resident_backend)
+        if opts.resident_backend != "fake" and not opts.ile_args_file:
+            raise SystemExit("rift-run: give --ile-args-file for --resident-backend %s" % opts.resident_backend)
         tokens = []
         if opts.ile_args_file:
             tokens = rundir.read_args_line(opts.ile_args_file)
@@ -314,6 +326,8 @@ def first_start(opts, fence=None):
     elif opts.engine_command:
         engine["command"] = opts.engine_command
     else:
+        if box.has_tides:
+            raise SystemExit("rift-run: tidal priors require a resident backend (--resident-backend cupy-noloop-2dsky or fake)")
         if not (opts.ile_args_file and opts.grid_template):
             raise SystemExit("rift-run: give --ile-args-file and --grid-template, or --engine-command")
         tokens = rundir.read_args_line(opts.ile_args_file)
@@ -391,6 +405,51 @@ def start_final(opts):
     opts.run_dir, opts.command, opts.set = opts.final_dir, "run", []
 
 
+def check_existing_config(opts):
+    """Any prior or --set option passed on a restart must match config.json; a run's prior and
+    settings are fixed at its first start."""
+    from RIFT.ledger import controller, rundir
+    cfg_path = os.path.join(opts.run_dir, "config.json")
+    with open(cfg_path, "r") as f:
+        stored = json.load(f)
+    mismatches = []
+    stored_box = stored.get("box", {})
+    if opts.prior_args_file:
+        req_box = rundir.box_from_cip_tokens(rundir.read_args_line(opts.prior_args_file))
+        if req_box.to_json() != stored_box:
+            mismatches.append("box")
+    else:
+        if opts.mc_range and list(rundir._pair(opts.mc_range)) != stored_box.get("mc_range"):
+            mismatches.append("mc_range")
+        if opts.eta_range and list(rundir._pair(opts.eta_range)) != stored_box.get("eta_range"):
+            mismatches.append("eta_range")
+        if opts.chi_max is not None and float(opts.chi_max) != stored_box.get("chi_max"):
+            mismatches.append("chi_max")
+        if opts.lambda1_range and list(rundir._pair(opts.lambda1_range)) != stored_box.get("lambda1_range"):
+            mismatches.append("lambda1_range")
+        if opts.lambda2_range and list(rundir._pair(opts.lambda2_range)) != stored_box.get("lambda2_range"):
+            mismatches.append("lambda2_range")
+    # Match first_start: the last --set for a key determines its value.
+    requested = {}
+    for kv in opts.set:
+        if "=" not in kv:
+            raise SystemExit("rift-run: --set expects KEY=VALUE, got %r" % (kv,))
+        k, v = kv.split("=", 1)
+        requested[k] = v
+    for k, v in requested.items():
+        if k not in controller.DEFAULTS:
+            raise SystemExit("rift-run: unknown configuration key %r" % (k,))
+        try:
+            coerced = controller._coerce_cfg(controller.DEFAULTS[k], v)
+        except ValueError as exc:
+            raise SystemExit("rift-run: --set %s=%s: %s" % (k, v, exc))
+        if stored.get(k, controller.DEFAULTS[k]) != coerced:
+            mismatches.append(k)
+    if mismatches:
+        raise SystemExit("rift-run: %s differ from %s; a run's prior and settings are fixed at its first start"
+                         % (sorted(set(mismatches)), cfg_path))
+
+
 def start_shared(opts):
     """Create the run directory, or check this call against it, when several processes may start at
     once.  Returns (engine.json, the resident arguments of the pilot loop)."""
@@ -400,6 +459,8 @@ def start_shared(opts):
             try:
                 if not os.path.exists(os.path.join(opts.run_dir, "config.json")):
                     first_start(opts, lock.fence)
+                else:
+                    check_existing_config(opts)
                 engine = load_engine(opts.run_dir)
                 check_resident_settings(opts, engine)
                 extra = _resident_run_kwargs(opts, engine)
@@ -427,13 +488,18 @@ def main():
         load_engine(opts.run_dir)
         if not opts.image:
             raise SystemExit("rift-run: ospool-submit needs --image")
+        flock_local = None if opts.flock_local is None else (opts.flock_local == "true")
         out = ospool.write_submit(os.path.abspath(opts.run_dir), opts.fleet, opts.image, event_bundle=opts.event_bundle,
                                   ship_code=opts.ship_code, budget=opts.pilot_budget, engines=opts.engines,
                                   request_memory=opts.request_memory, request_disk=opts.request_disk,
                                   request_cpus=opts.request_cpus, require_gpus=opts.require_gpus,
                                   project=opts.project, log_dir=opts.log_dir, poll=opts.poll,
                                   stale_after=opts.stale_after or 600.0, station_for=opts.station_for,
-                                  python=opts.pilot_python, gpus=not opts.pilot_no_gpu)
+                                  python=opts.pilot_python, gpus=not opts.pilot_no_gpu,
+                                  accounting_group=opts.accounting_group,
+                                  accounting_group_user=opts.accounting_group_user,
+                                  pools=opts.pools, flock_local=flock_local,
+                                  avoid_hosts=opts.avoid_host or None)
         print(json.dumps(out, indent=1))
         return 0
     if opts.command == "final":
@@ -460,6 +526,8 @@ def main():
                              engine_idle=opts.engine_idle, **extra)
         if not os.path.exists(os.path.join(opts.run_dir, "config.json")):
             first_start(opts)
+        else:
+            check_existing_config(opts)
         engine = load_engine(opts.run_dir)
         check_resident_settings(opts, engine)
         extra = _resident_run_kwargs(opts, engine)
