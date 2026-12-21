@@ -832,7 +832,7 @@ def test_resident_settings_recorded_at_first_start_and_read_from_the_record(tmp_
             "sky_components": 8, "cupy_tile": 4096, "sky_refit": "once", "target_sigma": None,
             "target_min_draws": None, "target_depth": None, "target_unreferenced": None,
             "extrinsic_draws": None, "time_quadrature": None, "precompute": None, "hetero_ref_row": None,
-            "hetero_n_bins": None}
+            "hetero_n_bins": None, "integrator": None, "fused_rows": None}
     assert {k: eng.get(k) for k in want} == want
     assert sorted(want) == engine_setting_keys("cupy-noloop-2dsky")
     assert not any(k.startswith("dist_") or k.startswith("xla") for k in eng)
@@ -893,6 +893,18 @@ def test_resident_settings_recorded_at_first_start_and_read_from_the_record(tmp_
                                           "--resident-time-quadrature", "peak-local"] + common))
     assert json.loads((tq_dir / "engine.json").read_text(encoding="utf-8"))["time_quadrature"] == "peak-local"
     assert cupy_settings({})["time_quadrature"] is None
+    # The fused integrator is recorded with its rows per call; a later start that asks for another
+    # number is refused, and rows per call without it, or an unknown name, too.
+    fu_dir = tmp_path / "cupy_fused"
+    cli.first_start(_parse_rift_run(cli, ["--run-dir", fu_dir, "--resident-backend", "cupy-noloop-2dsky",
+                                          "--resident-integrator", "fused"] + common))
+    eng_f = json.loads((fu_dir / "engine.json").read_text(encoding="utf-8"))
+    assert (eng_f["integrator"], eng_f["fused_rows"]) == ("fused", 1)
+    with pytest.raises(SystemExit, match="--resident-fused-rows"):
+        cli.check_resident_settings(_parse_rift_run(cli, ["--run-dir", fu_dir, "--resident-fused-rows", "8"]), eng_f)
+    for bad in ({"fused_rows": 8}, {"integrator": "tiled"}, {"integrator": "fused", "fused_rows": 0}):
+        with pytest.raises(ValueError):
+            cupy_settings(bad)
     # The heterodyned precompute is recorded with its reference and bins; a later start that names
     # another reference is refused; a record made before the setting existed reads as RIFT's own.
     het_dir = tmp_path / "cupy_het"

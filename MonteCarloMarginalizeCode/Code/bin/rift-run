@@ -198,6 +198,13 @@ def parse():
                          "as in a grid row (solar masses)")
     ap.add_argument("--resident-hetero-n-bins", type=int,
                     help="with --resident-precompute heterodyne: frequency bins of the summary data (default 5000)")
+    ap.add_argument("--resident-integrator", choices=["fused"],
+                    help="CuPy backend, first start: 'fused' evaluates and integrates a row in two GPU kernels "
+                         "(RIFT/ledger/backends/fused_row.py) instead of tile by tile through CuPy: the same "
+                         "likelihood and sky proposal, other random draws, so it changes the rows (default: tiled)")
+    ap.add_argument("--resident-fused-rows", type=int,
+                    help="with --resident-integrator fused: lease rows evaluated in one GPU call; a row has the "
+                         "same bits for any value (default 1)")
     ap.add_argument("--replay-keys", type=int, default=64)
     ap.add_argument("--final-dir", help="final: the final stage's run directory (made at the first call)")
     ap.add_argument("--target-n-eff", type=float, help="final: the n_eff the extended frozen round must reach")
@@ -216,6 +223,7 @@ _SETTING_OPTION = {
     "target_unreferenced": "--resident-target-unreferenced", "extrinsic_draws": "--resident-extrinsic-draws",
     "time_quadrature": "--resident-time-quadrature", "precompute": "--resident-precompute",
     "hetero_ref_row": "--resident-hetero-ref-row", "hetero_n_bins": "--resident-hetero-n-bins",
+    "integrator": "--resident-integrator", "fused_rows": "--resident-fused-rows",
 }
 
 

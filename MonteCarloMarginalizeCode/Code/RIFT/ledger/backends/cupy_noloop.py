@@ -29,6 +29,7 @@ from RIFT.ledger.backends._sky_proposal import (
     target_reference,
     write_json_if_absent,
 )
+from RIFT.ledger.backends import fused_row
 from RIFT.ledger.backends.base import ResidentBackend, block_gpu_stacks, lease_rows_from_meta
 from RIFT.ledger.extrinsic import distance_log_density, draw_distance, draw_time, reservoir_step, validate_draws
 
@@ -42,7 +43,8 @@ _LOG_4PI = float(math.log(4.0 * math.pi))
 # so the tile size changes the rows.  An engine.json key (bin/rift-run --resident-cupy-tile).
 CUPY_DEFAULTS = {"cupy_tile": 4096, "sky_refit": "once", "target_sigma": None, "target_min_draws": None,
                  "target_depth": None, "target_unreferenced": None, "extrinsic_draws": None,
-                 "time_quadrature": None, "precompute": None, "hetero_ref_row": None, "hetero_n_bins": None}
+                 "time_quadrature": None, "precompute": None, "hetero_ref_row": None, "hetero_n_bins": None,
+                 "integrator": None, "fused_rows": None}
 # Replacements for RIFT's row precompute (None: RIFT's own, PrecomputeLikelihoodTerms).
 PRECOMPUTE_CHOICES = ("heterodyne",)
 HETERO_N_BINS_DEFAULT = 5000
@@ -115,7 +117,12 @@ def cupy_settings(meta: dict[str, Any] | None, first_start: bool = False) -> dic
     Q, U and V from summary data built once around the point hetero_ref_row (m1 m2 s1x s1y s1z
     s2x s2y s2z, as a grid row) with hetero_n_bins frequency bins (default 5000).  It is an
     approximation whose error grows away from the reference, covers aligned-spin (2, +-2)
-    approximants and drops a row's in-plane spin components.  It changes the rows."""
+    approximants and drops a row's in-plane spin components.  It changes the rows.
+
+    integrator: None is the tiled integrator of this module.  "fused" is backends/fused_row.py: the
+    same likelihood and sky proposal in two GPU kernels, with draws from a counter-based generator.
+    It changes the rows.  fused_rows (default 1) is how many lease rows one call evaluates; a row
+    has the same bits for any value."""
     meta = meta or {}
     val = meta.get("cupy_tile") if meta.get("cupy_tile") is not None else CUPY_DEFAULTS["cupy_tile"]
     if isinstance(val, bool) or float(val) != int(float(val)) or int(float(val)) <= 0:
@@ -164,7 +171,17 @@ def cupy_settings(meta: dict[str, Any] | None, first_start: bool = False) -> dic
         if isinstance(nb, bool) or float(nb) != int(float(nb)) or int(float(nb)) < 16:
             raise ValueError(f"hetero_n_bins must be an integer of at least 16, got {nb!r} (fail-closed)")
         nb = int(float(nb))
-    return {"precompute": pre, "hetero_ref_row": ref, "hetero_n_bins": nb,
+    integ, n_rows = meta.get("integrator"), meta.get("fused_rows")
+    if integ is not None and integ not in fused_row.INTEGRATORS:
+        raise ValueError(f"integrator must be one of {fused_row.INTEGRATORS} or None, got {integ!r} (fail-closed)")
+    if integ is None and n_rows is not None:
+        raise ValueError("fused_rows needs integrator 'fused' (fail-closed)")
+    if integ is not None:
+        n_rows = fused_row.FUSED_ROWS_DEFAULT if n_rows is None else n_rows
+        if isinstance(n_rows, bool) or float(n_rows) != int(float(n_rows)) or int(float(n_rows)) < 1:
+            raise ValueError(f"fused_rows must be a positive integer, got {n_rows!r} (fail-closed)")
+        n_rows = int(float(n_rows))
+    return {"integrator": integ, "fused_rows": n_rows, "precompute": pre, "hetero_ref_row": ref, "hetero_n_bins": nb,
             "cupy_tile": int(float(val)), "sky_refit": str(refit),
             "target_sigma": None if tgt is None else float(tgt), "target_min_draws": mind,
             "target_depth": None if depth is None else float(depth), "target_unreferenced": unref,
@@ -402,6 +419,7 @@ class CupyNoLoop2DSkyBackend(ResidentBackend):
         self._extr_slots: dict[str, np.ndarray] | None = None # the reservoir of the row being integrated
         self._ln_dprior = None
         self._row_uploaded = None
+        self._row_extr: dict | None = None                    # a fused row's finished draws, made with its batch
         self._sky_version: int | None = None                  # sky_refit "version": whose proposal is in use
         self._sky_by_version: dict[int, Defensive2DNetworkSkyProposal] = {}
         self._lease_overrides: dict[str, Any] = {}
@@ -409,6 +427,7 @@ class CupyNoLoop2DSkyBackend(ResidentBackend):
         self._pilot_cache: dict[tuple[float, ...], deque[tuple[dict[str, Any], float]]] = {}
         self._cancel_requested: bool = False
         self._closed: bool = False
+        self._fused: fused_row.FusedRows | None = None        # integrator "fused"
 
     def initialize(self, ile_args: list[str], meta: dict, gpu: str | None = None) -> dict:
         self._meta = dict(meta or {})
@@ -511,6 +530,11 @@ class CupyNoLoop2DSkyBackend(ResidentBackend):
         if self._R_net is not None:
             self._R_net_cp = cp.asarray(self._R_net, dtype=cp.float64)
 
+        if cupy_settings(self._meta)["integrator"] == "fused":
+            if self._sky_proposal_mode != "network-2d":
+                raise ValueError("integrator 'fused' needs the 2D sky proposal (fail-closed)")
+            self._fused = fused_row.for_backend(self, lut, cupy_settings(self._meta)["fused_rows"])
+
         if self._sky_proposal_mode == "none":
             import RIFT.integrators.mcsamplerAdaptiveVolume as mcsamplerAV
             from RIFT.integrators.seeding import seed_everything
@@ -535,6 +559,7 @@ class CupyNoLoop2DSkyBackend(ResidentBackend):
             "target_unreferenced": cupy_settings(self._meta)["target_unreferenced"],
             "extrinsic_draws": self._extr_k,
             "precompute": cupy_settings(self._meta)["precompute"],
+            "integrator": cupy_settings(self._meta)["integrator"],
             "pilot": dict(self._pilot),
             "run_seed": int(self._run_seed),
             "phase_marginalization": bool(self._phase_marginalization),
@@ -656,6 +681,8 @@ class CupyNoLoop2DSkyBackend(ResidentBackend):
 
     def eval_noloop_tiled(self, pk: dict[str, Any], ra_cp, dec_cp, phi_cp, incl_cp, psi_cp):
         """Evaluate extrinsic arrays in tiles of ``B_tile``, uploading Q/U/V once per intrinsic point."""
+        if self._fused is not None:
+            return self._fused.eval_given(pk, ra_cp, dec_cp, phi_cp, incl_cp, psi_cp)
         uploaded = self._upload_packed_once(pk)
         n_tot = int(len(ra_cp))
         out = self._cp.empty(n_tot, dtype=self._cp.float64)
@@ -877,6 +904,7 @@ class CupyNoLoop2DSkyBackend(ResidentBackend):
         _, sigma, neff = target_sigma_met(sw_fin, sw2_fin, n_tot, None)
         return lnZ, sigma, neff, t_like, n_tot
 
+    _EXTR_STREAM = _EXTR_STREAM
     _EXTR_NAMES = ("ra", "dec", "phiorb", "incl", "psi", "lnL_marg")
 
     def _extr_keep(self, s_old: float, wc, arrays) -> None:
@@ -895,6 +923,9 @@ class CupyNoLoop2DSkyBackend(ResidentBackend):
         distance, on the row integral's time grid: the two terms of ln L(t, D) =
         kappa(t) x - rho x^2 / 2, x = d_ref / D.  Returned as NumPy arrays."""
         cp = self._cp
+        if self._fused is not None:
+            kappa, rho = self._fused.kappa_rho(uploaded, [slots])
+            return tuple(np.asarray(a.get() if hasattr(a, "get") else a) for a in (self._tvals_cp, kappa, rho))
         got: dict[str, Any] = {}
 
         def capture(kappa_sq, rho_sq):
@@ -1074,6 +1105,8 @@ class CupyNoLoop2DSkyBackend(ResidentBackend):
         self._pool.start_lease(rows, lease_overrides=self._lease_overrides)
         for idx, row in enumerate(rows):
             self._row_idx_queue.setdefault(row, deque()).append(idx)
+        if self._fused is not None:
+            self._fused.set_lease(rows, lease_meta)
 
         n_lead = len(rows)
         if self._sky_refit == "version":
@@ -1160,7 +1193,7 @@ class CupyNoLoop2DSkyBackend(ResidentBackend):
         if self._sky_proposal_mode == "network-2d":
             self._select_sky_version(int(key[0]))
             self._require_2d_sky("integrate_point")
-        packed, t_pre = self._fetch_packed(point_row)
+        packed, t_pre = ({}, 0.0) if self._fused is not None else self._fetch_packed(point_row)
         if "_error" in packed:
             return _failed_row(point_row, n_tot, t_pre=t_pre, err=str(packed["_error"]))
 
@@ -1178,16 +1211,24 @@ class CupyNoLoop2DSkyBackend(ResidentBackend):
             self._extr_slots = None
             self._extr_rng = np.random.default_rng([int(key_seed), _EXTR_STREAM]) if keep else None
             try:
-                lnZ_raw, sigma_val, neff_val, t_like, n_tot = self._integrate_2d_sky_tiled(packed, key_seed, n_tot)
+                if self._fused is not None:
+                    lnZ_raw, sigma_val, neff_val, t_like, n_tot, t_pre, err = fused_row.integrate_row(
+                        self, key, point_row, key_seed, n_tot, target_sigma_met)
+                    if err is not None:
+                        return _failed_row(point_row, n_tot, t_pre=t_pre, err=err)
+                else:
+                    lnZ_raw, sigma_val, neff_val, t_like, n_tot = self._integrate_2d_sky_tiled(packed, key_seed, n_tot)
                 if keep:
                     try:
-                        extr = self._extrinsic_draws(self._row_uploaded)
+                        extr = self._row_extr or self._extrinsic_draws(self._row_uploaded)
                     except Exception as exc:        # the row stands; its draws are recorded as failed
                         extr = {"error": "%s: %s" % (type(exc).__name__, exc)}
             finally:
-                self._extr_rng, self._row_uploaded = None, None
+                self._extr_rng, self._row_uploaded, self._row_extr = None, None, None
         self._cp.cuda.Stream.null.synchronize()
         t_int = float(time.monotonic() - t0)
+        if self._fused is not None:                 # the clock above also holds the wait for precompute
+            t_int = float(t_like + ((extr or {}).get("t_s") or 0.0))
 
         lnZ_val = float(lnZ_raw) - float(self._event_cfg["manual_logarithm_offset"])
         if not (np.isfinite(lnZ_val) and np.isfinite(sigma_val) and np.isfinite(neff_val)):
@@ -1229,6 +1270,8 @@ class CupyNoLoop2DSkyBackend(ResidentBackend):
         self._cancel_requested = True
         self._pilot_cache.clear()
         self._row_idx_queue.clear()
+        if self._fused is not None:
+            self._fused.drop_lease()
         if self._pool is not None:
             self._pool.cancel_lease()
 
