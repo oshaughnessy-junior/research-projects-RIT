@@ -2106,13 +2106,14 @@ def test_extrinsic_time_and_distance_draws_follow_their_conditional_posterior():
 
 def _mixed_draw_terms(k, tv, seed=4):
     """(kappa(t), rho) of k draws that need different grids: SNR parameter rho from 1 to 4000,
-    carriers to 900 Hz of the 1024 Hz Nyquist limit, envelopes of 1 to 10 ms and time peaks anywhere in the window.  The first 16 have a 900 Hz carrier at SNR 60
-    and peaks at 16 places between two samples, so screening nodes a quarter sample apart straddle a peak."""
+    carriers to 900 Hz of the 1024 Hz Nyquist limit, envelopes of 1 to 10 ms and time peaks anywhere in the window.  The first 16 have SNR 60 and
+    a carrier of period 2.375 samples under a wide envelope: where one peak lies midway between nodes a
+    quarter sample apart, and so reads 190 nats low on them, its equal neighbours lie on nodes."""
     rng = np.random.default_rng(seed)
     rho = 10.0 ** rng.uniform(0.0, 3.6, k)
     t0, s_t = rng.uniform(-0.09, 0.09, (k, 1)), 10.0 ** rng.uniform(-3.0, -2.0, (k, 1))
     x0, f_c = rng.uniform(-0.5, 6.0, k), rng.uniform(0.0, 900.0, (k, 1))
-    rho[:16], x0[:16], f_c[:16], s_t[:16] = 3600.0, 1.0, 900.0, 0.02
+    rho[:16], x0[:16], f_c[:16], s_t[:16] = 3600.0, 1.0, 2048.0 / 2.375, 0.1
     t0[:16, 0] = (np.arange(16) / 16.0 + 3.0) / 2048
     return (rho * x0)[:, None] * np.exp(-0.5 * ((tv - t0) / s_t) ** 2) * np.cos(2.0 * np.pi * f_c * (tv - t0)), rho
 
