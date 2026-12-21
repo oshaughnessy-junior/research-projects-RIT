@@ -80,8 +80,6 @@ def workers(event, monkeypatch):
         monkeypatch.setattr(cpre, name, val)
     monkeypatch.setattr(hetero, "_CFG", dict(CFG))
     monkeypatch.setattr(hetero, "_EVS", {})
-    monkeypatch.setattr(hetero, "_INPUTS", None)
-    monkeypatch.delenv("RIFT_RESIDENT_HETERO_CACHE", raising=False)
     return cpre._worker_precompute_row, hetero.worker
 
 
@@ -127,31 +125,26 @@ def test_heterodyned_worker_tracks_stock_worker_near_reference(workers):
     assert moved > 0.1
 
 
-def test_heterodyned_worker_summary_cache_round_trip(workers, tmp_path, monkeypatch):
-    _, het = workers
-    monkeypatch.setenv("RIFT_RESIDENT_HETERO_CACHE", str(tmp_path / "summary"))
-    built = het((NEAR_ROW, {}))[0]
-    assert len(list(tmp_path.glob("summary.*.npz"))) == 1
-    monkeypatch.setattr(hetero, "_EVS", {})         # a second process: loads the file
-    loaded = het((NEAR_ROW, {}))[0]
-    assert _worst_relative_error(built, loaded) == 0.0
-
-
-def test_summary_cache_is_not_reused_for_another_psd(workers, tmp_path, monkeypatch):
-    stock, het = workers
-    monkeypatch.setenv("RIFT_RESIDENT_HETERO_CACHE", str(tmp_path / "summary"))
-    first = het((REF_ROW, {}))[0]
-    psd2 = {}
-    for det, s in cpre._W_PSD.items():
-        c = lal.CreateREAL8FrequencySeries("psd", s.epoch, s.f0, s.deltaF, lal.DimensionlessUnit, s.data.length)
-        c.data.data[:] = 4.0 * s.data.data
-        psd2[det] = c
-    monkeypatch.setattr(cpre, "_W_PSD", psd2)       # same interval and detectors, other PSD
-    monkeypatch.setattr(hetero, "_EVS", {})         # a new process
-    second = het((REF_ROW, {}))[0]
-    assert len(list(tmp_path.glob("summary.*.npz"))) == 2
-    assert _worst_relative_error(stock((REF_ROW, {}))[0], second) < TOL_REFERENCE
-    assert _worst_relative_error(first, second) > 0.5
+def test_node_sums_match_a_direct_sum_for_an_arbitrary_ratio(workers, event):
+    # The reference test has ratio 1 at every node.  Here the ratio is random, so each node's
+    # weights count, and the sum over the full grid is done directly at a few times.
+    ev = hetero._event_for(CFG)
+    b, rng = ev.bins, np.random.default_rng(5)
+    r = {m: rng.normal(size=b.n_nodes) + 1j * rng.normal(size=b.n_nodes) for m in ev.modes}
+    rho = ev.evaluate(r, r)[0]
+    h0 = ev.modes_fd(ev.P_ref)[0]
+    k = b.k - ev.N // 2
+    j = np.array([0, 1, 7, ev.N_window // 2, ev.N_window - 1])
+    for det in ev.detectors:
+        ip = lsu.ComplexIP(ev.fmin, ev.fMax, ev.fNyq, ev.deltaF, event[1][det], False, False, 0.0)
+        for m in ev.modes:
+            lo = b.lo_node[b.bin_of_k]
+            rk = (1 - b.u) * r[m][lo] + b.u * r[m][lo + 1]
+            I = 2 * ev.deltaF * np.conj(h0[m].data.data[b.k] * rk) * event[0][det].data.data[b.k] * ip.weights2side[b.k]
+            direct = np.array([np.sum(I * np.exp(2j * np.pi * ((k * n) % ev.N) / ev.N)) for n in ev.N_shift[det] + j])
+            err = np.max(np.abs(rho[det][m].data.data[j] - direct)) / np.max(np.abs(direct))
+            print("node sums against direct sum %s %s %.3e" % (det, m, err))
+            assert err < TOL_REFERENCE
 
 
 def test_band_reaching_nyquist(workers, monkeypatch):
