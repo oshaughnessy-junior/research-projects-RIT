@@ -75,11 +75,29 @@ def test_spin_azimuths_and_mixed_periods(monkeypatch):
             PeriodicGP(x, y, errors, invalid)
 
 
-def test_periodic_fit_requests_host_av():
-    from RIFT.misc.av_backend import needs_host_av
+def test_host_av_replaces_captured_device_defaults_only_for_periodic():
+    from types import ModuleType
+    from scipy import special
+    from RIFT.misc.av_backend import configure_host_av
 
-    assert needs_host_av('gp-periodic')
-    assert not needs_host_av('rf')
+    device = ModuleType('cupy')
+    av = ModuleType('mock_av')
+    av.xpy_default = device
+    av.xpy_special_default = ModuleType('cupyx.scipy.special')
+    av.cupy_ok = True
+    exec("""
+class MCSampler:
+    def integrate_log(self, xpy=xpy_default, *, math=xpy_special_default):
+        return xpy, math, cupy_ok
+""", vars(av))
+    sampler = av.MCSampler()
+    configure_host_av(av, 'rf')
+    assert sampler.integrate_log() == (device, av.xpy_special_default, True)
+    configure_host_av(av, 'gp-periodic')
+    assert sampler.integrate_log() == (np, special, False)
+    assert av.xpy_default is np and av.xpy_special_default is special
+    a = np.ones(3)
+    assert av.identity_convert(av.identity_convert_togpu(a)) is a
 
 
 def test_symmetric_grid_cutoff_and_invalid_batch():

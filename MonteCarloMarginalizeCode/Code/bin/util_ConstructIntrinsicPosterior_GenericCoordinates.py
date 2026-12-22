@@ -2444,8 +2444,7 @@ if opts.sampler_method == "adaptive_cartesian_gpu":
 if opts.fit_method == 'gp-periodic' and (opts.sampler_method == 'AV' or
         (opts.sampler_method == 'portfolio' and 'AV' in (opts.sampler_portfolio or []))):
     from RIFT.misc.av_backend import configure_host_av
-    if mcsamplerAdaptiveVolume.xpy_default is not np:
-        configure_host_av(mcsamplerAdaptiveVolume)
+    configure_host_av(mcsamplerAdaptiveVolume, opts.fit_method)
 
 use_portfolio=False
 if opts.sampler_method == "GMM":

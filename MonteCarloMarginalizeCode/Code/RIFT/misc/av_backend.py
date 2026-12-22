@@ -1,20 +1,18 @@
-"""Keep AV host sampling independent of deterministic GPU fit prediction."""
+"""Select host AV sampling for the CPU periodic GP."""
 import inspect
 import numpy
 from scipy import special
 
 
-def needs_host_av(fit_method):
-    return fit_method == 'gp-periodic'
-
-
-def configure_host_av(module):
+def configure_host_av(module, fit_method):
     """Select NumPy after optional sampler discovery has finished.
 
     Native AV functions capture the import-time backend in Python defaults.
     Replacing only CuPy module defaults preserves all sampling arithmetic,
     priors, adaptation and stopping choices while keeping samples on the host.
     """
+    if fit_method != 'gp-periodic' or module.xpy_default is numpy:
+        return
     module.cupy_ok = False
     module.identity_convert = lambda x: x
     module.identity_convert_togpu = lambda x: x
