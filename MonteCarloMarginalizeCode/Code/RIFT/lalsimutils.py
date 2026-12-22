@@ -350,6 +350,17 @@ valid_params = ['m1', 'm2', 's1x', 's1y', 's1z', 's2x', 's2y', 's2z', 'chi1_perp
 #   - note we also provide for extrinsic: RA (phi), phiref, psi, just in case we need it in the future
 periodic_params = {'phi1':2*np.pi, 'phi2':2*np.pi, 'phi12':2*np.pi, 'phiref':2*np.pi, 'psi':np.pi, 'meanPerAno':2*np.pi, 'phi':2*np.pi, 'phiJL':2*np.pi, 'psiJ':2*np.pi}
 
+# Signed derived angles use atan2 in [-pi, pi]. Keep them out of the
+# [0, period) remapping used by puffball, plots and convergence tests.
+derived_periodic_params = {'rf_total_azimuth': 2*np.pi}
+
+
+def periodic_fit_columns(names):
+    """Map final fit column indices to periods, independent of sampling order."""
+    periods = {**derived_periodic_params, **periodic_params}
+    return {i: periods[name] for i, name in enumerate(names) if name in periods}
+
+
 tex_dictionary  = {
  "mtot": r'$M$',
  "mc": r'${\cal M}_c$',

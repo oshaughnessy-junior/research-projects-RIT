@@ -325,7 +325,7 @@ parser.add_argument("--contingency-unevolved-neff",default=None,help="Contingenc
 parser.add_argument("--not-worker",action='store_true',help="Nonworker jobs, IF we have workers present, don't have the 'fail unless' statement active")
 parser.add_argument("--fail-unless-n-eff",default=None,type=float,help="If nonzero, places a minimum requirement on n_eff. Code will exit if not achieved, with no sample generation")
 parser.add_argument("--rf-transverse-spin-coordinates", choices=["physics3","geometric4","geometric4-phase-excess"], help="Opt-in RF L-frame fitting basis: geometric4 replaces four transverse inputs; native sampling and prior unchanged. physics3 is retired and refused (11 fit coordinates for 8 degrees of freedom)")
-parser.add_argument("--fit-method",default="rf",help="rf (default) : rf|gp|quadratic|polynomial|gp_hyper|gp_lazy|cov|kde.  Note 'polynomial' with --fit-order 0  will fit a constant")
+parser.add_argument("--fit-method",default="rf",help="rf (default) : rf|gp-periodic|gp|quadratic|polynomial|gp_hyper|gp_lazy|cov|kde.  Note 'polynomial' with --fit-order 0  will fit a constant")
 parser.add_argument("--fit-load-quadratic",default=None,help="Filename of hdf5 file to load quadratic fit from. ")
 parser.add_argument("--fit-load-quadratic-path",default="GW190814/annealing_mc_source_eta_chieff",help="Path in hdf5 file to specific covariance matrix to be used")
 parser.add_argument("--pool-size",default=3,type=int,help="Integer. Number of GPs to use (result is averaged)")
@@ -380,6 +380,12 @@ parser.add_argument("--supplementary-likelihood-factor-ini", default=None,type=s
 parser.add_argument("--supplementary-prior-code",default=None,type=str,help="Import external priors, assumed in scope as extra_prior.prior_dict_pdf, extra_prior.prior_range.  Currentlyonly supports seperable external priors")
 
 opts=  parser.parse_args()
+if opts.fit_method == 'gp-periodic':
+    if opts.fit_load_gp or opts.fit_save_gp or opts.fit_load_quadratic is not None:
+        parser.error("gp-periodic supports fresh fits only")
+    if opts.fit_uncertainty_added:
+        parser.error("gp-periodic does not support --fit-uncertainty-added")
+
 
 # good enough file: terminate always with success if present, don't try any more work
 if opts.check_good_enough:
@@ -741,10 +747,10 @@ if opts.rf_transverse_spin_coordinates in rf_transverse_spin.RETIRED_MODES:
 if opts.rf_transverse_spin_coordinates:
     if not np.isfinite(opts.fref) or opts.fref <= 0:
         raise ValueError('RF reference frequency must be finite and positive')
-    if (opts.fit_method != 'rf' or opts.fit_load_gp or not opts.use_precessing
+    if (opts.fit_method not in ('rf','gp-periodic') or opts.fit_load_gp or not opts.use_precessing
             or opts.input_tides or opts.using_eos or opts.use_eccentricity
             or not set(rf_transverse_spin.NATIVE_FEATURES).issubset(coord_names)):
-        raise ValueError('RF transverse coordinates require a fresh RF fit with delta_mc, mu1, mu2, chiMinus, s1x, s1y, s2x, s2y in a precessing BBH L-frame analysis')
+        raise ValueError('RF transverse coordinates require a fresh RF or gp-periodic fit with delta_mc, mu1, mu2, chiMinus, s1x, s1y, s2x, s2y in a precessing BBH L-frame analysis')
     if len(coord_names) != 8 or set(coord_names) != set(rf_transverse_spin.NATIVE_FEATURES):
         raise ValueError('geometric4 requires exactly the eight native mass/aligned/transverse fitting coordinates')
     # Preserve physical sampling coordinates: only replace the fitting basis.
@@ -2234,9 +2240,9 @@ elif opts.fit_method == 'nn':
         Y_err=Y_err[indx]
         dat_out_low_level_coord_names = dat_out_low_level_coord_names[indx]
     my_fit = fit_nn(X,Y,y_errors=Y_err)
-elif opts.fit_method == 'rf':
-    print( " FIT METHOD ", opts.fit_method, " IS RF ")
-    # NO data truncation for NN needed?  To be *consistent*, have the code function the same way as the others
+elif opts.fit_method in ('rf', 'gp-periodic'):
+    print(" FIT METHOD ", opts.fit_method, " IS RF " if opts.fit_method == "rf" else " IS periodic GP")
+    # Share the forest training selection and likelihood shift.
     X=X[indx_ok]
     Y=Y[indx_ok] - lnL_shift
     Y_err = Y_err[indx_ok]
@@ -2249,7 +2255,17 @@ elif opts.fit_method == 'rf':
         X=X[indx]
         Y_err=Y_err[indx]
         dat_out_low_level_coord_names = dat_out_low_level_coord_names[indx]
-    my_fit = fit_rf(X,Y,y_errors=Y_err)
+    if opts.fit_method == 'gp-periodic':
+        from RIFT.interpolators.periodic_gp import PeriodicGP
+        periods = lalsimutils.periodic_fit_columns(coord_names)
+        if not periods:
+            parser.error("gp-periodic needs a periodic fit coordinate, e.g. phi1 or phi2")
+        model = PeriodicGP(X, Y, Y_err, periods)
+        my_fit = model.predict
+        print(" Fitted periodic GP with", len(model.points), "rows",
+              [(coord_names[i], period) for i, period in periods.items()])
+    else:
+        my_fit = fit_rf(X,Y,y_errors=Y_err)
 elif opts.fit_method == 'rf_pca':
     print( " FIT METHOD ", opts.fit_method, " IS RF-pca ")
     # NO data truncation for NN needed?  To be *consistent*, have the code function the same way as the others
@@ -2425,6 +2441,12 @@ if opts.sampler_method == "adaptive_cartesian_gpu":
     #   mcsampler.set_xpy_to_numpy()
     #   sampler.xpy= numpy
     #   sampler.identity_convert= lambda x: x
+if opts.fit_method == 'gp-periodic' and (opts.sampler_method == 'AV' or
+        (opts.sampler_method == 'portfolio' and 'AV' in (opts.sampler_portfolio or []))):
+    from RIFT.misc.av_backend import configure_host_av
+    if mcsamplerAdaptiveVolume.xpy_default is not np:
+        configure_host_av(mcsamplerAdaptiveVolume)
+
 use_portfolio=False
 if opts.sampler_method == "GMM":
     sampler = mcsamplerEnsemble.MCSampler()
@@ -3131,7 +3153,7 @@ if opts.pseudo_gaussian_mass_prior:
 # Note also downselects NOT applied: no range cuts, unless applied as part of aligned_prior, etc.  
 #   - use for Bayes factors with GREAT CARE for this reason; should correct for with indx_ok
 log_res_reweighted = lnLmax + np.log(np.mean(weights))
-sigma_reweighted= np.std(weights,dtype=np.float128)/np.mean(weights)
+sigma_reweighted= np.std(weights,dtype=np.longdouble)/np.mean(weights)
 neff_reweighted = np.sum(weights)/np.max(weights)
 np.savetxt(opts.fname_output_integral+"_withpriorchange.dat", [log_res_reweighted])  # should agree with the usual result, if no prior changes
 with open(opts.fname_output_integral+"_withpriorchange+annotation.dat", 'w') as file_out:
