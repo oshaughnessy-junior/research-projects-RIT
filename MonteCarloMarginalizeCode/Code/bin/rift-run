@@ -207,18 +207,22 @@ def parse():
                          "1/srate grid under-resolves a peak narrower than the spacing, which biases which "
                          "extrinsic draws are kept toward on-grid arrival times; bandlimited and peak-local refine "
                          "the grid to the peak.  It changes the rows (default: the likelihood's, simpson)")
-    ap.add_argument("--resident-precompute", choices=["heterodyne", "lean"],
+    ap.add_argument("--resident-precompute", choices=["heterodyne", "lean", "heterodyne-modes"],
                     help="CuPy backend, first start: replace RIFT's row precompute.  heterodyne "
                          "(RIFT/ledger/backends/hetero_precompute.py; needs --resident-hetero-ref-row) is an "
                          "approximation for aligned-spin (2,2) approximants, with tides for IMRPhenomD_NRTidalv2; it "
                          "changes the rows.  lean "
                          "(lean_precompute.py) gives RIFT's numbers to roundoff in less time, for approximants with "
-                         "frequency-domain modes in LAL (default: RIFT's own)")
+                         "frequency-domain modes in LAL.  heterodyne-modes (hetero_modes_precompute.py) "
+                         "approximates precessing IMRPhenomXPHM about each version's best earlier row; it changes the rows "
+                         "(default: RIFT's own)")
     ap.add_argument("--resident-hetero-ref-row", type=_hetero_ref_row,
                     help="with --resident-precompute heterodyne: the reference point, 'm1,m2,s1x,s1y,s1z,s2x,s2y,s2z' "
-                         "as in a grid row (solar masses), without tides")
+                         "as in a grid row (solar masses), without tides.  With heterodyne-modes: one reference for "
+                         "the whole run (default: a new one per version)")
     ap.add_argument("--resident-hetero-n-bins", type=int,
-                    help="with --resident-precompute heterodyne: frequency bins of the summary data (default 5000)")
+                    help="with --resident-precompute heterodyne: frequency bins of the summary data (default 5000; "
+                         "heterodyne-modes: spline intervals, default 256, at most 1024)")
     ap.add_argument("--resident-integrator", choices=["fused"],
                     help="CuPy backend, first start: 'fused' evaluates and integrates a row in three GPU kernels "
                          "(RIFT/ledger/backends/fused_row.py) instead of tile by tile through CuPy: the same "
@@ -290,8 +294,9 @@ def first_start(opts, fence=None):
                   lambda1_range=l1, lambda2_range=l2)
     else:
         raise SystemExit("rift-run: give --prior-args-file, or --mc-range --eta-range --chi-max")
-    if getattr(opts, "resident_precompute", None) == "lean" and box.has_tides:
-        raise SystemExit("rift-run: --resident-precompute lean does not support tidal priors (lambda1/lambda2)")
+    if getattr(opts, "resident_precompute", None) in ("lean", "heterodyne-modes") and box.has_tides:
+        raise SystemExit("rift-run: --resident-precompute %s does not support tidal priors (lambda1/lambda2)"
+                         % opts.resident_precompute)
     header = rundir.grid_header(opts.grid_template, box=box)
     if opts.resident_backend != "none":
         if opts.engine_command:
@@ -621,6 +626,10 @@ def main():
                          floor_ntotal(engine["target_min_draws"], engine["cupy_tile"]))
             out["target_refs"] = verify_target_refs(led_rows, floor)
             status = status if out["sky_proposals"]["ok"] and out["target_refs"]["ok"] else 1
+            if engine.get("precompute") == "heterodyne-modes":
+                from RIFT.ledger.backends.hetero_modes_precompute import verify_references
+                out["precompute"] = verify_references(led_rows, engine.get("hetero_ref_row") == "version")
+                status = status if out["precompute"]["ok"] else 1
         print(json.dumps(out, indent=1))
         return status
     elif opts.command == "replay":

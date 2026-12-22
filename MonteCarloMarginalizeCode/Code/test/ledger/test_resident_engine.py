@@ -255,6 +255,25 @@ def test_c_level_fd_chatter_does_not_corrupt_ipc(tmp_path):
     assert "[fake-c-stderr] initialize" in wtext
 
 
+def test_replay_lease_keeps_every_version_in_version_order(tmp_path):
+    """Protects: replay's lease holds every OK key it was asked for, of every version, sorted by
+    version (an engine keeps few versions' set-up).  Oracle: the ledger's OK keys."""
+    run_dir = tmp_path / "replay_versions"
+    cmd = _base_cmd(run_dir, ["--set", "learn_per_stream=30", "--set", "frozen_per_stream=30",
+                              "--set", "max_learn_versions=3"])
+    assert _run_bounded(cmd, env=_env()).returncode == 4          # too few rows to certify; the rows are what matter
+    run = controller.Run(str(run_dir))
+    ok = sorted(k for k, r in run.ledger()[0].items() if r["status"] == "OK")
+    assert sorted({k[0] for k in ok}) == [1, 2, 3]
+    lease = controller.replay_lease(run, len(ok))
+    meta = json.load(open(lease["keys"], encoding="utf-8"))
+    got = [(v, s, i) for v, (s, i) in zip(meta["versions"], meta["keys"])]
+    assert lease["n"] == len(got) == len(ok) and sorted(got) == ok
+    assert meta["versions"] == sorted(meta["versions"])
+    body = open(lease["lease"], encoding="utf-8").read().split("\n")[len(run.cfg["grid_header"]):]
+    assert len([x for x in body if x]) == len(ok)
+
+
 def test_order_invariance_and_oneshot_replay_bit_identical(tmp_path):
     """(3) Evaluating [A,B] vs [B,A] in one persistent worker vs --oneshot gives bit-identical rows."""
     run_dir = tmp_path / "order"

@@ -208,6 +208,39 @@ taper. The reference point keeps its eight numbers. Rows with power above the re
 last frequency use RIFT's own precompute.
 `rift-run` refuses a tidal prior with any other approximant.
 
+`--resident-precompute heterodyne-modes` (`backends/hetero_modes_precompute.py`) does the same
+for precessing IMRPhenomXPHM with l_max up to 4. An inertial mode has no smooth ratio to a
+reference, because precession mixes the coprecessing modes. Each inertial mode is written as
+a sum over coprecessing reference modes with smooth coefficients, held at
+`--resident-hetero-n-bins` + 1 nodes (default 257) and joined by a cubic spline. Two error
+estimates come with every row, and a row over either limit takes the `lean` precompute. So
+does a row with mass ratio above 0.99: LAL's precession angles can swing there within 1 Hz,
+between two nodes.
+
+The reference is new for each version: the row with the largest ln L and a mass ratio up to
+0.99 of the earlier versions, which are complete before the version has a lease. Every engine, restart, replay
+and final stage reads the same row. The first version has none and runs on `lean`.
+`--resident-hetero-ref-row` fixes one reference for the whole run instead. Each row records
+its route (`precompute`: `modes` or `lean`) and the key of its reference (`hetero_ref`).
+`rift-run status` counts the routes by version, and `rift-run verify` checks the references.
+At the current limits 91% to 97% of the frozen version's rows took the fast path in six
+events; in a blind test of 12 events two had 69% and 72% (RIFT_roboto_paper
+`analyses/ledger_speed_20261221/prechet`).
+
+Limits of heterodyne-modes:
+
+- The taper estimate places tapers at stationary-phase times only. On heavy systems, or
+  with fmin 15 to 30 Hz, it can read below its limit while a mode is off by 0.4% to 0.8%:
+  rows err by up to 0.045 nat, and at fmin 15 Hz a version's mean row by +0.011. An atypical
+  reference moved a whole version by -0.027 nat on GW200220; the best-row references a run
+  picks stayed within 0.016.
+- The fast route does not use LAL's multibanding, which RIFT's modes do. At ordinary
+  settings the modes agree to 3.5e-4. At fmin 40 Hz, fref 100 Hz, q = 0.05, total mass 266
+  to 273 Msun and a negative aligned primary spin, row averages differ by about 0.1 nat and
+  single draws by up to 1.4 nat.
+- On GW191204 and GW200220 the rows read 0.004 to 0.006 nat high on average. That is a
+  ln Z bias comparable to a final stage's error (0.0065), and the certificate does not hold it.
+
 ### Lean precompute (opt-in)
 
 `--resident-precompute lean` replaces RIFT's row precompute in the CuPy backend by
