@@ -1,0 +1,188 @@
+"""Lean row precompute against RIFT's own, through the resident worker contract.
+
+RIFT's worker (``_cpu_precompute._worker_precompute_row``: lalsimutils.hlmoft and
+PrecomputeLikelihoodTerms) is the reference; the lean one shares none of its arithmetic after the
+waveform call, and for precessing IMRPhenomXPHM not the waveform call either.  CPU only.
+"""
+from __future__ import annotations
+
+import os
+import subprocess
+import sys
+from pathlib import Path
+
+import numpy as np
+import pytest
+
+lal = pytest.importorskip("lal")
+pytest.importorskip("lalsimulation")
+
+import RIFT.ledger.backends._cpu_precompute as cpre
+import RIFT.ledger.backends.lean_precompute as lean
+from RIFT.ledger.backends.cupy_noloop import _precompute_pool_setup, cupy_settings
+from test_hetero_precompute import CFG as HETERO_CFG, FMAX, SEGLEN, SRATE, _event, _worst_relative_error
+
+CFG = dict(HETERO_CFG, l_max=4)
+L_FRAME = {"fd_alignment_postevent_time": 2, "fd_L_frame": True}
+PRECESSING = (32.0, 21.0, 0.3, 0.1, 0.2, -0.2, 0.1, -0.1)
+ALIGNED = (32.0, 21.0, 0.0, 0.0, 0.4, 0.0, 0.0, -0.3)
+LIGHT = (9.0, 5.0, 0.0, 0.0, 0.4, 0.0, 0.0, -0.3)       # modes reach the Nyquist frequency
+
+# Roundoff.  Measured 2026-12-21 on ap41: at most 2e-14 over these cases.
+TOL = 1e-10
+
+
+@pytest.fixture(scope="module")
+def event():
+    return _event()
+
+
+@pytest.fixture
+def workers(event, monkeypatch):
+    data, psd = event
+    for name, val in (("_W_CFG", dict(CFG)), ("_W_DATA", data), ("_W_PSD", psd), ("_W_DT", 1.0 / SRATE),
+                      ("_W_DF", 1.0 / SEGLEN), ("_W_FMAX", FMAX)):
+        monkeypatch.setattr(cpre, name, val)
+    monkeypatch.setattr(lean, "_EVENTS", {})
+    return cpre._worker_precompute_row, lean.worker
+
+
+# Every approximant once, with the other settings spread over the cases.
+CASES = {
+    "XPHM-precessing": (PRECESSING, "IMRPhenomXPHM", dict(extra_waveform_kwargs=L_FRAME)),
+    "XPHM-J-frame-lmax3-pregrid": (PRECESSING, "IMRPhenomXPHM", dict(l_max=3, q_time_pregrid_factor=2)),
+    "XPHM-aligned-threshold": (ALIGNED, "IMRPhenomXPHM", dict(extra_waveform_kwargs=L_FRAME, ignore_threshold=1e-4)),
+    "XPHM-lal-args": (PRECESSING, "IMRPhenomXPHM", dict(extra_waveform_kwargs=dict(
+        L_FRAME, extra_waveform_args={"PhenomXPrecVersion": 102}))),
+    "XO4a-precessing-threshold": (PRECESSING, "IMRPhenomXO4a", dict(extra_waveform_kwargs=L_FRAME, ignore_threshold=1e-3)),
+    "XPNR-precessing": (PRECESSING, "IMRPhenomXPNR", dict(extra_waveform_kwargs=L_FRAME)),
+    "XHM-band-to-nyquist": (LIGHT, "IMRPhenomXHM", dict(inv_spec_trunc_time=1.0, fmax=SRATE / 2)),
+    "HM-no-condition": (ALIGNED, "IMRPhenomHM", dict(extra_waveform_kwargs=dict(L_FRAME, no_condition=True))),
+}
+
+
+@pytest.mark.parametrize("case", sorted(CASES))
+def test_lean_worker_reproduces_stock_worker(workers, case, monkeypatch):
+    """Protects: Q, U, V, epoch and modes of a row.  Oracle: reference (RIFT's row precompute)."""
+    stock, fast = workers
+    row, approx, over = CASES[case]
+    over = dict(over, approx=approx)
+    monkeypatch.setattr(cpre, "_W_FMAX", over.pop("fmax", FMAX))
+    a, b = stock((row, over))[0], fast((row, over))[0]
+    err = _worst_relative_error(a, b)
+    print("%s relative error %.2e" % (case, err))
+    assert err < TOL
+    for det in a:
+        assert a[det][3] == b[det][3] and a[det][4] == b[det][4]        # epoch and mode order
+
+
+# LAL cannot set up the MSA angles here and switches its modes to NNLO ones.  The first row is from a
+# GW150914 run, where the lean precompute once read 157 nat below RIFT's.
+NO_MSA = ((50.29532514702266, 40.639531566564365, -0.0646093082779596, -0.0017592586137887172, -0.42518971361608837,
+           -0.2867468437995274, 0.3179171818754111, -0.2914787811761798),
+          (33.16196418295685, 21.05052416829846, -0.05954879278994479, -0.15577626120592927, 0.04034644300514885,
+           -0.3404371968771927, 0.011444250292569848, -0.7671756442284531))
+
+
+@pytest.mark.parametrize("row", NO_MSA)
+def test_lean_follows_lal_where_msa_angles_fail(workers, row):
+    """Protects: the waveform where LAL changes precession angles.  Oracle: reference (RIFT's row precompute)."""
+    stock, fast = workers
+    over = dict(approx="IMRPhenomXPHM", extra_waveform_kwargs=L_FRAME, reference_freq=20.0, fmin_template=20.0)
+    a = stock((row, over))[0]
+    nnlo = dict(over, extra_waveform_kwargs=dict(L_FRAME, extra_waveform_args={"PhenomXPrecVersion": 102}))
+    assert _worst_relative_error(a, stock((row, nnlo))[0]) == 0.0     # LAL did fall back: the row tests something
+    assert _worst_relative_error(a, fast((row, over))[0]) < TOL
+
+
+def test_lean_follows_lal_where_an_angle_is_not_finite(workers, monkeypatch):
+    """Protects: a point whose precession angles come back non-finite takes LAL's own modes instead of a
+    failed or wrong row.  Oracle: reference (RIFT's row precompute, which does not call that function)."""
+    import lalsimulation as lalsim
+
+    stock, fast = workers
+    real, called = lalsim.SimIMRPhenomXPMSAAngles, []
+
+    def angles(*args):
+        out = real(*args)
+        out[1].data.data[7] = np.nan
+        called.append(1)
+        return out
+
+    monkeypatch.setattr(lalsim, "SimIMRPhenomXPMSAAngles", angles)
+    over = dict(approx="IMRPhenomXPHM", extra_waveform_kwargs=L_FRAME)
+    a, b = stock((PRECESSING, over))[0], fast((PRECESSING, over))[0]
+    assert called and "_error" not in b and _worst_relative_error(a, b) < TOL
+
+
+def _copy(series, scale=1.0, shift=0, length=None):
+    """The series times ``scale`` (number or array), ``shift`` samples later, or its first ``length`` bins."""
+    n = length or series.data.length
+    make = lal.CreateREAL8FrequencySeries if isinstance(series, lal.REAL8FrequencySeries) else lal.CreateCOMPLEX16FrequencySeries
+    out = make(series.name, series.epoch + shift / SRATE, series.f0, series.deltaF, series.sampleUnits, n)
+    out.data.data = (series.data.data * scale)[:n]
+    return out
+
+
+def test_detectors_with_their_own_psd_and_start_time(workers, event, monkeypatch):
+    """Protects: weights, data and start time are each detector's own.  Oracle: reference (RIFT's row precompute)."""
+    stock, fast = workers
+    data, psd = event
+    f = np.arange(psd["H1"].data.length) / SEGLEN
+    line = np.where(np.abs(f - 60.0) < 1.0, 0.0, 1.0)                  # bins without weight inside the band
+    monkeypatch.setattr(cpre, "_W_DATA", {"H1": data["H1"], "L1": _copy(data["L1"], shift=37),
+                                          "V1": _copy(data["H1"], 0.4 - 0.3j, shift=-190)})
+    monkeypatch.setattr(cpre, "_W_PSD", {"H1": psd["H1"], "L1": _copy(psd["L1"], 1.0 + (f / 100.0) ** 2),
+                                         "V1": _copy(psd["H1"], 3.0 * line * (f >= 45.0))})
+    over = dict(approx="IMRPhenomXPHM", extra_waveform_kwargs=L_FRAME)
+    # one process, one cache: a later row under other settings must not reuse the first one's weights or tapers
+    for more in ({}, {"fmin_template": 45.0}, {"extra_waveform_kwargs": dict(L_FRAME, fd_standoff_factor=0.7)}):
+        a, b = stock((PRECESSING, dict(over, **more)))[0], fast((PRECESSING, dict(over, **more)))[0]
+        assert _worst_relative_error(a, b) < TOL
+        assert [a[det][3] for det in a] == [b[det][3] for det in a]
+
+
+def test_lean_refuses_a_sample_count_that_is_not_a_power_of_two(workers, event, monkeypatch):
+    data, _ = event
+    monkeypatch.setattr(cpre, "_W_DATA", {det: _copy(d, length=12288) for det, d in data.items()})
+    assert "power-of-two" in lean.worker((PRECESSING, {"approx": "IMRPhenomXPHM"}))[0]["_error"]
+
+
+def test_lean_refuses_what_it_does_not_reproduce(workers):
+    _, fast = workers
+    for approx in ("IMRPhenomD", "SEOBNRv4HM_ROM"):
+        assert "covers" in fast((ALIGNED, {"approx": approx}))[0]["_error"]
+    stray = dict(L_FRAME, fmin_backstop=5)
+    assert "fmin_backstop" in fast((ALIGNED, {"approx": "IMRPhenomXHM", "extra_waveform_kwargs": stray}))[0]["_error"]
+
+
+@pytest.mark.parametrize("row, approx", [(PRECESSING, "IMRPhenomXPHM"), (ALIGNED, "IMRPhenomXHM")])
+def test_tidal_columns_are_refused_unless_zero(workers, row, approx):
+    """Protects: a row's deformability is never dropped.  Oracle: reference (LAL refuses it for these models)."""
+    stock, fast = workers
+    over = {"approx": approx, "extra_waveform_kwargs": L_FRAME}
+    for lams in ((400.0, 0.0), (0.0, 600.0)):
+        assert "_error" in stock((row + lams, over))[0]
+        assert "no tides" in fast((row + lams, over))[0]["_error"]
+    assert _worst_relative_error(stock((row + (0.0, 0.0), over))[0], fast((row + (0.0, 0.0), over))[0]) < TOL
+
+
+def test_rift_run_refuses_a_tidal_prior_with_lean(tmp_path):
+    code = Path(__file__).resolve().parents[2]
+    out = subprocess.run(
+        [sys.executable, str(code / "bin" / "rift-run"), "run", "--run-dir", str(tmp_path / "r"), "--mc-range", "[1.1,1.3]",
+         "--eta-range", "[0.2,0.25]", "--chi-max", "0.05", "--lambda1-range", "[0,1000]", "--lambda2-range", "[0,1000]",
+         "--resident-backend", "cupy-noloop-2dsky", "--resident-precompute", "lean"],
+        env=dict(os.environ, PYTHONPATH=str(code)), capture_output=True, text=True, timeout=120)
+    assert out.returncode != 0 and "lean does not support tidal priors" in out.stderr
+    assert not (tmp_path / "r").exists()
+
+
+def test_precompute_setting_selects_the_lean_worker():
+    settings = cupy_settings({"precompute": "lean"})
+    cfg = dict(CFG, approx="IMRPhenomXPHM")
+    assert _precompute_pool_setup(settings, cfg) == (cfg, {"worker_fn": lean.worker, "worker_init_fn": lean.worker_init})
+    with pytest.raises(ValueError):
+        _precompute_pool_setup(settings, dict(CFG, approx="SEOBNRv4PHM"))       # refused when the engine starts
+    with pytest.raises(ValueError):
+        cupy_settings({"precompute": "lean", "hetero_n_bins": 5000})

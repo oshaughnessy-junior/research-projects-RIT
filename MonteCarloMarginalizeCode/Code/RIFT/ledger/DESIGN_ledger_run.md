@@ -88,7 +88,7 @@ rounds without a heavy draw and made the certified ln Z worse.
 | `ledger/shard-vNN-nK*.jsonl` | one line per finished key |
 | `certificate.json` | the estimate, checks, proposals, plan hashes and configuration; from format 3 the CPU model of the host that wrote it (`certified_on`). On another model `verify` compares what is not a floating-point number, builds the weighted table again, reports the largest difference between the numbers, and exits 2 with nothing differing |
 | `posterior_weighted.dat`, `posterior_samples.dat` | the frozen round as hyperpipeline grids: every weighted row, and equal-weight draws |
-| `ledger/extr-vNN-nK*.jsonl`, `extrinsic_posterior_samples.dat` | with `--resident-extrinsic-draws K` (CuPy): K extrinsic draws per frozen-round row; joint samples in the production extrinsic file's columns (`extrinsic.py`) |
+| `ledger/extr-vNN-nK*.jsonl`, `extrinsic_posterior_samples.dat` | with `--resident-extrinsic-draws K` (CuPy): K extrinsic draws per frozen-round row; joint samples in the production extrinsic file's columns (`extrinsic.py`). `--resident-extrinsic-method batched` draws the time and distance of a row's K draws together after one read of the GPU (`extrinsic_batch.py`): the same times to round-off, distances within a grid cell |
 | final stage (`rift-run final`, its own directory) | a copy of a certified run, `final_of` in its config; it draws the extrinsic samples its frozen rows lack and extends that round to a larger `target_n_eff`. Without `extrinsic_posterior_samples.dat` it ends FAILED (exit 4). `--set` takes only `FINAL_SETTINGS`, the keys of how the round grows |
 
 The controller (`controller.py`) is a function of these files. One tick reads them and
@@ -162,7 +162,8 @@ include that term.
 that persists across leases and evaluates each point through a backend (`backends/`).
 `cupy-noloop-2dsky` is the NoLoop likelihood in CuPy. Its settings are the
 `--resident-pilot-*`, `--resident-sky-*`, `--resident-cupy-tile`, `--resident-target-*`,
-`--resident-extrinsic-draws` and `--resident-time-quadrature` options of `rift-run`. They
+`--resident-extrinsic-draws`, `--resident-time-quadrature`, `--resident-integrator` and
+`--resident-fused-rows` options of `rift-run`. They
 are written to `engine.json`, defaults included, at the first start. `cupy_settings` in
 `backends/cupy_noloop.py` documents the CuPy ones; `rift-run --help` documents the pilot
 ones. One of them, `--resident-time-quadrature`, sets
@@ -170,6 +171,34 @@ the rule for each draw's time integral. Under the default, Simpson on the 1/srat
 peak narrower than the grid spacing weights a draw by where its arrival time falls, so
 kept extrinsic draws cluster on grid times. `bandlimited` and `peak-local` remove that.
 The setting changes the rows.
+
+With the CuPy backend one engine of a host fits a version's sky proposal and the others wait
+for its file (`PilotClaim` in `backends/_sky_proposal.py`). Engines of a second host that shares
+the run directory do not wait: they fit their own. Other known limits: a claim left by a killed
+engine whose pid was reused holds the others for 600 s, a point whose precompute takes longer than
+that makes the waiting engines fit too, and of three or more waiters more than one may then fit.
+All cost time only, since every engine fits the same proposal and the first file written is kept.
+
+### Fused integrator (opt-in)
+
+`--resident-integrator fused` evaluates a row in three GPU kernels
+(`RIFT/likelihood/cuda_ledger_row.cu`, driven by `backends/fused_row.py`) in place of the
+tiled CuPy integrator. The first makes each draw and its sky density, harmonics, antenna
+factors and self term; the second does the mode sum; the third the time stencil, distance
+table and time integral. ln L of a draw equals the NoLoop function's to round-off. Draw i of a row is a
+function of the row's key seed and i alone, and the host sums each row over its own draws,
+so a row has the same bits whatever rows share the call. `--resident-fused-rows K`
+evaluates K lease rows per call. The draws are not those of the tiled integrator: the
+setting changes the rows, and both options are engine settings, refused on a resume that
+names other values.
+
+It covers sampled phase, time-independent U and V, the `nearest`, `cubic` (with a Q
+pregrid) and `sinc` stencils and the Simpson or trapezoid time rule, and refuses the rest.
+If a call of K rows raises an exception, the worker frees that call's memory, runs its first
+row alone and the rest of the lease one row per call. A failure that belongs to one row's
+point then stops the worker at that row and is charged to it. A failure of the device or of
+memory that is still there at the retry is charged to the first row of the call, whichever row
+met it, and so is a worker killed inside a call.
 
 ### Heterodyned precompute (experimental)
 
@@ -203,13 +232,77 @@ taper. The reference point keeps its eight numbers. Rows with power above the re
 last frequency use RIFT's own precompute.
 `rift-run` refuses a tidal prior with any other approximant.
 
+`--resident-precompute heterodyne-modes` (`backends/hetero_modes_precompute.py`) does the same
+for precessing IMRPhenomXPHM with l_max up to 4. An inertial mode has no smooth ratio to a
+reference, because precession mixes the coprecessing modes. Each inertial mode is written as
+a sum over coprecessing reference modes with smooth coefficients, held at
+`--resident-hetero-n-bins` + 1 nodes (default 257) and joined by a cubic spline. Two error
+estimates come with every row, and a row over either limit takes the `lean` precompute. So
+does a row with mass ratio above 0.99: LAL's precession angles can swing there within 1 Hz,
+between two nodes.
+
+The reference is new for each version: the row with the largest ln L and a mass ratio up to
+0.99 of the earlier versions, which are complete before the version has a lease. Every engine, restart, replay
+and final stage reads the same row. The first version has none and runs on `lean`.
+`--resident-hetero-ref-row` fixes one reference for the whole run instead. Each row records
+its route (`precompute`: `modes` or `lean`) and the key of its reference (`hetero_ref`).
+`rift-run status` counts the routes by version, and `rift-run verify` checks the references.
+At the current limits 91% to 97% of the frozen version's rows took the fast path in six
+events; in a blind test of 12 events two had 69% and 72% (RIFT_roboto_paper
+`analyses/ledger_speed_20261221/prechet`).
+
+Limits of heterodyne-modes:
+
+- The taper estimate places tapers at stationary-phase times only. On heavy systems, or
+  with fmin 15 to 30 Hz, it can read below its limit while a mode is off by 0.4% to 0.8%:
+  rows err by up to 0.045 nat, and at fmin 15 Hz a version's mean row by +0.011. An atypical
+  reference moved a whole version by -0.027 nat on GW200220; the best-row references a run
+  picks stayed within 0.016.
+- The fast route does not use LAL's multibanding, which RIFT's modes do. At ordinary
+  settings the modes agree to 3.5e-4. At fmin 40 Hz, fref 100 Hz, q = 0.05, total mass 266
+  to 273 Msun and a negative aligned primary spin, row averages differ by about 0.1 nat and
+  single draws by up to 1.4 nat.
+- On GW191204 and GW200220 the rows read 0.004 to 0.006 nat high on average. That is a
+  ln Z bias comparable to a final stage's error (0.0065), and the certificate does not hold it.
+
+### Lean precompute (opt-in)
+
+`--resident-precompute lean` replaces RIFT's row precompute in the CuPy backend by
+`backends/lean_precompute.py`. It returns the same Q, U, V, epoch and mode list to roundoff.
+The setting is recorded in `engine.json` and cannot change on a resume. It is a different
+setting from the default even though the numbers agree, because the last bits differ.
+
+| Configuration | Route |
+|---|---|
+| IMRPhenomXPHM, in-plane spin at least 1e-3, no extra LAL arguments | co-precessing modes and angles once, then the twist |
+| the same, on rows where LAL cannot set up its MSA angles (up to 0.6% of rows) | LAL's own mode call, which uses NNLO angles there |
+| other IMRPhenomXPHM; IMRPhenomXHM, HM, XO4a, XPNR | LAL's own mode call |
+| any other approximant, `fmin_backstop`, `force_22_mode`, a tidal prior | refused when the engine starts |
+| nonzero lambda1 or lambda2, a sample count that is not a power of two | the row fails |
+
+Replay and `verify` compare the code with itself. They do not show that this precompute agrees with
+RIFT's; `test/ledger/test_lean_precompute.py` does.
+
+LAL's precession angles are ill-conditioned: moving a mass by one unit in the last place
+moves its modes by 2e-6 of their norm at the median. The two XPHM routes can differ by a
+similar amount at such points. Measurements: RIFT_roboto_paper
+`analyses/ledger_speed_20261221/lean`.
+
 ## Transport
 
 `inproc.py` is the one-host transport: a supervisor on one host that alternates a tick
-with engine processes, one per lease, side by side when `--engines` exceeds 1. It
-stops engines when its time budget ends and exits 3; the next start resumes. It holds a
-lock on the run directory, and on start it kills engines that an earlier supervisor
-left running on the same host.
+with engine processes, one per lease, side by side when `--engines` exceeds 1. It stops
+engines when its time budget ends and exits 3; the next start resumes. It holds a lock on
+the run directory, and on start it kills engines that an earlier supervisor left running
+on the same host.
+
+A start that holds the lock records its engine count and `--engine-gpus` in
+`ctl/engine_count.json`; a start refused for the lock leaves the record. A start without
+`--engines` runs the recorded count, and without `--engine-gpus` it takes the recorded
+GPUs when its count is the recorded one; it prints one line naming what it took. A new run,
+or one whose record cannot be read, runs the given count or 1. `rift-run final` copies the
+record into the stage at its first start. Rows depend on neither, so neither is in
+`engine.json`.
 
 | Engines on one A100, public GW150914, 936 rows | Rows per GPU-hour, relative | Rows identical to one engine's |
 |---|---|---|
@@ -257,6 +350,16 @@ standard deviations of a count at the limit. A learning version with more than `
 ## Spool transport
 
 See `DESIGN_spool_transport.md`.
+
+## OSPool transport
+
+`ospool.py` runs a ledger run from hosts that share no filesystem with it: pilots on OSPool
+execute nodes and a station beside the run directory on the access point (its module
+docstring). The station exits 3 after `--station-for` seconds. `station.cron` starts it
+again; so does `station.sub`, a local-universe job that restarts on that status for
+about seven days and ends on any other. One DAG try of that job can thus last a week, so
+the DAG files that run it (`ospool/ledger_osg.dag`, and pseudo_pipe's `--use-osg` DAG) retry
+the station node 3 times.
 
 ## Hyperpipe stage
 

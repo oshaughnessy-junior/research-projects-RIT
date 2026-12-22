@@ -260,6 +260,8 @@ def test_pseudo_pipe_basic_iteration_ledger_with_extrinsic_and_osg(tmp_path):
     dag = open(run1 / "marginalize_intrinsic_parameters_BasicIterationWorkflow.dag").read()
     assert "JOB ledger_station" in dag and "JOB ledger_pilots" in dag
     assert "ABORT-DAG-ON ledger_station 4 RETURN 4" in dag and "ABORT-DAG-ON ledger_station 5 RETURN 5" in dag
+    # station.sub restarts itself for about seven days per try, so a few DAG tries, not 100
+    assert [x for x in dag.splitlines() if x.startswith("RETRY ledger_station ")] == ["RETRY ledger_station 3"]
 
     # 2. Hyperpipe + --add-extrinsic (non-OSG) injects resident extrinsic draws and extrinsic_required
     run2 = tmp_path / "hp_extr"
