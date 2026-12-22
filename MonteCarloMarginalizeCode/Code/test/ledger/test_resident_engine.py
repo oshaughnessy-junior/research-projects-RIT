@@ -1,8 +1,10 @@
 """Tests for the backend-agnostic PersistentResidentEngine protocol."""
 from __future__ import annotations
 
+import contextlib
 import glob
 import inspect
+import io
 import json
 import os
 import re
@@ -968,7 +970,10 @@ def test_resident_settings_recorded_at_first_start_and_read_from_the_record(tmp_
         else:
             raise AssertionError("the heterodyned precompute accepted %s" % form)
     ile.write_text(ile_line.replace("X ", "X --approximant imrphenomd ", 1))     # LAL ignores case
-    cli.first_start(_parse_rift_run(cli, het_cli + common))
+    err = io.StringIO()
+    with contextlib.redirect_stderr(err):                 # Simpson's rule, the default: a warning
+        cli.first_start(_parse_rift_run(cli, het_cli + common))
+    assert "Simpson" in err.getvalue()
     ile.write_text(ile_line)
     eng_h = json.loads((het_dir / "engine.json").read_text(encoding="utf-8"))
     assert ((eng_h["precompute"], eng_h["hetero_ref_row"], eng_h["hetero_n_bins"])
