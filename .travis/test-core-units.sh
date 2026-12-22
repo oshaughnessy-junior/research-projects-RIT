@@ -692,9 +692,11 @@ done
 # test/ledger/test_ledger_ospool.py (OSPool transport) adds 9 tests (no skips) -> PROVISIONAL 1991.
 # test/ledger (pilot CPU pinning): +2 tests; the pinning test needs taskset, which ubuntu has -> PROVISIONAL 1993.
 # test/ledger/test_ledger_osg_extr_tides.py (PR #595) adds 10 tests (no skips) -> PROVISIONAL 2003.
-# test_fd_mode_grid_crop.py adds 6 tests (no skips) -> PROVISIONAL 2009.
-# test/ledger/test_ledger_tidal_block.py adds 24 tests (no skips; 60 s on a laptop) -> PROVISIONAL 2033.
-EXPECTED_TESTS=2033
+# test_fd_mode_grid_crop.py adds 6 tests (no skips; 6 passed on ap41, IGWN python 3.12) -> PROVISIONAL 2009.
+# test/ledger/test_hetero_precompute.py (tidal rows): +6 tests -> PROVISIONAL 2015.
+# test/ledger/test_hetero_precompute.py (lease settings, refused approximants): +5 tests -> PROVISIONAL 2020.
+# test/ledger/test_ledger_tidal_block.py adds 24 tests (no skips; 60 s on a laptop) -> PROVISIONAL 2044.
+EXPECTED_TESTS=2044
 # Outcomes, not just exit status: a collection floor cannot see a test that collects, runs and
 # asserts nothing, and a pytest.skip can quietly absorb a lost gate.  The 13 skips are
 # environment legs -- cupy in test_seeding_reproducibility, device legs in
@@ -757,8 +759,10 @@ EXPECTED_TESTS=2033
 # test/ledger (pilot CPU pinning): +2 passes -> PROVISIONAL 1958.
 # test/ledger/test_ledger_osg_extr_tides.py (PR #595): +10 passes -> PROVISIONAL 1968.
 # test_fd_mode_grid_crop.py: +6 passes -> PROVISIONAL 1974.
-# test/ledger/test_ledger_tidal_block.py: +24 passes -> PROVISIONAL 1998.
-EXPECTED_PASSED=1998
+# test/ledger/test_hetero_precompute.py (tidal rows): +6 passes -> PROVISIONAL 1980.
+# test/ledger/test_hetero_precompute.py (lease settings, refused approximants): +5 passes -> PROVISIONAL 1985.
+# test/ledger/test_ledger_tidal_block.py: +24 passes -> PROVISIONAL 2009.
+EXPECTED_PASSED=2009
 # PR #382: +1 skip, the CuPy leg of test_cached_matern_gp.py (no GPU on the CI runner).
 # The six solver="gs" tests in test_td_inner_product.py need tdanalysis >= 1.1, which this
 # job does not install, so they skip here; ci.yml's time-domain likelihood step runs them

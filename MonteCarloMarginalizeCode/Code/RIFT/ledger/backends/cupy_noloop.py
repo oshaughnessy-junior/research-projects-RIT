@@ -115,7 +115,8 @@ def cupy_settings(meta: dict[str, Any] | None, first_start: bool = False) -> dic
     Q, U and V from summary data built once around the point hetero_ref_row (m1 m2 s1x s1y s1z
     s2x s2y s2z, as a grid row) with hetero_n_bins frequency bins (default 5000).  It is an
     approximation whose error grows away from the reference, covers aligned-spin (2, +-2)
-    approximants and drops a row's in-plane spin components.  It changes the rows."""
+    approximants and drops a row's in-plane spin components.  Tidal rows need
+    IMRPhenomD_NRTidalv2; the reference point has no tides.  It changes the rows."""
     meta = meta or {}
     val = meta.get("cupy_tile") if meta.get("cupy_tile") is not None else CUPY_DEFAULTS["cupy_tile"]
     if isinstance(val, bool) or float(val) != int(float(val)) or int(float(val)) <= 0:
@@ -188,6 +189,7 @@ def _precompute_pool_setup(settings, event_cfg):
         return event_cfg, {}
     from . import hetero_precompute
 
+    hetero_precompute.check_config(event_cfg)
     cfg = dict(event_cfg, hetero_ref_row=list(settings["hetero_ref_row"]), hetero_n_bins=int(settings["hetero_n_bins"]))
     return cfg, {"worker_fn": hetero_precompute.worker, "worker_init_fn": hetero_precompute.worker_init}
 

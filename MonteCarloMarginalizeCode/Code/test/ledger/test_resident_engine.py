@@ -897,8 +897,19 @@ def test_resident_settings_recorded_at_first_start_and_read_from_the_record(tmp_
     # another reference is refused; a record made before the setting existed reads as RIFT's own.
     het_dir = tmp_path / "cupy_het"
     ref = "14,12,0,0,0.05,0,0,-0.03"
-    cli.first_start(_parse_rift_run(cli, ["--run-dir", het_dir, "--resident-backend", "cupy-noloop-2dsky",
-                                          "--resident-precompute", "heterodyne", "--resident-hetero-ref-row", ref] + common))
+    het_cli = ["--run-dir", het_dir, "--resident-backend", "cupy-noloop-2dsky",
+               "--resident-precompute", "heterodyne", "--resident-hetero-ref-row", ref]
+    ile_line = ile.read_text()
+    try:                                        # IMRPhenomXHM has more modes than the heterodyne covers
+        ile.write_text(ile_line.replace("X ", "X --approximant IMRPhenomXHM ", 1))
+        cli.first_start(_parse_rift_run(cli, het_cli + common))
+    except SystemExit as exc:
+        assert "--approximant" in str(exc) and not (het_dir / "engine.json").exists()
+    else:
+        raise AssertionError("the heterodyned precompute accepted IMRPhenomXHM")
+    ile.write_text(ile_line.replace("X ", "X --approximant IMRPhenomD ", 1))
+    cli.first_start(_parse_rift_run(cli, het_cli + common))
+    ile.write_text(ile_line)
     eng_h = json.loads((het_dir / "engine.json").read_text(encoding="utf-8"))
     assert ((eng_h["precompute"], eng_h["hetero_ref_row"], eng_h["hetero_n_bins"])
             == ("heterodyne", [14.0, 12.0, 0.0, 0.0, 0.05, 0.0, 0.0, -0.03], 5000))
@@ -916,6 +927,28 @@ def test_resident_settings_recorded_at_first_start_and_read_from_the_record(tmp_
         assert "--resident-precompute" in str(exc)
     else:
         raise AssertionError("a later start turned the heterodyned precompute on")
+    # A tidal prior is accepted with a tidal model the heterodyne covers and refused, before the
+    # run directory is made, with any other.
+    tidal_grid = tmp_path / "tidal_grid.dat"
+    tidal_grid.write_text(grid.read_text().rstrip("\n") + " lambda1 lambda2\n")
+    for n, (approx, ok) in enumerate((("IMRPhenomD_NRTidalv2", True), ("IMRPhenomD", False))):
+        tidal_ile = tmp_path / ("args_ile_tidal%d.txt" % n)
+        tidal_ile.write_text(ile.read_text().rstrip("\n") + " --approx %s\n" % approx)
+        tidal_dir = tmp_path / ("cupy_het_tidal%d" % n)
+        args = _parse_rift_run(cli, ["--run-dir", tidal_dir, "--resident-backend", "cupy-noloop-2dsky",
+                                     "--resident-precompute", "heterodyne", "--resident-hetero-ref-row", ref]
+                               + common + ["--ile-args-file", tidal_ile, "--grid-template", tidal_grid,
+                                           "--lambda1-range", "[0,5000]", "--lambda2-range", "[0,5000]"])
+        if ok:
+            cli.first_start(args)
+            assert json.loads((tidal_dir / "engine.json").read_text(encoding="utf-8"))["hetero_ref_row"] == eng_h["hetero_ref_row"]
+            continue
+        try:
+            cli.first_start(args)
+        except SystemExit as exc:
+            assert "tidal priors" in str(exc) and not tidal_dir.exists()
+        else:
+            raise AssertionError("a tidal prior was accepted for a model the heterodyne has no tidal reference for")
     assert cupy_settings({})["precompute"] is None
     for bad in ({"target_min_draws": 4096}, {"target_sigma": 0.0}, {"target_sigma": 0.1, "target_min_draws": 0},
                 {"target_depth": 20.0}, {"target_sigma": 0.1, "target_depth": -1.0},

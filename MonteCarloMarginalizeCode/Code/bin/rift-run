@@ -199,10 +199,11 @@ def parse():
     ap.add_argument("--resident-precompute", choices=["heterodyne"],
                     help="CuPy backend, first start: replace RIFT's row precompute by the heterodyned one "
                          "(RIFT/ledger/backends/hetero_precompute.py); needs --resident-hetero-ref-row.  An "
-                         "approximation for aligned-spin (2,2) approximants; it changes the rows (default: RIFT's own)")
+                         "approximation for aligned-spin (2,2) approximants, with "
+                         "tides for IMRPhenomD_NRTidalv2; it changes the rows (default: RIFT's own)")
     ap.add_argument("--resident-hetero-ref-row", type=_hetero_ref_row,
                     help="with --resident-precompute heterodyne: the reference point, 'm1,m2,s1x,s1y,s1z,s2x,s2y,s2z' "
-                         "as in a grid row (solar masses)")
+                         "as in a grid row (solar masses), without tides")
     ap.add_argument("--resident-hetero-n-bins", type=int,
                     help="with --resident-precompute heterodyne: frequency bins of the summary data (default 5000)")
     ap.add_argument("--replay-keys", type=int, default=64)
@@ -267,8 +268,6 @@ def first_start(opts, fence=None):
                   lambda1_range=l1, lambda2_range=l2)
     else:
         raise SystemExit("rift-run: give --prior-args-file, or --mc-range --eta-range --chi-max")
-    if getattr(opts, "resident_precompute", None) == "heterodyne" and box.has_tides:
-        raise SystemExit("rift-run: --resident-precompute heterodyne does not support tidal priors (lambda1/lambda2)")
     header = rundir.grid_header(opts.grid_template, box=box)
     try:
         controller.configure(box, header, **overrides)          # before anything is written
@@ -301,11 +300,20 @@ def first_start(opts, fence=None):
             # defaults included, so a change of them (or of the code's defaults) changes the
             # engine identity; the worker reads them from there, not from its environment.
             from RIFT.ledger.backends import engine_settings
-            from RIFT.ledger.backends._cpu_precompute import unapplied_ile_options
+            from RIFT.ledger.backends._cpu_precompute import HETERO_APPROX, HETERO_TIDAL_APPROX, unapplied_ile_options
             try:
                 engine.update(engine_settings(opts.resident_backend, given))
             except ValueError as exc:
                 raise SystemExit("rift-run: %s" % exc)
+            if engine.get("precompute") == "heterodyne":
+                named = dict(rundir._options(tokens))
+                approx = (named.get("--approximant") or named.get("--approx") or ["none"])[0]
+                if approx not in HETERO_APPROX:
+                    raise SystemExit("rift-run: --resident-precompute heterodyne needs --approximant to be one of %s, "
+                                     "not %s" % (", ".join(HETERO_APPROX), approx))
+                if box.has_tides and approx not in HETERO_TIDAL_APPROX:
+                    raise SystemExit("rift-run: --resident-precompute heterodyne supports tidal priors (lambda1/lambda2) "
+                                     "for --approximant %s only, not %s" % (", ".join(HETERO_TIDAL_APPROX), approx))
             unapplied = unapplied_ile_options(tokens)
             if unapplied:                               # before the run directory is made
                 raise SystemExit("rift-run: --resident-backend %s does not apply the ILE options %s; remove "
