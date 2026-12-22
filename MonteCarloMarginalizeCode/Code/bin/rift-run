@@ -197,21 +197,35 @@ def parse():
                          "distance) from each frozen-round row's own importance weights, in ledger/extr-*.jsonl "
                          "beside the shards, and write DIR/extrinsic_posterior_samples.dat with the certificate. "
                          "It changes no row (default: none)")
+    ap.add_argument("--resident-extrinsic-method", choices=["batched"],
+                    help="CuPy backend, first start (also of a final stage), with extrinsic draws: draw the time "
+                         "and distance of all of a row's kept draws together, after one read of the GPU, not in turn "
+                         "with several reads each.  The same draws within the distance grid's cell; it changes no row "
+                         "(default: in turn)")
     ap.add_argument("--resident-time-quadrature", choices=["simpson", "trapezoid", "bandlimited", "peak-local"],
                     help="CuPy backend, first start: the rule for each draw's time integral.  Simpson on the "
                          "1/srate grid under-resolves a peak narrower than the spacing, which biases which "
                          "extrinsic draws are kept toward on-grid arrival times; bandlimited and peak-local refine "
                          "the grid to the peak.  It changes the rows (default: the likelihood's, simpson)")
-    ap.add_argument("--resident-precompute", choices=["heterodyne"],
-                    help="CuPy backend, first start: replace RIFT's row precompute by the heterodyned one "
-                         "(RIFT/ledger/backends/hetero_precompute.py); needs --resident-hetero-ref-row.  An "
-                         "approximation for aligned-spin (2,2) approximants, with "
-                         "tides for IMRPhenomD_NRTidalv2; it changes the rows (default: RIFT's own)")
+    ap.add_argument("--resident-precompute", choices=["heterodyne", "lean"],
+                    help="CuPy backend, first start: replace RIFT's row precompute.  heterodyne "
+                         "(RIFT/ledger/backends/hetero_precompute.py; needs --resident-hetero-ref-row) is an "
+                         "approximation for aligned-spin (2,2) approximants, with tides for IMRPhenomD_NRTidalv2; it "
+                         "changes the rows.  lean "
+                         "(lean_precompute.py) gives RIFT's numbers to roundoff in less time, for approximants with "
+                         "frequency-domain modes in LAL (default: RIFT's own)")
     ap.add_argument("--resident-hetero-ref-row", type=_hetero_ref_row,
                     help="with --resident-precompute heterodyne: the reference point, 'm1,m2,s1x,s1y,s1z,s2x,s2y,s2z' "
                          "as in a grid row (solar masses), without tides")
     ap.add_argument("--resident-hetero-n-bins", type=int,
                     help="with --resident-precompute heterodyne: frequency bins of the summary data (default 5000)")
+    ap.add_argument("--resident-integrator", choices=["fused"],
+                    help="CuPy backend, first start: 'fused' evaluates and integrates a row in three GPU kernels "
+                         "(RIFT/ledger/backends/fused_row.py) instead of tile by tile through CuPy: the same "
+                         "likelihood and sky proposal, other random draws, so it changes the rows (default: tiled)")
+    ap.add_argument("--resident-fused-rows", type=int,
+                    help="with --resident-integrator fused: lease rows evaluated in one GPU call; a row has the "
+                         "same bits for any value (default 1)")
     ap.add_argument("--replay-keys", type=int, default=64)
     ap.add_argument("--final-dir", help="final: the final stage's run directory (made at the first call)")
     ap.add_argument("--target-n-eff", type=float, help="final: the n_eff the extended frozen round must reach")
@@ -230,6 +244,8 @@ _SETTING_OPTION = {
     "target_unreferenced": "--resident-target-unreferenced", "extrinsic_draws": "--resident-extrinsic-draws",
     "time_quadrature": "--resident-time-quadrature", "precompute": "--resident-precompute",
     "hetero_ref_row": "--resident-hetero-ref-row", "hetero_n_bins": "--resident-hetero-n-bins",
+    "extrinsic_method": "--resident-extrinsic-method",
+    "integrator": "--resident-integrator", "fused_rows": "--resident-fused-rows",
 }
 
 
@@ -274,6 +290,8 @@ def first_start(opts, fence=None):
                   lambda1_range=l1, lambda2_range=l2)
     else:
         raise SystemExit("rift-run: give --prior-args-file, or --mc-range --eta-range --chi-max")
+    if getattr(opts, "resident_precompute", None) == "lean" and box.has_tides:
+        raise SystemExit("rift-run: --resident-precompute lean does not support tidal priors (lambda1/lambda2)")
     header = rundir.grid_header(opts.grid_template, box=box)
     if opts.resident_backend != "none":
         if opts.engine_command:
@@ -431,6 +449,8 @@ def start_final(opts):
                 raise SystemExit("rift-run final: the run keeps %s extrinsic draws per row; --resident-extrinsic-draws "
                                  "%s would mix two counts" % (engine["extrinsic_draws"], k))
             update["extrinsic_draws"] = int(k)
+            if opts.resident_extrinsic_method:
+                update["extrinsic_method"] = opts.resident_extrinsic_method
         elif opts.resident_extrinsic_draws:
             raise SystemExit("rift-run final: --resident-extrinsic-draws applies to the CuPy resident backend only")
         elif engine.get("mode") == "resident" or engine.get("ile_args"):

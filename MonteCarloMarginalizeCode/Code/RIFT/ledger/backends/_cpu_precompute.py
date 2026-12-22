@@ -716,13 +716,16 @@ class SpawnPrecomputePool:
 
     def precompute_one(self, row: Sequence[float], lease_overrides: dict[str, Any] | None = None) -> tuple[dict[str, Any], float]:
         """Evaluate one intrinsic point directly through the CPU pool."""
+        return self.submit_one(row, lease_overrides).result()
+
+    def submit_one(self, row: Sequence[float], lease_overrides: dict[str, Any] | None = None) -> concurrent.futures.Future:
+        """precompute_one without the wait."""
         with self._lock:
             if self._closed:
                 raise RuntimeError("SpawnPrecomputePool is closed")
-            fut = self._executor.submit(
+            return self._executor.submit(
                 self._worker_fn, (tuple(float(x) for x in row), dict(lease_overrides or {}))
             )
-        return fut.result()
 
     def inflight_count(self) -> int:
         with self._lock:
