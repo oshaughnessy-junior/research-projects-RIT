@@ -132,7 +132,8 @@ def parse():
     ap.add_argument("--engine-idle", type=float, default=3600.0, help="seconds; an engine whose rows, in-flight file and "
                     "log all stand still for this long is killed as hung, and judged as an engine that died (0: never)")
     ap.add_argument("--set", action="append", default=[], metavar="KEY=VALUE",
-                    help="configuration value at the first start (see RIFT.ledger.controller.DEFAULTS)")
+                    help="configuration value at the first start (see RIFT.ledger.controller.DEFAULTS); "
+                         "for a low-mass binary, block_a_coords=mu is recommended (RIFT/ledger/DESIGN_ledger_run.md)")
     ap.add_argument("--chaos", default="", help="testing: engine=N kills N engines on purpose, after lo=SEC to hi=SEC (seed=S) or at rows=K lines")
     ap.add_argument("--accept-engine-change", action="store_true",
                     help="engine.json was edited since the last start and gives the same likelihood (a moved run); "

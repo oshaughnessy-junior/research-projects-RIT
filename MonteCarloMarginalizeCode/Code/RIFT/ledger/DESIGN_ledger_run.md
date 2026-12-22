@@ -395,12 +395,34 @@ since the last one, because rows do not name the command that made them.
 | `n_streams`, `learn_per_stream`, `frozen_per_stream` | 4, 375, 375 | gate G2 ran 1500 draws per version |
 | `target_n_eff`, `lnz_tol`, `k_max`, `chi2_max` | 1000, 0.05, 0.7, 11.3 | gate G7 |
 | `max_learn_versions`, `max_frozen_per_stream` | 12, 2000 | gate G7 |
-| `freeze_check`, `block_a_coords` | "psi", "mc" | the behaviour before the settings; "own" and "mu" are for low-mass binaries |
+| `freeze_check`, `block_a_coords` | "psi", "mc" | the behaviour before the settings; "own" and "mu" are for low-mass binaries, where "mu" is recommended (below) |
 | `tidal_block` | "prior" | the behaviour before the setting; "lambda_tilde" needs a tidal prior. Held-out rows of GW190425 predict an efficiency of 0.66 with it and 0.016 without (measured without: 0.018) |
 | `min_bin_n_eff` | 10 | GWTC-3 catalog: 11 of 49 certificate-stage runs fall below it, among them the two low-mass runs (5.3, 6.6) whose a1 tail disagreed with the release; 1 of 39 final stages, a failed one |
 | `extension_factor`, `extension_margin`, `min_extension` | 1.5, 1.1, 64 | null worlds, `m0_delivery/null_extension.py` |
 | `n_max_samples` | 400000 | gate G3: the cost of n_eff 40; gate G2: enough near the peak |
 | `max_failed_fraction`, `max_failed_fraction_learn` | 0.002, 0.2 | failed rows at random lower ln Z by -ln(1 - f) on average for a fraction f; rows that fail at high weight cost more |
+
+### Low-mass binaries: use `block_a_coords=mu`
+
+At low mass the posterior bends along the degeneracy of chirp mass, mass ratio and
+effective spin. In `mu1`, `mu2`, the leading combinations of the inspiral phase
+coefficients, that degeneracy is close to linear, so a Gaussian mixture fits it
+(`mu_coords.py`). Set it at the first start; it cannot change later:
+
+    rift-run ... --set block_a_coords=mu
+    util_RIFT_pseudo_pipe.py ... --ledger-run --ledger-run-args '--set block_a_coords=mu'
+
+The prior, the parameters reported and the posterior do not depend on the choice.
+
+| Detector-frame chirp mass | Test | `mc` | `mu` |
+|---|---|---|---|
+| 1.2 | 128 s BNS, final stage to n_eff 10000, two likelihood setups | both stopped at the draw cap, efficiency 0.09 and 0.12, one draw holding 78% and 74% of the squared weight | three runs certified, efficiency 0.79 to 0.81, largest share 0.4% |
+| 3.6 to 10.7 | five GWTC-3 events that failed with `mc` | none certified | four certified; GW200210 reached its draw cap |
+
+The GWTC-3 runs also set `freeze_check=own` and `max_learn_versions=24`, so `mu` alone does
+not explain their result. The BNS runs changed only `block_a_coords`, apart from one that
+also took a new seed. These runs do not test `mu` above chirp mass 10.7. The default stays
+`mc`.
 
 ## Not implemented
 
