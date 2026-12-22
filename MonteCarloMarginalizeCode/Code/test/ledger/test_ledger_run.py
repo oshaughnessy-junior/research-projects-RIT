@@ -6,6 +6,7 @@ test_ledger_spool.py; shared paths and commands are in ledger_common.py, fixture
 fake_engine.py evaluates ln L = ln N(A; MU, COV) - ln p(A): the posterior of block A is
 that Gaussian and the evidence is 1.  No real likelihood is involved.
 """
+import fcntl
 import glob
 import gzip
 import json
@@ -19,7 +20,8 @@ import time
 import numpy as np
 import pytest
 
-from ledger_common import CODE, FINAL_CIP, HERE, ILE, ILE_EXE, RIFT_RUN, _command, _stub_command, run_bounded, verify_as
+from ledger_common import (CODE, FINAL_CIP, HERE, ILE, ILE_EXE, RIFT_RUN, SIZES, _command, _stub_command, run_bounded,
+                           verify_as)
 import fake_engine
 import stub_ile
 from RIFT.ledger import controller, engine, estimator, inproc, proposal, rundir
@@ -262,6 +264,78 @@ def test_an_engine_that_cannot_start_stops_the_run(tmp_path):
     cmd[cmd.index("--engine-command") + 1] = "exit 7"
     assert run_bounded(cmd, env=env).returncode == 6
     assert len(open(os.path.join(run_dir, "ctl", "leases.jsonl")).readlines()) == 12
+
+
+def _start_fake(run_dir, extra=(), out=None):
+    """One start of a fake-engine run whose budget ends it before any engine runs (exit 3).
+    Returns (exit status, lease files it wrote, its output).  The tick cuts the missing rows
+    of a version into one lease per engine, so the lease files count the start's engines."""
+    box = fake_engine.BOX
+    env = dict(os.environ, PYTHONPATH=os.pathsep.join([CODE, os.environ.get("PYTHONPATH", "")]), OMP_NUM_THREADS="1")
+    before = len(glob.glob(os.path.join(run_dir, "leases", "*.dat")))
+    cmd = [sys.executable, "-B", RIFT_RUN, "--run-dir", run_dir, "--resident-backend", "fake",
+           "--mc-range", json.dumps(box["mc_range"]), "--eta-range", json.dumps(box["eta_range"]),
+           "--chi-max", str(box["chi_max"]), "--budget", "1"] + SIZES + list(extra)
+    res = run_bounded(cmd, env=env, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
+    return res.returncode, len(glob.glob(os.path.join(run_dir, "leases", "*.dat"))) - before, res.stdout
+
+
+def _record(run_dir):
+    return json.load(open(os.path.join(run_dir, "ctl", "engine_count.json")))
+
+
+def test_a_resumed_run_keeps_the_engine_count_of_its_last_start(tmp_path):
+    """Protects: a start without --engines runs as many engines as the run's last start, a
+    given --engines replaces that count, and a new run without it runs one engine (73 of 101
+    catalog segments ran one engine after a resume that omitted it).  A start without
+    --engine-gpus that runs the recorded count reuses the recorded GPUs, and says so in one
+    line.  Oracle: lease files count the engines (_start_fake); the record is written by
+    inproc.run from the GPUs it was given."""
+    run_dir = str(tmp_path / "resumed")
+    assert _start_fake(run_dir, ["--engines", "2", "--engine-gpus", "5,7"])[:2] == (3, 2)
+    status, leases, out = _start_fake(run_dir)
+    assert (status, leases) == (3, 2) and _record(run_dir) == dict(engines=2, engine_gpus=["5", "7"])
+    assert "from the run's last start (ctl/engine_count.json): 2 engines, --engine-gpus 5,7" in out
+    assert _start_fake(run_dir, ["--engines", "3"])[:2] == (3, 3)
+    assert _record(run_dir) == dict(engines=3, engine_gpus=[])          # a new count does not take 2 GPUs for 3
+    assert _start_fake(run_dir)[:2] == (3, 3)
+    assert _start_fake(str(tmp_path / "fresh"))[:2] == (3, 1)
+    assert "engines" not in json.load(open(os.path.join(run_dir, "engine.json")))
+
+
+def test_a_refused_start_leaves_the_engine_count_record(tmp_path):
+    """Protects: a start refused because another supervisor holds the run's lock does not
+    change ctl/engine_count.json, so the next bare start runs the count of the start that ran.
+    Oracle: the record's bytes, and lease files count the engines (_start_fake)."""
+    run_dir = str(tmp_path / "run")
+    assert _start_fake(run_dir, ["--engines", "2"])[:2] == (3, 2)
+    path = os.path.join(run_dir, "ctl", "engine_count.json")
+    before = open(path, "rb").read()
+    with open(os.path.join(run_dir, "ctl", "lock"), "w") as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        status, leases, out = _start_fake(run_dir, ["--engines", "1"])
+        assert status == 1 and leases == 0 and "another supervisor" in out, out[-2000:]
+    assert open(path, "rb").read() == before
+    assert _start_fake(run_dir)[:2] == (3, 2)
+
+
+@pytest.mark.parametrize("given", [None, 2])
+def test_a_bad_engine_count_record_falls_back(tmp_path, given):
+    """Protects: an unreadable ctl/engine_count.json does not stop a start: it prints one line
+    and runs the given --engines, else 1, and the start writes a good record.  Oracle: lease
+    files count the engines (_start_fake)."""
+    run_dir = str(tmp_path / "run")
+    extra = [] if given is None else ["--engines", str(given)]
+    assert _start_fake(run_dir)[:2] == (3, 1)
+    path = os.path.join(run_dir, "ctl", "engine_count.json")
+    bad = ["", "{", "{}", "[2]", '{"engines": null}', '{"engines": "x"}', '{"engines": -2}', '{"engines": 0}',
+           '{"engines": 2, "engine_gpus": "0,1"}']
+    for text in bad:
+        open(path, "w").write(text)
+        status, leases, out = _start_fake(run_dir, extra)
+        assert (status, leases) == (3, given or 1), (text, out[-2000:])
+        assert "Traceback" not in out and sum("ignoring" in x for x in out.splitlines()) == 1, (text, out[-2000:])
+        assert _record(run_dir)["engines"] == (given or 1)
 
 
 def test_draws_differ_between_streams_and_between_versions():
@@ -1074,8 +1148,12 @@ def test_a_final_stage_extends_the_frozen_round_with_extrinsic_draws_and_leaves_
               for f in ("certificate.json", "posterior_samples.dat", "HEAD.json", "config.json")}
     first = json.load(open(os.path.join(parent, "certificate.json")))
     env = dict(env, LEDGER_FAKE_EXTRINSIC="3")
+    # As if the run's last start had two engines: the stage's first start takes that count, not 1.
+    inproc.write_engine_record(parent, 2, [])
     final = [sys.executable, "-B", RIFT_RUN, "final", "--run-dir", parent, "--final-dir", child, "--target-n-eff", "1500"]
-    assert run_bounded(final, env=env).returncode == 0
+    out = run_bounded(final, env=env, stdout=subprocess.PIPE, text=True)
+    assert out.returncode == 0 and "from the run's last start (ctl/engine_count.json): 2 engines" in out.stdout
+    assert _record(child) == dict(engines=2, engine_gpus=[])
     assert before == {f: controller.sha256_file(os.path.join(parent, f)) for f in before}
     assert not any(f.startswith("extr-") for f in os.listdir(os.path.join(parent, "ledger")))
     assert verify_as(parent, "cli")[0] == 0

@@ -705,7 +705,9 @@ done
 # test/ledger/test_hetero_precompute.py (tidal rows, PR #601): +6 tests -> PROVISIONAL 2056.
 # test/ledger/test_hetero_modes_precompute.py adds 15 tests (no skips) -> PROVISIONAL 2071.
 # test/ledger heterodyne-modes review: +3 (a key's first line sets the reference, the bins bound, replay's lease by version) -> PROVISIONAL 2074.
-EXPECTED_TESTS=2074
+# test/ledger (PR #596): engine count kept across a resume, station.sub restarts on 3: +2 tests (no skips) -> PROVISIONAL 2076.
+# test/ledger (PR #596): a refused start keeps the engine-count record; a bad record falls back (2 cases): +3 tests (no skips) -> PROVISIONAL 2079.
+EXPECTED_TESTS=2079
 # Outcomes, not just exit status: a collection floor cannot see a test that collects, runs and
 # asserts nothing, and a pytest.skip can quietly absorb a lost gate.  The 13 skips are
 # environment legs -- cupy in test_seeding_reproducibility, device legs in
@@ -774,7 +776,9 @@ EXPECTED_TESTS=2074
 # test/ledger/test_hetero_precompute.py (tidal rows, PR #601): +6 passes -> PROVISIONAL 2020.
 # test/ledger/test_hetero_modes_precompute.py: +15 passes -> PROVISIONAL 2035.
 # test/ledger heterodyne-modes review: +3 passes -> PROVISIONAL 2038.
-EXPECTED_PASSED=2038
+# test/ledger (PR #596): engine count across a resume, station.sub restart: +2 passes -> PROVISIONAL 2040.
+# test/ledger (PR #596): refused start keeps the engine-count record; bad record falls back: +3 passes -> PROVISIONAL 2043.
+EXPECTED_PASSED=2043
 # PR #382: +1 skip, the CuPy leg of test_cached_matern_gp.py (no GPU on the CI runner).
 # The six solver="gs" tests in test_td_inner_product.py need tdanalysis >= 1.1, which this
 # job does not install, so they skip here; ci.yml's time-domain likelihood step runs them

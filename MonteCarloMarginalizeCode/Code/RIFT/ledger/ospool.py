@@ -8,7 +8,8 @@ The run directory lives on the access point (AP).  Two kinds of process work on 
               transport's tick (spool.Spool.tick: settle records, close the leases of lost
               pilots, controller tick, write tickets), hands open tickets to pilots, and
               writes one downlink file per pilot.  It runs for a bounded time and is started
-              again (cron and flock on ap41), so no process outlives the AP's CPU limit.
+              again (cron and flock, or the local-universe job station.sub, on ap41), so no
+              process outlives the AP's CPU limit.
     pilot     one condor job with a GPU.  It keeps a replica of the run directory in its
               sandbox and runs the spool transport's pilot loop (spool.run, ticker=False) on
               that replica.  A relay thread moves files between the replica and the AP.
@@ -57,6 +58,7 @@ import glob
 import gzip
 import hashlib
 import json
+import math
 import os
 import re
 import shlex
@@ -77,6 +79,10 @@ PACKET_RE = re.compile(r"^(?P<pilot>[A-Za-z0-9_-]+)\.(?P<seq>\d{8})\.(?P<sha>[0-
 BAD_AFTER = 600.0          # seconds a packet may stay unmatched by its name before it is moved to bad/
 LOG_CAP = 4 << 20          # bytes of one log a packet carries (its tail)
 REDLINE = ("--time-marginalization", "--vectorized", "--gpu", "--force-xpy")
+STATION_RESTART_DAYS = 7.0   # station.sub starts the station again on status 3 for about this long
+# DAG tries of the station node.  One try of station.sub restarts itself for STATION_RESTART_DAYS, so
+# 3 tries bound a station whose pilots node has failed for good at about three weeks.
+STATION_DAG_RETRY = 3
 
 
 def sha256_bytes(data):
@@ -1222,10 +1228,13 @@ def write_submit(run_dir, fleet, image, event_bundle=None, ship_code=False, budg
                     shlex.quote(run_dir), int(station_for) + 300, shlex.quote(sys.executable), shlex.quote(rift_run),
                     shlex.quote(run_dir), int(fleet) * int(engines), int(station_for), int(stale_after)))
     import RIFT
+    station_starts = max(2, int(math.ceil(STATION_RESTART_DAYS * 86400.0 / station_for)))
     station_sub = os.path.join(d, "station.sub")
     station_lines = [
         "# Station of the ledger run %s (RIFT/ledger/ospool.py): a local-universe job on the access" % run_dir,
         "# point, beside the run directory.  It ends with the run, or after --station-for seconds (status 3).",
+        "# Status 3 after half of --station-for or more starts it again, for about %g days." % STATION_RESTART_DAYS,
+        "# Status 3 sooner means another station holds the run; any other status ends the job.",
         "universe    = local",
         "executable  = %s" % sys.executable,
         "arguments   = -u %s --transport ospool --run-dir %s --fleet %d --station-for %d --stale-after %d --poll %g" % (
@@ -1240,6 +1249,8 @@ def write_submit(run_dir, fleet, image, event_bundle=None, ship_code=False, budg
         station_lines.append("accounting_group = %s" % accounting_group)
     if accounting_group_user:
         station_lines.append("accounting_group_user = %s" % accounting_group_user)
+    station_lines.append("on_exit_remove = (ExitCode =!= %d) || (NumJobStarts >= %d) || (time() - JobCurrentStartDate < %d)" % (
+        EXIT_BUDGET, station_starts, int(station_for) // 2))
     station_lines.append("queue")
     with open(station_sub, "w") as f:
         f.write("\n".join(station_lines) + "\n")
@@ -1247,7 +1258,7 @@ def write_submit(run_dir, fleet, image, event_bundle=None, ship_code=False, budg
     dag_lines = [
         "# Self-contained OSG/OSPool ledger DAG: station (local) + chirp-linked GPU pilots.",
         "JOB station %s" % station_sub,
-        "RETRY station 100",
+        "RETRY station %d" % STATION_DAG_RETRY,
         "ABORT-DAG-ON station 4 RETURN 4",
         "ABORT-DAG-ON station 5 RETURN 5",
         "JOB pilots %s" % sub,

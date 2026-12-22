@@ -28,7 +28,8 @@ one DIR that the jobs' hosts share, and they divide the run among themselves
 (RIFT/ledger/spool.py).  A pilot exits with the run's status when the run is over.
 
 With `--transport ospool` the command runs on the OSPool access point beside DIR, as the
-run's station, for --station-for seconds; start it again (cron) until it exits 0 or 4.
+run's station, for --station-for seconds; start it again (cron) until it exits 0 or 4, or
+submit DIR/ospool/station.sub, a local-universe job that starts itself again on status 3.
 `ospool-submit` writes DIR/ospool/pilot.sub for a cluster of --fleet pilots, and
 `ospool-pilot` is what each of those jobs runs, with WORK its sandbox
 (RIFT/ledger/ospool.py).
@@ -120,8 +121,13 @@ def parse():
     ap.add_argument("--ile-n-chunk", type=int, help="replace --n-chunk in the ILE arguments")
     ap.add_argument("--engine-command", help="shell template replacing the ILE engine: any program that reads a lease "
                     "{lease} with keys {keys} and appends rows to {shard}; also {n} {log} {base}")
-    ap.add_argument("--engines", type=int, default=1, help="engine processes run side by side")
-    ap.add_argument("--engine-gpus", help="comma list; engine k gets CUDA_VISIBLE_DEVICES of entry k")
+    ap.add_argument("--engines", type=int, help="engine processes run side by side.  The one-host transport records "
+                    "the count in DIR/ctl/engine_count.json at each start that takes the run's lock and reuses it when "
+                    "a later start omits --engines (default 1 at the first start); `final` starts with its run's count.  "
+                    "It is not part of the engine identity.  Spool and OSPool pilots: per pilot, default 1, not recorded")
+    ap.add_argument("--engine-gpus", help="comma list; engine k gets CUDA_VISIBLE_DEVICES of entry k.  The one-host "
+                    "transport records it beside --engines and reuses it when a later start omits it and runs the "
+                    "recorded engine count")
     ap.add_argument("--budget", type=float, default=float("inf"), help="seconds; engines are stopped when it ends")
     ap.add_argument("--engine-idle", type=float, default=3600.0, help="seconds; an engine whose rows, in-flight file and "
                     "log all stand still for this long is killed as hung, and judged as an engine that died (0: never)")
@@ -381,6 +387,31 @@ def first_start(opts, fence=None):
     controller.init(opts.run_dir, box, header, fence=fence, **overrides)
 
 
+def inproc_engine_settings(opts):
+    """(engines, engine GPUs) of a start of the one-host transport.  Each is the given option,
+    else the value inproc.run recorded in ctl/engine_count.json at the run's last start (the
+    GPUs only when the count is the recorded one), else 1 engine and no GPU list.  Only reads
+    the record: inproc.run writes it once it holds the run's lock, so a refused start changes
+    nothing.  Rows do not depend on either, so neither is part of engine.json."""
+    from RIFT.ledger import inproc
+    rec = inproc.read_engine_record(opts.run_dir)
+    given_gpus = [g for g in (opts.engine_gpus or "").split(",") if g]
+    engines = opts.engines if opts.engines is not None else (rec[0] if rec else 1)
+    gpus = given_gpus
+    if rec and opts.engine_gpus is None and engines == rec[0]:
+        gpus = rec[1]
+    taken = []
+    if rec and opts.engines is None:
+        taken.append("%d engines" % engines)
+    if gpus and opts.engine_gpus is None:
+        taken.append("--engine-gpus %s" % ",".join(gpus))
+    if taken:
+        print("rift-run: from the run's last start (ctl/%s): %s" % (inproc.ENGINE_RECORD, ", ".join(taken)), flush=True)
+    if rec and opts.engines is not None and rec[0] != engines:
+        print("rift-run: %d engines, as given; the last start of this run had %d" % (engines, rec[0]), flush=True)
+    return engines, gpus
+
+
 def load_engine(run_dir):
     path = os.path.join(run_dir, "engine.json")
     if not os.path.exists(path):
@@ -433,6 +464,11 @@ def start_final(opts):
                              % opts.run_dir)
         overrides = dict(kv.split("=", 1) for kv in opts.set)
         controller.make_final(opts.run_dir, opts.final_dir, opts.target_n_eff, overrides, update)
+        from RIFT.ledger import inproc
+        rec = inproc.read_engine_record(opts.run_dir)     # the stage starts as the run last ran; not its lock
+        if rec:
+            os.makedirs(os.path.join(opts.final_dir, "ctl"), exist_ok=True)
+            inproc.write_engine_record(opts.final_dir, *rec)
     elif opts.target_n_eff or opts.set:
         raise SystemExit("rift-run final: %s has started; its settings are fixed" % opts.final_dir)
     opts.run_dir, opts.command, opts.set = opts.final_dir, "run", []
@@ -506,6 +542,8 @@ def start_shared(opts):
 def main():
     opts = parse()
     from RIFT.ledger import controller, inproc
+    if opts.command in ("ospool-pilot", "ospool-submit") or opts.transport != "inproc":
+        opts.engines = 1 if opts.engines is None else opts.engines       # per pilot; not recorded
     if opts.command == "ospool-pilot":
         from RIFT.ledger import ospool
         gpus = [g for g in (opts.engine_gpus or "").split(",") if g]
@@ -565,7 +603,8 @@ def main():
         check_resident_settings(opts, engine)
         extra = _resident_run_kwargs(opts, engine)
         controller.engine_history(opts.run_dir, accept_change=opts.accept_engine_change, record=True)
-        return inproc.run(os.path.abspath(opts.run_dir), engine["command"], cwd=engine["cwd"], engines=opts.engines,
+        engines, gpus = inproc_engine_settings(opts)
+        return inproc.run(os.path.abspath(opts.run_dir), engine["command"], cwd=engine["cwd"], engines=engines,
                           gpus=gpus, budget=opts.budget, chaos=opts.chaos, cleanup=engine.get("cleanup"),
                           engine_idle=opts.engine_idle, **extra)
     run = controller.Run(os.path.abspath(opts.run_dir))
