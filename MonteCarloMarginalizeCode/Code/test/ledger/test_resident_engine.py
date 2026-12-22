@@ -1,8 +1,10 @@
 """Tests for the backend-agnostic PersistentResidentEngine protocol."""
 from __future__ import annotations
 
+import contextlib
 import glob
 import inspect
+import io
 import json
 import os
 import re
@@ -958,8 +960,20 @@ def test_resident_settings_recorded_at_first_start_and_read_from_the_record(tmp_
         assert "--approximant" in str(exc) and not (het_dir / "engine.json").exists()
     else:
         raise AssertionError("the heterodyned precompute accepted IMRPhenomXHM")
-    ile.write_text(ile_line.replace("X ", "X --approximant IMRPhenomD ", 1))
-    cli.first_start(_parse_rift_run(cli, het_cli + common))
+    for form in ("-a IMRPhenomXHM", "--approximant=IMRPhenomXHM", "--approximant IMRPhenomD -a IMRPhenomXHM",
+                 "--approximant IMRPhenomD --approxim IMRPhenomXHM"):
+        ile.write_text(ile_line.replace("X ", "X %s " % form, 1))
+        try:
+            cli.first_start(_parse_rift_run(cli, het_cli + common))
+        except SystemExit as exc:
+            assert "IMRPhenomXHM" in str(exc) and not (het_dir / "engine.json").exists()
+        else:
+            raise AssertionError("the heterodyned precompute accepted %s" % form)
+    ile.write_text(ile_line.replace("X ", "X --approximant imrphenomd ", 1))     # LAL ignores case
+    err = io.StringIO()
+    with contextlib.redirect_stderr(err):                 # Simpson's rule, the default: a warning
+        cli.first_start(_parse_rift_run(cli, het_cli + common))
+    assert "Simpson" in err.getvalue()
     ile.write_text(ile_line)
     eng_h = json.loads((het_dir / "engine.json").read_text(encoding="utf-8"))
     assert ((eng_h["precompute"], eng_h["hetero_ref_row"], eng_h["hetero_n_bins"])

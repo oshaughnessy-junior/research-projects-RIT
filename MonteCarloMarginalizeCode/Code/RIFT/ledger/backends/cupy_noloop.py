@@ -128,8 +128,8 @@ def cupy_settings(meta: dict[str, Any] | None, first_start: bool = False) -> dic
     precompute: None is RIFT's own row precompute.  "heterodyne" is backends/hetero_precompute.py:
     Q, U and V from summary data built once around the point hetero_ref_row (m1 m2 s1x s1y s1z
     s2x s2y s2z, as a grid row) with hetero_n_bins frequency bins (default 5000).  It is an
-    approximation whose error grows away from the reference, covers aligned-spin (2, +-2)
-    approximants and drops a row's in-plane spin components.  Tidal rows need
+    approximation whose error grows away from the reference, covers the aligned-spin (2, +-2)
+    approximants of HETERO_APPROX and drops a row's in-plane spin components.  Tidal rows need
     IMRPhenomD_NRTidalv2; the reference point has no tides.  It changes the rows.  "lean" is
     backends/lean_precompute.py: RIFT's own numbers to roundoff, without its repeated work, for
     the approximants SimInspiralChooseFDModes covers; any other configuration is refused.
