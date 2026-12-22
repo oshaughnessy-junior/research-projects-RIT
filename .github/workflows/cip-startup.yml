@@ -31,7 +31,8 @@ jobs:
         run: |
           sudo apt-get update && sudo apt-get install -y libgsl-dev swig
           python -m pip install --upgrade pip
-          python -m pip install -r requirements.txt
+          # O4c uses the one-argument EOS family constructor from LALSuite 7.
+          python -m pip install -r requirements.txt 'lalsuite<8'
           python -m pip install --editable . pytest
       - name: Run real CIP startup and EOS validation regressions
         run: |
