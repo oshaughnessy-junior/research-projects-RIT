@@ -50,13 +50,13 @@ import sys
 
 
 def _ile_approximant(tokens):
-    """The ILE line's approximant: the last of -a, --approximant or --approx, either form."""
+    """The ILE line's approximant: the last of -a or --approximant (or a prefix of it), either form."""
     approx = "none"
     for i, t in enumerate(tokens):
         name, eq, val = t.partition("=")
         if t.startswith("-a") and not t.startswith("--") and len(t) > 2:       # optparse's -aX
             name, eq, val = "-a", "=", t[2:]
-        if name in ("-a", "--approximant", "--approx"):
+        if name == "-a" or (len(name) >= len("--appro") and "--approximant".startswith(name)):   # parsers take prefixes
             if eq:
                 approx = val
             elif i + 1 < len(tokens):

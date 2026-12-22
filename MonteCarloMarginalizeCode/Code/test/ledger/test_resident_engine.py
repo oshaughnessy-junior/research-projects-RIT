@@ -907,7 +907,8 @@ def test_resident_settings_recorded_at_first_start_and_read_from_the_record(tmp_
         assert "--approximant" in str(exc) and not (het_dir / "engine.json").exists()
     else:
         raise AssertionError("the heterodyned precompute accepted IMRPhenomXHM")
-    for form in ("-a IMRPhenomXHM", "--approximant=IMRPhenomXHM", "--approximant IMRPhenomD -a IMRPhenomXHM"):
+    for form in ("-a IMRPhenomXHM", "--approximant=IMRPhenomXHM", "--approximant IMRPhenomD -a IMRPhenomXHM",
+                 "--approximant IMRPhenomD --approxim IMRPhenomXHM"):
         ile.write_text(ile_line.replace("X ", "X %s " % form, 1))
         try:
             cli.first_start(_parse_rift_run(cli, het_cli + common))
