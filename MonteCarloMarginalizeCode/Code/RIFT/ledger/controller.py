@@ -39,13 +39,13 @@ import numpy as np
 
 from . import adapt, estimator, extrinsic
 from .proposal import PriorProposal, draw_plan, proposal_from_json
-from .space import GRID_COLUMNS, PARAMS, Box, from_grid
+from .space import A_COLUMNS, GRID_COLUMNS, PARAMS, Box, from_grid
 
 DEFAULTS = dict(seed=20261119, n_streams=4, learn_per_stream=375, frozen_per_stream=375, max_learn_versions=12,
                 target_n_eff=1000.0, lnz_tol=0.05, k_max=0.7, chi2_max=11.3, max_frozen_per_stream=2000,
                 min_extension=64, extension_margin=1.1, extension_factor=1.5, lnl_offset=0.0,
                 n_max_samples=400000, max_failed_fraction=0.002, max_failed_fraction_learn=0.2,
-                freeze_check="psi", block_a_coords="mc", min_bin_n_eff=10.0)
+                freeze_check="psi", block_a_coords="mc", tidal_block="prior", min_bin_n_eff=10.0, extrinsic_required=False)
 # freeze_check: "psi" freezes on the tail index of p Lhat / psi over every learning row (adapt.frozen).
 # "own" also requires the newest learning version's own rows to pass against that version's density,
 # an out-of-sample test of the proposal the fits have converged to.  A run made before the setting
@@ -55,10 +55,14 @@ FREEZE_CHECKS = ("psi", "own")
 # s2z) or "mu" (mu1, delta, mu2, s2z: ledger.mu_coords, for low-mass binaries).  A run made before
 # the setting existed reads as "mc".
 BLOCK_A_COORDS = ("mc", "mu")
+# tidal_block: "prior" draws lambda1 and lambda2 from the prior; "lambda_tilde" adds lambda_tilde to block A,
+# learned as its square root, with either block_a_coords (space.py).  It needs a tidal prior.  A run
+# made before the setting existed reads as "prior".
 # min_bin_n_eff: the stop needs every marginal's every equal-probability bin to hold this many
 # effective rows (estimator.bin_n_eff).  A run made before the setting existed reads 0, no check.
 GRID_HEADER = ["# RIFT_HYPERPIPELINE_V1", "# lnL sigma_lnL " + " ".join(GRID_COLUMNS)]
-PLAN_COLUMNS = ("stream", "index", "ok", "ln_pq", "mc", "delta", "s1z", "s2z") + GRID_COLUMNS
+PLAN_LEAD = ("stream", "index", "ok", "ln_pq")           # then block A's columns, then the grid's
+PLAN_COLUMNS = PLAN_LEAD + A_COLUMNS + GRID_COLUMNS
 STATES_OVER = ("DONE", "FAILED")
 # Tables that are draws made with floating-point weights: `verify` on another CPU model compares
 # them by the hash the certificate records, not by drawing them again.
@@ -128,23 +132,44 @@ def sha256_file(path):
     return hashlib.sha256(open(path, "rb").read()).hexdigest()
 
 
-def init(path, box, grid_header=None, fence=None, **overrides):
-    """Write config.json.  Refuses to replace one.  `fence` is as in write_atomic."""
+def _coerce_cfg(default, val):
+    if isinstance(default, bool):
+        if isinstance(val, bool):
+            return val
+        s = str(val).strip().lower()
+        if s in ("1", "true", "yes", "on"):
+            return True
+        if s in ("0", "false", "no", "off"):
+            return False
+        raise ValueError("expected boolean, got %r" % (val,))
+    return type(default)(val)
+
+
+def configure(box, grid_header=None, **overrides):
+    """The configuration of a new run, or ValueError.  It writes nothing."""
     unknown = sorted(set(overrides) - set(DEFAULTS))
     if unknown:
         raise ValueError("unknown configuration keys: %s" % unknown)
     cfg = dict(DEFAULTS)
-    cfg.update({k: type(DEFAULTS[k])(v) for k, v in overrides.items()})
+    cfg.update({k: _coerce_cfg(DEFAULTS[k], v) for k, v in overrides.items()})
     if cfg["freeze_check"] not in FREEZE_CHECKS:
         raise ValueError("freeze_check must be one of %s, got %r" % (FREEZE_CHECKS, cfg["freeze_check"]))
     if cfg["block_a_coords"] not in BLOCK_A_COORDS:
         raise ValueError("block_a_coords must be one of %s, got %r" % (BLOCK_A_COORDS, cfg["block_a_coords"]))
     if cfg["min_extension"] < 1:
         raise ValueError("min_extension must be at least 1, or a frozen round may never grow")
+    Box.from_json(box.to_json(), tidal_block=cfg["tidal_block"])          # raises where the setting does not fit the prior
     cfg["box"] = box.to_json()
-    cfg["grid_header"] = list(grid_header or GRID_HEADER)
-    if cfg["grid_header"][-1].split()[1:] != ["lnL", "sigma_lnL"] + list(GRID_COLUMNS):
+    default_header = ["# RIFT_HYPERPIPELINE_V1", "# lnL sigma_lnL " + " ".join(box.grid_columns)]
+    cfg["grid_header"] = list(grid_header or default_header)
+    if cfg["grid_header"][-1].split()[1:] != ["lnL", "sigma_lnL"] + list(box.grid_columns):
         raise ValueError("unsupported grid columns: %s" % cfg["grid_header"][-1])
+    return cfg
+
+
+def init(path, box, grid_header=None, fence=None, **overrides):
+    """Write config.json.  Refuses to replace one.  `fence` is as in write_atomic."""
+    cfg = configure(box, grid_header, **overrides)
     os.makedirs(path, exist_ok=True)
     if fence is not None:
         fence()                                       # else another start made the file, which is no error
@@ -185,7 +210,7 @@ class Run:
         if os.path.exists(fixed) and open(fixed).read().strip() != sha256_file(os.path.join(path, "config.json")):
             raise SystemExit("%s was edited after the run began; a run's configuration is fixed at its first "
                              "start, because its leases and its certificate both read it" % os.path.join(path, "config.json"))
-        self.box = Box.from_json(self.cfg["box"])
+        self.box = Box.from_json(self.cfg["box"], tidal_block=self.cfg.get("tidal_block", "prior"))
 
     def p(self, *parts):
         return os.path.join(self.path, *parts)
@@ -235,10 +260,11 @@ class Run:
         """The recorded plan of a version.  With a proposal and a size, draws not yet
         planned are made and recorded first."""
         files, covered = self.plan_files(version)
+        plan_cols = PLAN_LEAD + self.box.a_columns + tuple(self.box.grid_columns)
         if prop is not None and per_stream is not None and covered < per_stream:
             pl = draw_plan(prop, self.box, self.cfg["n_streams"], covered, per_stream)
             lines = ["# RIFT ledger plan, version %d, indices [%d, %d) of %d streams"
-                     % (version, covered, per_stream, self.cfg["n_streams"]), "# " + " ".join(PLAN_COLUMNS)]
+                     % (version, covered, per_stream, self.cfg["n_streams"]), "# " + " ".join(plan_cols)]
             for j in range(len(pl["ok"])):
                 vals = [pl["ln_pq"][j]] + list(pl["a"][j]) + list(pl["grid"][j])
                 lines.append("%d %d %d " % (pl["stream"][j], pl["index"][j], pl["ok"][j])
@@ -259,15 +285,16 @@ class Run:
             want = np.repeat(np.arange(self.cfg["n_streams"]), hi - lo), np.tile(np.arange(lo, hi), self.cfg["n_streams"])
             # the hash is absent in a run made before it was recorded; the row check still holds there
             cut = os.path.exists(f + ".sha256") and open(f + ".sha256").read().strip() != sha256_file(f)
-            if cut or part.shape != (len(want[0]), len(PLAN_COLUMNS)) or not (
+            if cut or part.shape != (len(want[0]), len(plan_cols)) or not (
                     np.array_equal(np.sort(part[:, 0] * 10 ** 9 + part[:, 1]), want[0] * 10 ** 9 + want[1])):
                 raise SystemExit("plan file %s does not hold draws [%d, %d) of %d streams; it was cut or edited"
                                  % (f, lo, hi, self.cfg["n_streams"]))
             parts.append(part)
         t = np.vstack(parts)
         t = t[np.lexsort((t[:, 1], t[:, 0]))]
+        at = len(PLAN_LEAD) + self.box.a_dim
         return dict(stream=t[:, 0].astype(int), index=t[:, 1].astype(int), ok=t[:, 2] > 0.5, ln_pq=t[:, 3],
-                    a=t[:, 4:8], grid=t[:, 8:16])
+                    a=t[:, len(PLAN_LEAD):at], grid=t[:, at:at + len(self.box.grid_columns)])
 
     # ---- ledger ----------------------------------------------------------------
 
@@ -320,7 +347,12 @@ class Run:
                 out[j] = -np.inf
                 continue
             pt, g = np.asarray(r.get("point", []), dtype=float), pl["grid"][j]
-            if pt.shape != (8,) or np.any(np.abs(pt[:2] / g[:2] - 1) > 1e-9) or np.any(np.abs(pt[2:] - g[2:]) > 1e-9):
+            n_grid = len(self.box.grid_columns)
+            bad_pt = (pt.shape != (n_grid,) or np.any(np.abs(pt[:2] / g[:2] - 1) > 1e-9)
+                      or np.any(np.abs(pt[2:8] - g[2:8]) > 1e-9))
+            if not bad_pt and n_grid > 8:
+                bad_pt = bool(np.any(np.abs(pt[8:] - g[8:]) > 1e-9 + 1e-9 * np.abs(g[8:])))
+            if bad_pt:
                 raise SystemExit("row %s does not carry its key's point %s" % (r, list(g)))
             out[j] = val
         return out
@@ -393,7 +425,8 @@ def fit_next(run, hist):
         ln_pl.append(run.box.ln_prior_A(h["plan"]["a"][sel]) + h["lnl"][sel])
     props = [h["prop"] for h in hist]
     prop, info = adapt.next_version(np.vstack(a), np.concatenate(ln_pl), props, run.cfg["seed"] + 1000 * len(props),
-                                    coords=run.cfg.get("block_a_coords", "mc"))
+                                    coords=run.cfg.get("block_a_coords", "mc"),
+                                    tidal_block=run.cfg.get("tidal_block", "prior"))
     if run.cfg.get("freeze_check", "psi") == "own":
         # The newest version's rows were drawn from its own proposal: weigh them against it alone.
         info.update(adapt.own_tail(a[-1], ln_pl[-1], hist[-1]["prop"]))
@@ -450,8 +483,9 @@ def tick(run, engines=1, defer=(), busy=(), min_lease_rows=1, hold=False):
         if v >= cfg["max_learn_versions"]:
             run.set_head(**dict(head, state="FAILED", reason="no freeze by version %d" % v))
             return dict(action="failed")
-        if sum(int(np.isfinite(h["lnl"]).sum()) for h in hist) < adapt.N_FIT:
-            run.set_head(**dict(head, state="FAILED", reason="%d evaluations are needed for a fit" % adapt.N_FIT))
+        if sum(int(np.isfinite(h["lnl"]).sum()) for h in hist) < adapt.n_fit(run.box.a_dim):
+            run.set_head(**dict(head, state="FAILED", reason="%d evaluations are needed for a fit"
+                                % adapt.n_fit(run.box.a_dim)))
             return dict(action="failed")
         prop, info = fit_next(run, hist)
         is_frozen = adapt.frozen([h["fit"] for h in hist if h["fit"]] + [info])
@@ -500,19 +534,18 @@ def lacks_extrinsic(run, version, pl, lnl, copied=None):
     a second try, so it is not leased again, and the final stage fails (`tick`)."""
     # Shards first: a row's sidecar line is written before the row, so a row read here has its line
     # by the time the sidecars are read, even while an engine is writing.
+    copied_set = set(copied) if copied is not None else set()
     tried = set()
-    if copied is not None:
-        copied = set(copied)
-        for f in sorted(glob.glob(run.p("ledger", "shard-*.jsonl"))):
-            if os.path.basename(f) in copied:
+    for f in sorted(glob.glob(run.p("ledger", "shard-*.jsonl"))):
+        if os.path.basename(f) in copied_set:
+            continue
+        for line in open(f).read().split("\n"):
+            try:
+                r = json.loads(line)
+            except ValueError:                      # empty, or the partial last line of a killed engine
                 continue
-            for line in open(f).read().split("\n"):
-                try:
-                    r = json.loads(line)
-                except ValueError:                      # empty, or the partial last line of a killed engine
-                    continue
-                if r.get("v") == version:
-                    tried.add((r["v"], r["s"], r["i"]))
+            if r.get("v") == version:
+                tried.add((r["v"], r["s"], r["i"]))
     side = extrinsic.read_sidecars(run.p("ledger"), version)
     return pl["ok"] & np.isfinite(lnl) & np.array(
         [(version, int(s), int(i)) not in side and (version, int(s), int(i)) not in tried
@@ -707,10 +740,15 @@ def status(run):
     arts, head = run.artifacts(), run.head()
     rows, stat = run.ledger()
     out = dict(head=head, versions=len(arts), ledger=stat, fits=[a["fit"] for a in arts if a["fit"]])
-    by_v = {}
-    for (v, _, _), _r in rows.items():
+    by_v, routes = {}, {}
+    for (v, _, _), r in rows.items():
         by_v[v] = by_v.get(v, 0) + 1
+        if r.get("precompute"):
+            n = routes.setdefault(v, {})
+            n[r["precompute"]] = n.get(r["precompute"], 0) + 1
     out["rows_by_version"] = by_v
+    if routes:
+        out["precompute_routes_by_version"] = routes        # heterodyne-modes: rows on its fast path, and on lean
     if os.path.exists(run.p("certificate.json")):
         c = json.load(open(run.p("certificate.json")))
         out["certificate"] = dict(estimate=c["estimate"], checks=c["checks"], group_chi2=c["group_chi2"],
@@ -898,7 +936,8 @@ def replay_lease(run, n):
             break
         if ok[j] not in want:
             want.append(ok[j])
-    want = [k for k in dict.fromkeys(want) if k in rows and rows[k]["status"] == "OK"]
+    want = sorted((k for k in dict.fromkeys(want) if k in rows and rows[k]["status"] == "OK"),
+                  key=lambda k: k[0])               # version by version: an engine keeps few versions' set-up
     grid = []
     for v, s, i in want:
         pl = hist[v - 1]["plan"]

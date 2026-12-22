@@ -499,6 +499,15 @@ def _resolve_taper(taper_val: Any, lalsim_mod) -> int:
     return int(lalsim_mod.SIM_INSPIRAL_TAPER_NONE)
 
 
+# Approximants the heterodyned precompute accepts (backends/hetero_precompute.py): those whose rows
+# were compared with RIFT's.  Others fail in two ways.  A model with more modes, or with no
+# frequency-sequence generator, fails every row; TaylorF2 gives rows wrong by a percent.
+HETERO_APPROX = ("IMRPhenomD", "IMRPhenomXAS", "IMRPhenomD_NRTidalv2", "IMRPhenomXAS_NRTidalv2",
+                 "IMRPhenomXAS_NRTidalv3")
+# The one of them checked with nonzero lambda1, lambda2.
+HETERO_TIDAL_APPROX = ("IMRPhenomD_NRTidalv2",)
+
+
 def _resolve_approx(approx_val: Any, lalsim_mod) -> int:
     if isinstance(approx_val, (int, np.integer)):
         return int(approx_val)
@@ -511,12 +520,17 @@ def _make_waveform_params(row: Sequence[float], cfg: dict[str, Any], deltaT: flo
     import RIFT.lalsimutils as lalsimutils
     import RIFT.likelihood.factored_likelihood as fl
 
-    m1, m2, s1x, s1y, s1z, s2x, s2y, s2z = [float(x) for x in row]
+    vals = [float(x) for x in row]
+    if len(vals) not in (8, 10):
+        raise ValueError(f"expected 8 or 10 intrinsic grid columns, got {len(vals)}")
+    m1, m2, s1x, s1y, s1z, s2x, s2y, s2z = vals[:8]
     P = lalsimutils.ChooseWaveformParams()
     P.m1 = m1 * lal.MSUN_SI
     P.m2 = m2 * lal.MSUN_SI
     P.s1x, P.s1y, P.s1z = s1x, s1y, s1z
     P.s2x, P.s2y, P.s2z = s2x, s2y, s2z
+    if len(vals) == 10:
+        P.lambda1, P.lambda2 = vals[8], vals[9]
     P.approx = _resolve_approx(cfg["approx"], lalsim)
     P.ampO = int(cfg["ampO"])
     P.phaseO = int(cfg["phaseO"])
@@ -642,6 +656,7 @@ class SpawnPrecomputePool:
         self._lock = threading.Lock()
         self._rows: list[tuple[float, ...]] = []
         self._lease_overrides: dict[str, Any] = {}
+        self._row_overrides: list[dict[str, Any]] | None = None
         self._futures: dict[int, concurrent.futures.Future] = {}
         self._submitted: set[int] = set()
         self._next_submit = 0
@@ -654,6 +669,11 @@ class SpawnPrecomputePool:
                 if not fut.result():
                     raise RuntimeError("CPU precompute worker failed to initialize frame/PSD data")
 
+    def _overrides(self, idx: int) -> dict[str, Any]:
+        if self._row_overrides is None:
+            return self._lease_overrides
+        return dict(self._lease_overrides, **self._row_overrides[idx])
+
     def _fill_prefetch_locked(self) -> None:
         while len(self._futures) < self._max_inflight and self._next_submit < len(self._rows):
             idx = self._next_submit
@@ -662,17 +682,22 @@ class SpawnPrecomputePool:
                 continue
             self._submitted.add(idx)
             self._futures[idx] = self._executor.submit(
-                self._worker_fn, (self._rows[idx], self._lease_overrides)
+                self._worker_fn, (self._rows[idx], self._overrides(idx))
             )
 
-    def start_lease(self, rows: Sequence[Sequence[float]], lease_overrides: dict[str, Any] | None = None) -> None:
-        """Reset prefetch state for ``rows`` and submit up to ``2 * n_workers`` in-flight rows."""
+    def start_lease(self, rows: Sequence[Sequence[float]], lease_overrides: dict[str, Any] | None = None,
+                    row_overrides: Sequence[dict[str, Any]] | None = None) -> None:
+        """Reset prefetch state for ``rows`` and submit up to ``2 * n_workers`` in-flight rows.
+        ``row_overrides`` holds one dict per row, applied after ``lease_overrides``."""
+        if row_overrides is not None and len(row_overrides) != len(rows):
+            raise ValueError(f"{len(rows)} rows and {len(row_overrides)} row overrides")
         self.cancel_lease()
         with self._lock:
             if self._closed:
                 raise RuntimeError("SpawnPrecomputePool is closed")
             self._rows = [tuple(float(x) for x in r) for r in rows]
             self._lease_overrides = dict(lease_overrides or {})
+            self._row_overrides = None if row_overrides is None else list(row_overrides)
             self._futures = {}
             self._submitted = set()
             self._next_submit = 0
@@ -691,7 +716,7 @@ class SpawnPrecomputePool:
                 if idx in self._submitted:
                     raise RuntimeError(f"Lease row {idx} was already retrieved")
                 self._submitted.add(idx)
-                fut = self._executor.submit(self._worker_fn, (self._rows[idx], self._lease_overrides))
+                fut = self._executor.submit(self._worker_fn, (self._rows[idx], self._overrides(idx)))
             self._fill_prefetch_locked()
 
         res = fut.result()
@@ -702,13 +727,16 @@ class SpawnPrecomputePool:
 
     def precompute_one(self, row: Sequence[float], lease_overrides: dict[str, Any] | None = None) -> tuple[dict[str, Any], float]:
         """Evaluate one intrinsic point directly through the CPU pool."""
+        return self.submit_one(row, lease_overrides).result()
+
+    def submit_one(self, row: Sequence[float], lease_overrides: dict[str, Any] | None = None) -> concurrent.futures.Future:
+        """precompute_one without the wait."""
         with self._lock:
             if self._closed:
                 raise RuntimeError("SpawnPrecomputePool is closed")
-            fut = self._executor.submit(
+            return self._executor.submit(
                 self._worker_fn, (tuple(float(x) for x in row), dict(lease_overrides or {}))
             )
-        return fut.result()
 
     def inflight_count(self) -> int:
         with self._lock:

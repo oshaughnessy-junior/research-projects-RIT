@@ -18,22 +18,49 @@ In these coordinates the prior factorises:
     p(phi)        = 1 / (2 pi)
 
 A proposal acts on block A only.  Block B is drawn from the prior conditional on block
-A, so its factors cancel in a weight.  Grid rows are `m1 m2 a1x a1y a1z a2x a2y a2z`,
+A, so its factors cancel in a weight.  With a tidal prior, lambda1 and lambda2 are uniform and
+independent, and by default both are in block B.
+
+With `tidal_block` "lambda_tilde" block A has a fifth coordinate, lambda_tilde = w1 lambda1 +
+w2 lambda2 with w1, w2 > 0 functions of delta (tidal_weights).  Its prior given delta is the density of a
+sum of two uniforms, of widths a1 = w1 (hi1 - lo1) and a2 = w2 (hi2 - lo2): with t the distance
+of lambda_tilde above its smallest value,
+
+    p(lambda_tilde | delta) = min(t, a1, a2, a1 + a2 - t) / (a1 a2),
+
+or uniform when one width is zero.  Block B then holds the position on the segment of constant
+lambda_tilde inside the prior rectangle, on which the prior is uniform.
+
+Grid rows are `m1 m2 a1x a1y a1z a2x a2y a2z`,
 masses in solar masses, as in a hyperpipeline grid.
 """
 import numpy as np
 from scipy import integrate
 
 GRID_COLUMNS = ("m1", "m2", "a1x", "a1y", "a1z", "a2x", "a2y", "a2z")
+TIDAL_COLUMNS = ("lambda1", "lambda2")
+TIDAL_GRID_COLUMNS = GRID_COLUMNS + TIDAL_COLUMNS
 PARAMS = ("mc", "q", "chi_eff", "chi_p")
-A_DIM = 4
+TIDAL_PARAMS = ("lambda_tilde", "delta_lambda_tilde")
+A_DIM = 4                                     # of block A without a tidal coordinate
 REFLECT = np.array([1.0, -1.0, 1.0, 1.0])     # the fold in delta
+A_COLUMNS = ("mc", "delta", "s1z", "s2z")
+TIDAL_BLOCKS = ("prior", "lambda_tilde")      # what block A learns of the tides
+
+
+def _validate_tidal_range(name, rng):
+    if len(rng) != 2:
+        raise ValueError("bad %s range %r (expected [low, high])" % (name, rng))
+    lo, hi = float(rng[0]), float(rng[1])
+    if not (np.isfinite(lo) and np.isfinite(hi) and 0.0 <= lo <= hi):
+        raise ValueError("bad %s range %r" % (name, rng))
+    return (lo, hi)
 
 
 class Box:
     """The prior box.  All densities are functions of block A."""
 
-    def __init__(self, mc_range, eta_range, chi_max):
+    def __init__(self, mc_range, eta_range, chi_max, lambda1_range=None, lambda2_range=None, tidal_block="prior"):
         self.mc_range = (float(mc_range[0]), float(mc_range[1]))
         self.eta_range = (float(eta_range[0]), float(eta_range[1]))
         self.chi_max = float(chi_max)
@@ -43,6 +70,28 @@ class Box:
             raise ValueError("bad eta range %r" % (self.eta_range,))
         if not (0 < self.chi_max <= 1):
             raise ValueError("bad chi_max %r" % (self.chi_max,))
+        self.has_tides = lambda1_range is not None or lambda2_range is not None
+        if self.has_tides:
+            self.lambda1_range = _validate_tidal_range("lambda1", (0.0, 0.0) if lambda1_range is None else lambda1_range)
+            self.lambda2_range = _validate_tidal_range("lambda2", (0.0, 0.0) if lambda2_range is None else lambda2_range)
+            self.grid_columns = TIDAL_GRID_COLUMNS
+            self.b_uniforms = 6
+        else:
+            self.lambda1_range = None
+            self.lambda2_range = None
+            self.grid_columns = GRID_COLUMNS
+            self.b_uniforms = 4
+        if tidal_block not in TIDAL_BLOCKS:
+            raise ValueError("tidal_block must be one of %s, got %r" % (TIDAL_BLOCKS, tidal_block))
+        self.tidal_block, self.a_columns = tidal_block, A_COLUMNS
+        self.a_uniforms = 6
+        if tidal_block == "lambda_tilde":
+            if not self.has_tides or (self.lambda1_range[0] == self.lambda1_range[1]
+                                      and self.lambda2_range[0] == self.lambda2_range[1]):
+                raise ValueError("tidal_block 'lambda_tilde' needs a tidal prior in which lambda1 or lambda2 varies")
+            self.a_columns = A_COLUMNS + ("lambda_tilde",)
+            self.a_uniforms, self.b_uniforms = 8, 5
+        self.a_dim = len(self.a_columns)
         # pseudo_pipe ends the eta range just below 0.25, so delta starts just above zero
         self.delta_min = float(np.sqrt(max(0.0, 1.0 - 4.0 * self.eta_range[1])))
         self.delta_max = float(np.sqrt(1.0 - 4.0 * self.eta_range[0]))
@@ -54,16 +103,39 @@ class Box:
         self._delta_grid, self._delta_cdf = grid, cdf / cdf[-1]
 
     def to_json(self):
-        return dict(mc_range=list(self.mc_range), eta_range=list(self.eta_range), chi_max=self.chi_max)
+        """The prior.  tidal_block is not part of it: a run records it beside block_a_coords."""
+        out = dict(mc_range=list(self.mc_range), eta_range=list(self.eta_range), chi_max=self.chi_max)
+        if self.has_tides:
+            out["lambda1_range"] = list(self.lambda1_range)
+            out["lambda2_range"] = list(self.lambda2_range)
+        return out
 
     @classmethod
-    def from_json(cls, d):
-        return cls(d["mc_range"], d["eta_range"], d["chi_max"])
+    def from_json(cls, d, tidal_block="prior"):
+        return cls(d["mc_range"], d["eta_range"], d["chi_max"], lambda1_range=d.get("lambda1_range"),
+                   lambda2_range=d.get("lambda2_range"), tidal_block=tidal_block)
+
+    def _tidal_widths(self, d):
+        """At mass difference d: the weights w1, w2, the smallest lambda_tilde, and the widths a1, a2."""
+        w1, w2 = tidal_weights(d)
+        (lo1, hi1), (lo2, hi2) = self.lambda1_range, self.lambda2_range
+        return w1, w2, w1 * lo1 + w2 * lo2, w1 * (hi1 - lo1), w2 * (hi2 - lo2)
+
+    def ln_prior_lambda_tilde(self, d, lt):
+        """ln p(lambda_tilde | delta) for independent uniform lambda1, lambda2; -inf outside the support."""
+        _, _, low, a1, a2 = self._tidal_widths(np.asarray(d, dtype=float))
+        t = np.asarray(lt, dtype=float) - low
+        narrow, wide, end = np.minimum(a1, a2), np.maximum(a1, a2), np.minimum(t, a1 + a2 - t)
+        with np.errstate(divide="ignore", invalid="ignore"):
+            ramp = np.where(end < narrow, end / narrow, 1.0)
+            return np.where(end > 0, np.log(ramp / wide), -np.inf)
 
     def ln_prior_A(self, a):
-        """ln p(mc, delta, s1z, s2z); -inf outside the support."""
+        """ln p of block-A rows, columns `a_columns`; -inf outside the support."""
         a = np.atleast_2d(np.asarray(a, dtype=float))
-        mc, d, s1z, s2z = a.T
+        if a.shape[1] != self.a_dim:
+            raise ValueError("block A has the columns %s; got %d" % (self.a_columns, a.shape[1]))
+        mc, d, s1z, s2z = a.T[:4]
         ok = ((mc > self.mc_range[0]) & (mc < self.mc_range[1]) & (d >= self.delta_min) & (d < self.delta_max)
               & (np.abs(s1z) < self.chi_max) & (np.abs(s2z) < self.chi_max) & (s1z != 0) & (s2z != 0))
         out = np.full(len(a), -np.inf)
@@ -72,46 +144,91 @@ class Box:
                    + np.log(np.log(self.chi_max / np.abs(s1z)) / (2 * self.chi_max))
                    + np.log(np.log(self.chi_max / np.abs(s2z)) / (2 * self.chi_max)))
         out[ok] = val[ok]
+        if self.a_dim > A_DIM and ok.any():
+            out[ok] += self.ln_prior_lambda_tilde(d[ok], a[ok, 4])
         return out
 
     def prior_A(self, u):
-        """Block A from the prior.  u: 6 uniforms."""
+        """Block A from the prior.  u: `a_uniforms` uniforms."""
         lo, hi = self.mc_range
-        return np.array([np.sqrt(lo * lo + u[0] * (hi * hi - lo * lo)),
-                         np.interp(u[1], self._delta_cdf, self._delta_grid),
-                         self.chi_max * u[2] * (2 * u[3] - 1), self.chi_max * u[4] * (2 * u[5] - 1)])
+        out = [np.sqrt(lo * lo + u[0] * (hi * hi - lo * lo)),
+               np.interp(u[1], self._delta_cdf, self._delta_grid),
+               self.chi_max * u[2] * (2 * u[3] - 1), self.chi_max * u[4] * (2 * u[5] - 1)]
+        if self.a_dim > A_DIM:
+            _, _, low, a1, a2 = self._tidal_widths(out[1])
+            out.append(low + a1 * u[6] + a2 * u[7])
+        return np.array(out)
 
     def draw_B(self, a, u):
-        """Block B from the prior conditional on block A.  u: (n, 4) uniforms."""
+        """Block B, with lambda1 and lambda2 last for a tidal prior, from the prior conditional on
+        block A.  u: (n, `b_uniforms`) uniforms."""
         a, u = np.atleast_2d(a), np.atleast_2d(u)
-        out = np.empty((len(a), 4))
+        out = np.empty((len(a), 6 if self.has_tides else 4))
         for j, col in ((0, 2), (2, 3)):
             sz = np.abs(a[:, col])
             with np.errstate(divide="ignore", invalid="ignore", over="ignore"):
                 out[:, j] = sz * np.sqrt(np.expm1(2.0 * u[:, j] * np.log(self.chi_max / sz)))
             out[:, j + 1] = 2 * np.pi * u[:, j + 1]
+        if self.a_dim > A_DIM:
+            w1, w2, low, a1, a2 = self._tidal_widths(a[:, 1])
+            t = a[:, 4] - low                       # = t1 + t2, with t1 = w1 (lambda1 - lo1) in [0, a1], t2 likewise
+            first, last = np.maximum(0.0, t - a2), np.minimum(a1, t)
+            t1 = first + u[:, 4] * (last - first)
+            out[:, 4] = np.clip(self.lambda1_range[0] + t1 / w1, *self.lambda1_range)
+            out[:, 5] = np.clip(self.lambda2_range[0] + (t - t1) / w2, *self.lambda2_range)
+        elif self.has_tides:
+            lo1, hi1 = self.lambda1_range
+            lo2, hi2 = self.lambda2_range
+            out[:, 4] = lo1 + u[:, 4] * (hi1 - lo1)
+            out[:, 5] = lo2 + u[:, 5] * (hi2 - lo2)
         return out
 
 
 def to_grid(a, b):
-    """Grid rows from blocks A and B."""
+    """Grid rows from blocks A and B, B as `draw_B` returns it."""
     a, b = np.atleast_2d(a), np.atleast_2d(b)
-    mc, d, s1z, s2z = a.T
+    mc, d, s1z, s2z = a.T[:4]
     eta = 0.25 * (1.0 - d * d)
     mtot = mc * eta ** -0.6
-    return np.column_stack([0.5 * mtot * (1 + d), 0.5 * mtot * (1 - d),
-                            b[:, 0] * np.cos(b[:, 1]), b[:, 0] * np.sin(b[:, 1]), s1z,
-                            b[:, 2] * np.cos(b[:, 3]), b[:, 2] * np.sin(b[:, 3]), s2z])
+    cols = [0.5 * mtot * (1 + d), 0.5 * mtot * (1 - d),
+            b[:, 0] * np.cos(b[:, 1]), b[:, 0] * np.sin(b[:, 1]), s1z,
+            b[:, 2] * np.cos(b[:, 3]), b[:, 2] * np.sin(b[:, 3]), s2z]
+    if b.shape[1] >= 6:
+        cols += [b[:, 4], b[:, 5]]
+    return np.column_stack(cols)
 
 
 def from_grid(g):
-    """Blocks A and B from grid rows."""
+    """The four coordinates of block A without tides, and block B, from grid rows."""
     g = np.atleast_2d(g)
     m1, m2 = g[:, 0], g[:, 1]
     a = np.column_stack([(m1 * m2) ** 0.6 / (m1 + m2) ** 0.2, (m1 - m2) / (m1 + m2), g[:, 4], g[:, 7]])
-    b = np.column_stack([np.hypot(g[:, 2], g[:, 3]), np.arctan2(g[:, 3], g[:, 2]) % (2 * np.pi),
-                         np.hypot(g[:, 5], g[:, 6]), np.arctan2(g[:, 6], g[:, 5]) % (2 * np.pi)])
-    return a, b
+    b_cols = [np.hypot(g[:, 2], g[:, 3]), np.arctan2(g[:, 3], g[:, 2]) % (2 * np.pi),
+              np.hypot(g[:, 5], g[:, 6]), np.arctan2(g[:, 6], g[:, 5]) % (2 * np.pi)]
+    if g.shape[1] >= 10:
+        b_cols += [g[:, 8], g[:, 9]]
+    return a, np.column_stack(b_cols)
+
+
+def tidal_weights(delta):
+    """w1, w2 > 0 with lambda_tilde = w1 lambda1 + w2 lambda2 at mass difference delta: the same function
+    as tidal_lambda_tilde, in the form (16/13) (m1 + 12 m2) m1^4 / M^5, which keeps w2 > 0 to delta 1."""
+    x1, x2 = 0.5 * (1.0 + delta), 0.5 * (1.0 - delta)
+    return 16.0 / 13.0 * (x1 + 12.0 * x2) * x1 ** 4, 16.0 / 13.0 * (x2 + 12.0 * x1) * x2 ** 4
+
+
+def tidal_lambda_tilde(m1, m2, l1, l2):
+    """Effective tidal deformability (lambda_tilde, delta_lambda_tilde) per Lackey et al. 1402.5156."""
+    mt = m1 + m2
+    eta = m1 * m2 / (mt * mt)
+    q = np.sqrt(np.maximum(0.0, 1.0 - 4.0 * eta)) * np.sign(m1 - m2)
+    ls, la = l1 + l2, l1 - l2
+    lam_til = (8.0 / 13.0) * ((1.0 + 7.0 * eta - 31.0 * eta * eta) * ls
+                              + q * (1.0 + 9.0 * eta - 11.0 * eta * eta) * la)
+    dlam_til = 0.5 * (q * (1.0 - 13272.0 * eta / 1319.0 + 8944.0 * eta * eta / 1319.0) * ls
+                      + (1.0 - 15910.0 * eta / 1319.0 + 32850.0 * eta * eta / 1319.0
+                         + 3380.0 * eta ** 3 / 1319.0) * la)
+    return lam_til, dlam_til
 
 
 def summaries(g):
@@ -120,6 +237,11 @@ def summaries(g):
     m1, m2 = g[:, 0], g[:, 1]
     q = m2 / m1
     c1p, c2p = np.hypot(g[:, 2], g[:, 3]), np.hypot(g[:, 5], g[:, 6])
-    return dict(mc=(m1 * m2) ** 0.6 / (m1 + m2) ** 0.2, q=q,
-                chi_eff=(m1 * g[:, 4] + m2 * g[:, 7]) / (m1 + m2),
-                chi_p=np.maximum(c1p, (4 * q + 3) / (4 + 3 * q) * q * c2p))
+    out = dict(mc=(m1 * m2) ** 0.6 / (m1 + m2) ** 0.2, q=q,
+               chi_eff=(m1 * g[:, 4] + m2 * g[:, 7]) / (m1 + m2),
+               chi_p=np.maximum(c1p, (4 * q + 3) / (4 + 3 * q) * q * c2p))
+    if g.shape[1] >= 10:
+        lt, dlt = tidal_lambda_tilde(m1, m2, g[:, 8], g[:, 9])
+        out["lambda_tilde"] = lt
+        out["delta_lambda_tilde"] = dlt
+    return out

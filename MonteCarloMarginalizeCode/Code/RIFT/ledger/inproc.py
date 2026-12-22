@@ -65,6 +65,34 @@ BARREN_LIMIT = 3      # consecutive launches in which no engine finished its lea
 OFF_NOLOOP = ("this is the old vectorized code path not the xpy path", "NOT APPLIED -- this configuration cannot honour")
 
 
+ENGINE_RECORD = "engine_count.json"   # in ctl/: engines and engine GPUs of the run's last start
+
+
+def read_engine_record(run_dir):
+    """(engines, engine GPUs) of the run's last start, from ctl/engine_count.json; None when the
+    file is absent, or unreadable (one printed line).  GPUs are a list of strings, empty for none.
+    Rows do not depend on either, so the record is no part of engine.json."""
+    path = os.path.join(run_dir, "ctl", ENGINE_RECORD)
+    if not os.path.exists(path):
+        return None
+    try:
+        rec = json.load(open(path))
+        n, gpus = rec["engines"], rec.get("engine_gpus", [])
+        if isinstance(n, bool) or not isinstance(n, int) or n < 1:
+            raise ValueError("engines %r" % (n,))
+        if not isinstance(gpus, list) or not all(isinstance(g, (str, int)) and not isinstance(g, bool) for g in gpus):
+            raise ValueError("engine_gpus %r" % (gpus,))
+    except (OSError, ValueError, TypeError, KeyError, AttributeError) as exc:
+        print("ledger run: ignoring %s (%s: %s)" % (path, type(exc).__name__, exc), flush=True)
+        return None
+    return n, [str(g) for g in gpus]
+
+
+def write_engine_record(run_dir, engines, gpus):
+    controller.write_atomic(os.path.join(run_dir, "ctl", ENGINE_RECORD),
+                            json.dumps(dict(engines=int(engines), engine_gpus=[str(g) for g in (gpus or [])])))
+
+
 def _log(run_dir, name, rec):
     os.makedirs(os.path.join(run_dir, "ctl"), exist_ok=True)
     with open(os.path.join(run_dir, "ctl", name), "a") as f:
@@ -808,6 +836,7 @@ def run(run_dir, engine_command, cwd=None, engines=1, gpus=None, budget=float("i
         fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
     except OSError:
         raise SystemExit("ledger run: another supervisor holds %s" % lock.name)
+    write_engine_record(run_dir, engines, gpus)      # only a start that holds the lock records its count
     _record_lost_leases(run_dir)
     _reap_orphans(run_dir)
     off = sum(_off_noloop(f) for f in glob.glob(os.path.join(run_dir, "logs", "*.log*")))

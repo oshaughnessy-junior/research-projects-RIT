@@ -28,7 +28,8 @@ one DIR that the jobs' hosts share, and they divide the run among themselves
 (RIFT/ledger/spool.py).  A pilot exits with the run's status when the run is over.
 
 With `--transport ospool` the command runs on the OSPool access point beside DIR, as the
-run's station, for --station-for seconds; start it again (cron) until it exits 0 or 4.
+run's station, for --station-for seconds; start it again (cron) until it exits 0 or 4, or
+submit DIR/ospool/station.sub, a local-universe job that starts itself again on status 3.
 `ospool-submit` writes DIR/ospool/pilot.sub for a cluster of --fleet pilots, and
 `ospool-pilot` is what each of those jobs runs, with WORK its sandbox
 (RIFT/ledger/ospool.py).
@@ -91,6 +92,11 @@ def parse():
     og.add_argument("--require-gpus", default="(GlobalMemoryMb >= 15000) && (Capability >= 7.0)",
                     help="ospool-submit: condor require_gpus expression")
     og.add_argument("--project", help="ospool-submit: +ProjectName")
+    og.add_argument("--accounting-group", help="ospool-submit: HTCondor accounting_group")
+    og.add_argument("--accounting-group-user", help="ospool-submit: HTCondor accounting_group_user")
+    og.add_argument("--pools", help="ospool-submit: +POOLS attribute (e.g. IGWN)")
+    og.add_argument("--flock-local", choices=["true", "false"], help="ospool-submit: MY.flock_local")
+    og.add_argument("--avoid-host", action="append", default=[], help="ospool-submit: TARGET.Machine != host (repeatable)")
     og.add_argument("--pilot-python", default="python3", help="ospool-submit: the pilots' interpreter, for example "
                     "the IGWN conda environment on CVMFS, which has cupy, lalsuite and htchirp (default python3)")
     og.add_argument("--pilot-no-gpu", action="store_true", help="ospool-submit, testing: CPU pilots (fake backend)")
@@ -109,12 +115,19 @@ def parse():
     ap.add_argument("--mc-range", help="[low,high]; with --eta-range and --chi-max, replaces --prior-args-file")
     ap.add_argument("--eta-range")
     ap.add_argument("--chi-max", type=float)
+    ap.add_argument("--lambda1-range", help="optional [low,high] tidal deformability range for component 1")
+    ap.add_argument("--lambda2-range", help="optional [low,high] tidal deformability range for component 2")
     ap.add_argument("--ile-exe", default="integrate_likelihood_extrinsic_batchmode")
     ap.add_argument("--ile-n-chunk", type=int, help="replace --n-chunk in the ILE arguments")
     ap.add_argument("--engine-command", help="shell template replacing the ILE engine: any program that reads a lease "
                     "{lease} with keys {keys} and appends rows to {shard}; also {n} {log} {base}")
-    ap.add_argument("--engines", type=int, default=1, help="engine processes run side by side")
-    ap.add_argument("--engine-gpus", help="comma list; engine k gets CUDA_VISIBLE_DEVICES of entry k")
+    ap.add_argument("--engines", type=int, help="engine processes run side by side.  The one-host transport records "
+                    "the count in DIR/ctl/engine_count.json at each start that takes the run's lock and reuses it when "
+                    "a later start omits --engines (default 1 at the first start); `final` starts with its run's count.  "
+                    "It is not part of the engine identity.  Spool and OSPool pilots: per pilot, default 1, not recorded")
+    ap.add_argument("--engine-gpus", help="comma list; engine k gets CUDA_VISIBLE_DEVICES of entry k.  The one-host "
+                    "transport records it beside --engines and reuses it when a later start omits it and runs the "
+                    "recorded engine count")
     ap.add_argument("--budget", type=float, default=float("inf"), help="seconds; engines are stopped when it ends")
     ap.add_argument("--engine-idle", type=float, default=3600.0, help="seconds; an engine whose rows, in-flight file and "
                     "log all stand still for this long is killed as hung, and judged as an engine that died (0: never)")
@@ -185,20 +198,39 @@ def parse():
                          "distance) from each frozen-round row's own importance weights, in ledger/extr-*.jsonl "
                          "beside the shards, and write DIR/extrinsic_posterior_samples.dat with the certificate. "
                          "It changes no row (default: none)")
+    ap.add_argument("--resident-extrinsic-method", choices=["batched"],
+                    help="CuPy backend, first start (also of a final stage), with extrinsic draws: draw the time "
+                         "and distance of all of a row's kept draws together, after one read of the GPU, not in turn "
+                         "with several reads each.  The same draws within the distance grid's cell; it changes no row "
+                         "(default: in turn)")
     ap.add_argument("--resident-time-quadrature", choices=["simpson", "trapezoid", "bandlimited", "peak-local"],
                     help="CuPy backend, first start: the rule for each draw's time integral.  Simpson on the "
                          "1/srate grid under-resolves a peak narrower than the spacing, which biases which "
                          "extrinsic draws are kept toward on-grid arrival times; bandlimited and peak-local refine "
                          "the grid to the peak.  It changes the rows (default: the likelihood's, simpson)")
-    ap.add_argument("--resident-precompute", choices=["heterodyne"],
-                    help="CuPy backend, first start: replace RIFT's row precompute by the heterodyned one "
-                         "(RIFT/ledger/backends/hetero_precompute.py); needs --resident-hetero-ref-row.  An "
-                         "approximation for aligned-spin (2,2) approximants; it changes the rows (default: RIFT's own)")
+    ap.add_argument("--resident-precompute", choices=["heterodyne", "lean", "heterodyne-modes"],
+                    help="CuPy backend, first start: replace RIFT's row precompute.  heterodyne "
+                         "(RIFT/ledger/backends/hetero_precompute.py; needs --resident-hetero-ref-row) is an "
+                         "approximation for aligned-spin (2,2) approximants, with tides for IMRPhenomD_NRTidalv2; it "
+                         "changes the rows.  lean "
+                         "(lean_precompute.py) gives RIFT's numbers to roundoff in less time, for approximants with "
+                         "frequency-domain modes in LAL.  heterodyne-modes (hetero_modes_precompute.py) "
+                         "approximates precessing IMRPhenomXPHM about each version's best earlier row; it changes the rows "
+                         "(default: RIFT's own)")
     ap.add_argument("--resident-hetero-ref-row", type=_hetero_ref_row,
                     help="with --resident-precompute heterodyne: the reference point, 'm1,m2,s1x,s1y,s1z,s2x,s2y,s2z' "
-                         "as in a grid row (solar masses)")
+                         "as in a grid row (solar masses), without tides.  With heterodyne-modes: one reference for "
+                         "the whole run (default: a new one per version)")
     ap.add_argument("--resident-hetero-n-bins", type=int,
-                    help="with --resident-precompute heterodyne: frequency bins of the summary data (default 5000)")
+                    help="with --resident-precompute heterodyne: frequency bins of the summary data (default 5000; "
+                         "heterodyne-modes: spline intervals, default 256, at most 1024)")
+    ap.add_argument("--resident-integrator", choices=["fused"],
+                    help="CuPy backend, first start: 'fused' evaluates and integrates a row in three GPU kernels "
+                         "(RIFT/ledger/backends/fused_row.py) instead of tile by tile through CuPy: the same "
+                         "likelihood and sky proposal, other random draws, so it changes the rows (default: tiled)")
+    ap.add_argument("--resident-fused-rows", type=int,
+                    help="with --resident-integrator fused: lease rows evaluated in one GPU call; a row has the "
+                         "same bits for any value (default 1)")
     ap.add_argument("--replay-keys", type=int, default=64)
     ap.add_argument("--final-dir", help="final: the final stage's run directory (made at the first call)")
     ap.add_argument("--target-n-eff", type=float, help="final: the n_eff the extended frozen round must reach")
@@ -217,6 +249,8 @@ _SETTING_OPTION = {
     "target_unreferenced": "--resident-target-unreferenced", "extrinsic_draws": "--resident-extrinsic-draws",
     "time_quadrature": "--resident-time-quadrature", "precompute": "--resident-precompute",
     "hetero_ref_row": "--resident-hetero-ref-row", "hetero_n_bins": "--resident-hetero-n-bins",
+    "extrinsic_method": "--resident-extrinsic-method",
+    "integrator": "--resident-integrator", "fused_rows": "--resident-fused-rows",
 }
 
 
@@ -252,18 +286,28 @@ def first_start(opts, fence=None):
         check_resident_settings(opts, {})               # before the run directory is made
     engine = dict(cwd=os.getcwd())
     overrides = dict(kv.split("=", 1) for kv in opts.set)
-    header = rundir.grid_header(opts.grid_template) if opts.grid_template else None
     if opts.prior_args_file:
         box = rundir.box_from_cip_tokens(rundir.read_args_line(opts.prior_args_file))
     elif opts.mc_range and opts.eta_range and opts.chi_max:
-        box = Box(rundir._pair(opts.mc_range), rundir._pair(opts.eta_range), opts.chi_max)
+        l1 = rundir._pair(opts.lambda1_range) if opts.lambda1_range else None
+        l2 = rundir._pair(opts.lambda2_range) if opts.lambda2_range else None
+        box = Box(rundir._pair(opts.mc_range), rundir._pair(opts.eta_range), opts.chi_max,
+                  lambda1_range=l1, lambda2_range=l2)
     else:
         raise SystemExit("rift-run: give --prior-args-file, or --mc-range --eta-range --chi-max")
+    if getattr(opts, "resident_precompute", None) in ("lean", "heterodyne-modes") and box.has_tides:
+        raise SystemExit("rift-run: --resident-precompute %s does not support tidal priors (lambda1/lambda2)"
+                         % opts.resident_precompute)
+    header = rundir.grid_header(opts.grid_template, box=box)
+    try:
+        controller.configure(box, header, **overrides)          # before anything is written
+    except ValueError as exc:
+        raise SystemExit("rift-run: %s" % exc)
     if opts.resident_backend != "none":
         if opts.engine_command:
             raise SystemExit("rift-run: cannot combine --engine-command with --resident-backend")
-        if opts.resident_backend != "fake" and not (opts.ile_args_file and opts.grid_template):
-            raise SystemExit("rift-run: give --ile-args-file and --grid-template for --resident-backend %s" % opts.resident_backend)
+        if opts.resident_backend != "fake" and not opts.ile_args_file:
+            raise SystemExit("rift-run: give --ile-args-file for --resident-backend %s" % opts.resident_backend)
         tokens = []
         if opts.ile_args_file:
             tokens = rundir.read_args_line(opts.ile_args_file)
@@ -286,11 +330,20 @@ def first_start(opts, fence=None):
             # defaults included, so a change of them (or of the code's defaults) changes the
             # engine identity; the worker reads them from there, not from its environment.
             from RIFT.ledger.backends import engine_settings
-            from RIFT.ledger.backends._cpu_precompute import unapplied_ile_options
+            from RIFT.ledger.backends._cpu_precompute import HETERO_APPROX, HETERO_TIDAL_APPROX, unapplied_ile_options
             try:
                 engine.update(engine_settings(opts.resident_backend, given))
             except ValueError as exc:
                 raise SystemExit("rift-run: %s" % exc)
+            if engine.get("precompute") == "heterodyne":
+                named = dict(rundir._options(tokens))
+                approx = (named.get("--approximant") or named.get("--approx") or ["none"])[0]
+                if approx not in HETERO_APPROX:
+                    raise SystemExit("rift-run: --resident-precompute heterodyne needs --approximant to be one of %s, "
+                                     "not %s" % (", ".join(HETERO_APPROX), approx))
+                if box.has_tides and approx not in HETERO_TIDAL_APPROX:
+                    raise SystemExit("rift-run: --resident-precompute heterodyne supports tidal priors (lambda1/lambda2) "
+                                     "for --approximant %s only, not %s" % (", ".join(HETERO_TIDAL_APPROX), approx))
             unapplied = unapplied_ile_options(tokens)
             if unapplied:                               # before the run directory is made
                 raise SystemExit("rift-run: --resident-backend %s does not apply the ILE options %s; remove "
@@ -315,6 +368,8 @@ def first_start(opts, fence=None):
     elif opts.engine_command:
         engine["command"] = opts.engine_command
     else:
+        if box.has_tides:
+            raise SystemExit("rift-run: tidal priors require a resident backend (--resident-backend cupy-noloop-2dsky or fake)")
         if not (opts.ile_args_file and opts.grid_template):
             raise SystemExit("rift-run: give --ile-args-file and --grid-template, or --engine-command")
         tokens = rundir.read_args_line(opts.ile_args_file)
@@ -335,6 +390,31 @@ def first_start(opts, fence=None):
     os.makedirs(opts.run_dir, exist_ok=True)
     controller.write_atomic(os.path.join(opts.run_dir, "engine.json"), json.dumps(engine, indent=1, sort_keys=True), fence)
     controller.init(opts.run_dir, box, header, fence=fence, **overrides)
+
+
+def inproc_engine_settings(opts):
+    """(engines, engine GPUs) of a start of the one-host transport.  Each is the given option,
+    else the value inproc.run recorded in ctl/engine_count.json at the run's last start (the
+    GPUs only when the count is the recorded one), else 1 engine and no GPU list.  Only reads
+    the record: inproc.run writes it once it holds the run's lock, so a refused start changes
+    nothing.  Rows do not depend on either, so neither is part of engine.json."""
+    from RIFT.ledger import inproc
+    rec = inproc.read_engine_record(opts.run_dir)
+    given_gpus = [g for g in (opts.engine_gpus or "").split(",") if g]
+    engines = opts.engines if opts.engines is not None else (rec[0] if rec else 1)
+    gpus = given_gpus
+    if rec and opts.engine_gpus is None and engines == rec[0]:
+        gpus = rec[1]
+    taken = []
+    if rec and opts.engines is None:
+        taken.append("%d engines" % engines)
+    if gpus and opts.engine_gpus is None:
+        taken.append("--engine-gpus %s" % ",".join(gpus))
+    if taken:
+        print("rift-run: from the run's last start (ctl/%s): %s" % (inproc.ENGINE_RECORD, ", ".join(taken)), flush=True)
+    if rec and opts.engines is not None and rec[0] != engines:
+        print("rift-run: %d engines, as given; the last start of this run had %d" % (engines, rec[0]), flush=True)
+    return engines, gpus
 
 
 def load_engine(run_dir):
@@ -379,6 +459,8 @@ def start_final(opts):
                 raise SystemExit("rift-run final: the run keeps %s extrinsic draws per row; --resident-extrinsic-draws "
                                  "%s would mix two counts" % (engine["extrinsic_draws"], k))
             update["extrinsic_draws"] = int(k)
+            if opts.resident_extrinsic_method:
+                update["extrinsic_method"] = opts.resident_extrinsic_method
         elif opts.resident_extrinsic_draws:
             raise SystemExit("rift-run final: --resident-extrinsic-draws applies to the CuPy resident backend only")
         elif engine.get("mode") == "resident" or engine.get("ile_args"):
@@ -387,9 +469,59 @@ def start_final(opts):
                              % opts.run_dir)
         overrides = dict(kv.split("=", 1) for kv in opts.set)
         controller.make_final(opts.run_dir, opts.final_dir, opts.target_n_eff, overrides, update)
+        from RIFT.ledger import inproc
+        rec = inproc.read_engine_record(opts.run_dir)     # the stage starts as the run last ran; not its lock
+        if rec:
+            os.makedirs(os.path.join(opts.final_dir, "ctl"), exist_ok=True)
+            inproc.write_engine_record(opts.final_dir, *rec)
     elif opts.target_n_eff or opts.set:
         raise SystemExit("rift-run final: %s has started; its settings are fixed" % opts.final_dir)
     opts.run_dir, opts.command, opts.set = opts.final_dir, "run", []
+
+
+def check_existing_config(opts):
+    """Any prior or --set option passed on a restart must match config.json; a run's prior and
+    settings are fixed at its first start."""
+    from RIFT.ledger import controller, rundir
+    cfg_path = os.path.join(opts.run_dir, "config.json")
+    with open(cfg_path, "r") as f:
+        stored = json.load(f)
+    mismatches = []
+    stored_box = stored.get("box", {})
+    if opts.prior_args_file:
+        req_box = rundir.box_from_cip_tokens(rundir.read_args_line(opts.prior_args_file))
+        if req_box.to_json() != stored_box:
+            mismatches.append("box")
+    else:
+        if opts.mc_range and list(rundir._pair(opts.mc_range)) != stored_box.get("mc_range"):
+            mismatches.append("mc_range")
+        if opts.eta_range and list(rundir._pair(opts.eta_range)) != stored_box.get("eta_range"):
+            mismatches.append("eta_range")
+        if opts.chi_max is not None and float(opts.chi_max) != stored_box.get("chi_max"):
+            mismatches.append("chi_max")
+        if opts.lambda1_range and list(rundir._pair(opts.lambda1_range)) != stored_box.get("lambda1_range"):
+            mismatches.append("lambda1_range")
+        if opts.lambda2_range and list(rundir._pair(opts.lambda2_range)) != stored_box.get("lambda2_range"):
+            mismatches.append("lambda2_range")
+    # Match first_start: the last --set for a key determines its value.
+    requested = {}
+    for kv in opts.set:
+        if "=" not in kv:
+            raise SystemExit("rift-run: --set expects KEY=VALUE, got %r" % (kv,))
+        k, v = kv.split("=", 1)
+        requested[k] = v
+    for k, v in requested.items():
+        if k not in controller.DEFAULTS:
+            raise SystemExit("rift-run: unknown configuration key %r" % (k,))
+        try:
+            coerced = controller._coerce_cfg(controller.DEFAULTS[k], v)
+        except ValueError as exc:
+            raise SystemExit("rift-run: --set %s=%s: %s" % (k, v, exc))
+        if stored.get(k, controller.DEFAULTS[k]) != coerced:
+            mismatches.append(k)
+    if mismatches:
+        raise SystemExit("rift-run: %s differ from %s; a run's prior and settings are fixed at its first start"
+                         % (sorted(set(mismatches)), cfg_path))
 
 
 def start_shared(opts):
@@ -401,6 +533,8 @@ def start_shared(opts):
             try:
                 if not os.path.exists(os.path.join(opts.run_dir, "config.json")):
                     first_start(opts, lock.fence)
+                else:
+                    check_existing_config(opts)
                 engine = load_engine(opts.run_dir)
                 check_resident_settings(opts, engine)
                 extra = _resident_run_kwargs(opts, engine)
@@ -413,6 +547,8 @@ def start_shared(opts):
 def main():
     opts = parse()
     from RIFT.ledger import controller, inproc
+    if opts.command in ("ospool-pilot", "ospool-submit") or opts.transport != "inproc":
+        opts.engines = 1 if opts.engines is None else opts.engines       # per pilot; not recorded
     if opts.command == "ospool-pilot":
         from RIFT.ledger import ospool
         gpus = [g for g in (opts.engine_gpus or "").split(",") if g]
@@ -428,13 +564,18 @@ def main():
         load_engine(opts.run_dir)
         if not opts.image:
             raise SystemExit("rift-run: ospool-submit needs --image")
+        flock_local = None if opts.flock_local is None else (opts.flock_local == "true")
         out = ospool.write_submit(os.path.abspath(opts.run_dir), opts.fleet, opts.image, event_bundle=opts.event_bundle,
                                   ship_code=opts.ship_code, budget=opts.pilot_budget, engines=opts.engines,
                                   request_memory=opts.request_memory, request_disk=opts.request_disk,
                                   request_cpus=opts.request_cpus, require_gpus=opts.require_gpus,
                                   project=opts.project, log_dir=opts.log_dir, poll=opts.poll,
                                   stale_after=opts.stale_after or 600.0, station_for=opts.station_for,
-                                  python=opts.pilot_python, gpus=not opts.pilot_no_gpu)
+                                  python=opts.pilot_python, gpus=not opts.pilot_no_gpu,
+                                  accounting_group=opts.accounting_group,
+                                  accounting_group_user=opts.accounting_group_user,
+                                  pools=opts.pools, flock_local=flock_local,
+                                  avoid_hosts=opts.avoid_host or None)
         print(json.dumps(out, indent=1))
         return 0
     if opts.command == "final":
@@ -461,11 +602,14 @@ def main():
                              engine_idle=opts.engine_idle, **extra)
         if not os.path.exists(os.path.join(opts.run_dir, "config.json")):
             first_start(opts)
+        else:
+            check_existing_config(opts)
         engine = load_engine(opts.run_dir)
         check_resident_settings(opts, engine)
         extra = _resident_run_kwargs(opts, engine)
         controller.engine_history(opts.run_dir, accept_change=opts.accept_engine_change, record=True)
-        return inproc.run(os.path.abspath(opts.run_dir), engine["command"], cwd=engine["cwd"], engines=opts.engines,
+        engines, gpus = inproc_engine_settings(opts)
+        return inproc.run(os.path.abspath(opts.run_dir), engine["command"], cwd=engine["cwd"], engines=engines,
                           gpus=gpus, budget=opts.budget, chaos=opts.chaos, cleanup=engine.get("cleanup"),
                           engine_idle=opts.engine_idle, **extra)
     run = controller.Run(os.path.abspath(opts.run_dir))
@@ -487,6 +631,10 @@ def main():
                          floor_ntotal(engine["target_min_draws"], engine["cupy_tile"]))
             out["target_refs"] = verify_target_refs(led_rows, floor)
             status = status if out["sky_proposals"]["ok"] and out["target_refs"]["ok"] else 1
+            if engine.get("precompute") == "heterodyne-modes":
+                from RIFT.ledger.backends.hetero_modes_precompute import verify_references
+                out["precompute"] = verify_references(led_rows, engine.get("hetero_ref_row") == "version")
+                status = status if out["precompute"]["ok"] else 1
         print(json.dumps(out, indent=1))
         return status
     elif opts.command == "replay":
