@@ -204,15 +204,16 @@ def parse():
     ap.add_argument("--resident-precompute", choices=["heterodyne", "lean", "heterodyne-modes"],
                     help="CuPy backend, first start: replace RIFT's row precompute.  heterodyne "
                          "(RIFT/ledger/backends/hetero_precompute.py; needs --resident-hetero-ref-row) is an "
-                         "approximation for aligned-spin (2,2) approximants; it changes the rows.  lean "
+                         "approximation for aligned-spin (2,2) approximants, with tides for IMRPhenomD_NRTidalv2; it "
+                         "changes the rows.  lean "
                          "(lean_precompute.py) gives RIFT's numbers to roundoff in less time, for approximants with "
                          "frequency-domain modes in LAL.  heterodyne-modes (hetero_modes_precompute.py) "
                          "approximates precessing IMRPhenomXPHM about each version's best earlier row; it changes the rows "
                          "(default: RIFT's own)")
     ap.add_argument("--resident-hetero-ref-row", type=_hetero_ref_row,
                     help="with --resident-precompute heterodyne: the reference point, 'm1,m2,s1x,s1y,s1z,s2x,s2y,s2z' "
-                         "as in a grid row (solar masses).  With heterodyne-modes: one reference for the whole run "
-                         "(default: a new one per version)")
+                         "as in a grid row (solar masses), without tides.  With heterodyne-modes: one reference for "
+                         "the whole run (default: a new one per version)")
     ap.add_argument("--resident-hetero-n-bins", type=int,
                     help="with --resident-precompute heterodyne: frequency bins of the summary data (default 5000; "
                          "heterodyne-modes: spline intervals, default 256, at most 1024)")
@@ -287,7 +288,7 @@ def first_start(opts, fence=None):
                   lambda1_range=l1, lambda2_range=l2)
     else:
         raise SystemExit("rift-run: give --prior-args-file, or --mc-range --eta-range --chi-max")
-    if getattr(opts, "resident_precompute", None) in ("heterodyne", "lean", "heterodyne-modes") and box.has_tides:
+    if getattr(opts, "resident_precompute", None) in ("lean", "heterodyne-modes") and box.has_tides:
         raise SystemExit("rift-run: --resident-precompute %s does not support tidal priors (lambda1/lambda2)"
                          % opts.resident_precompute)
     header = rundir.grid_header(opts.grid_template, box=box)
@@ -318,7 +319,7 @@ def first_start(opts, fence=None):
             # defaults included, so a change of them (or of the code's defaults) changes the
             # engine identity; the worker reads them from there, not from its environment.
             from RIFT.ledger.backends import engine_settings
-            from RIFT.ledger.backends._cpu_precompute import HETERO_APPROX, unapplied_ile_options
+            from RIFT.ledger.backends._cpu_precompute import HETERO_APPROX, HETERO_TIDAL_APPROX, unapplied_ile_options
             try:
                 engine.update(engine_settings(opts.resident_backend, given))
             except ValueError as exc:
@@ -329,6 +330,9 @@ def first_start(opts, fence=None):
                 if approx not in HETERO_APPROX:
                     raise SystemExit("rift-run: --resident-precompute heterodyne needs --approximant to be one of %s, "
                                      "not %s" % (", ".join(HETERO_APPROX), approx))
+                if box.has_tides and approx not in HETERO_TIDAL_APPROX:
+                    raise SystemExit("rift-run: --resident-precompute heterodyne supports tidal priors (lambda1/lambda2) "
+                                     "for --approximant %s only, not %s" % (", ".join(HETERO_TIDAL_APPROX), approx))
             unapplied = unapplied_ile_options(tokens)
             if unapplied:                               # before the run directory is made
                 raise SystemExit("rift-run: --resident-backend %s does not apply the ILE options %s; remove "

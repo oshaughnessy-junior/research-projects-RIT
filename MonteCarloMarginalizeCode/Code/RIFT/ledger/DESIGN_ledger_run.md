@@ -201,6 +201,13 @@ of samples from RIFT's, which moves kept geocentre times by the same amount. Use
 default an odd offset can change a row by up to ln 2 when the peak is narrower than a
 sample.
 
+Tidal priors are supported for IMRPhenomD_NRTidalv2. A tidal waveform is tapered to zero
+at its merger frequency, which falls as the deformability rises, so the reference is the
+same model at zero deformability and the ratio carries the tidal phase, amplitude and
+taper. The reference point keeps its eight numbers. Rows with power above the reference's
+last frequency use RIFT's own precompute.
+`rift-run` refuses a tidal prior with any other approximant.
+
 `--resident-precompute heterodyne-modes` (`backends/hetero_modes_precompute.py`) does the same
 for precessing IMRPhenomXPHM with l_max up to 4. An inertial mode has no smooth ratio to a
 reference, because precession mixes the coprecessing modes. Each inertial mode is written as

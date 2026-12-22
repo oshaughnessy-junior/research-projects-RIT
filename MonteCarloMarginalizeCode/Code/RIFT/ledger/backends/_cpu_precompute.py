@@ -504,6 +504,8 @@ def _resolve_taper(taper_val: Any, lalsim_mod) -> int:
 # frequency-sequence generator, fails every row; TaylorF2 gives rows wrong by a percent.
 HETERO_APPROX = ("IMRPhenomD", "IMRPhenomXAS", "IMRPhenomD_NRTidalv2", "IMRPhenomXAS_NRTidalv2",
                  "IMRPhenomXAS_NRTidalv3")
+# The one of them checked with nonzero lambda1, lambda2.
+HETERO_TIDAL_APPROX = ("IMRPhenomD_NRTidalv2",)
 
 
 def _resolve_approx(approx_val: Any, lalsim_mod) -> int:

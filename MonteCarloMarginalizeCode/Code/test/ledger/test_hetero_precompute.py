@@ -30,6 +30,8 @@ NEAR_ROW = (14.01, 11.995, 0.0, 0.0, 0.07, 0.0, 0.0, -0.02)
 # reference line allows for other FFT and BLAS builds.
 TOL_REFERENCE = 1e-10
 TOL_NEAR = 2e-5
+# Measured 2026-12-21 on SPORC (job 22240437): 9e-7 without tides, 1.7e-5 to 2.3e-5 with.
+TOL_TIDAL = 2e-4
 
 CFG = dict(
     approx="IMRPhenomD", ampO=-1, phaseO=-1, taper="TAPER_START", fmin_template=FMIN, reference_freq=FMIN,
@@ -41,13 +43,14 @@ CFG = dict(
 )
 
 
-def _event():
+def _event(REF_ROW=REF_ROW, FMIN=FMIN, SRATE=SRATE, approx="IMRPhenomD"):
     P = lsu.ChooseWaveformParams()
     P.m1, P.m2 = REF_ROW[0] * lal.MSUN_SI, REF_ROW[1] * lal.MSUN_SI
     P.s1z, P.s2z = REF_ROW[4], REF_ROW[7]
     P.fmin, P.fref = FMIN, FMIN
     P.deltaT, P.deltaF = 1.0 / SRATE, 1.0 / SEGLEN
-    P.approx = lalsim.GetApproximantFromString("IMRPhenomD")
+    P.approx = lalsim.GetApproximantFromString(approx)
+    P.lambda1, P.lambda2 = (tuple(REF_ROW[8:]) or (0.0, 0.0))
     P.tref = EVENT_TIME
     P.theta, P.phi = 0.3, 1.1
     P.incl, P.psi, P.phiref = 0.6, 0.4, 0.2
@@ -126,6 +129,50 @@ def test_heterodyned_worker_tracks_stock_worker_near_reference(workers):
     moved = _worst_relative_error(stock((_aligned(NEAR_ROW), {}))[0], stock((REF_ROW, {}))[0])
     print("stock near against stock reference %.3e" % moved)
     assert moved > 0.1
+
+
+TIDAL_FMIN, TIDAL_SRATE = 80.0, 4096.0
+TIDAL_ROW = (1.62, 1.40, 0.0, 0.0, 0.02, 0.0, 0.0, -0.01, 300.0, 600.0)
+
+
+@pytest.fixture(scope="module")
+def tidal_event():
+    return _event(TIDAL_ROW, TIDAL_FMIN, TIDAL_SRATE, "IMRPhenomD_NRTidalv2")
+
+
+@pytest.fixture
+def tidal_workers(tidal_event, monkeypatch):
+    cfg = dict(CFG, approx="IMRPhenomD_NRTidalv2", fmin_template=TIDAL_FMIN, reference_freq=TIDAL_FMIN,
+               hetero_ref_row=[1.621, 1.399, 0.0, 0.0, 0.01, 0.0, 0.0, 0.0], hetero_n_bins=5000)
+    data, psd = tidal_event
+    for name, val in (("_W_CFG", cfg), ("_W_DATA", data), ("_W_PSD", psd), ("_W_DT", 1.0 / TIDAL_SRATE),
+                      ("_W_DF", 1.0 / SEGLEN), ("_W_FMAX", 2000.0)):
+        monkeypatch.setattr(cpre, name, val)
+    monkeypatch.setattr(hetero, "_CFG", dict(cfg))
+    monkeypatch.setattr(hetero, "_EVS", {})
+    return cpre._worker_precompute_row, hetero.worker
+
+
+# The merger taper lies above the band at zero deformability and inside it at 4000.
+@pytest.mark.parametrize("tides", [(), (0.0, 0.0), (300.0, 600.0), (0.0, 1500.0), (4000.0, 4000.0)])
+def test_tidal_rows_track_stock_worker(tidal_workers, monkeypatch, tides):
+    """Protects: Q, U, V of tidal rows.  Oracle: reference (RIFT's own precompute)."""
+    stock, het = tidal_workers
+    row = TIDAL_ROW[:8] + tides
+    truth = stock((row, {}))[0]
+    # a fallback to RIFT's own precompute would pass the comparison without testing the ratio
+    monkeypatch.setattr(cpre, "_worker_precompute_row", None)
+    err = _worst_relative_error(truth, het((row, {}))[0])
+    print("tidal relative error %s %.3e" % (tides, err))
+    assert err < TOL_TIDAL
+    if any(tides):
+        assert _worst_relative_error(truth, stock((TIDAL_ROW[:8], {}))[0]) > 100 * TOL_TIDAL
+
+
+def test_tidal_rows_need_a_tidal_approximant(tidal_workers):
+    _, het = tidal_workers
+    assert "tidal rows for" in het((TIDAL_ROW, {"approx": "IMRPhenomD"}))[0]["_error"]
+    assert "_error" not in het((TIDAL_ROW[:8] + (0.0, 0.0), {"approx": "IMRPhenomD"}))[0]
 
 
 def test_node_sums_match_a_direct_sum_for_an_arbitrary_ratio(workers, event):
