@@ -699,7 +699,8 @@ done
 # test/ledger speedups, second review: +3 (failed call's memory, unwritable claim, non-finite angle) -> PROVISIONAL 2039.
 # test_fd_mode_grid_crop.py (PR #602) adds 6 tests (no skips; 6 passed on ap41, IGWN python 3.12) -> PROVISIONAL 2045.
 # test/ledger/test_hetero_precompute.py (lease settings, refused approximants): +5 tests -> PROVISIONAL 2050.
-EXPECTED_TESTS=2050
+# test/ledger/test_hetero_precompute.py (tidal rows, PR #601): +6 tests -> PROVISIONAL 2056.
+EXPECTED_TESTS=2056
 # Outcomes, not just exit status: a collection floor cannot see a test that collects, runs and
 # asserts nothing, and a pytest.skip can quietly absorb a lost gate.  The 13 skips are
 # environment legs -- cupy in test_seeding_reproducibility, device legs in
@@ -765,7 +766,8 @@ EXPECTED_TESTS=2050
 # test/ledger speedups, second review: +3 passes -> PROVISIONAL 2003.
 # test_fd_mode_grid_crop.py (PR #602): +6 passes -> PROVISIONAL 2009.
 # test/ledger/test_hetero_precompute.py (lease settings, refused approximants): +5 passes -> PROVISIONAL 2014.
-EXPECTED_PASSED=2014
+# test/ledger/test_hetero_precompute.py (tidal rows, PR #601): +6 passes -> PROVISIONAL 2020.
+EXPECTED_PASSED=2020
 # PR #382: +1 skip, the CuPy leg of test_cached_matern_gp.py (no GPU on the CI runner).
 # The six solver="gs" tests in test_td_inner_product.py need tdanalysis >= 1.1, which this
 # job does not install, so they skip here; ci.yml's time-domain likelihood step runs them
