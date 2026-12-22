@@ -186,6 +186,7 @@ FILES=(
   "$C/test/ledger/test_ledger_spool.py"
   "$C/test/ledger/test_ledger_ospool.py"
   "$C/test/ledger/test_ledger_osg_extr_tides.py"
+  "$C/test/ledger/test_ledger_tidal_block.py"
   # -- resident engine (RIFT/ledger/resident.py, RIFT/ledger/backends): the persistent worker with the
   # stand-in backend, and the sky proposal in NumPy.  No GPU, no jax, no cupy.
   "$C/test/ledger/test_resident_engine.py"
@@ -707,7 +708,8 @@ done
 # test/ledger heterodyne-modes review: +3 (a key's first line sets the reference, the bins bound, replay's lease by version) -> PROVISIONAL 2074.
 # test/ledger (PR #596): engine count kept across a resume, station.sub restarts on 3: +2 tests (no skips) -> PROVISIONAL 2076.
 # test/ledger (PR #596): a refused start keeps the engine-count record; a bad record falls back (2 cases): +3 tests (no skips) -> PROVISIONAL 2079.
-EXPECTED_TESTS=2079
+# test/ledger/test_ledger_tidal_block.py adds 24 tests (no skips; 60 s on a laptop) -> PROVISIONAL 2103.
+EXPECTED_TESTS=2103
 # Outcomes, not just exit status: a collection floor cannot see a test that collects, runs and
 # asserts nothing, and a pytest.skip can quietly absorb a lost gate.  The 13 skips are
 # environment legs -- cupy in test_seeding_reproducibility, device legs in
@@ -778,7 +780,8 @@ EXPECTED_TESTS=2079
 # test/ledger heterodyne-modes review: +3 passes -> PROVISIONAL 2038.
 # test/ledger (PR #596): engine count across a resume, station.sub restart: +2 passes -> PROVISIONAL 2040.
 # test/ledger (PR #596): refused start keeps the engine-count record; bad record falls back: +3 passes -> PROVISIONAL 2043.
-EXPECTED_PASSED=2043
+# test/ledger/test_ledger_tidal_block.py: +24 passes -> PROVISIONAL 2067.
+EXPECTED_PASSED=2067
 # PR #382: +1 skip, the CuPy leg of test_cached_matern_gp.py (no GPU on the CI runner).
 # The six solver="gs" tests in test_td_inner_product.py need tdanalysis >= 1.1, which this
 # job does not install, so they skip here; ci.yml's time-domain likelihood step runs them

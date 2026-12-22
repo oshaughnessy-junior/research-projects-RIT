@@ -23,6 +23,30 @@ its factors cancel in a weight `L p(A) / q(A)`. With `block_a_coords` "mu" the m
 is fitted and drawn in (mu1, delta, mu2, s2z) instead (`mu_coords.py`), for low-mass
 binaries.
 
+With a tidal prior, block B also holds λ1 and λ2, uniform and independent. The setting
+`tidal_block` "lambda_tilde" gives block A a fifth coordinate, Λ̃ = w1 λ1 + w2 λ2, where w1
+and w2 are positive functions of δ. Block B keeps the position on the segment of constant Λ̃
+inside the prior rectangle. Its prior there is uniform, so it cancels as before.
+For t the distance of Λ̃ above its smallest value, and a1, a2 the widths of w1 λ1 and w2 λ2,
+
+    p(Λ̃ | δ) = min(t, a1, a2, a1 + a2 - t) / (a1 a2),
+
+or uniform when one width is zero (a neutron star and a black hole). The mixture learns
+√Λ̃, with either `block_a_coords`; a draw with √Λ̃ ≤ 0 is outside the support. The plan has a
+`lambda_tilde` column after `s2z`, and a fit needs 100 effective rows instead of 70. That fit
+runs on whitened rows, because the variances of chirp mass and Λ̃ are too far apart for
+one covariance matrix in scipy.
+
+Use it with `block_a_coords` "mu" for low-mass binaries. On a Gaussian likelihood in (mu1,
+mu2) with tidal information, 40 "mc" runs froze at a mean efficiency of 0.18, against
+0.64 for 81 "mu" runs. Of the 28 "mc" runs that passed the tail index and n_eff, 10 missed the
+high-δ tail by more than four errors; none of the "mu" runs did. The bin and stream checks
+were not applied there. On a loud synthetic neutron-star signal, "mc" stopped uncertified at
+0.047 and "mu" certified at 0.53.
+
+λ ranges that are both narrow and far from zero leave Λ̃ a thin band that moves with δ, and
+almost every draw falls outside it. Use "prior" there.
+
 | Stage | Rule |
 |---|---|
 | Version 1 | block A from the prior |
@@ -372,6 +396,7 @@ since the last one, because rows do not name the command that made them.
 | `target_n_eff`, `lnz_tol`, `k_max`, `chi2_max` | 1000, 0.05, 0.7, 11.3 | gate G7 |
 | `max_learn_versions`, `max_frozen_per_stream` | 12, 2000 | gate G7 |
 | `freeze_check`, `block_a_coords` | "psi", "mc" | the behaviour before the settings; "own" and "mu" are for low-mass binaries |
+| `tidal_block` | "prior" | the behaviour before the setting; "lambda_tilde" needs a tidal prior. Held-out rows of GW190425 predict an efficiency of 0.66 with it and 0.016 without (measured without: 0.018) |
 | `min_bin_n_eff` | 10 | GWTC-3 catalog: 11 of 49 certificate-stage runs fall below it, among them the two low-mass runs (5.3, 6.6) whose a1 tail disagreed with the release; 1 of 39 final stages, a failed one |
 | `extension_factor`, `extension_margin`, `min_extension` | 1.5, 1.1, 64 | null worlds, `m0_delivery/null_extension.py` |
 | `n_max_samples` | 400000 | gate G3: the cost of n_eff 40; gate G2: enough near the peak |
@@ -381,7 +406,7 @@ since the last one, because rows do not name the command that made them.
 
 - Extrinsic samples from the ILE engine; pseudo_pipe refuses `--add-extrinsic` with
   `--ledger-run`. The resident CuPy backend gives them.
-- Priors other than the one in `space.py`: aligned spin, tides, eccentricity,
+- Priors other than the one in `space.py`: aligned spin, eccentricity,
   volumetric or tapered spin priors, and extra waveform parameters.
 - Samplers other than AV in the engine.
 - A second precision class for points far below the peak with the ILE engine, where
