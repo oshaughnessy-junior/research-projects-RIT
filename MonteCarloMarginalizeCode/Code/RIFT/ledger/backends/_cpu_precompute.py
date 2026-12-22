@@ -656,6 +656,7 @@ class SpawnPrecomputePool:
         self._lock = threading.Lock()
         self._rows: list[tuple[float, ...]] = []
         self._lease_overrides: dict[str, Any] = {}
+        self._row_overrides: list[dict[str, Any]] | None = None
         self._futures: dict[int, concurrent.futures.Future] = {}
         self._submitted: set[int] = set()
         self._next_submit = 0
@@ -668,6 +669,11 @@ class SpawnPrecomputePool:
                 if not fut.result():
                     raise RuntimeError("CPU precompute worker failed to initialize frame/PSD data")
 
+    def _overrides(self, idx: int) -> dict[str, Any]:
+        if self._row_overrides is None:
+            return self._lease_overrides
+        return dict(self._lease_overrides, **self._row_overrides[idx])
+
     def _fill_prefetch_locked(self) -> None:
         while len(self._futures) < self._max_inflight and self._next_submit < len(self._rows):
             idx = self._next_submit
@@ -676,17 +682,22 @@ class SpawnPrecomputePool:
                 continue
             self._submitted.add(idx)
             self._futures[idx] = self._executor.submit(
-                self._worker_fn, (self._rows[idx], self._lease_overrides)
+                self._worker_fn, (self._rows[idx], self._overrides(idx))
             )
 
-    def start_lease(self, rows: Sequence[Sequence[float]], lease_overrides: dict[str, Any] | None = None) -> None:
-        """Reset prefetch state for ``rows`` and submit up to ``2 * n_workers`` in-flight rows."""
+    def start_lease(self, rows: Sequence[Sequence[float]], lease_overrides: dict[str, Any] | None = None,
+                    row_overrides: Sequence[dict[str, Any]] | None = None) -> None:
+        """Reset prefetch state for ``rows`` and submit up to ``2 * n_workers`` in-flight rows.
+        ``row_overrides`` holds one dict per row, applied after ``lease_overrides``."""
+        if row_overrides is not None and len(row_overrides) != len(rows):
+            raise ValueError(f"{len(rows)} rows and {len(row_overrides)} row overrides")
         self.cancel_lease()
         with self._lock:
             if self._closed:
                 raise RuntimeError("SpawnPrecomputePool is closed")
             self._rows = [tuple(float(x) for x in r) for r in rows]
             self._lease_overrides = dict(lease_overrides or {})
+            self._row_overrides = None if row_overrides is None else list(row_overrides)
             self._futures = {}
             self._submitted = set()
             self._next_submit = 0
@@ -705,7 +716,7 @@ class SpawnPrecomputePool:
                 if idx in self._submitted:
                     raise RuntimeError(f"Lease row {idx} was already retrieved")
                 self._submitted.add(idx)
-                fut = self._executor.submit(self._worker_fn, (self._rows[idx], self._lease_overrides))
+                fut = self._executor.submit(self._worker_fn, (self._rows[idx], self._overrides(idx)))
             self._fill_prefetch_locked()
 
         res = fut.result()
@@ -716,13 +727,16 @@ class SpawnPrecomputePool:
 
     def precompute_one(self, row: Sequence[float], lease_overrides: dict[str, Any] | None = None) -> tuple[dict[str, Any], float]:
         """Evaluate one intrinsic point directly through the CPU pool."""
+        return self.submit_one(row, lease_overrides).result()
+
+    def submit_one(self, row: Sequence[float], lease_overrides: dict[str, Any] | None = None) -> concurrent.futures.Future:
+        """precompute_one without the wait."""
         with self._lock:
             if self._closed:
                 raise RuntimeError("SpawnPrecomputePool is closed")
-            fut = self._executor.submit(
+            return self._executor.submit(
                 self._worker_fn, (tuple(float(x) for x in row), dict(lease_overrides or {}))
             )
-        return fut.result()
 
     def inflight_count(self) -> int:
         with self._lock:

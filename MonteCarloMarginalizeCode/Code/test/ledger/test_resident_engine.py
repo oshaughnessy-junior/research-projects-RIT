@@ -255,6 +255,25 @@ def test_c_level_fd_chatter_does_not_corrupt_ipc(tmp_path):
     assert "[fake-c-stderr] initialize" in wtext
 
 
+def test_replay_lease_keeps_every_version_in_version_order(tmp_path):
+    """Protects: replay's lease holds every OK key it was asked for, of every version, sorted by
+    version (an engine keeps few versions' set-up).  Oracle: the ledger's OK keys."""
+    run_dir = tmp_path / "replay_versions"
+    cmd = _base_cmd(run_dir, ["--set", "learn_per_stream=30", "--set", "frozen_per_stream=30",
+                              "--set", "max_learn_versions=3"])
+    assert _run_bounded(cmd, env=_env()).returncode == 4          # too few rows to certify; the rows are what matter
+    run = controller.Run(str(run_dir))
+    ok = sorted(k for k, r in run.ledger()[0].items() if r["status"] == "OK")
+    assert sorted({k[0] for k in ok}) == [1, 2, 3]
+    lease = controller.replay_lease(run, len(ok))
+    meta = json.load(open(lease["keys"], encoding="utf-8"))
+    got = [(v, s, i) for v, (s, i) in zip(meta["versions"], meta["keys"])]
+    assert lease["n"] == len(got) == len(ok) and sorted(got) == ok
+    assert meta["versions"] == sorted(meta["versions"])
+    body = open(lease["lease"], encoding="utf-8").read().split("\n")[len(run.cfg["grid_header"]):]
+    assert len([x for x in body if x]) == len(ok)
+
+
 def test_order_invariance_and_oneshot_replay_bit_identical(tmp_path):
     """(3) Evaluating [A,B] vs [B,A] in one persistent worker vs --oneshot gives bit-identical rows."""
     run_dir = tmp_path / "order"
@@ -832,7 +851,7 @@ def test_resident_settings_recorded_at_first_start_and_read_from_the_record(tmp_
             "sky_components": 8, "cupy_tile": 4096, "sky_refit": "once", "target_sigma": None,
             "target_min_draws": None, "target_depth": None, "target_unreferenced": None,
             "extrinsic_draws": None, "time_quadrature": None, "precompute": None, "hetero_ref_row": None,
-            "hetero_n_bins": None}
+            "hetero_n_bins": None, "extrinsic_method": None, "integrator": None, "fused_rows": None}
     assert {k: eng.get(k) for k in want} == want
     assert sorted(want) == engine_setting_keys("cupy-noloop-2dsky")
     assert not any(k.startswith("dist_") or k.startswith("xla") for k in eng)
@@ -887,12 +906,44 @@ def test_resident_settings_recorded_at_first_start_and_read_from_the_record(tmp_
     (ext_dir / "engine.json").write_text(json.dumps({k: v for k, v in eng_x.items() if k != "extrinsic_draws"}))
     _args, meta_x = resident._load_meta_and_args(str(ext_dir), [], "cupy-noloop-2dsky", "network-2d")
     assert cupy_settings(meta_x)["extrinsic_draws"] is None
+    # So is how they are computed; a later start cannot turn it on; it needs draws to apply to.
+    try:
+        cli.check_resident_settings(_parse_rift_run(cli, ["--run-dir", ext_dir, "--resident-extrinsic-method", "batched"]), eng_x)
+    except SystemExit as exc:
+        assert "--resident-extrinsic-method" in str(exc)
+    else:
+        raise AssertionError("a later start changed extrinsic_method")
+    assert engine_settings("cupy-noloop-2dsky", {"extrinsic_draws": 4, "extrinsic_method": "batched"})["extrinsic_method"] == "batched"
+    # A final stage has its own record, so it may turn the method on; without the option it keeps the run's.
+    from RIFT.ledger import controller
+    (ext_dir / "engine.json").write_text(json.dumps(eng_x))
+    made, make_final = [], controller.make_final
+    controller.make_final = lambda parent, child, target, overrides, update: made.append(update)
+    try:
+        for extra in (["--resident-extrinsic-method", "batched"], []):
+            cli.start_final(_parse_rift_run(cli, ["final", "--run-dir", ext_dir, "--final-dir", tmp_path / "fin",
+                                                  "--target-n-eff", "5000"] + extra))
+    finally:
+        controller.make_final = make_final
+    assert made == [{"extrinsic_draws": 4, "extrinsic_method": "batched"}, {"extrinsic_draws": 4}]
     # The time quadrature is recorded; a record made before the setting existed reads as the default.
     tq_dir = tmp_path / "cupy_tq"
     cli.first_start(_parse_rift_run(cli, ["--run-dir", tq_dir, "--resident-backend", "cupy-noloop-2dsky",
                                           "--resident-time-quadrature", "peak-local"] + common))
     assert json.loads((tq_dir / "engine.json").read_text(encoding="utf-8"))["time_quadrature"] == "peak-local"
     assert cupy_settings({})["time_quadrature"] is None
+    # The fused integrator is recorded with its rows per call; a later start that asks for another
+    # number is refused, and rows per call without it, or an unknown name, too.
+    fu_dir = tmp_path / "cupy_fused"
+    cli.first_start(_parse_rift_run(cli, ["--run-dir", fu_dir, "--resident-backend", "cupy-noloop-2dsky",
+                                          "--resident-integrator", "fused"] + common))
+    eng_f = json.loads((fu_dir / "engine.json").read_text(encoding="utf-8"))
+    assert (eng_f["integrator"], eng_f["fused_rows"]) == ("fused", 1)
+    with pytest.raises(SystemExit, match="--resident-fused-rows"):
+        cli.check_resident_settings(_parse_rift_run(cli, ["--run-dir", fu_dir, "--resident-fused-rows", "8"]), eng_f)
+    for bad in ({"fused_rows": 8}, {"integrator": "tiled"}, {"integrator": "fused", "fused_rows": 0}):
+        with pytest.raises(ValueError):
+            cupy_settings(bad)
     # The heterodyned precompute is recorded with its reference and bins; a later start that names
     # another reference is refused; a record made before the setting existed reads as RIFT's own.
     het_dir = tmp_path / "cupy_het"
@@ -963,7 +1014,8 @@ def test_resident_settings_recorded_at_first_start_and_read_from_the_record(tmp_
                 {"target_depth": 20.0}, {"target_sigma": 0.1, "target_depth": -1.0},
                 {"target_unreferenced": "floor"}, {"target_sigma": 0.1, "target_unreferenced": "cap"},
                 {"extrinsic_draws": 0}, {"extrinsic_draws": 65}, {"extrinsic_draws": 1.5}, {"extrinsic_draws": True},
-                {"time_quadrature": "gauss"}):
+                {"time_quadrature": "gauss"}, {"extrinsic_method": "batched"},
+                {"extrinsic_draws": 4, "extrinsic_method": "host"}):
         try:
             engine_settings("cupy-noloop-2dsky", bad)
         except ValueError as exc:

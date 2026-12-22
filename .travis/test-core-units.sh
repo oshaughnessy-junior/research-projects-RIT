@@ -186,6 +186,7 @@ FILES=(
   "$C/test/ledger/test_ledger_spool.py"
   "$C/test/ledger/test_ledger_ospool.py"
   "$C/test/ledger/test_ledger_osg_extr_tides.py"
+  "$C/test/ledger/test_ledger_tidal_block.py"
   # -- resident engine (RIFT/ledger/resident.py, RIFT/ledger/backends): the persistent worker with the
   # stand-in backend, and the sky proposal in NumPy.  No GPU, no jax, no cupy.
   "$C/test/ledger/test_resident_engine.py"
@@ -193,6 +194,13 @@ FILES=(
   # -- heterodyned row precompute (RIFT/ledger/backends/hetero_precompute.py) against RIFT's own
   # worker on an 8 s synthetic signal held in memory.  CPU, no frames.  14 s on SPORC.
   "$C/test/ledger/test_hetero_precompute.py"
+  # -- the lean row precompute against RIFT's own worker on real LAL modes, and the fused integrator's
+  # kernel source built for the host.  CPU, no frames; one fused test needs a GPU and skips.
+  "$C/test/ledger/test_lean_precompute.py"
+  "$C/test/ledger/test_fused_row.py"
+  # -- the same for precessing IMRPhenomXPHM (hetero_modes_precompute.py), and the per-version
+  # reference it uses.  CPU, no frames.  23 s on SPORC.
+  "$C/test/ledger/test_hetero_modes_precompute.py"
   # -- hyperpipe pseudo-pipe builder (PR 181).  Every file below was run individually under a
   # runner-like import environment on CIT (IGWN conda python with htcondor/asimov/pesummary
   # blocked via a sys.meta_path finder, glue present -- pip lalsuite's closure carries
@@ -691,11 +699,18 @@ done
 # test/ledger/test_ledger_ospool.py (OSPool transport) adds 9 tests (no skips) -> PROVISIONAL 1991.
 # test/ledger (pilot CPU pinning): +2 tests; the pinning test needs taskset, which ubuntu has -> PROVISIONAL 1993.
 # test/ledger/test_ledger_osg_extr_tides.py (PR #595) adds 10 tests (no skips) -> PROVISIONAL 2003.
-# test_fd_mode_grid_crop.py adds 6 tests (no skips; 6 passed on ap41, IGWN python 3.12) -> PROVISIONAL 2009.
-# test/ledger/test_hetero_precompute.py (tidal rows): +6 tests -> PROVISIONAL 2015.
-# test/ledger/test_hetero_precompute.py (lease settings, refused approximants): +5 tests -> PROVISIONAL 2020.
-# test/ledger/test_hetero_precompute.py (tidal fallback): +1 test -> PROVISIONAL 2021.
-EXPECTED_TESTS=2021
+# test/ledger speedups (lean, fused, batched draws): +17 +12 +5, and the sparse heterodyne has one fewer -> PROVISIONAL 2036.
+# test/ledger speedups, second review: +3 (failed call's memory, unwritable claim, non-finite angle) -> PROVISIONAL 2039.
+# test_fd_mode_grid_crop.py (PR #602) adds 6 tests (no skips; 6 passed on ap41, IGWN python 3.12) -> PROVISIONAL 2045.
+# test/ledger/test_hetero_precompute.py (lease settings, refused approximants): +5 tests -> PROVISIONAL 2050.
+# test/ledger/test_hetero_precompute.py (tidal rows, PR #601): +6 tests -> PROVISIONAL 2056.
+# test/ledger/test_hetero_modes_precompute.py adds 15 tests (no skips) -> PROVISIONAL 2071.
+# test/ledger heterodyne-modes review: +3 (a key's first line sets the reference, the bins bound, replay's lease by version) -> PROVISIONAL 2074.
+# test/ledger (PR #596): engine count kept across a resume, station.sub restarts on 3: +2 tests (no skips) -> PROVISIONAL 2076.
+# test/ledger (PR #596): a refused start keeps the engine-count record; a bad record falls back (2 cases): +3 tests (no skips) -> PROVISIONAL 2079.
+# test/ledger/test_ledger_tidal_block.py adds 24 tests (no skips; 60 s on a laptop) -> PROVISIONAL 2103.
+# test/ledger/test_hetero_precompute.py (tidal fallback, PR #607): +1 test -> PROVISIONAL 2104.
+EXPECTED_TESTS=2104
 # Outcomes, not just exit status: a collection floor cannot see a test that collects, runs and
 # asserts nothing, and a pytest.skip can quietly absorb a lost gate.  The 13 skips are
 # environment legs -- cupy in test_seeding_reproducibility, device legs in
@@ -757,11 +772,18 @@ EXPECTED_TESTS=2021
 # test/ledger/test_ledger_ospool.py: +9 passes -> PROVISIONAL 1956.
 # test/ledger (pilot CPU pinning): +2 passes -> PROVISIONAL 1958.
 # test/ledger/test_ledger_osg_extr_tides.py (PR #595): +10 passes -> PROVISIONAL 1968.
-# test_fd_mode_grid_crop.py: +6 passes -> PROVISIONAL 1974.
-# test/ledger/test_hetero_precompute.py (tidal rows): +6 passes -> PROVISIONAL 1980.
-# test/ledger/test_hetero_precompute.py (lease settings, refused approximants): +5 passes -> PROVISIONAL 1985.
-# test/ledger/test_hetero_precompute.py (tidal fallback): +1 pass -> PROVISIONAL 1986.
-EXPECTED_PASSED=1986
+# test/ledger speedups: +32 passes; the GPU-only fused test skips within MAX_SKIPPED -> PROVISIONAL 2000.
+# test/ledger speedups, second review: +3 passes -> PROVISIONAL 2003.
+# test_fd_mode_grid_crop.py (PR #602): +6 passes -> PROVISIONAL 2009.
+# test/ledger/test_hetero_precompute.py (lease settings, refused approximants): +5 passes -> PROVISIONAL 2014.
+# test/ledger/test_hetero_precompute.py (tidal rows, PR #601): +6 passes -> PROVISIONAL 2020.
+# test/ledger/test_hetero_modes_precompute.py: +15 passes -> PROVISIONAL 2035.
+# test/ledger heterodyne-modes review: +3 passes -> PROVISIONAL 2038.
+# test/ledger (PR #596): engine count across a resume, station.sub restart: +2 passes -> PROVISIONAL 2040.
+# test/ledger (PR #596): refused start keeps the engine-count record; bad record falls back: +3 passes -> PROVISIONAL 2043.
+# test/ledger/test_ledger_tidal_block.py: +24 passes -> PROVISIONAL 2067.
+# test/ledger/test_hetero_precompute.py (tidal fallback, PR #607): +1 pass -> PROVISIONAL 2068.
+EXPECTED_PASSED=2068
 # PR #382: +1 skip, the CuPy leg of test_cached_matern_gp.py (no GPU on the CI runner).
 # The six solver="gs" tests in test_td_inner_product.py need tdanalysis >= 1.1, which this
 # job does not install, so they skip here; ci.yml's time-domain likelihood step runs them

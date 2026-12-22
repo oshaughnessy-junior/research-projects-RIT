@@ -360,6 +360,9 @@ def test_sky_proposal_2d_gauss_legendre_quadrature_interior_seam_pole_wide():
         integral = _quad_2d_sky_integral(prop.log_q)
         err = abs(integral - 1.0)
         assert err < 1e-8, f"Case {name} failed normalization: integral={integral:.12f}, err={err:.3e}"
+        # The plain sum that a pilot of the fused integrator uses is the same density.
+        ct_p, ph_p, lw_p = prop.sample_network(3000, np.random.default_rng(5), direct=True)
+        assert np.allclose(-math.log(4.0 * math.pi) - lw_p, prop.log_q(ct_p, ph_p), rtol=0, atol=1e-11), name
 
     # Mutation check: truncating image offsets to (-1, 0, 1) on the wide lobe breaks normalization.
     ct_n, ct_w = np.polynomial.legendre.leggauss(64)
@@ -1741,6 +1744,245 @@ def test_stage2_pilot_weights_target_the_prior_times_likelihood():
     assert abs(_z_of_mean(w_mut, 1.0)) > 4.0, "the weight check cannot see a missing p/q factor"
 
 
+def test_the_pilot_shows_a_sign_of_work_after_every_evaluation():
+    """Protects: a slow pilot is not killed as a hung engine.  The supervisor kills an engine whose
+    shard, in-flight file and log all stand still for `engine_idle` seconds; the pilot runs before
+    the lease's first row, so its log must grow with each point's precompute and each likelihood
+    evaluation, and the claim that other engines watch must be fed as often.
+    Oracle: the count of points and evaluations; the supervisor's own reading, inproc.engine_signs, taken at the start of every
+    evaluation, with stdout on the lease log as resident.py sets it.  Regression:
+    run osp1, 2026-12-20, six leases killed after 3600 s inside the pilot."""
+    from RIFT.ledger.inproc import engine_signs
+
+    from RIFT.ledger.backends._sky_proposal import pilot_items_for_lease
+
+    signs, fed = [], []
+    with tempfile.TemporaryDirectory() as d:
+        log, shard = os.path.join(d, "lease.log"), os.path.join(d, "shard.jsonl")
+        keep = sys.stdout
+        with open(log, "w") as fh:
+            sys.stdout = fh
+            try:
+                rows = [(float(i),) for i in range(3)]
+                look = lambda _row: signs.append(engine_signs(shard, log))
+                for lease, plan in ((rows, rows), ([(9.0,)], rows), (rows, [])):         # the three sources of points
+                    items = pilot_items_for_lease(lease, len(lease), plan, 8, look, look, lambda: False, lambda: fed.append(1))
+                assert len(fed) == 9
+                run_pilot(items, lambda _pk, dr: signs.append(engine_signs(shard, log)) or _toy_sphere_logL(dr["ct"], dr["ph"]),
+                          dict(PILOT_DEFAULTS, pilot_draws=4096, pilot_stages=2), 3, np.eye(3), 0.0, progress=lambda: fed.append(2))
+                signs.append(engine_signs(shard, log))
+            finally:
+                sys.stdout = keep
+    assert len(signs) == 16 and len(set(signs)) == 16 and fed == [1] * 9 + [2] * 6, (signs, fed)
+
+
+def test_pilot_points_drawn_ahead_are_each_points_own_draws():
+    """Protects: the threads that make the pilot's draws ahead of its likelihood calls change no
+    draw: evaluation j of a stage gets point j's draws, from that point's seed and, in stage 2, from
+    the stage-1 fit, so the proposal does not depend on the number of cores.
+    Oracle: draw_pilot_point called in turn for each stage and point, with the stage-1 fit of a
+    one-stage pilot of the same seed."""
+    from RIFT.ledger.backends._sky_proposal import draw_pilot_point, pilot_draw_seed
+
+    items, got = [((float(i),), i) for i in range(6)], []
+    st = dict(PILOT_DEFAULTS, pilot_draws=2048)
+    fit = lambda stages, seen: run_pilot(
+        items, lambda i, d: seen.append((i, d)) or _toy_sphere_logL(d["ct"], d["ph"]), dict(st, pilot_stages=stages),
+        11, np.eye(3), 0.0)[0]
+    fit(2, got)
+    first = fit(1, [])
+    assert [i for i, _ in got] == list(range(6)) * 2
+    for j, (i, d) in enumerate(got):
+        want = draw_pilot_point(first if j >= 6 else None, 2048, pilot_draw_seed(11, 1 + j // 6, i, items[i][0]))
+        assert all(np.array_equal(d[n], want[n]) for n in want), j
+
+
+def test_engines_of_a_host_fit_the_pilot_once_and_a_dead_or_stuck_owner_holds_nobody():
+    """Protects: two engines that need the same sky proposal at once make one pilot, and the second
+    uses the first's file; an engine never waits on an owner that is gone, that stands still, or
+    that is on another host, so a claim left by a killed engine costs no more than its own pilot; it
+    does wait on a slow owner that works.  A cancelled engine leaves no claim, an engine whose claim
+    was taken over does not touch the new one, and an engine that claims just after the file was
+    finished uses the file.
+    Oracle: the number of pilots run by two threads that act as the two engines, each with its own
+    backend on one run directory; and, for the ways an owner can fail, a claim file written by hand:
+    a reaped child's pid, this live process under a clock that jumps, and another host's name."""
+    import threading
+
+    from RIFT.ledger.backends import cupy_noloop as cn
+    from RIFT.ledger.backends._sky_proposal import PilotClaim
+
+    prop, diag, _ = _toy_pilot(1, 5)
+    with tempfile.TemporaryDirectory() as run_dir:
+        lease = os.path.join(run_dir, "lease.dat")
+        _controller_lease_file(lease, _lease_grid(3))
+        pilots, names = [], {}
+        gate = threading.Barrier(2)
+
+        def engine(k, on_start=lambda be: None, refit="once"):
+            be = CupyNoLoop2DSkyBackend()
+            be._sky_refit = refit
+            be._pool = types.SimpleNamespace(start_lease=lambda *a, **kw: on_start(be), cancel_lease=lambda: None)
+            be._event_cfg, be._run_dir, be._R_net_cp = {}, run_dir, np.eye(3)
+
+            def fit(_items, progress):
+                pilots.append(k)
+                time.sleep(0.5)
+                progress()
+                be._sky_prop = prop
+                cn.write_json_if_absent(be._artifact_proposal_path(), proposal_artifact(prop, be.fit_settings(), diag))
+                be._load_frozen_sky_proposal_if_present()
+
+            be._pilot_items, be._fit_sky_proposal_from_pilot = (lambda *a: []), fit
+            if k in (0, 1):
+                gate.wait()
+            be.prepare_lease({"lease": lease, "version": 1})
+            names[k] = getattr(be._sky_prop, "source_sha16", None)
+            return be
+
+        threads = [threading.Thread(target=engine, args=(k,)) for k in (0, 1)]
+        [t.start() for t in threads]
+        [t.join(30) for t in threads]
+        assert len(pilots) == 1 and len(set(names.values())) == 1 and set(names) == {0, 1}, (pilots, names)
+        claims = lambda: glob_mod.glob(os.path.join(run_dir, "artifacts", ".*claim"))
+        assert not claims()
+
+        # The file finished between this engine's look and its claim: no second pilot.
+        art = os.path.join(run_dir, "artifacts", "sky_proposal.json")
+        take = PilotClaim.take
+        text = open(art).read()
+        os.remove(art)
+
+        def take_late(self):
+            with open(self.artifact, "w") as fh:
+                fh.write(text)
+            return take(self)
+
+        try:
+            PilotClaim.take = take_late
+            engine(2)
+            by_version = CupyNoLoop2DSkyBackend()
+            by_version._sky_refit, by_version._sky_version = "version", 1
+            text = json.dumps(proposal_artifact(prop, by_version.fit_settings(), diag))
+            kept = engine(4, refit="version")
+        finally:
+            PilotClaim.take = take
+        assert len(pilots) == 1 and names[2] == names[0] and not claims()
+        # Cancelled before the pilot (resident.py's reader thread): no pilot and no claim left.
+        os.remove(art)
+        engine(3, on_start=lambda be: be.notify_cancel())
+        assert len(pilots) == 1 and names[3] is None and not claims()
+
+        # A proposal another engine made is kept for its version: the next lease needs no file.
+        os.remove(kept._artifact_proposal_path())
+        kept.prepare_lease({"lease": lease, "version": 1})
+        assert len(pilots) == 1 and names[4] and kept._sky_prop.source_sha16 == names[4] and not claims()
+
+        # A slow owner, 400 s of the waiter's clock an evaluation, is waited for until its file is there.
+        slow, waiter = (PilotClaim(os.path.join(run_dir, "artifacts", "sky_proposal.v06.json")) for _ in range(2))
+        assert slow.take() and not waiter.take()
+        polls, waiter.POLL = [], 0.0
+
+        def one_evaluation():
+            polls.append(1)
+            slow.progress()
+            if len(polls) == 6:
+                open(slow.artifact, "w").close()
+            return False
+
+        assert waiter.wait(one_evaluation, clock=lambda: 400.0 * len(polls)) is True and len(polls) == 6
+        # Its claim taken over meanwhile, the first owner neither feeds nor removes the new one.
+        with open(slow.path, "w") as fh:
+            fh.write("elsewhere 1\n")
+        slow.progress()
+        slow.release()
+        assert os.path.exists(slow.path) and open(slow.path).read() == "elsewhere 1\n"
+        os.remove(slow.path)
+
+        # A claim seen before its owner wrote its name, or half of it, is one that works.
+        for text in ("", "some-ho"):
+            half, polls = PilotClaim(os.path.join(run_dir, "artifacts", "sky_proposal.v08.json")), []
+            with open(half.path, "w") as fh:
+                fh.write(text)
+            half.POLL = 0.0
+
+            def owner_finishes():
+                polls.append(1)
+                if len(polls) == 4:
+                    open(half.artifact, "w").close()
+                return False
+
+            assert half.wait(owner_finishes, clock=lambda: 0.0) is True and len(polls) == 4 and not half.mine, text
+            os.remove(half.artifact)
+            os.remove(half.path)
+
+        gone = subprocess.Popen([sys.executable, "-c", ""])
+        gone.wait()
+        import socket
+        for host, pid, step, mine in ((socket.gethostname(), gone.pid, 0.0, True),
+                                      (socket.gethostname(), os.getpid(), 400.0, True), ("elsewhere", os.getpid(), 0.0, False)):
+            claim = PilotClaim(os.path.join(run_dir, "artifacts", "sky_proposal.v07.json"))
+            with open(claim.path, "w") as fh:
+                fh.write("%s %d\n" % (host, pid))
+            ticks = iter(range(10))
+            claim.POLL = 0.0
+            assert claim.wait(lambda: False, clock=lambda: step * next(ticks)) is False and claim.mine is mine, (host, pid)
+            os.remove(claim.path)
+
+
+def test_a_claim_that_cannot_be_written_neither_stops_the_pilot_nor_holds_the_others(monkeypatch):
+    """Protects: the claim is a courtesy.  On a full or stale file system the engine that would make it
+    fits all the same, a claim file it could not fill is removed, and a pilot under way survives a sign of
+    work it cannot write, whose claim it still removes at its end.
+    Oracle: OSError (quota, stale handle) raised where Python writes the file; the files left."""
+    import builtins
+    import errno
+
+    from RIFT.ledger.backends._sky_proposal import PilotClaim
+
+    real_open, real_fdopen = builtins.open, os.fdopen
+
+    class Full:
+        """A file whose buffered text fails when it is flushed, as over quota."""
+
+        def __init__(self, fh):
+            self.fh = fh
+
+        def __enter__(self):
+            return self
+
+        def write(self, _text):
+            pass
+
+        def __exit__(self, *_):
+            self.fh.close()
+            raise OSError(errno.EDQUOT, "Disk quota exceeded")
+
+    def stale(*_a, **_k):
+        raise OSError(errno.ESTALE, "Stale file handle")
+
+    with tempfile.TemporaryDirectory() as d:
+        claim, other = (PilotClaim(os.path.join(d, "artifacts", "sky_proposal.json")) for _ in range(2))
+        with monkeypatch.context() as m:
+            m.setattr(os, "fdopen", lambda *a, **k: Full(real_fdopen(*a, **k)))
+            assert claim.take() is True and not claim.mine and not os.path.exists(claim.path)
+        with monkeypatch.context() as m:
+            m.setattr(os, "open", stale)
+            assert claim.take() is True and not claim.mine and not os.path.exists(claim.path)
+
+        assert claim.take() is True and claim.mine
+        before = real_open(claim.path).read()
+        for fails in (lambda f, mode="r", *a, **k: Full(real_open(f, mode)) if "a" in mode else real_open(f, mode, *a, **k), stale):
+            with monkeypatch.context() as m:
+                m.setattr(builtins, "open", fails)
+                claim.progress()
+        assert real_open(claim.path).read() == before and other.take() is False
+        claim.progress()
+        assert len(real_open(claim.path).read()) == len(before) + 1
+        claim.release()
+        assert not os.path.exists(claim.path)
+
+
 def test_pilot_settings_defaults_validation_and_recorded_diagnostics():
     """Protects: the pilot settings a run records are validated and their defaults are the
     measured ones; a record holding a setting name the earlier tree read fails closed instead of
@@ -1996,6 +2238,114 @@ def test_extrinsic_time_and_distance_draws_follow_their_conditional_posterior():
         assert np.allclose(out["lnL_draw"], kd * dref / d_d - 0.5 * rho * (dref / d_d) ** 2, atol=1e-4)
     finally:
         shutil.rmtree(tmpdir, ignore_errors=True)
+
+
+def _mixed_draw_terms(k, tv, seed=4):
+    """(kappa(t), rho) of k draws that need different grids: SNR parameter rho from 1 to 4000,
+    carriers to 900 Hz of the 1024 Hz Nyquist limit, envelopes of 1 to 10 ms and time peaks anywhere in the window.  The first 16 have SNR 60 and
+    a carrier of period 2.375 samples under a wide envelope: where one peak lies midway between nodes a
+    quarter sample apart, and so reads 190 nats low on them, its equal neighbours lie on nodes."""
+    rng = np.random.default_rng(seed)
+    rho = 10.0 ** rng.uniform(0.0, 3.6, k)
+    t0, s_t = rng.uniform(-0.09, 0.09, (k, 1)), 10.0 ** rng.uniform(-3.0, -2.0, (k, 1))
+    x0, f_c = rng.uniform(-0.5, 6.0, k), rng.uniform(0.0, 900.0, (k, 1))
+    rho[:16], x0[:16], f_c[:16], s_t[:16] = 3600.0, 1.0, 2048.0 / 2.375, 0.1
+    t0[:16, 0] = (np.arange(16) / 16.0 + 3.0) / 2048
+    return (rho * x0)[:, None] * np.exp(-0.5 * ((tv - t0) / s_t) ** 2) * np.cos(2.0 * np.pi * f_c * (tv - t0)), rho
+
+
+def test_batched_extrinsic_draws_are_the_one_at_a_time_draws():
+    """Protects: extrinsic_method "batched" changes how a kept draw's time and distance are computed,
+    not what they are, and a row's draws do not depend on the rows drawn beside it.  From the same
+    uniforms the times agree with the default's to round-off (in a cell where the density is nearly
+    flat its inverse CDF is ill-conditioned, and 0.002 of a sample is allowed), a distance within 0.02 of the width of
+    its conditional density (its grid is coarser), and the density's ln integral within 1e-4 nat;
+    alone or beside 11 others a row reads the same, to the last bit of a time.
+    Oracle: reference.  The default code, itself checked against quadrature in the test above, on 12
+    rows of 8 draws (_mixed_draw_terms) that mix upsampling factors from 1 to over 64 (asserted)."""
+    from RIFT.ledger import extrinsic_batch
+    from RIFT.ledger.extrinsic import draw_distance
+
+    d_min, d_max, k, n_rows = 10.0, 1500.0, 8, 12
+    tv = np.arange(-0.1, 0.1 + 0.5 / 2048, 1.0 / 2048)
+    kappa, rho = _mixed_draw_terms(k * n_rows, tv)
+    seen, exact = set(), 0
+    groups = extrinsic_batch._groups
+    tmpdir = tempfile.mkdtemp(prefix="extrb_")
+    try:
+        extrinsic_batch._groups = lambda sizes: seen.update(int(v) for v in sizes) or groups(sizes)
+        lut_path = os.path.join(tmpdir, "lut.npz")
+        _build_synthetic_distmarg_lut(lut_path, dmin=d_min, dmax=d_max)
+        be = _extr_backend(lut_path, d_min, d_max, k, 0)
+        be._extr_lut, be._tvals_cp = validate_cupy_event_config(be._event_cfg), tv
+        slots = [{n: np.full(k, r + 0.5) for n in be._EXTR_NAMES} for r in range(n_rows)]
+        gens = lambda: [np.random.default_rng([r, 5]) for r in range(n_rows)]
+        rngs = gens()
+        got = be._extrinsic_draws_rows(slots, rngs, kappa, rho)
+        for r, rng in enumerate(gens()):
+            s = slice(r * k, (r + 1) * k)
+            be._extr_slots, be._extr_rng, be._extr_batched = slots[r], rng, False
+            be._lnLt_terms = lambda _up, _sl: (tv, kappa[s], rho[s])
+            ref = be._extrinsic_draws(None)
+            assert rng.random() == rngs[r].random()                    # both used the same uniforms
+            be._extr_rng, be._extr_batched = gens()[r], True
+            alone = be._extrinsic_draws(None)
+            assert set(got[r]) == set(ref) and got[r]["ra"] == ref["ra"] == [r + 0.5] * k
+            for name in set(alone) - {"t_s"}:                          # a time may differ in its last bit
+                assert np.allclose(alone[name], got[r][name], rtol=1e-12, atol=1e-16), name
+            moved = np.abs(np.array(got[r]["tgeo"]) - ref["tgeo"])
+            assert np.all(moved < 2e-3 / 2048)
+            exact += int(np.sum(moved < 1e-13))
+            kt = np.array([np.interp(t, tv, kap) for t, kap in zip(ref["tgeo"], kappa[s])])
+            width = 1.0 / np.maximum(np.abs(kt) / np.sqrt(rho[s]), 1.0)
+            assert np.all(np.abs(np.log(np.array(got[r]["dist"]) / np.array(ref["dist"]))) < 0.02 * width)
+            _d, lni = draw_distance(kt, rho[s], d_min, d_max, 1000.0, be._ln_dprior, np.random.default_rng(0))
+            _d, lni_b = extrinsic_batch.draw_distance(kt, rho[s], d_min, d_max, 1000.0, be._ln_dprior, np.full((k, 2), 0.5))
+            assert np.allclose(lni_b, lni, rtol=0, atol=1e-4)
+    finally:
+        extrinsic_batch._groups = groups
+        shutil.rmtree(tmpdir, ignore_errors=True)
+    assert len(seen & {1, 2, 4, 8, 16, 32, 64, 128, 256}) >= 5, seen
+    assert exact >= 0.95 * k * n_rows, exact
+
+
+def test_a_row_keeps_the_time_series_of_its_own_kept_draws():
+    """Protects: with extrinsic_method "batched" the kappa(t) and rho that a row keeps beside its
+    kept draws, taken from the tiles of the row's integral, are those draws' own, and the row and its
+    kept draws are bit for bit those of a row that keeps none.
+    Oracle: analytic.  The toy kernel's terms are functions of the sky point, kappa(t) = ra + t dec
+    and rho = 1 + dec^2, so each kept slot's series follows from its own ra and dec; 8 tiles a row,
+    40 rows, so slots are overwritten by later tiles."""
+    from RIFT.ledger.backends import cupy_noloop as cn
+
+    prop, _diag, _ = _toy_pilot(1, 3)
+    tv, k = np.linspace(-0.1, 0.1, 7), 4
+    rows = {}
+    for batched in (False, True):
+        be = _toy_row_backend(prop, 0.3, 256)
+        toy = be._eval_uploaded_tile
+
+        def eval_tile(_up, ra, dec, *rest):
+            kap = ra[:, None] + tv * dec[:, None]
+            be._distmarg_fn(kap, np.broadcast_to((1.0 + dec * dec)[:, None], kap.shape))
+            return toy(_up, ra, dec, *rest)
+
+        be._eval_uploaded_tile, be._distmarg_fn, be._extr_k = eval_tile, lambda kap, rho: kap, k
+        table = be._distmarg_fn
+        for seed in range(40):
+            be._extr_slots, be._extr_rng = None, np.random.default_rng([seed, cn._EXTR_STREAM])
+            if batched:
+                with be._tile_terms_kept():
+                    row = be._integrate_2d_sky_tiled(None, seed, 2048)
+                assert be._distmarg_fn is table and be._tile_terms is None
+                sl = be._extr_slots
+                assert np.array_equal(sl["kappa"], sl["ra"][:, None] + tv * sl["dec"][:, None])
+                assert np.array_equal(sl["rho"], 1.0 + sl["dec"] ** 2)
+            else:
+                row = be._integrate_2d_sky_tiled(None, seed, 2048)
+            rows[batched, seed] = (row[:3] + row[4:], {n: list(be._extr_slots[n]) for n in be._EXTR_NAMES})
+    for seed in range(40):
+        assert rows[True, seed] == rows[False, seed]
 
 
 # ---------------------------------------------------------------------------
