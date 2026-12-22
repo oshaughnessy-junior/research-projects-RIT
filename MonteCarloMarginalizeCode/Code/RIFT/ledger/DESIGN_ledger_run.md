@@ -169,7 +169,18 @@ setting changes the rows, and both options are engine settings, refused on a res
 names other values.
 
 It covers sampled phase, time-independent U and V, the `nearest`, `cubic` (with a Q
-pregrid) and `sinc` stencils and the Simpson or trapezoid time rule, and refuses the rest.
+pregrid) and `sinc` stencils and the Simpson, trapezoid or bandlimited time rule. It refuses peak-local.
+
+For `--resident-integrator fused --resident-time-quadrature bandlimited` the third
+kernel returns the real correlation on the original grid. The NoLoop bandlimited
+rule classifies each draw and uses reflected FFT refinement on the same closed
+window. The GPU distance kernel evaluates both grids with the fixed-grid
+interpolator. This path keeps the original self term, time spacing and Simpson
+rule for resolved draws. It does not prune angular draws or prescribe a fixed
+upsampling factor. The FFT batches stay within one intrinsic row so that replay
+does not depend on its neighbours. The initial pass processes up to four rows
+at a time with up to 16384 draws per row. Account for the additional correlation
+and transform arrays when sizing workers.
 If a call of K rows raises an exception, the worker frees that call's memory, runs its first
 row alone and the rest of the lease one row per call. A failure that belongs to one row's
 point then stops the worker at that row and is charged to it. A failure of the device or of

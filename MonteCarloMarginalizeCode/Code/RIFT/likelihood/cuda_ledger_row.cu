@@ -257,6 +257,50 @@ FN void mix_group(const Run *P, int tid, int nt, double *sh, const cplx *Q, int 
   }
 }
 
+/* Shared by the fixed grid and the reflected, refined grid. */
+FN double distance_value(const Run *P, double kappa, double b, double ib, double q,
+                         const double *Tl, const double *Th) {
+  const double x0 = kappa * ib;
+  const double xc = fmin(P->xmax, fmax(P->xmin, x0));
+  const double s = asinh(P->sqrt_bmax * (x0 - P->xmin)) - asinh(P->sqrt_bmax * (P->xmax - x0));
+  const double im = (s - P->lut_s0) * P->lut_ids, ilo = floor(im), ihi = ceil(im);
+  double v = -INFINITY;
+  if (s > P->lut_s0 && s < P->lut_smax && ilo >= 0.0 && ihi < (double)P->lut_ns) {
+    const int il = (int)ilo, ih = (int)ihi;
+    const double p = im - ilo;
+    v = b * xc * (x0 - 0.5 * xc)
+      + (1.0 - p) * (1.0 - q) * Tl[il] + p * (1.0 - q) * Tl[ih] + (1.0 - p) * q * Th[il] + p * q * Th[ih];
+  }
+  return v;
+}
+
+/* One draw per block. The caller supplies one time-independent self term per draw. */
+#ifdef LEDGER_HOST
+void distance_grid(const Run *P, const double *lut, const double *kappa, const double *self,
+                   int rows, int cols, double *out) {
+  const int tid = 0, nt = 1;
+  for (int row = 0; row < rows; ++row) {
+#else
+extern "C" __global__ void distance_grid(const Run *P, const double *lut, const double *kappa,
+                                         const double *self, int rows, int cols, double *out) {
+  const int tid = threadIdx.x, nt = blockDim.x;
+  for (int row = blockIdx.x; row < rows; row += gridDim.x) {
+#endif
+    const double rho = self[row];
+    /* the distance table's row for this rho; its two neighbours in t are fixed for the draw */
+    const double b = rho, t = asinh(fmax(b, 0.0) / P->bref), jm = (t - P->lut_t0) * P->lut_idt;
+    const double jlo = floor(jm), jhi = ceil(jm);
+    const int row_ok = b > 0.0 && t >= P->lut_t0 && t < P->lut_tmax && jlo >= 0.0 && jhi < (double)P->lut_nt;
+    const int jl = row_ok ? (int)jlo : 0, jh = row_ok ? (int)jhi : 0;
+    const double q = jm - (double)jl, ib = row_ok ? 1.0 / b : 0.0;
+    const double *Tl = lut + (size_t)jl * P->lut_ns, *Th = lut + (size_t)jh * P->lut_ns;
+    for (int i = tid; i < cols; i += nt) {
+      const size_t j = (size_t)row * cols + i;
+      out[j] = row_ok ? distance_value(P, kappa[j], b, ib, q, Tl, Th) : -INFINITY;
+    }
+  }
+}
+
 /* ln of the time integral of one draw, from its c[ndet][ncf].  Thread tid of nt; sh is the threads'
    shared scratch: w (ndet ntaps), kap (nseg), red (nt).  The window is done in pieces of nseg
    samples, which bounds sh whatever the window's length.  With kout, the summed data term kappa(t)
@@ -291,17 +335,7 @@ FN double lnL_one(const Run *P, int tid, int nt, double *sh, const double *wt, c
     }
     double m = -INFINITY;
     for (int i = tid; i < ns; i += nt) {
-      const double x0 = kap[i] * ib;
-      const double xc = fmin(P->xmax, fmax(P->xmin, x0));
-      const double s = asinh(P->sqrt_bmax * (x0 - P->xmin)) - asinh(P->sqrt_bmax * (P->xmax - x0));
-      const double im = (s - P->lut_s0) * P->lut_ids, ilo = floor(im), ihi = ceil(im);
-      double v = -INFINITY;
-      if (s > P->lut_s0 && s < P->lut_smax && ilo >= 0.0 && ihi < (double)P->lut_ns) {
-        const int il = (int)ilo, ih = (int)ihi;
-        const double p = im - ilo;
-        v = b * xc * (x0 - 0.5 * xc)
-          + (1.0 - p) * (1.0 - q) * Tl[il] + p * (1.0 - q) * Tl[ih] + (1.0 - p) * q * Th[il] + p * q * Th[ih];
-      }
+      const double v = distance_value(P, kap[i], b, ib, q, Tl, Th);
       kap[i] = v;
       if (v > m) m = v;
     }
