@@ -63,3 +63,16 @@ def test_o4d_hyperprior_option_remains_unsupported(tmp_path):
     result, _ = run_cip(tmp_path, ["--using-eos-for-prior"])
     assert result.returncode == 2, result.stdout + result.stderr
     assert "unrecognized arguments: --using-eos-for-prior" in result.stderr
+
+
+@pytest.mark.parametrize("extra,message", [
+    (["--fit-load-gp", "old.pkl"], "fresh fits only"),
+    (["--fit-save-gp", "new.pkl"], "fresh fits only"),
+    (["--fit-load-quadratic", "old.h5"], "fresh fits only"),
+    (["--fit-uncertainty-added"], "does not support --fit-uncertainty-added"),
+])
+def test_periodic_gp_rejects_incompatible_options(tmp_path, extra, message):
+    result, _ = run_cip(tmp_path, ["--fit-method", "gp-periodic", *extra])
+    assert result.returncode == 2, result.stdout + result.stderr
+    assert message in result.stderr
+    assert "FileNotFoundError:" not in result.stderr

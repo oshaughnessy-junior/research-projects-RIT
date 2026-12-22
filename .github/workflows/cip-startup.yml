@@ -31,12 +31,14 @@ jobs:
         run: |
           sudo apt-get update && sudo apt-get install -y libgsl-dev swig
           python -m pip install --upgrade pip
-          python -m pip install -r requirements.txt
+          # O4c uses the one-argument EOS family constructor from LALSuite 7.
+          python -m pip install -r requirements.txt 'lalsuite<8'
           python -m pip install --editable . pytest
       - name: Run real CIP startup and EOS validation regressions
         run: |
           python -m pytest -q \
             MonteCarloMarginalizeCode/Code/test/test_cip_startup.py \
+            MonteCarloMarginalizeCode/Code/test/interpolators/test_periodic_gp.py \
             MonteCarloMarginalizeCode/Code/test/test_assign_param_spin_order.py \
             MonteCarloMarginalizeCode/Code/test/test_lalsim_eos_compat.py \
             MonteCarloMarginalizeCode/Code/test/test_convert_coordinates_source_redshift.py \
@@ -75,7 +77,9 @@ jobs:
       - name: Run RIFT calibration-source conditioning and epoch regressions
         run: |
           python -m pip install bilby
-          python -m pip install --build-constraint .travis/pyseobnr-build-constraints.txt pyseobnr
+          # pygsl_lite wrappers retain the Python2 integer name. Scope its
+          # Python3 alias to this dependency build.
+          CFLAGS="${CFLAGS:+$CFLAGS }-DPyInt_FromLong=PyLong_FromLong" python -m pip install --build-constraint .travis/pyseobnr-build-constraints.txt pyseobnr
           python -m pytest -q \
             MonteCarloMarginalizeCode/Code/test/test_calmarg_source_conditioning_epoch.py \
             MonteCarloMarginalizeCode/Code/test/test_calmarg_rift_source.py
