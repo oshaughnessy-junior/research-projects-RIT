@@ -165,12 +165,12 @@ On a 512 s binary neutron star the build takes 9 s and a row 0.009 s, against 4.
 RIFT's precompute (RIFT_roboto_paper `analyses/alvey_speedups_20261219`).
 
 `rift-run` accepts only the approximants whose rows were compared with RIFT's
-(`HETERO_APPROX`). Each row keeps the reference's epoch, while RIFT places every
+(`HETERO_APPROX`, any case). A row made from summary data keeps the reference's epoch, while RIFT places every
 waveform's peak at t = 0 to the nearest sample. A row can therefore arrive a whole number
 of samples from RIFT's, which moves kept geocentre times by the same amount. Use
 `--resident-time-quadrature peak-local` or `bandlimited` with the heterodyne: under the
 default an odd offset can change a row by up to ln 2 when the peak is narrower than a
-sample.
+sample, and `rift-run` warns.
 
 Tidal priors are supported for IMRPhenomD_NRTidalv2. A tidal waveform is tapered to zero
 at its merger frequency, which falls as the deformability rises, so the reference is the
