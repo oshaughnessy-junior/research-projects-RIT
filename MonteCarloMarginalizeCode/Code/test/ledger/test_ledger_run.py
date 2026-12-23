@@ -473,6 +473,48 @@ def test_the_freeze_waits_for_the_newest_versions_own_rows(scale, frozen):
         assert not adapt.frozen([passed_psi, dict(passed_psi, **info)])
 
 
+def test_a_refit_on_a_frozen_round_weighs_each_version_by_its_draws():
+    """Protects: a fit on rows of versions that made unequal draws (a refit on a final stage's frozen
+    round, make_final `refit_from`) weighs them by p L / psi with psi the draw-weighted mixture, so
+    the weighted rows represent the target.  Oracle: analytic.  The target is the fake engine's
+    N(MU, COV); 1500 rows come from a wide proposal about MU and 20000 from a narrow one 0.7 sd high in
+    mc.  The fit's weighted mean of mc (t_loc) must lie within 0.1 sd of MU; psi with equal version
+    weights puts it 0.30 sd high (measured on 6 seeds; the scatter with counts is 0.015 sd)."""
+    import types
+    box = Box.from_json(fake_engine.BOX)
+    mu, cov = fake_engine.MU, fake_engine.COV
+    sd, chol = np.sqrt(np.diag(cov)), np.linalg.cholesky(fake_engine.COV)
+    high = mu + [0.7 * sd[0], 0, 0, 0]
+    wide = proposal.BlockProposal.from_covariances([1.0], [mu], [4 * cov], mu, 4 * cov, a=0.1, seed=100)
+    narrow = proposal.BlockProposal.from_covariances([1.0], [high], [0.36 * cov], high, 4 * cov, a=0.1, seed=200)
+    hist = []
+    for prop, n, kind in ((wide, 1500, "learn"), (narrow, 20000, "frozen")):
+        b = np.array([prop.draw(0, i)[0] for i in range(n)])
+        ln_p = box.ln_prior_A(b)
+        ok = np.isfinite(ln_p)
+        ln_t = np.logaddexp(proposal.ln_normal(b, mu, chol), proposal.ln_normal(b * [1, -1, 1, 1], mu, chol))
+        lnl = np.where(ok, ln_t - np.where(ok, ln_p, 0.0), np.nan)
+        lnl[-50:] = np.nan                          # rows a killed lease left missing: out of rows and count
+        lnl[:30] = -np.inf                          # failed rows: weight zero, and counted as draws
+        hist.append(dict(plan=dict(a=b, ok=ok), lnl=lnl, prop=prop, kind=kind))
+    run = types.SimpleNamespace(box=box, cfg=dict(controller.DEFAULTS))
+    seen = []
+    real = adapt_next = controller.adapt.next_version
+
+    def spy(*args, **kw):
+        seen.append(kw.get("counts"))
+        return real(*args, **kw)
+    controller.adapt.next_version = spy
+    try:
+        refit = controller.fit_next(run, hist)[0]
+        learning = controller.fit_next(run, [dict(h, kind="learn") for h in hist])[0]
+    finally:
+        controller.adapt.next_version = adapt_next
+    assert seen == [[1450, 19950], None]
+    assert abs(refit.t_loc[0] - mu[0]) < 0.1 * sd[0], (refit.t_loc[0] - mu[0]) / sd[0]
+    assert (learning.t_loc[0] - mu[0]) > 0.2 * sd[0]     # equal weights: the bias the counts remove
+
+
 def test_each_line_of_the_stop_rule_can_refuse():
     """Protects: the stop needs each of n_eff, the ln Z error, the tail index, the stream check, the
     smallest bin count and the failed-row limit, each at its stated threshold.  Oracle: analytic.  One threshold at a
@@ -1209,6 +1251,106 @@ def test_a_final_stage_extends_the_frozen_round_with_extrinsic_draws_and_leaves_
     assert not os.path.exists(os.path.join(bare, "extrinsic_posterior_samples.dat"))
     frozen = sum(1 for k in rows_p if k[0] == first["version"])
     assert controller.Run(bare).ledger()[1]["repeats"] <= frozen
+
+
+def test_a_refit_final_stage_fits_on_a_stopped_stage_and_runs_a_new_frozen_round(tmp_path, monkeypatch):
+    """Protects: `rift-run final --refit-from STAGE` copies STAGE's rows, fits one more version on
+    all of them, certifies a new frozen round drawn from that version alone, and leaves the run and
+    STAGE unchanged; `verify` refits the new version from the copied rows (a changed copied row fails
+    it); a directory that is not a final stage of the run, or a stage that has refitted, is refused.
+    Oracle: analytic (E[mc] = MU_mc; distance - 100 mc has sd 30); and differential: every copied
+    row is STAGE's, bit for bit."""
+    parent, stage, refit = str(tmp_path / "run"), str(tmp_path / "final"), str(tmp_path / "refit")
+    cmd, env = _command(parent)
+    assert run_bounded(cmd, env=env).returncode == 0
+    env = dict(env, LEDGER_FAKE_EXTRINSIC="3")
+    final = [sys.executable, "-B", RIFT_RUN, "final", "--run-dir", parent, "--target-n-eff", "1500"]
+    assert run_bounded(final + ["--final-dir", stage], env=env).returncode == 0
+    lost = sorted(glob.glob(os.path.join(stage, "ledger", "shard-*.jsonl")))[-1] + ".inflight"
+    open(lost, "w").write("{}\n")                  # a lease the source lost: its marker is not copied
+
+    def tree(d):
+        return {os.path.relpath(os.path.join(r, f), d): controller.sha256_file(os.path.join(r, f))
+                for r, _, fs in os.walk(d) for f in fs}
+    before = {d: tree(d) for d in (parent, stage)}
+    old = json.load(open(os.path.join(stage, "certificate.json")))
+
+    out = run_bounded(final + ["--final-dir", refit, "--refit-from", stage], env=env, capture_output=True, text=True)
+    assert out.returncode == 0, out.stdout[-2000:] + out.stderr[-2000:]
+    assert before == {d: tree(d) for d in before}                # the run and the source are unchanged
+    made = str(tmp_path / "made_only")              # as made, before a supervisor runs on it
+    controller.make_final(parent, made, 1500.0, {}, refit_from=stage)
+    assert os.path.exists(lost) and not glob.glob(os.path.join(made, "ledger", "*.inflight"))
+    cert = json.load(open(os.path.join(refit, "certificate.json")))
+    v = old["version"] + 1
+    assert cert["certified"] and cert["version"] == v and cert["estimate"]["n_eff"] >= 1500
+    assert cert["config"]["refit_of"]["stage"] == os.path.abspath(stage)
+    assert cert["config"]["final_of"]["certificate_sha256"] == old["config"]["final_of"]["certificate_sha256"]
+    art = controller.Run(refit).artifacts()[-1]
+    assert art["version"] == v and art["kind"] == "frozen"
+    rows_s, rows_r = controller.Run(stage).ledger()[0], controller.Run(refit).ledger()[0]
+    assert all(rows_r[k] == r for k, r in rows_s.items())
+    assert {k[0] for k in set(rows_r) - set(rows_s)} == {v}
+    dat = np.genfromtxt(os.path.join(refit, "extrinsic_posterior_samples.dat"), names=True)
+    n_eff = cert["estimate"]["n_eff"]
+    assert abs(dat["mc"].mean() - fake_engine.MU[0]) < 4 * fake_engine.SD[0] / np.sqrt(n_eff)
+    resid = dat["distance"] - fake_engine.EXTR_SLOPE * dat["mc"]
+    assert abs(resid.std() / fake_engine.EXTR_SD - 1) < 0.1, resid.std()
+    status, res = verify_as(refit, "cli")
+    assert status == 0 and [f["same_bytes"] for f in res["fits"]][-1] is True, res
+
+    off, off_log = str(tmp_path / "final_off"), str(tmp_path / "final_off_log")
+    shutil.copytree(stage, off)
+    head = json.load(open(os.path.join(off, "HEAD.json")))
+    open(os.path.join(off, "HEAD.json"), "w").write(json.dumps(dict(head, state="FAILED", reason=controller.OFF_REASON)))
+    shutil.copytree(stage, off_log)                 # the same, found only in a log no supervisor read
+    with open(sorted(glob.glob(os.path.join(off_log, "logs", "*.log*")))[-1], "a") as f:
+        f.write(inproc.OFF_NOLOOP[0] + "\n")
+    for source, why in ((parent, "not a final stage"), (refit, "refitted already"), (off, "NoLoop"),
+                        (off_log, "NoLoop")):
+        bad = str(tmp_path / ("bad_" + os.path.basename(source)))
+        with pytest.raises(SystemExit, match=why):
+            controller.make_final(parent, bad, 1500.0, {}, refit_from=source)
+        assert not os.path.exists(bad)
+    with open(os.path.join(stage, "ctl", "lock"), "a") as lock:     # the source's supervisor is running
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        with pytest.raises(SystemExit, match="is running"):
+            controller.make_final(parent, str(tmp_path / "bad_running"), 1500.0, {}, refit_from=stage)
+    assert not os.path.exists(str(tmp_path / "bad_running"))
+    ticket = os.path.join(stage, "spool", "open", "lease-v99-n0000.json")   # a spool pilot's lease is open
+    os.makedirs(os.path.dirname(ticket))
+    open(ticket, "w").write("{}")
+    with pytest.raises(SystemExit, match="spool leases"):
+        controller.make_final(parent, str(tmp_path / "bad_spool"), 1500.0, {}, refit_from=stage)
+    os.remove(ticket)
+
+    # A supervisor killed hard: its record of engines stays, and one engine is still running here.
+    import socket
+    recs = os.path.join(stage, "ctl", "engines.json")
+    lease = os.path.join(stage, "leases", "lease-v99-n0001.dat")
+    engine = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(120)", lease], start_new_session=True)
+    monkeypatch.setenv("COLUMNS", "80")            # Linux ps cuts its lines at COLUMNS, and the lease path is past it
+    try:
+        open(recs, "w").write(json.dumps([dict(host=socket.gethostname(), pgid=engine.pid, lease=lease)]))
+        with pytest.raises(SystemExit, match="engines its supervisor left are alive"):
+            controller.make_final(parent, str(tmp_path / "bad_orphan"), 1500.0, {}, refit_from=stage)
+        open(recs, "w").write(json.dumps([dict(host="another-host", pgid=1, lease=lease)]))
+        with pytest.raises(SystemExit, match="cannot be checked from here"):
+            controller.make_final(parent, str(tmp_path / "bad_away"), 1500.0, {}, refit_from=stage)
+    finally:
+        engine.kill()
+        engine.wait()
+    open(recs, "w").write(json.dumps([dict(host=socket.gethostname(), pgid=engine.pid, lease=lease)]))
+    controller.make_final(parent, str(tmp_path / "orphan_gone"), 1500.0, {}, refit_from=stage)   # it has stopped
+    os.remove(recs)
+
+    # A copied row of the frozen round changed: version v is no longer the fit of the rows in hand.
+    shard = sorted(glob.glob(os.path.join(refit, "ledger", "shard-v%02d-*.jsonl" % old["version"])))[0]
+    lines = open(shard).read().split("\n")
+    rec = json.loads(lines[0])
+    open(shard, "w").write("\n".join([json.dumps(dict(rec, lnL=rec["lnL"] + 3.0))] + lines[1:]))
+    status, res = verify_as(refit, "cli")
+    assert status == 1 and res["fits"][-1]["same_bytes"] is False
 
 
 def test_reported_parameters_and_the_prior_density():
