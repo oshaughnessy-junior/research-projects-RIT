@@ -229,21 +229,25 @@ def _reap_orphans(run_dir):
     for rec in json.load(open(path)):
         if rec.get("host") != socket.gethostname():
             continue
-        try:
-            args = subprocess.run(["ps", "-p", str(rec["pgid"]), "-o", "args="], capture_output=True, text=True).stdout
-        except OSError:
-            continue
-        if rec.get("resident"):
-            rd = rec.get("run_dir", "")
-            match = bool(rd) and "--run-dir" in args and (rd in args or shlex.quote(rd) in args)
-        else:
-            match = rec["lease"] in args
-        if match:
+        if orphan_alive(rec):
             try:
                 os.killpg(rec["pgid"], signal.SIGKILL)
             except OSError:
                 pass
     os.remove(path)
+
+
+def orphan_alive(rec):
+    """Is the engine of a ctl/engines.json record still running on this host: its process-group
+    leader alive, with the record's lease path (or run_dir, for resident workers) in its command line."""
+    try:
+        args = subprocess.run(["ps", "-p", str(rec["pgid"]), "-o", "args="], capture_output=True, text=True).stdout
+    except OSError:
+        return False
+    if rec.get("resident"):
+        rd = rec.get("run_dir", "")
+        return bool(rd) and "--run-dir" in args and (rd in args or shlex.quote(rd) in args)
+    return rec["lease"] in args
 
 
 def _record_lost_leases(run_dir):

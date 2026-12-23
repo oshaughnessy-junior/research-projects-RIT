@@ -561,8 +561,9 @@ def _hold_stopped_source(source):
     """The locks of a refit's source, held while its rows are read and copied; refuses a source that
     is running or whose rows include any from an engine off the NoLoop likelihood.
     Running: the inproc supervisor holds ctl/lock, the OSPool station ctl/station.lock (each tried
-    only if it exists, opened read-only, so the source is not changed), and the spool transport has
-    leases in spool/open or spool/claimed.  Off NoLoop: HEAD says so, or a log line says so that no
+    only if it exists, opened read-only, so the source is not changed), engines a killed supervisor
+    left are alive (ctl/engines.json; on another host they cannot be checked, which refuses too), and
+    the spool transport has leases in spool/open or spool/claimed.  Off NoLoop: HEAD says so, or a log line says so that no
     supervisor read (one killed before its scan); both are read again under the locks."""
     from . import inproc
     name = source.path
@@ -578,6 +579,21 @@ def _hold_stopped_source(source):
                 fcntl.flock(f, fcntl.LOCK_EX | fcntl.LOCK_NB)
             except BlockingIOError:
                 raise SystemExit("rift-run final: %s is running (%s is held); stop it before a refit" % (name, path))
+        # A supervisor killed hard releases its lock, but the engines it started may still write
+        # rows (inproc._reap_orphans kills them at the next start on their host).  Its record of them,
+        # ctl/engines.json, is removed on every clean exit.
+        recs_path = source.p("ctl", "engines.json")
+        if os.path.exists(recs_path):
+            recs, here = json.load(open(recs_path)), socket.gethostname()
+            live = [r for r in recs if r.get("host") == here and inproc.orphan_alive(r)]
+            away = sorted(set(str(r.get("host")) for r in recs if r.get("host") != here))
+            if live:
+                raise SystemExit("rift-run final: %s is running: %d engines its supervisor left are alive on this host "
+                                 "(first pgid %s); stop them before a refit" % (name, len(live), live[0].get("pgid")))
+            if away:
+                raise SystemExit("rift-run final: %s was left by a supervisor that did not exit, with engines on %s, "
+                                 "which cannot be checked from here; start the source once on that host (its start "
+                                 "stops them) before a refit" % (name, ", ".join(away)))
         leases = [n for d in ("open", "claimed") for n in glob.glob(source.p("spool", d, "*.json"))]
         if leases:
             raise SystemExit("rift-run final: %s is running (%d spool leases open or claimed, first %s); stop it "
