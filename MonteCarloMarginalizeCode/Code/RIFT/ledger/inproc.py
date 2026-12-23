@@ -268,8 +268,8 @@ def _reap_orphans(run_dir):
 def orphan_alive(rec):
     """Is the engine of a ctl/engines.json record still running on this host: its process-group
     leader alive, with the record's lease path (or run_dir, for resident workers) in its command line."""
-    try:
-        args = subprocess.run(["ps", "-p", str(rec["pgid"]), "-o", "args="], capture_output=True, text=True).stdout
+    try:                    # -ww: with COLUMNS set, Linux ps cuts the command line, and the path is lost
+        args = subprocess.run(["ps", "-ww", "-p", str(rec["pgid"]), "-o", "args="], capture_output=True, text=True).stdout
     except OSError:
         return False
     if rec.get("resident"):

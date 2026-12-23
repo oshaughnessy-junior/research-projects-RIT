@@ -1253,7 +1253,7 @@ def test_a_final_stage_extends_the_frozen_round_with_extrinsic_draws_and_leaves_
     assert controller.Run(bare).ledger()[1]["repeats"] <= frozen
 
 
-def test_a_refit_final_stage_fits_on_a_stopped_stage_and_runs_a_new_frozen_round(tmp_path):
+def test_a_refit_final_stage_fits_on_a_stopped_stage_and_runs_a_new_frozen_round(tmp_path, monkeypatch):
     """Protects: `rift-run final --refit-from STAGE` copies STAGE's rows, fits one more version on
     all of them, certifies a new frozen round drawn from that version alone, and leaves the run and
     STAGE unchanged; `verify` refits the new version from the copied rows (a changed copied row fails
@@ -1329,6 +1329,7 @@ def test_a_refit_final_stage_fits_on_a_stopped_stage_and_runs_a_new_frozen_round
     recs = os.path.join(stage, "ctl", "engines.json")
     lease = os.path.join(stage, "leases", "lease-v99-n0001.dat")
     engine = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(120)", lease], start_new_session=True)
+    monkeypatch.setenv("COLUMNS", "80")            # Linux ps cuts its lines at COLUMNS, and the lease path is past it
     try:
         open(recs, "w").write(json.dumps([dict(host=socket.gethostname(), pgid=engine.pid, lease=lease)]))
         with pytest.raises(SystemExit, match="engines its supervisor left are alive"):
