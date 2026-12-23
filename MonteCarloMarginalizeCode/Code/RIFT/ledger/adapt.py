@@ -3,13 +3,15 @@
 On block A (d = 4), with every earlier version drawn in equal number:
 
     psi   = mean over earlier versions of their densities
+            (with `counts`, the draws each version made: their mixture weighted by those counts)
     w     = (p Lhat / psi)^beta, beta the largest value <= 1 with n_eff >= 5 d (d + 3) / 2
     g     = Gaussian mixture, at most 4 components by BIC, fitted to the rows with weights w
     t     = Student-t, 4 degrees of freedom, centre and 1.5^2 x covariance of the weighted rows
     a     = one EM step on the mixture weight of t, kept in [0.1, 0.5]
 
 The proposal is frozen when beta = 1 on two consecutive fits and the tail index of
-p Lhat / psi is below 0.7.  Rows of a frozen version never enter a fit.
+p Lhat / psi is below 0.7.  Rows of a frozen version enter a fit only in a final stage made
+with a refit (controller.make_final, `refit_from`).
 
 psi mixes every earlier version, including broad early ones, so its tail can pass while the newest
 fit is narrower and misses part of the posterior (GWTC-3 low-mass events: k-hat 0.22 against psi,
@@ -66,15 +68,27 @@ def weighted_gmm(x, w, k, seed, floor):
     return pi, mu, cov, ll
 
 
-def ln_psi(props, a):
-    return special.logsumexp([p.ln_q(a) for p in props], axis=0) - np.log(len(props))
+def ln_psi(props, a, counts=None):
+    """ln of the density the pooled rows were drawn from.  Without `counts` every version is taken
+    to have made the same number of draws (learning versions do).  With `counts`, the draws each
+    version made, the versions are weighted by them: a final stage's frozen round outnumbers the
+    learning versions by a hundred times or more."""
+    if counts is None:
+        return special.logsumexp([p.ln_q(a) for p in props], axis=0) - np.log(len(props))
+    counts = np.asarray(counts, dtype=float)
+    if counts.shape != (len(props),) or np.any(counts <= 0):
+        raise ValueError("counts must give a positive draw count for each of the %d versions, got %r"
+                         % (len(props), counts.tolist()))
+    ln_c = np.log(counts / counts.sum())
+    return special.logsumexp([p.ln_q(a) + c for p, c in zip(props, ln_c)], axis=0)
 
 
-def next_version(a, ln_pl, props, seed, coords="mc"):
-    """a: block-A rows of every learning version, inside the support.  ln_pl: ln p(A) + ln Lhat.
+def next_version(a, ln_pl, props, seed, coords="mc", counts=None):
+    """a: block-A rows of every version fitted on, inside the support.  ln_pl: ln p(A) + ln Lhat.
     coords "mc" fits the mixture on block A; "mu" on u = (mu1, delta, mu2, s2z) (mu_coords), where
-    the same weighted rows represent the same target.  Returns the proposal and a record of the fit."""
-    ln_w = ln_pl - ln_psi(props, a)
+    the same weighted rows represent the same target.  `counts`: the draws each version made, when
+    they differ (ln_psi).  Returns the proposal and a record of the fit."""
+    ln_w = ln_pl - ln_psi(props, a, counts)
     beta = temper(ln_w)
     w = np.exp(beta * (ln_w - ln_w.max()))
     n_fit = w.sum() ** 2 / np.sum(w ** 2)

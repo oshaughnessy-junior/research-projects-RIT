@@ -9,13 +9,15 @@
     rift-run --transport ospool --run-dir DIR ... --fleet N [--station-for SECONDS]
     rift-run ospool-submit --run-dir DIR --fleet N --image IMAGE [--event-bundle URL] [--ship-code]
     rift-run ospool-pilot --run-dir WORK [--event-dir DIR] [--engines G] [--budget SECONDS]
-    rift-run final --run-dir DIR --final-dir FINAL --target-n-eff N [--resident-extrinsic-draws K]
+    rift-run final --run-dir DIR --final-dir FINAL --target-n-eff N [--resident-extrinsic-draws K] [--refit-from STAGE]
 
 `final` starts, or resumes, a final stage of the certified run DIR in FINAL: a copy of DIR
 whose frozen round is extended, with extrinsic draws, until n_eff reaches N; then FINAL holds
 its own certificate, tables and extrinsic_posterior_samples.dat.  Without that last table the
 stage fails (exit 4) and is not certified.  --set takes only the settings of how the round grows
-(RIFT.ledger.controller.FINAL_SETTINGS).  DIR is not changed.
+(RIFT.ledger.controller.FINAL_SETTINGS).  DIR is not changed.  With --refit-from, STAGE is a
+final stage of DIR that has stopped: FINAL copies its rows, fits one more version on all of them,
+and runs a new frozen round from that version alone (controller.make_final).  STAGE is not changed.
 
 The first form creates DIR on first use and resumes it afterwards.  It reads the prior
 box from the last line of the posterior arguments, runs learning versions from the prior
@@ -233,6 +235,8 @@ def parse():
     ap.add_argument("--replay-keys", type=int, default=64)
     ap.add_argument("--final-dir", help="final: the final stage's run directory (made at the first call)")
     ap.add_argument("--target-n-eff", type=float, help="final: the n_eff the extended frozen round must reach")
+    ap.add_argument("--refit-from", help="final, first call: a stopped final stage of --run-dir whose rows the new "
+                    "stage copies and fits a new frozen version on; the new round draws from that version")
     return ap.parse_args()
 
 
@@ -463,13 +467,13 @@ def start_final(opts):
                              "write its extrinsic posterior; it needs a run of --resident-backend cupy-noloop-2dsky"
                              % opts.run_dir)
         overrides = dict(kv.split("=", 1) for kv in opts.set)
-        controller.make_final(opts.run_dir, opts.final_dir, opts.target_n_eff, overrides, update)
+        controller.make_final(opts.run_dir, opts.final_dir, opts.target_n_eff, overrides, update, opts.refit_from)
         from RIFT.ledger import inproc
         rec = inproc.read_engine_record(opts.run_dir)     # the stage starts as the run last ran; not its lock
         if rec:
             os.makedirs(os.path.join(opts.final_dir, "ctl"), exist_ok=True)
             inproc.write_engine_record(opts.final_dir, *rec)
-    elif opts.target_n_eff or opts.set:
+    elif opts.target_n_eff or opts.set or opts.refit_from:
         raise SystemExit("rift-run final: %s has started; its settings are fixed" % opts.final_dir)
     opts.run_dir, opts.command, opts.set = opts.final_dir, "run", []
 

@@ -405,15 +405,24 @@ def load_history(run, arts, rows, head=None):
 
 
 def fit_next(run, hist):
-    """hist: closed learning versions, oldest first."""
-    a, ln_pl = [], []
+    """hist: closed versions, oldest first: learning versions, and in a refit (make_final,
+    `refit_from`) the frozen version last.  With a frozen version the versions made unequal draws,
+    and psi weighs each by the draws it has in hand: those with a row, failed ones included, and
+    those outside the support.  A draw whose row is missing is left out of both the rows and the
+    count; the rows a killed lease leaves missing are the last indices of a stream, chosen by
+    position and not by their values."""
+    a, ln_pl, seen = [], [], []
     for h in hist:
         sel = h["plan"]["ok"] & np.isfinite(h["lnl"])
         a.append(h["plan"]["a"][sel])
         ln_pl.append(run.box.ln_prior_A(h["plan"]["a"][sel]) + h["lnl"][sel])
+        seen.append(int((~h["plan"]["ok"]).sum() + (h["plan"]["ok"] & ~np.isnan(h["lnl"])).sum()))
     props = [h["prop"] for h in hist]
+    # Learning versions all made the same draws, and their fits keep the formula they were made with,
+    # so that `verify` refits a run made before counts existed to the same bytes.
+    counts = seen if any(h.get("kind") == "frozen" for h in hist) else None
     prop, info = adapt.next_version(np.vstack(a), np.concatenate(ln_pl), props, run.cfg["seed"] + 1000 * len(props),
-                                    coords=run.cfg.get("block_a_coords", "mc"))
+                                    coords=run.cfg.get("block_a_coords", "mc"), counts=counts)
     if run.cfg.get("freeze_check", "psi") == "own":
         # The newest version's rows were drawn from its own proposal: weigh them against it alone.
         info.update(adapt.own_tail(a[-1], ln_pl[-1], hist[-1]["prop"]))
@@ -546,7 +555,7 @@ FINAL_COPIED = ("artifacts", "plans", "leases", "ledger")
 FINAL_SETTINGS = ("max_frozen_per_stream", "min_extension", "extension_margin", "extension_factor")
 
 
-def make_final(parent, child, target_n_eff, overrides=None, engine_update=None):
+def make_final(parent, child, target_n_eff, overrides=None, engine_update=None, refit_from=None):
     """Start a final stage of the certified run `parent` in the new directory `child`.
 
     The child is a copy of the parent's proposals, plans, leases and rows, at the parent's
@@ -559,7 +568,16 @@ def make_final(parent, child, target_n_eff, overrides=None, engine_update=None):
     `overrides` may hold the keys of FINAL_SETTINGS only.  The stage certifies only with its
     extrinsic posterior table.
     `engine_update` is merged into the copied engine.json, whose run-directory paths are
-    rewritten to the child's.  Returns the child's configuration."""
+    rewritten to the child's.  Returns the child's configuration.
+
+    With `refit_from`, a final stage of the same parent that has not refitted, the child copies
+    that stage's proposals, plans, leases and rows instead, and fits one more version on every row
+    of every version (fit_next, psi weighted by draws).  It publishes that version as frozen and
+    starts a new frozen round from it, at `frozen_per_stream`, which grows to the target as above.
+    The earlier rows enter the fit only: the estimate is over the new version's rows.  `verify`
+    refits the new version from the copied rows and plans.  `refit_of` in the configuration names
+    the source, its configuration's hash and how many rows it held.  The child's HEAD says FAILED
+    until the fit is published, so a stage whose making was cut short does not run."""
     parent, child = os.path.abspath(parent), os.path.abspath(child)
     prun = Run(parent)
     head = prun.head() or {}
@@ -591,11 +609,28 @@ def make_final(parent, child, target_n_eff, overrides=None, engine_update=None):
     cfg.update(extrinsic_required=True,
                final_of=dict(run=parent, certificate_sha256=sha256_file(cert_path), version=int(cert["version"]),
                              per_stream=per, n_eff=n_eff, shards=shards))
+    source = prun
+    if refit_from is not None:
+        refit_from = os.path.abspath(refit_from)
+        source = Run(refit_from)
+        sof = source.cfg.get("final_of") or {}
+        if sof.get("certificate_sha256") != cfg["final_of"]["certificate_sha256"]:
+            raise SystemExit("rift-run final: %s is not a final stage of %s (its final_of names another certificate)"
+                             % (refit_from, parent))
+        if source.cfg.get("refit_of") or len(source.artifacts()) != int(cert["version"]):
+            raise SystemExit("rift-run final: %s has refitted already; refit from a final stage that has not"
+                             % refit_from)
+        if (source.head() or {}).get("state") not in ("FROZEN", "DONE", "FAILED"):
+            raise SystemExit("rift-run final: %s has no frozen round to refit on (HEAD %s)"
+                             % (refit_from, source.head()))
+        src_rows, src_stat = source.ledger()
+        cfg.update(refit_of=dict(stage=refit_from, config_sha256=sha256_file(source.p("config.json")),
+                                 rows=int(src_stat["rows"]), shards=src_stat["shards"]))
     import shutil
     os.makedirs(child, exist_ok=True)
     for d in FINAL_COPIED:
-        if os.path.isdir(prun.p(d)):
-            shutil.copytree(prun.p(d), os.path.join(child, d), dirs_exist_ok=False)
+        if os.path.isdir(source.p(d)):
+            shutil.copytree(source.p(d), os.path.join(child, d), dirs_exist_ok=False)
     engine = json.load(open(prun.p("engine.json")))
     for k in ("command", "resident_command", "cleanup"):
         if isinstance(engine.get(k), str):
@@ -604,11 +639,26 @@ def make_final(parent, child, target_n_eff, overrides=None, engine_update=None):
     write_atomic(os.path.join(child, "engine.json"), json.dumps(engine, indent=1, sort_keys=True))
     if engine.get("cleanup"):
         os.makedirs(os.path.dirname(engine["cleanup"]), exist_ok=True)
-    write_atomic(os.path.join(child, "HEAD.json"),
-                 canonical(dict({k: v for k, v in head.items() if k != "reason"}, state="FROZEN")))
+    if refit_from is None:
+        write_atomic(os.path.join(child, "HEAD.json"),
+                     canonical(dict({k: v for k, v in head.items() if k != "reason"}, state="FROZEN")))
+    else:
+        write_atomic(os.path.join(child, "HEAD.json"), canonical(dict(
+            {k: v for k, v in head.items() if k != "reason"}, state="FAILED",
+            reason="the refit was not published; make the final stage again in a new directory")))
     # config.json last: it marks the directory as a started run
     write_atomic(os.path.join(child, "config.json"), json.dumps(cfg, indent=1, sort_keys=True))
     write_atomic(os.path.join(child, "config.sha256"), sha256_file(os.path.join(child, "config.json")) + "\n")
+    if refit_from is not None:
+        run = Run(child)
+        arts, (rows, _) = run.artifacts(), run.ledger()
+        hist = load_history(run, arts, rows)
+        prop, info = fit_next(run, hist)
+        info["frozen"] = bool(adapt.frozen([h["fit"] for h in hist if h["fit"]] + [info]))
+        info["fitted_on"] = cpu_model()
+        v = len(arts) + 1
+        sha = run.publish(v, "frozen", prop, info)
+        run.set_head(state="FROZEN", version=v, proposal_sha=sha, per_stream=cfg["frozen_per_stream"])
     return cfg
 
 

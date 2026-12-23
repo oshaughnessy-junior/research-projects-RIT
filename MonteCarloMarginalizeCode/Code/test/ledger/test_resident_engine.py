@@ -918,7 +918,7 @@ def test_resident_settings_recorded_at_first_start_and_read_from_the_record(tmp_
     from RIFT.ledger import controller
     (ext_dir / "engine.json").write_text(json.dumps(eng_x))
     made, make_final = [], controller.make_final
-    controller.make_final = lambda parent, child, target, overrides, update: made.append(update)
+    controller.make_final = lambda parent, child, target, overrides, update, refit_from=None: made.append(update)
     try:
         for extra in (["--resident-extrinsic-method", "batched"], []):
             cli.start_final(_parse_rift_run(cli, ["final", "--run-dir", ext_dir, "--final-dir", tmp_path / "fin",
