@@ -173,6 +173,18 @@ def test_tidal_rows_need_a_tidal_approximant(tidal_workers):
     _, het = tidal_workers
     assert "tidal rows for" in het((TIDAL_ROW, {"approx": "IMRPhenomD"}))[0]["_error"]
     assert "_error" not in het((TIDAL_ROW[:8] + (0.0, 0.0), {"approx": "IMRPhenomD"}))[0]
+    # lambda2 alone, under a model the heterodyne covers without tides
+    assert "tidal rows for" in het((TIDAL_ROW[:8] + (0.0, 1500.0), {"approx": "IMRPhenomXAS_NRTidalv2"}))[0]["_error"]
+
+
+def test_tidal_row_the_reference_cannot_represent(tidal_workers, monkeypatch):
+    # The zero-deformability reference ends near 5 kHz, above this band; force the fallback.
+    stock, het = tidal_workers
+
+    def refuse(*args, **kwargs):
+        raise hetero.ReferenceSupportError("forced")
+    monkeypatch.setattr(hetero.HeteroEvent, "ratios_from_sequence", refuse)
+    assert _worst_relative_error(stock((TIDAL_ROW, {}))[0], het((TIDAL_ROW, {}))[0]) == 0.0
 
 
 def test_node_sums_match_a_direct_sum_for_an_arbitrary_ratio(workers, event):

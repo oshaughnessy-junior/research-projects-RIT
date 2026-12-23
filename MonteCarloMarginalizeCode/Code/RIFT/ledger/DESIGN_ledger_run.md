@@ -23,6 +23,30 @@ its factors cancel in a weight `L p(A) / q(A)`. With `block_a_coords` "mu" the m
 is fitted and drawn in (mu1, delta, mu2, s2z) instead (`mu_coords.py`), for low-mass
 binaries.
 
+With a tidal prior, block B also holds λ1 and λ2, uniform and independent. The setting
+`tidal_block` "lambda_tilde" gives block A a fifth coordinate, Λ̃ = w1 λ1 + w2 λ2, where w1
+and w2 are positive functions of δ. Block B keeps the position on the segment of constant Λ̃
+inside the prior rectangle. Its prior there is uniform, so it cancels as before.
+For t the distance of Λ̃ above its smallest value, and a1, a2 the widths of w1 λ1 and w2 λ2,
+
+    p(Λ̃ | δ) = min(t, a1, a2, a1 + a2 - t) / (a1 a2),
+
+or uniform when one width is zero (a neutron star and a black hole). The mixture learns
+√Λ̃, with either `block_a_coords`; a draw with √Λ̃ ≤ 0 is outside the support. The plan has a
+`lambda_tilde` column after `s2z`, and a fit needs 100 effective rows instead of 70. That fit
+runs on whitened rows, because the variances of chirp mass and Λ̃ are too far apart for
+one covariance matrix in scipy.
+
+Use it with `block_a_coords` "mu" for low-mass binaries. On a Gaussian likelihood in (mu1,
+mu2) with tidal information, 40 "mc" runs froze at a mean efficiency of 0.18, against
+0.64 for 81 "mu" runs. Of the 28 "mc" runs that passed the tail index and n_eff, 10 missed the
+high-δ tail by more than four errors; none of the "mu" runs did. The bin and stream checks
+were not applied there. On a loud synthetic neutron-star signal, "mc" stopped uncertified at
+0.047 and "mu" certified at 0.53.
+
+λ ranges that are both narrow and far from zero leave Λ̃ a thin band that moves with δ, and
+almost every draw falls outside it. Use "prior" there.
+
 | Stage | Rule |
 |---|---|
 | Version 1 | block A from the prior |
@@ -194,12 +218,12 @@ On a 512 s binary neutron star the build takes 9 s and a row 0.009 s, against 4.
 RIFT's precompute (RIFT_roboto_paper `analyses/alvey_speedups_20261219`).
 
 `rift-run` accepts only the approximants whose rows were compared with RIFT's
-(`HETERO_APPROX`). Each row keeps the reference's epoch, while RIFT places every
+(`HETERO_APPROX`, any case). A row made from summary data keeps the reference's epoch, while RIFT places every
 waveform's peak at t = 0 to the nearest sample. A row can therefore arrive a whole number
 of samples from RIFT's, which moves kept geocentre times by the same amount. Use
 `--resident-time-quadrature peak-local` or `bandlimited` with the heterodyne: under the
 default an odd offset can change a row by up to ln 2 when the peak is narrower than a
-sample.
+sample, and `rift-run` warns.
 
 Tidal priors are supported for IMRPhenomD_NRTidalv2. A tidal waveform is tapered to zero
 at its merger frequency, which falls as the deformability rises, so the reference is the
@@ -371,17 +395,40 @@ since the last one, because rows do not name the command that made them.
 | `n_streams`, `learn_per_stream`, `frozen_per_stream` | 4, 375, 375 | gate G2 ran 1500 draws per version |
 | `target_n_eff`, `lnz_tol`, `k_max`, `chi2_max` | 1000, 0.05, 0.7, 11.3 | gate G7 |
 | `max_learn_versions`, `max_frozen_per_stream` | 12, 2000 | gate G7 |
-| `freeze_check`, `block_a_coords` | "psi", "mc" | the behaviour before the settings; "own" and "mu" are for low-mass binaries |
+| `freeze_check`, `block_a_coords` | "psi", "mc" | the behaviour before the settings; "own" and "mu" are for low-mass binaries, where "mu" is recommended (below) |
+| `tidal_block` | "prior" | the behaviour before the setting; "lambda_tilde" needs a tidal prior. Held-out rows of GW190425 predict an efficiency of 0.66 with it and 0.016 without (measured without: 0.018) |
 | `min_bin_n_eff` | 10 | GWTC-3 catalog: 11 of 49 certificate-stage runs fall below it, among them the two low-mass runs (5.3, 6.6) whose a1 tail disagreed with the release; 1 of 39 final stages, a failed one |
 | `extension_factor`, `extension_margin`, `min_extension` | 1.5, 1.1, 64 | null worlds, `m0_delivery/null_extension.py` |
 | `n_max_samples` | 400000 | gate G3: the cost of n_eff 40; gate G2: enough near the peak |
 | `max_failed_fraction`, `max_failed_fraction_learn` | 0.002, 0.2 | failed rows at random lower ln Z by -ln(1 - f) on average for a fraction f; rows that fail at high weight cost more |
 
+### Low-mass binaries: use `block_a_coords=mu`
+
+At low mass the posterior bends along the degeneracy of chirp mass, mass ratio and
+effective spin. In `mu1`, `mu2`, the leading combinations of the inspiral phase
+coefficients, that degeneracy is close to linear, so a Gaussian mixture fits it
+(`mu_coords.py`). Set it at the first start; it cannot change later:
+
+    rift-run ... --set block_a_coords=mu
+    util_RIFT_pseudo_pipe.py ... --ledger-run --ledger-run-args '--set block_a_coords=mu'
+
+The prior, the parameters reported and the posterior do not depend on the choice.
+
+| Detector-frame chirp mass | Test | `mc` | `mu` |
+|---|---|---|---|
+| 1.2 | 128 s BNS, final stage to n_eff 10000, two likelihood setups | both stopped at the draw cap, efficiency 0.09 and 0.12, one draw holding 78% and 74% of the squared weight | three runs certified, efficiency 0.79 to 0.81, largest share 0.4% |
+| 3.6 to 10.7 | five GWTC-3 events that failed with `mc` | none certified | four certified; GW200210 reached its draw cap |
+
+The GWTC-3 runs also set `freeze_check=own` and `max_learn_versions=24`, so `mu` alone does
+not explain their result. The BNS runs changed only `block_a_coords`, apart from one that
+also took a new seed. These runs do not test `mu` above chirp mass 10.7. The default stays
+`mc`.
+
 ## Not implemented
 
 - Extrinsic samples from the ILE engine; pseudo_pipe refuses `--add-extrinsic` with
   `--ledger-run`. The resident CuPy backend gives them.
-- Priors other than the one in `space.py`: aligned spin, tides, eccentricity,
+- Priors other than the one in `space.py`: aligned spin, eccentricity,
   volumetric or tapered spin priors, and extra waveform parameters.
 - Samplers other than AV in the engine.
 - A second precision class for points far below the peak with the ILE engine, where
