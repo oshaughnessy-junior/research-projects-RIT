@@ -1324,6 +1324,25 @@ def test_a_refit_final_stage_fits_on_a_stopped_stage_and_runs_a_new_frozen_round
         controller.make_final(parent, str(tmp_path / "bad_spool"), 1500.0, {}, refit_from=stage)
     os.remove(ticket)
 
+    # A supervisor killed hard: its record of engines stays, and one engine is still running here.
+    import socket
+    recs = os.path.join(stage, "ctl", "engines.json")
+    lease = os.path.join(stage, "leases", "lease-v99-n0001.dat")
+    engine = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(120)", lease], start_new_session=True)
+    try:
+        open(recs, "w").write(json.dumps([dict(host=socket.gethostname(), pgid=engine.pid, lease=lease)]))
+        with pytest.raises(SystemExit, match="engines its supervisor left are alive"):
+            controller.make_final(parent, str(tmp_path / "bad_orphan"), 1500.0, {}, refit_from=stage)
+        open(recs, "w").write(json.dumps([dict(host="another-host", pgid=1, lease=lease)]))
+        with pytest.raises(SystemExit, match="cannot be checked from here"):
+            controller.make_final(parent, str(tmp_path / "bad_away"), 1500.0, {}, refit_from=stage)
+    finally:
+        engine.kill()
+        engine.wait()
+    open(recs, "w").write(json.dumps([dict(host=socket.gethostname(), pgid=engine.pid, lease=lease)]))
+    controller.make_final(parent, str(tmp_path / "orphan_gone"), 1500.0, {}, refit_from=stage)   # it has stopped
+    os.remove(recs)
+
     # A copied row of the frozen round changed: version v is no longer the fit of the rows in hand.
     shard = sorted(glob.glob(os.path.join(refit, "ledger", "shard-v%02d-*.jsonl" % old["version"])))[0]
     lines = open(shard).read().split("\n")
