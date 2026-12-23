@@ -410,8 +410,9 @@ def fit_next(run, hist):
     `refit_from`) the frozen version last.  With a frozen version the versions made unequal draws,
     and psi weighs each by the draws it has in hand: those with a row, failed ones included, and
     those outside the support.  A draw whose row is missing is left out of both the rows and the
-    count; the rows a killed lease leaves missing are the last indices of a stream, chosen by
-    position and not by their values."""
+    count.  Rows a killed lease leaves missing follow lease order, which is by position except for
+    keys deferred after an engine death; and draws outside the support in a range no lease reached
+    are still counted.  Both shift the counts slightly when the source has missing rows."""
     a, ln_pl, seen = [], [], []
     for h in hist:
         sel = h["plan"]["ok"] & np.isfinite(h["lnl"])
@@ -556,6 +557,45 @@ FINAL_COPIED = ("artifacts", "plans", "leases", "ledger")
 FINAL_SETTINGS = ("max_frozen_per_stream", "min_extension", "extension_margin", "extension_factor")
 
 
+def _hold_stopped_source(source):
+    """The locks of a refit's source, held while its rows are read and copied; refuses a source that
+    is running or whose rows include any from an engine off the NoLoop likelihood.
+    Running: the inproc supervisor holds ctl/lock, the OSPool station ctl/station.lock (each tried
+    only if it exists, opened read-only, so the source is not changed), and the spool transport has
+    leases in spool/open or spool/claimed.  Off NoLoop: HEAD says so, or a log line says so that no
+    supervisor read (one killed before its scan); both are read again under the locks."""
+    from . import inproc
+    name = source.path
+    held = []
+    try:
+        for lock in ("lock", "station.lock"):
+            path = source.p("ctl", lock)
+            if not os.path.exists(path):
+                continue
+            f = open(path)
+            held.append(f)
+            try:
+                fcntl.flock(f, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            except BlockingIOError:
+                raise SystemExit("rift-run final: %s is running (%s is held); stop it before a refit" % (name, path))
+        leases = [n for d in ("open", "claimed") for n in glob.glob(source.p("spool", d, "*.json"))]
+        if leases:
+            raise SystemExit("rift-run final: %s is running (%d spool leases open or claimed, first %s); stop it "
+                             "before a refit" % (name, len(leases), leases[0]))
+        head = source.head() or {}
+        off = sum(inproc._off_noloop(f) for f in glob.glob(source.p("logs", "*.log*")))
+        if off_noloop(head) or off:
+            raise SystemExit("rift-run final: %s has rows from an engine off the NoLoop likelihood (%d log lines; "
+                             "HEAD %s); %s, and those rows must not enter a fit" % (name, off, head.get("state"), OFF_REASON))
+        if head.get("state") not in ("FROZEN", "DONE", "FAILED"):
+            raise SystemExit("rift-run final: %s has no frozen round to refit on (HEAD %s)" % (name, head))
+    except BaseException:
+        for f in held:
+            f.close()
+        raise
+    return held
+
+
 def make_final(parent, child, target_n_eff, overrides=None, engine_update=None, refit_from=None):
     """Start a final stage of the certified run `parent` in the new directory `child`.
 
@@ -595,6 +635,7 @@ def make_final(parent, child, target_n_eff, overrides=None, engine_update=None, 
     if os.path.exists(os.path.join(child, "config.json")):
         raise FileExistsError("config.json exists in %s" % child)
     cfg = dict(prun.cfg)
+    cfg.pop("refit_of", None)                        # a stage made from this one refits only if asked
     n_eff, per = float(cert["estimate"]["n_eff"]), int(cert["per_stream"])
     if target_n_eff <= n_eff:
         raise SystemExit("rift-run final: target n_eff %g is not above the certified %g" % (target_n_eff, n_eff))
@@ -624,24 +665,8 @@ def make_final(parent, child, target_n_eff, overrides=None, engine_update=None, 
         if source.cfg.get("refit_of") or len(source.artifacts()) != int(cert["version"]):
             raise SystemExit("rift-run final: %s has refitted already; refit from a final stage that has not"
                              % refit_from)
-        if (source.head() or {}).get("state") not in ("FROZEN", "DONE", "FAILED"):
-            raise SystemExit("rift-run final: %s has no frozen round to refit on (HEAD %s)"
-                             % (refit_from, source.head()))
-        if off_noloop(source.head()):
-            raise SystemExit("rift-run final: %s stopped because %s; its rows must not enter a fit"
-                             % (refit_from, OFF_REASON))
     import shutil
-    held = None
-    if refit_from is not None and os.path.isdir(source.p("ctl")):
-        # The source's supervisor lock (inproc), held while its rows are read and copied: a stage
-        # still running is refused, and none can start on it until the copy is made.
-        held = open(source.p("ctl", "lock"), "a")
-        try:
-            fcntl.flock(held, fcntl.LOCK_EX | fcntl.LOCK_NB)
-        except OSError:
-            held.close()
-            raise SystemExit("rift-run final: %s is running (its supervisor holds %s); stop it before a refit"
-                             % (refit_from, held.name))
+    held = _hold_stopped_source(source) if refit_from is not None else []
     try:
         if refit_from is not None:
             src_stat = source.ledger()[1]
@@ -654,8 +679,8 @@ def make_final(parent, child, target_n_eff, overrides=None, engine_update=None, 
                 shutil.copytree(source.p(d), os.path.join(child, d), dirs_exist_ok=False,
                                 ignore=shutil.ignore_patterns("*.inflight") if refit_from is not None else None)
     finally:
-        if held is not None:
-            held.close()
+        for f in held:
+            f.close()
     engine = json.load(open(prun.p("engine.json")))
     for k in ("command", "resident_command", "cleanup"):
         if isinstance(engine.get(k), str):

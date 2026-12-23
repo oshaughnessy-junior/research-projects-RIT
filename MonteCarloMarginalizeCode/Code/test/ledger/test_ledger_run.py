@@ -1266,13 +1266,21 @@ def test_a_refit_final_stage_fits_on_a_stopped_stage_and_runs_a_new_frozen_round
     env = dict(env, LEDGER_FAKE_EXTRINSIC="3")
     final = [sys.executable, "-B", RIFT_RUN, "final", "--run-dir", parent, "--target-n-eff", "1500"]
     assert run_bounded(final + ["--final-dir", stage], env=env).returncode == 0
-    names = ("certificate.json", "HEAD.json", "config.json", "posterior_samples.dat")
-    before = {(d, f): controller.sha256_file(os.path.join(d, f)) for d in (parent, stage) for f in names}
+    lost = sorted(glob.glob(os.path.join(stage, "ledger", "shard-*.jsonl")))[-1] + ".inflight"
+    open(lost, "w").write("{}\n")                  # a lease the source lost: its marker is not copied
+
+    def tree(d):
+        return {os.path.relpath(os.path.join(r, f), d): controller.sha256_file(os.path.join(r, f))
+                for r, _, fs in os.walk(d) for f in fs}
+    before = {d: tree(d) for d in (parent, stage)}
     old = json.load(open(os.path.join(stage, "certificate.json")))
 
     out = run_bounded(final + ["--final-dir", refit, "--refit-from", stage], env=env, capture_output=True, text=True)
     assert out.returncode == 0, out.stdout[-2000:] + out.stderr[-2000:]
-    assert before == {k: controller.sha256_file(os.path.join(*k)) for k in before}
+    assert before == {d: tree(d) for d in before}                # the run and the source are unchanged
+    made = str(tmp_path / "made_only")              # as made, before a supervisor runs on it
+    controller.make_final(parent, made, 1500.0, {}, refit_from=stage)
+    assert os.path.exists(lost) and not glob.glob(os.path.join(made, "ledger", "*.inflight"))
     cert = json.load(open(os.path.join(refit, "certificate.json")))
     v = old["version"] + 1
     assert cert["certified"] and cert["version"] == v and cert["estimate"]["n_eff"] >= 1500
@@ -1291,11 +1299,15 @@ def test_a_refit_final_stage_fits_on_a_stopped_stage_and_runs_a_new_frozen_round
     status, res = verify_as(refit, "cli")
     assert status == 0 and [f["same_bytes"] for f in res["fits"]][-1] is True, res
 
-    off = str(tmp_path / "final_off")
+    off, off_log = str(tmp_path / "final_off"), str(tmp_path / "final_off_log")
     shutil.copytree(stage, off)
     head = json.load(open(os.path.join(off, "HEAD.json")))
     open(os.path.join(off, "HEAD.json"), "w").write(json.dumps(dict(head, state="FAILED", reason=controller.OFF_REASON)))
-    for source, why in ((parent, "not a final stage"), (refit, "refitted already"), (off, "NoLoop")):
+    shutil.copytree(stage, off_log)                 # the same, found only in a log no supervisor read
+    with open(sorted(glob.glob(os.path.join(off_log, "logs", "*.log*")))[-1], "a") as f:
+        f.write(inproc.OFF_NOLOOP[0] + "\n")
+    for source, why in ((parent, "not a final stage"), (refit, "refitted already"), (off, "NoLoop"),
+                        (off_log, "NoLoop")):
         bad = str(tmp_path / ("bad_" + os.path.basename(source)))
         with pytest.raises(SystemExit, match=why):
             controller.make_final(parent, bad, 1500.0, {}, refit_from=source)
@@ -1305,6 +1317,12 @@ def test_a_refit_final_stage_fits_on_a_stopped_stage_and_runs_a_new_frozen_round
         with pytest.raises(SystemExit, match="is running"):
             controller.make_final(parent, str(tmp_path / "bad_running"), 1500.0, {}, refit_from=stage)
     assert not os.path.exists(str(tmp_path / "bad_running"))
+    ticket = os.path.join(stage, "spool", "open", "lease-v99-n0000.json")   # a spool pilot's lease is open
+    os.makedirs(os.path.dirname(ticket))
+    open(ticket, "w").write("{}")
+    with pytest.raises(SystemExit, match="spool leases"):
+        controller.make_final(parent, str(tmp_path / "bad_spool"), 1500.0, {}, refit_from=stage)
+    os.remove(ticket)
 
     # A copied row of the frozen round changed: version v is no longer the fit of the rows in hand.
     shard = sorted(glob.glob(os.path.join(refit, "ledger", "shard-v%02d-*.jsonl" % old["version"])))[0]
