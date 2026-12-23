@@ -495,6 +495,7 @@ def test_a_refit_on_a_frozen_round_weighs_each_version_by_its_draws():
         ln_t = np.logaddexp(proposal.ln_normal(b, mu, chol), proposal.ln_normal(b * [1, -1, 1, 1], mu, chol))
         lnl = np.where(ok, ln_t - np.where(ok, ln_p, 0.0), np.nan)
         lnl[-50:] = np.nan                          # rows a killed lease left missing: out of rows and count
+        lnl[:30] = -np.inf                          # failed rows: weight zero, and counted as draws
         hist.append(dict(plan=dict(a=b, ok=ok), lnl=lnl, prop=prop, kind=kind))
     run = types.SimpleNamespace(box=box, cfg=dict(controller.DEFAULTS))
     seen = []
@@ -1290,11 +1291,20 @@ def test_a_refit_final_stage_fits_on_a_stopped_stage_and_runs_a_new_frozen_round
     status, res = verify_as(refit, "cli")
     assert status == 0 and [f["same_bytes"] for f in res["fits"]][-1] is True, res
 
-    for source, why in ((parent, "not a final stage"), (refit, "refitted already")):
+    off = str(tmp_path / "final_off")
+    shutil.copytree(stage, off)
+    head = json.load(open(os.path.join(off, "HEAD.json")))
+    open(os.path.join(off, "HEAD.json"), "w").write(json.dumps(dict(head, state="FAILED", reason=controller.OFF_REASON)))
+    for source, why in ((parent, "not a final stage"), (refit, "refitted already"), (off, "NoLoop")):
         bad = str(tmp_path / ("bad_" + os.path.basename(source)))
         with pytest.raises(SystemExit, match=why):
             controller.make_final(parent, bad, 1500.0, {}, refit_from=source)
         assert not os.path.exists(bad)
+    with open(os.path.join(stage, "ctl", "lock"), "a") as lock:     # the source's supervisor is running
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        with pytest.raises(SystemExit, match="is running"):
+            controller.make_final(parent, str(tmp_path / "bad_running"), 1500.0, {}, refit_from=stage)
+    assert not os.path.exists(str(tmp_path / "bad_running"))
 
     # A copied row of the frozen round changed: version v is no longer the fit of the rows in hand.
     shard = sorted(glob.glob(os.path.join(refit, "ledger", "shard-v%02d-*.jsonl" % old["version"])))[0]

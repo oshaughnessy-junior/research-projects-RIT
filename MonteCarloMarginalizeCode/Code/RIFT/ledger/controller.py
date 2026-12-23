@@ -27,6 +27,7 @@ planned key again.  A tick reads the whole ledger and decides from the files alo
 
 Version 1 is the prior on the box.  No earlier fit and no other run's product enters.
 """
+import fcntl
 import glob
 import hashlib
 import json
@@ -577,7 +578,10 @@ def make_final(parent, child, target_n_eff, overrides=None, engine_update=None, 
     The earlier rows enter the fit only: the estimate is over the new version's rows.  `verify`
     refits the new version from the copied rows and plans.  `refit_of` in the configuration names
     the source, its configuration's hash and how many rows it held.  The child's HEAD says FAILED
-    until the fit is published, so a stage whose making was cut short does not run."""
+    until the fit is published, so a stage whose making was cut short does not run.  A source that is
+    running (its supervisor lock is held) or that stopped off the NoLoop likelihood is refused.  The
+    new version's draws come from the run's seed and the version number, so two refit stages of one
+    run draw with the same random numbers and are not independent repeats."""
     parent, child = os.path.abspath(parent), os.path.abspath(child)
     prun = Run(parent)
     head = prun.head() or {}
@@ -623,14 +627,35 @@ def make_final(parent, child, target_n_eff, overrides=None, engine_update=None, 
         if (source.head() or {}).get("state") not in ("FROZEN", "DONE", "FAILED"):
             raise SystemExit("rift-run final: %s has no frozen round to refit on (HEAD %s)"
                              % (refit_from, source.head()))
-        src_rows, src_stat = source.ledger()
-        cfg.update(refit_of=dict(stage=refit_from, config_sha256=sha256_file(source.p("config.json")),
-                                 rows=int(src_stat["rows"]), shards=src_stat["shards"]))
+        if off_noloop(source.head()):
+            raise SystemExit("rift-run final: %s stopped because %s; its rows must not enter a fit"
+                             % (refit_from, OFF_REASON))
     import shutil
-    os.makedirs(child, exist_ok=True)
-    for d in FINAL_COPIED:
-        if os.path.isdir(source.p(d)):
-            shutil.copytree(source.p(d), os.path.join(child, d), dirs_exist_ok=False)
+    held = None
+    if refit_from is not None and os.path.isdir(source.p("ctl")):
+        # The source's supervisor lock (inproc), held while its rows are read and copied: a stage
+        # still running is refused, and none can start on it until the copy is made.
+        held = open(source.p("ctl", "lock"), "a")
+        try:
+            fcntl.flock(held, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except OSError:
+            held.close()
+            raise SystemExit("rift-run final: %s is running (its supervisor holds %s); stop it before a refit"
+                             % (refit_from, held.name))
+    try:
+        if refit_from is not None:
+            src_stat = source.ledger()[1]
+            cfg.update(refit_of=dict(stage=refit_from, config_sha256=sha256_file(source.p("config.json")),
+                                     rows=int(src_stat["rows"]), shards=src_stat["shards"]))
+        os.makedirs(child, exist_ok=True)
+        for d in FINAL_COPIED:
+            if os.path.isdir(source.p(d)):
+                # a lease the source lost leaves a .inflight marker; it is the source's, not the child's
+                shutil.copytree(source.p(d), os.path.join(child, d), dirs_exist_ok=False,
+                                ignore=shutil.ignore_patterns("*.inflight") if refit_from is not None else None)
+    finally:
+        if held is not None:
+            held.close()
     engine = json.load(open(prun.p("engine.json")))
     for k in ("command", "resident_command", "cleanup"):
         if isinstance(engine.get(k), str):
