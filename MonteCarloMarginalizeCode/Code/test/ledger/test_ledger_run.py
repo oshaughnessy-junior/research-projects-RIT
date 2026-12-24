@@ -1353,6 +1353,84 @@ def test_a_refit_final_stage_fits_on_a_stopped_stage_and_runs_a_new_frozen_round
     assert status == 1 and res["fits"][-1]["same_bytes"] is False
 
 
+def test_a_run_that_reached_its_draw_limit_is_refitted_and_other_failures_are_refused(tmp_path):
+    """Protects: `rift-run final --refit-from RUN --run-dir RUN` starts from a run whose frozen round
+    reached its draw limit uncertified, fits one more version on its rows, and certifies a new round
+    on that version's rows alone, with the failure on record and RUN unchanged.  The draw limit is
+    RUN's times the ratio of the targets, and at least the first round.  A run at its limit is accepted whichever check failed.
+    Refused: such a run without a refit or as another run's parent, a target below its own, a run
+    that stopped before its limit, one whose evaluations failed or whose engine left NoLoop, and a
+    failed refit stage as --run-dir.
+    Oracle: analytic (E[mc] = MU_mc, ln Z = 0); and differential: every copied row is RUN's."""
+    failed, refit, short = str(tmp_path / "run"), str(tmp_path / "refit"), str(tmp_path / "short")
+    cmd, env = _command(failed, ["--set", "target_n_eff=1500", "--set", "max_frozen_per_stream=300"])
+    assert run_bounded(cmd, env=env).returncode == inproc.EXIT_FAILED
+    old = json.load(open(os.path.join(failed, "certificate.json")))
+    assert not old["certified"] and old["checks"]["failed"] and old["per_stream"] == 300
+
+    def tree(d):
+        return {os.path.relpath(os.path.join(r, f), d): controller.sha256_file(os.path.join(r, f))
+                for r, _, fs in os.walk(d) for f in fs}
+    before = tree(failed)
+    env = dict(env, LEDGER_FAKE_EXTRINSIC="3")
+    final = [sys.executable, "-B", RIFT_RUN, "final", "--run-dir", failed, "--target-n-eff", "1500", "--refit-from", failed]
+    out = run_bounded(final + ["--final-dir", refit, "--set", "max_frozen_per_stream=4000"], env=env,
+                      capture_output=True, text=True)
+    assert out.returncode == 0, out.stdout[-2000:] + out.stderr[-2000:]
+    cert = json.load(open(os.path.join(refit, "certificate.json")))
+    v = old["version"] + 1
+    assert cert["certified"] and cert["version"] == v and cert["estimate"]["n_eff"] >= 1500
+    assert cert["config"]["final_of"]["certified"] is False and "n_eff" in cert["config"]["final_of"]["failed_checks"]
+    assert cert["config"]["final_of"]["certificate_sha256"] == before["certificate.json"]
+    assert cert["config"]["refit_of"]["stage"] == failed
+    est = cert["estimate"]
+    assert abs(est["lnZ"]) < 4 * est["lnZ_err"], est
+    weighted = np.genfromtxt(os.path.join(refit, "posterior_weighted.dat"), skip_header=1, names=True)
+    assert len(weighted) == cert["draws"] - cert["outside_support"]          # the new version's rows, no others
+    dat = np.genfromtxt(os.path.join(refit, "extrinsic_posterior_samples.dat"), names=True)
+    assert abs(dat["mc"].mean() - fake_engine.MU[0]) < 4 * fake_engine.SD[0] / np.sqrt(est["n_eff"])
+    rows_f, rows_r = controller.Run(failed).ledger()[0], controller.Run(refit).ledger()[0]
+    assert all(rows_r[k] == r for k, r in rows_f.items())
+    assert {k[0] for k in set(rows_r) - set(rows_f)} == {v}
+    assert verify_as(refit, "cli")[0] == 0
+
+    # At the limit the run had, the new round is too short as well: closed uncertified, and not a run to refit.
+    assert run_bounded(final + ["--final-dir", short], env=env).returncode == inproc.EXIT_FAILED
+    cert = json.load(open(os.path.join(short, "certificate.json")))
+    assert not cert["certified"] and cert["per_stream"] == 300
+    made = str(tmp_path / "made")
+    assert controller.make_final(failed, made, 3000.0, {}, refit_from=failed)["max_frozen_per_stream"] == 600
+    assert before == tree(failed)
+
+    bad_rows, off, early, tail = (str(tmp_path / d) for d in ("bad_rows", "off", "early", "tail"))
+    passed = {k: True for k in old["checks"]}
+    for d, change in ((bad_rows, dict(checks=dict(old["checks"], failed=False), failed_rows=90)), (off, {}),
+                      (early, dict(per_stream=299)), (tail, dict(checks=dict(passed, tail=False)))):
+        shutil.copytree(failed, d)
+        open(os.path.join(d, "certificate.json"), "w").write(json.dumps(dict(old, **change)))
+    low = os.path.join(tail, "config.json")                                  # a limit below the first round's 250
+    open(low, "w").write(json.dumps(dict(old["config"], max_frozen_per_stream=200)))
+    open(os.path.join(tail, "config.sha256"), "w").write(controller.sha256_file(low) + "\n")
+    cfg = controller.make_final(tail, str(tmp_path / "made_tail"), 1500.0, {}, refit_from=tail)
+    assert cfg["final_of"]["failed_checks"] == ["tail"] and cfg["max_frozen_per_stream"] == 250
+    with open(sorted(glob.glob(os.path.join(off, "logs", "*.log*")))[-1], "a") as f:
+        f.write(inproc.OFF_NOLOOP[0] + "\n")
+    bad_refit = str(tmp_path / "bad_refit")                                  # more draws would not help it either
+    shutil.copytree(short, bad_refit)
+    open(os.path.join(bad_refit, "certificate.json"), "w").write(
+        json.dumps(dict(cert, checks=dict(cert["checks"], failed=False), failed_rows=90)))
+    for run, source, target, why in (
+            (failed, None, 1500.0, "only a refit can start from it"), (failed, refit, 1500.0, "only a refit can start"),
+            (failed, failed, 1499.0, "is below the 1500"), (bad_rows, bad_rows, 1500.0, "90 of 1200 evaluations failed"),
+            (off, off, 1500.0, "NoLoop"), (early, early, 1500.0, "before its draw limit of 300"),
+            (short, short, 1500.0, "--run-dir %s --refit-from %s and a larger" % (failed, failed)),
+            (bad_refit, bad_refit, 1500.0, "90 of 1200 evaluations failed")):
+        bad = str(tmp_path / "refused")
+        with pytest.raises(SystemExit, match=why):
+            controller.make_final(run, bad, target, {}, refit_from=source)
+        assert not os.path.exists(bad)
+
+
 def test_reported_parameters_and_the_prior_density():
     """Protects: chi_eff, chi_p, q and mc are the standard definitions, and the prior density is
     normalised on its stated support, including an eta range that ends below 0.25.

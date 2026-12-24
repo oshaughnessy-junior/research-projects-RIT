@@ -18,6 +18,9 @@ stage fails (exit 4) and is not certified.  --set takes only the settings of how
 (RIFT.ledger.controller.FINAL_SETTINGS).  DIR is not changed.  With --refit-from, STAGE is a
 final stage of DIR that has stopped: FINAL copies its rows, fits one more version on all of them,
 and runs a new frozen round from that version alone (controller.make_final).  STAGE is not changed.
+A run DIR that ended without a certificate because its frozen round reached the draw limit can be
+refitted the same way, with DIR itself as STAGE.  Its draw limit is DIR's times the ratio of the
+targets; if the refit reaches that too, make a new one with a larger --set max_frozen_per_stream.
 
 The first form creates DIR on first use and resumes it afterwards.  It reads the prior
 box from the last line of the posterior arguments, runs learning versions from the prior
@@ -237,7 +240,8 @@ def parse():
     ap.add_argument("--final-dir", help="final: the final stage's run directory (made at the first call)")
     ap.add_argument("--target-n-eff", type=float, help="final: the n_eff the extended frozen round must reach")
     ap.add_argument("--refit-from", help="final, first call: a stopped final stage of --run-dir whose rows the new "
-                    "stage copies and fits a new frozen version on; the new round draws from that version")
+                    "stage copies and fits a new frozen version on; the new round draws from that version.  --run-dir "
+                    "itself when its frozen round reached the draw limit uncertified")
     return ap.parse_args()
 
 
