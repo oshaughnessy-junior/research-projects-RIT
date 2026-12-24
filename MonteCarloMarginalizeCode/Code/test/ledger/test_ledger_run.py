@@ -1415,11 +1415,16 @@ def test_a_run_that_reached_its_draw_limit_is_refitted_and_other_failures_are_re
     assert cfg["final_of"]["failed_checks"] == ["tail"] and cfg["max_frozen_per_stream"] == 250
     with open(sorted(glob.glob(os.path.join(off, "logs", "*.log*")))[-1], "a") as f:
         f.write(inproc.OFF_NOLOOP[0] + "\n")
+    bad_refit = str(tmp_path / "bad_refit")                                  # more draws would not help it either
+    shutil.copytree(short, bad_refit)
+    open(os.path.join(bad_refit, "certificate.json"), "w").write(
+        json.dumps(dict(cert, checks=dict(cert["checks"], failed=False), failed_rows=90)))
     for run, source, target, why in (
             (failed, None, 1500.0, "only a refit can start from it"), (failed, refit, 1500.0, "only a refit can start"),
             (failed, failed, 1499.0, "is below the 1500"), (bad_rows, bad_rows, 1500.0, "90 of 1200 evaluations failed"),
             (off, off, 1500.0, "NoLoop"), (early, early, 1500.0, "before its draw limit of 300"),
-            (short, short, 1500.0, "it has refitted already")):
+            (short, short, 1500.0, "--run-dir %s --refit-from %s and a larger" % (failed, failed)),
+            (bad_refit, bad_refit, 1500.0, "90 of 1200 evaluations failed")):
         bad = str(tmp_path / "refused")
         with pytest.raises(SystemExit, match=why):
             controller.make_final(run, bad, target, {}, refit_from=source)

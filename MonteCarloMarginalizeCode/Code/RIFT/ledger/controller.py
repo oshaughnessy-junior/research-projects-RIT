@@ -674,15 +674,17 @@ def make_final(parent, child, target_n_eff, overrides=None, engine_update=None, 
         raise SystemExit("rift-run final: %s has a certificate but stopped with state FAILED (%s)"
                          % (parent, head.get("reason")))
     if failed_run:
-        if prun.cfg.get("final_of"):
-            what = ("give its run %s as --run-dir and it as --refit-from" if not prun.cfg.get("refit_of") else
-                    "it has refitted already.  Make a new refit stage of its run %s with a larger --set "
-                    "max_frozen_per_stream; this stage's rows are not reused") % prun.cfg["final_of"].get("run")
-            raise SystemExit("rift-run final: the certificate of %s is not certified, and it is a final stage; %s"
-                             % (parent, what))
         if not cert["checks"]["failed"]:
             raise SystemExit("rift-run final: the certificate of %s is not certified: %d of %d evaluations failed, and "
                              "a refit's draws would fail at that rate" % (parent, cert["failed_rows"], cert["draws"]))
+        if prun.cfg.get("final_of"):
+            what = "give its run %s as --run-dir and it as --refit-from" % prun.cfg["final_of"].get("run")
+            if prun.cfg.get("refit_of"):
+                what = ("it has refitted already.  Make a new refit stage with --run-dir %s --refit-from %s and a larger "
+                        "--set max_frozen_per_stream; this stage's rows are not reused"
+                        % (prun.cfg["final_of"].get("run"), prun.cfg["refit_of"].get("stage")))
+            raise SystemExit("rift-run final: the certificate of %s is not certified, and it is a final stage; %s"
+                             % (parent, what))
         if cert["per_stream"] < prun.cfg["max_frozen_per_stream"]:
             raise SystemExit("rift-run final: %s stopped at %d draws per stream, before its draw limit of %d (%s); "
                              "only a run that reached the limit can be refitted" % (
