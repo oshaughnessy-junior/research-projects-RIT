@@ -2262,7 +2262,7 @@ def test_batched_extrinsic_draws_are_the_one_at_a_time_draws():
     its conditional density (its grid is coarser), and the density's ln integral within 1e-4 nat;
     alone or beside 11 others a row reads the same, to the last bit of a time.  No draw evaluates more than
     2 f cells one by one at f nodes per sample: at low SNR every cell of the window is in reach, and that took
-    0.2 s a row in GW200202, against 0.004 s at a sharp peak.
+    0.2 s a row in GW200202, against 0.004 s in GW200105.
     Oracle: reference.  The default code, itself checked against quadrature in the test above, on 12
     rows of 8 draws (_mixed_draw_terms) that mix upsampling factors from 1 to over 64 (asserted)."""
     from RIFT.ledger import extrinsic_batch

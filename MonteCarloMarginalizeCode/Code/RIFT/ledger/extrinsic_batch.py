@@ -27,10 +27,10 @@ SPAN_NATS = 45.0          # densities further than this below their peak are lef
 STEP_NATS = 0.25          # the distance grid is refined until ln of the density steps by no more than this
 STEP_WITHIN_NATS = 20.0   # between nodes this close to the peak
 _SCREEN = 4               # nodes per sample on which a finer time grid is screened
-_WIDE = 2                 # a row with more than _WIDE * f screening cells in reach takes one FFT to f nodes per
-#                           sample instead: a cell costs a product with every coefficient, whatever f, and at low
-#                           SNR the whole window can lie within SPAN_NATS
-_BLOCK_NODES = 2 ** 22    # nodes of the FFTs held at once, at least one row: about 200 MB with their index arrays
+_WIDE = 2                 # a draw with more than _WIDE * f screening cells (padding included) to evaluate takes
+#                           one FFT to f nodes per sample instead.  Each node of a cell costs a product with every
+#                           coefficient, and at low SNR the whole window can lie within SPAN_NATS
+_BLOCK_NODES = 2 ** 21    # nodes of the FFTs held at once, at least one draw: about 300 MB with the table call
 _N_LEVEL = 64             # nodes of the search for the kappa that lies SPAN_NATS below a draw's peak
 
 
