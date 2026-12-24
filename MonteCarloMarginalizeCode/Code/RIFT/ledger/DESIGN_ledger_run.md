@@ -179,7 +179,9 @@ interpolator. This path keeps the original self term, time spacing and Simpson
 rule for resolved draws. It does not prune angular draws or prescribe a fixed
 upsampling factor. The FFT batches stay within one intrinsic row so that replay
 does not depend on its neighbours. The initial pass processes up to four rows
-at a time with up to 16384 draws per row. Account for the additional correlation
+at a time with up to 16384 draws per row. Target-sigma extensions use the same
+per-row bound and still test for convergence at the requested tile boundaries.
+Account for the additional correlation
 and transform arrays when sizing workers.
 If a call of K rows raises an exception, the worker frees that call's memory, runs its first
 row alone and the rest of the lease one row per call. A failure that belongs to one row's

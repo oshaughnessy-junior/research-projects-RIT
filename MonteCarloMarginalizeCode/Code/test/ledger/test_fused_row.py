@@ -506,3 +506,42 @@ def test_bandlimited_sinc_matches_noloop_and_replays(world):
     alone = [_rows(fr, [pk], [seed], 129)[0] for pk, seed in zip(packs, seeds)]
     assert _rows(fr, packs, seeds, 129) == alone
     assert _rows(fr, packs[::-1], seeds[::-1], 129) == alone[::-1]
+
+
+def test_bandlimited_target_extension_bounds_work_and_keeps_tile(world, monkeypatch):
+    """A large target-sigma tile must not allocate the whole draw-by-time matrix.
+    Subdivision must preserve the draw indices, tile reduction and stop decision."""
+    fr = _fused(world, bandlimited=True)
+    pk = _packed(11)
+    tile = 129
+    evaluate = fr.evaluate
+    calls = []
+
+    def record(up, seeds, i0, n, **kwargs):
+        calls.append((i0, n))
+        return evaluate(up, seeds, i0, n, **kwargs)
+
+    monkeypatch.setattr(fr, "evaluate", record)
+    monkeypatch.setattr(fused_row, "BANDLIMITED_DRAWS", 64)
+    state = fr.begin([pk], [37], tile)[0]
+    got = fr.finish(state, 3 * tile, tile, stop=lambda sw, sw2, m, n: n == 2 * tile)
+    assert calls == [(0, 64), (64, 64), (128, 1), (129, 64), (193, 64), (257, 1)]
+    expected = _rows(fr, [pk], [37], 2 * tile, tile)[0]
+    np.testing.assert_allclose(got, expected, rtol=1e-12, atol=1e-12)
+
+
+def test_bandlimited_pregrid_and_kept_correlations(world):
+    """Exercise a long, partly zero-extended window and a refined Q grid.
+    Conditional reconstruction must receive the original samples, without quadrature."""
+    raw = _packed(17)
+    fine = {d: (np.ascontiguousarray(fl.build_reflected_q_pregrid(v[0].T, factor=2, xpy=np)[0].T), *v[1:])
+            for d, v in raw.items()}
+    ang = _angles(33, 9)
+    be = _tiled(world, "cubic", 2, half=0.32)
+    be._time_quadrature = "bandlimited"
+    fr = _fused(world, "cubic", 2, half=0.32, bandlimited=True)
+    np.testing.assert_allclose(_given(fr, fine, ang), _tiled_lnL(be, fine, ang), rtol=0, atol=1e-9, equal_nan=False)
+    fixed = _fused(world, "cubic", 2, half=0.32)
+    slots = dict(zip(("ra", "dec", "phiorb", "incl", "psi"), ang.T))
+    for x, y in zip(fr.kappa_rho(fr.upload([fine]), [slots]), fixed.kappa_rho(fixed.upload([fine]), [slots])):
+        np.testing.assert_array_equal(fr.k.host(x), fixed.k.host(y))

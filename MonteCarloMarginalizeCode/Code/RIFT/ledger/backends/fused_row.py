@@ -38,6 +38,7 @@ KERNEL_FILE = os.path.join("likelihood", "cuda_ledger_row.cu")
 # Draws in one kernel call; more are done in several.  No effect on a row.  It bounds the memory:
 # a draw keeps 16 bytes per detector and mode, 44 MB for 65536 draws of 2 detectors and 21 modes.
 MAX_DRAWS_PER_CALL = 65536
+BANDLIMITED_DRAWS = 16384          # per row, including extensions after the target-sigma floor
 MIX_BYTES = 256 * 2 ** 20          # mode-summed samples held at once, between draw_mix and draw_lnL: no effect on a row
 _GROUP = 16                        # draws that share the reads of Q (GROUP in the kernel file)
 _THREADS = 128                     # threads per draw of the time integral: part of the summation order
@@ -292,7 +293,7 @@ class FusedRows:
         up, states = self.upload(packs), []
         per = max(1, MAX_DRAWS_PER_CALL // len(packs))
         if self._bandlimited:
-            per = 16384
+            per = BANDLIMITED_DRAWS
         parts = [self.evaluate(up, seeds, s0, min(per, n - s0)) for s0 in range(0, n, per)]
         nd = len(self.detectors)
         for r, seed in enumerate(seeds):
@@ -309,10 +310,13 @@ class FusedRows:
         have = sum(len(p[0]) for p in state["parts"])
         for s0 in range(0, n_tot, tile):
             s1 = min(n_tot, s0 + tile)
-            if s1 > have:
-                ln, lw, ang = self.evaluate(state["up"], [state["seed"]], have, s1 - have)
+            # The stopping tile can be arbitrarily large. Bound the correlation
+            # matrix without moving the tile boundary for reduction or reservoir draws.
+            while s1 > have:
+                count = min(s1 - have, BANDLIMITED_DRAWS) if self._bandlimited else s1 - have
+                ln, lw, ang = self.evaluate(state["up"], [state["seed"]], have, count)
                 state["parts"].append((ln[0], lw[0], ang, 0))
-                have = s1
+                have += count
             lnL, lpq, where = self._slice(state["parts"], s0, s1)
             tot = lnL + lpq
             fin = np.isfinite(tot)
