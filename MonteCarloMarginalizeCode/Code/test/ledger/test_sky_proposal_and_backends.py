@@ -2261,7 +2261,8 @@ def test_batched_extrinsic_draws_are_the_one_at_a_time_draws():
     flat its inverse CDF is ill-conditioned, and 0.002 of a sample is allowed), a distance within 0.02 of the width of
     its conditional density (its grid is coarser), and the density's ln integral within 1e-4 nat;
     alone or beside 11 others a row reads the same, to the last bit of a time.  No draw evaluates more than
-    100 cells one by one: at low SNR all 1640 cells of the window are in reach, and that took 0.2 s a row.
+    2 f cells one by one at f nodes per sample: at low SNR every cell of the window is in reach, and that took
+    0.2 s a row in GW200202, against 0.004 s at a sharp peak.
     Oracle: reference.  The default code, itself checked against quadrature in the test above, on 12
     rows of 8 draws (_mixed_draw_terms) that mix upsampling factors from 1 to over 64 (asserted)."""
     from RIFT.ledger import extrinsic_batch
@@ -2275,7 +2276,7 @@ def test_batched_extrinsic_draws_are_the_one_at_a_time_draws():
     tmpdir = tempfile.mkdtemp(prefix="extrb_")
     try:
         extrinsic_batch._groups = lambda sizes: seen.update(int(v) for v in sizes) or groups(sizes)
-        extrinsic_batch._Series.cells = lambda self, row, *a: by_cell.append(np.bincount(row).max()) or cells(self, row, *a)
+        extrinsic_batch._Series.cells = lambda self, row, *a: by_cell.append(np.bincount(row).max() / a[-1]) or cells(self, row, *a)
         lut_path = os.path.join(tmpdir, "lut.npz")
         _build_synthetic_distmarg_lut(lut_path, dmin=d_min, dmax=d_max)
         be = _extr_backend(lut_path, d_min, d_max, k, 0)
@@ -2309,7 +2310,7 @@ def test_batched_extrinsic_draws_are_the_one_at_a_time_draws():
         shutil.rmtree(tmpdir, ignore_errors=True)
     assert len(seen & {1, 2, 4, 8, 16, 32, 64, 128, 256}) >= 5, seen
     assert exact >= 0.95 * k * n_rows, exact
-    assert 0 < max(by_cell) <= 100, max(by_cell)
+    assert 0 < max(by_cell) <= 2, max(by_cell)
 
 
 def test_a_row_keeps_the_time_series_of_its_own_kept_draws():
