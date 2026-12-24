@@ -19,7 +19,8 @@ stage fails (exit 4) and is not certified.  --set takes only the settings of how
 final stage of DIR that has stopped: FINAL copies its rows, fits one more version on all of them,
 and runs a new frozen round from that version alone (controller.make_final).  STAGE is not changed.
 A run DIR that ended without a certificate because its frozen round reached the draw limit can be
-refitted the same way, with DIR itself as STAGE.
+refitted the same way, with DIR itself as STAGE.  Its draw limit is DIR's times the ratio of the
+targets; if the refit reaches that too, make a new one with a larger --set max_frozen_per_stream.
 
 The first form creates DIR on first use and resumes it afterwards.  It reads the prior
 box from the last line of the posterior arguments, runs learning versions from the prior

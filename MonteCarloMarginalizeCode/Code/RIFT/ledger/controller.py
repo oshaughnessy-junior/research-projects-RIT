@@ -657,7 +657,9 @@ def make_final(parent, child, target_n_eff, overrides=None, engine_update=None, 
     `refit_from` is then `parent` itself, and only that.  Its rows enter the fit, and the new round
     is certified on its own rows.  The target may not be below the run's own.
     `max_frozen_per_stream` is the run's, times the ratio of the targets, unless `overrides` sets
-    it: the failed round's n_eff is no basis for a forecast.  `final_of` says `certified` false.
+    it: the failed round's n_eff is no basis for a forecast.  `final_of` says `certified` false and
+    lists the `failed_checks`.  A refit that reaches its own limit is made again from the run with a
+    larger one: the rows of the first refit are not reused, and the same draws are evaluated again.
     A run that failed on too many failed evaluations is refused, as more draws fail at that rate."""
     parent, child = os.path.abspath(parent), os.path.abspath(child)
     prun = Run(parent)
@@ -673,12 +675,18 @@ def make_final(parent, child, target_n_eff, overrides=None, engine_update=None, 
                          % (parent, head.get("reason")))
     if failed_run:
         if prun.cfg.get("final_of"):
-            raise SystemExit("rift-run final: the certificate of %s is not certified, and it is a final stage; to refit "
-                             "on it give its run %s as --run-dir and it as --refit-from"
-                             % (parent, prun.cfg["final_of"].get("run")))
+            what = ("give its run %s as --run-dir and it as --refit-from" if not prun.cfg.get("refit_of") else
+                    "it has refitted already.  Make a new refit stage of its run %s with a larger --set "
+                    "max_frozen_per_stream; this stage's rows are not reused") % prun.cfg["final_of"].get("run")
+            raise SystemExit("rift-run final: the certificate of %s is not certified, and it is a final stage; %s"
+                             % (parent, what))
         if not cert["checks"]["failed"]:
             raise SystemExit("rift-run final: the certificate of %s is not certified: %d of %d evaluations failed, and "
                              "a refit's draws would fail at that rate" % (parent, cert["failed_rows"], cert["draws"]))
+        if cert["per_stream"] < prun.cfg["max_frozen_per_stream"]:
+            raise SystemExit("rift-run final: %s stopped at %d draws per stream, before its draw limit of %d (%s); "
+                             "only a run that reached the limit can be refitted" % (
+                                 parent, cert["per_stream"], prun.cfg["max_frozen_per_stream"], head.get("reason")))
         if refit_from is None or os.path.realpath(refit_from) != os.path.realpath(parent):
             raise SystemExit("rift-run final: the certificate of %s is not certified; only a refit can start from it, "
                              "with --refit-from %s" % (parent, parent))
@@ -688,10 +696,11 @@ def make_final(parent, child, target_n_eff, overrides=None, engine_update=None, 
     cfg.pop("refit_of", None)                        # a stage made from this one refits only if asked
     n_eff, per = float(cert["estimate"]["n_eff"]), int(cert["per_stream"])
     if failed_run:
-        if target_n_eff < cfg["target_n_eff"]:
+        if not target_n_eff >= cfg["target_n_eff"]:
             raise SystemExit("rift-run final: target n_eff %g is below the %g that %s failed to reach a certificate at"
                              % (target_n_eff, cfg["target_n_eff"], parent))
-        limit = int(np.ceil(cfg["max_frozen_per_stream"] * target_n_eff / cfg["target_n_eff"]))
+        limit = max(int(cfg["frozen_per_stream"]),
+                    int(np.ceil(cfg["max_frozen_per_stream"] * target_n_eff / cfg["target_n_eff"])))
     else:
         if target_n_eff <= n_eff:
             raise SystemExit("rift-run final: target n_eff %g is not above the certified %g" % (target_n_eff, n_eff))
@@ -711,7 +720,7 @@ def make_final(parent, child, target_n_eff, overrides=None, engine_update=None, 
                final_of=dict(run=parent, certificate_sha256=sha256_file(cert_path), version=int(cert["version"]),
                              per_stream=per, n_eff=n_eff, shards=shards))
     if failed_run:
-        cfg["final_of"]["certified"] = False
+        cfg["final_of"].update(certified=False, failed_checks=sorted(k for k, v in cert["checks"].items() if not v))
     source = prun
     if refit_from is not None:
         refit_from = os.path.abspath(refit_from)

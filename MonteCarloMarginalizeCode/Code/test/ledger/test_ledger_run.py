@@ -1357,9 +1357,10 @@ def test_a_run_that_reached_its_draw_limit_is_refitted_and_other_failures_are_re
     """Protects: `rift-run final --refit-from RUN --run-dir RUN` starts from a run whose frozen round
     reached its draw limit uncertified, fits one more version on its rows, and certifies a new round
     on that version's rows alone, with the failure on record and RUN unchanged.  The draw limit is
-    RUN's times the ratio of the targets.  Refused: such a run without a refit or as another run's
-    parent, a target below its own, a run whose evaluations failed or whose engine left NoLoop, and
-    a failed final stage as --run-dir.
+    RUN's times the ratio of the targets, and at least the first round.  A run at its limit is accepted whichever check failed.
+    Refused: such a run without a refit or as another run's parent, a target below its own, a run
+    that stopped before its limit, one whose evaluations failed or whose engine left NoLoop, and a
+    failed refit stage as --run-dir.
     Oracle: analytic (E[mc] = MU_mc, ln Z = 0); and differential: every copied row is RUN's."""
     failed, refit, short = str(tmp_path / "run"), str(tmp_path / "refit"), str(tmp_path / "short")
     cmd, env = _command(failed, ["--set", "target_n_eff=1500", "--set", "max_frozen_per_stream=300"])
@@ -1379,7 +1380,7 @@ def test_a_run_that_reached_its_draw_limit_is_refitted_and_other_failures_are_re
     cert = json.load(open(os.path.join(refit, "certificate.json")))
     v = old["version"] + 1
     assert cert["certified"] and cert["version"] == v and cert["estimate"]["n_eff"] >= 1500
-    assert cert["config"]["final_of"]["certified"] is False
+    assert cert["config"]["final_of"]["certified"] is False and "n_eff" in cert["config"]["final_of"]["failed_checks"]
     assert cert["config"]["final_of"]["certificate_sha256"] == before["certificate.json"]
     assert cert["config"]["refit_of"]["stage"] == failed
     est = cert["estimate"]
@@ -1401,17 +1402,24 @@ def test_a_run_that_reached_its_draw_limit_is_refitted_and_other_failures_are_re
     assert controller.make_final(failed, made, 3000.0, {}, refit_from=failed)["max_frozen_per_stream"] == 600
     assert before == tree(failed)
 
-    bad_rows, off = str(tmp_path / "bad_rows"), str(tmp_path / "off")
-    for d in (bad_rows, off):
+    bad_rows, off, early, tail = (str(tmp_path / d) for d in ("bad_rows", "off", "early", "tail"))
+    passed = {k: True for k in old["checks"]}
+    for d, change in ((bad_rows, dict(checks=dict(old["checks"], failed=False), failed_rows=90)), (off, {}),
+                      (early, dict(per_stream=299)), (tail, dict(checks=dict(passed, tail=False)))):
         shutil.copytree(failed, d)
-    open(os.path.join(bad_rows, "certificate.json"), "w").write(json.dumps(
-        dict(old, checks=dict(old["checks"], failed=False), failed_rows=90)))
+        open(os.path.join(d, "certificate.json"), "w").write(json.dumps(dict(old, **change)))
+    low = os.path.join(tail, "config.json")                                  # a limit below the first round's 250
+    open(low, "w").write(json.dumps(dict(old["config"], max_frozen_per_stream=200)))
+    open(os.path.join(tail, "config.sha256"), "w").write(controller.sha256_file(low) + "\n")
+    cfg = controller.make_final(tail, str(tmp_path / "made_tail"), 1500.0, {}, refit_from=tail)
+    assert cfg["final_of"]["failed_checks"] == ["tail"] and cfg["max_frozen_per_stream"] == 250
     with open(sorted(glob.glob(os.path.join(off, "logs", "*.log*")))[-1], "a") as f:
         f.write(inproc.OFF_NOLOOP[0] + "\n")
     for run, source, target, why in (
             (failed, None, 1500.0, "only a refit can start from it"), (failed, refit, 1500.0, "only a refit can start"),
             (failed, failed, 1499.0, "is below the 1500"), (bad_rows, bad_rows, 1500.0, "90 of 1200 evaluations failed"),
-            (off, off, 1500.0, "NoLoop"), (short, short, 1500.0, "it is a final stage")):
+            (off, off, 1500.0, "NoLoop"), (early, early, 1500.0, "before its draw limit of 300"),
+            (short, short, 1500.0, "it has refitted already")):
         bad = str(tmp_path / "refused")
         with pytest.raises(SystemExit, match=why):
             controller.make_final(run, bad, target, {}, refit_from=source)
