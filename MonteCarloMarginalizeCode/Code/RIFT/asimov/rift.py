@@ -556,6 +556,10 @@ class Rift(Pipeline):
                 # parse it as a sectioned ConfigParser file and reject it.
                 if upstream.meta.get("ini"):
                     source = Path(upstream.meta["ini"])
+                elif (upstream.meta.get("rundir") and
+                      upstream.pipeline.name == "rimsky-bilby"):
+                    # Rimsky leaves the flat INI in the run directory.
+                    source = Path(upstream.rundir) / "bilby_config.ini"
                 else:
                     location, = self.production.event.repository.find_prods(
                         upstream.name, upstream.category)
