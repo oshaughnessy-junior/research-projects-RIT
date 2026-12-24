@@ -27,6 +27,10 @@ SPAN_NATS = 45.0          # densities further than this below their peak are lef
 STEP_NATS = 0.25          # the distance grid is refined until ln of the density steps by no more than this
 STEP_WITHIN_NATS = 20.0   # between nodes this close to the peak
 _SCREEN = 4               # nodes per sample on which a finer time grid is screened
+_WIDE = 0.02              # share of screening cells in reach above which one FFT of the whole row replaces them:
+#                           a cell costs a product with every coefficient, so a low-SNR row, all of whose
+#                           window can lie within SPAN_NATS, cost 50 times the FFT
+_BLOCK_NODES = 2 ** 22    # nodes of the FFTs held at once
 _N_LEVEL = 64             # nodes of the search for the kappa that lies SPAN_NATS below a draw's peak
 
 
@@ -34,6 +38,16 @@ def _groups(sizes):
     """(size, ascending indices) for each distinct value of the integer array ``sizes``."""
     for s in np.unique(sizes):
         yield int(s), np.flatnonzero(sizes == s)
+
+
+def _row_blocks(r, sel, per_block):
+    """``sel``, indices into the ascending row numbers ``r``, in blocks of at most ``per_block`` rows (None: one)."""
+    if len(sel) == 0:
+        return []
+    if per_block is None:
+        return [sel]
+    rank = np.cumsum(np.diff(r[sel], prepend=r[sel[0]]) > 0)
+    return [sel[rank // per_block == b] for b in range(int(rank[-1]) // per_block + 1)]
 
 
 def _far_level(top, low, rho, table):
@@ -123,11 +137,18 @@ def _ln_density(series, rows, rho, f: int, table):
         node, k = c, k_up[r, c]
         lnl[r, node - lo[r]] = table(k, rho[rows][r])
     else:
-        node = c[:, None] * g + np.arange(g)
-        ok = node <= last
-        r2 = np.broadcast_to(r[:, None], node.shape)[ok]
-        k = series.cells(rows[r], c * g, g, f)[ok]
-        lnl[r2, node[ok] - lo[r2]] = table(k, rho[rows][r2])
+        wide = np.sum(near, axis=-1) > _WIDE * near.shape[1]     # each row's own choice of route
+        for take, whole in ((~wide[r], False), (wide[r], True)):
+            for sel in _row_blocks(r, np.flatnonzero(take), max(1, _BLOCK_NODES // (2 * n * f)) if whole else None):
+                node = c[sel][:, None] * g + np.arange(g)
+                ok = node <= last
+                r2 = np.broadcast_to(r[sel][:, None], node.shape)[ok]
+                if whole:
+                    own, at = np.unique(r2, return_inverse=True)
+                    k = series.upsample(rows[own], f)[at, node[ok]]
+                else:
+                    k = series.cells(rows[r[sel]], c[sel] * g, g, f)[ok]
+                lnl[r2, node[ok] - lo[r2]] = table(k, rho[rows][r2])
     return lnl, lo
 
 
