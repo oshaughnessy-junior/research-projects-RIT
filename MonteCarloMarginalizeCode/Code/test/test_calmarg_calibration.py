@@ -369,15 +369,14 @@ def test_resolved_calibration_policy_refuses_native_without_gwsignal():
             manual_extra_ile_args="--gwsignal-mode-conditioning native")
 
 
-def test_saved_spline_priors():
-    from types import SimpleNamespace
-    from RIFT.calmarg.calibration import dump_spline_priors
+def test_rift_prior_placeholders():
+    import numpy as np
+    from RIFT.calmarg.calibration import rift_log_prior
 
-    ifo = SimpleNamespace(name="H1", calibration_model=SimpleNamespace(n_points=4))
-    expected = {f"recalib_H1_{kind}_{i}": object()
-                for kind in ("amplitude", "phase", "frequency") for i in range(4)}
-    data = SimpleNamespace(priors_dict=dict(expected, mass_1=1, recalib_L1_phase_0=2))
-    assert dump_spline_priors(data, ifo) == expected
-    del data.priors_dict["recalib_H1_frequency_1"]
-    with pytest.raises(ValueError, match="H1"):
-        dump_spline_priors(data, ifo)
+    with np.errstate(all="raise"):
+        assert rift_log_prior(np.zeros(2), np.zeros(2)) is None
+        p = np.array([0.1, 1.5])
+        np.testing.assert_array_equal(rift_log_prior(p, np.zeros(2)), np.log(p))
+        for bad in (0, -1, np.inf, np.nan):
+            with pytest.raises(ValueError):
+                rift_log_prior(np.array([1, bad]), np.zeros(2))
