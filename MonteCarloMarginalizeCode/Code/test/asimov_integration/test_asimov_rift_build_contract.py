@@ -115,7 +115,8 @@ class _Production:
         return []
 
 
-def test_rift_build_dag_uses_frozen_inputs(monkeypatch, tmp_path):
+@pytest.mark.parametrize("adaptive_calibration", [None, False, True], ids=["unset", "off", "on"])
+def test_rift_build_dag_uses_frozen_inputs(monkeypatch, tmp_path, adaptive_calibration):
     _require_supported_asimov()
     _require_htcondor()
 
@@ -141,6 +142,13 @@ def test_rift_build_dag_uses_frozen_inputs(monkeypatch, tmp_path):
         ini_relpath=ini_name,
         coinc_file=coinc_file,
     )
+    pipeline_options = production.meta["scheduler"]["pipeline"]
+    pilot_options = "--adaptive-calibration-pilot-curves 300 --adaptive-calibration-seed 15043"
+    if adaptive_calibration is not None:
+        pipeline_options["calibration-reweighting-adaptive"] = adaptive_calibration
+    if adaptive_calibration:
+        pipeline_options["calibration-reweighting-count"] = 300
+        pipeline_options["calibration-reweighting-initial-extra-args"] = pilot_options
     event.productions.append(production)
 
     pipe = Rift.__new__(Rift)
@@ -203,3 +211,8 @@ def test_rift_build_dag_uses_frozen_inputs(monkeypatch, tmp_path):
     assert "--internal-puff-transverse" in command
     assert "--cip-explode-jobs-auto-scale=6" in command
     assert "--use-gwsignal" in command
+    assert ("--calibration-reweighting-adaptive" in command) == (adaptive_calibration is True)
+    assert ("--calibration-reweighting-count=300" in command) == (adaptive_calibration is True)
+    assert (
+        f"--calibration-reweighting-initial-extra-args={pilot_options}" in command
+    ) == (adaptive_calibration is True)
