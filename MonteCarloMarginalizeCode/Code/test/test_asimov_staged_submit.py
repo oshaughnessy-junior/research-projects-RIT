@@ -180,3 +180,18 @@ def test_submit_error_without_issue_object(staged, monkeypatch, code, output):
     with pytest.raises(rift.PipelineException, match="DAG file could not be submitted"):
         staged.submit_dag()
     assert not hasattr(staged.production, "job_id")
+
+
+def test_constant_uncertainties_require_both_widths(staged, tmp_path):
+    ini = tmp_path / "bilby-calibration.ini"
+    (tmp_path / "cal_envelopes/H1.txt").unlink()
+    ini.write_text('data-dict=None\nspline-calibration-envelope-dict=None\n'
+                   'spline-calibration-amplitude-uncertainty-dict={"H1":0.2}\n')
+    with pytest.raises(rift.PipelineException):
+        staged._check_staged_calibration(bind=True)
+    ini.write_text(ini.read_text() + 'spline-calibration-phase-uncertainty-dict={"H1":0.1}\n')
+    staged._check_staged_calibration(bind=True)
+    staged._check_staged_calibration()
+    ini.write_text(ini.read_text().replace("0.1", "-0.1"))
+    with pytest.raises(rift.PipelineException):
+        staged._check_staged_calibration()
