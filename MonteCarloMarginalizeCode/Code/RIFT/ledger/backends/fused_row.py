@@ -15,7 +15,9 @@ of lease rows evaluated in one call, therefore changes no row.
 
 The draws are not those of the tiled integrator, so a run keeps one integrator: the setting is in
 engine.json.  Supported: n_cal = 1, sampled phase, time-independent U and V, the 'nearest', 'cubic'
-(with a whole-number Q pregrid) and 'sinc' stencils, and the Simpson or trapezoid time rule.
+(with a whole-number Q pregrid) and 'sinc' stencils, and Simpson, trapezoid or bandlimited time integration.
+Bandlimited uses the same fused draw, mode and stencil kernels, then the NoLoop adaptive
+quadrature with a fused lookup kernel on both coarse and refined grids.
 """
 from __future__ import annotations
 
@@ -36,6 +38,7 @@ KERNEL_FILE = os.path.join("likelihood", "cuda_ledger_row.cu")
 # Draws in one kernel call; more are done in several.  No effect on a row.  It bounds the memory:
 # a draw keeps 16 bytes per detector and mode, 44 MB for 65536 draws of 2 detectors and 21 modes.
 MAX_DRAWS_PER_CALL = 65536
+BANDLIMITED_DRAWS = 16384          # per row, including extensions after the target-sigma floor
 MIX_BYTES = 256 * 2 ** 20          # mode-summed samples held at once, between draw_mix and draw_lnL: no effect on a row
 _GROUP = 16                        # draws that share the reads of Q (GROUP in the kernel file)
 _THREADS = 128                     # threads per draw of the time integral: part of the summation order
@@ -89,6 +92,11 @@ class CudaKernels:
             mod = cp.RawModule(code=f.read())
         self._setup, self._mix, self._lnL = (mod.get_function(n) for n in ("draw_setup", "draw_mix", "draw_lnL"))
 
+        self._distance = mod.get_function("distance_grid")
+
+    def distance(self, *args):
+        self._distance((int(args[4]),), (_THREADS,), args)
+
     def setup(self, n_draws, *args):
         self._setup(((n_draws + 127) // 128,), (128,), args)
 
@@ -127,7 +135,8 @@ class FusedRows:
     """Evaluates and integrates ledger rows with the kernels of ``kernels`` (CudaKernels, or a host build)."""
 
     def __init__(self, kernels, detectors, geometry, event_cfg, lut, tref, gmst_like, tvals, deltaT, q_dt, time_weights,
-                 dist_mpc_ref, sinc_halfwidth, rows_per_call=FUSED_ROWS_DEFAULT):
+                 dist_mpc_ref, sinc_halfwidth, rows_per_call=FUSED_ROWS_DEFAULT, bandlimited=False):
+        self._bandlimited, self._deltaT = bandlimited, float(deltaT)
         self.k, self.xp = kernels, kernels.xp
         xp = self.xp
         self.detectors, self.tref = tuple(detectors), float(tref)
@@ -215,7 +224,8 @@ class FusedRows:
         self.k.setup(tot, P, np.int32(nrow), np.int32(n), np.int32(i0), np.int32(angles is not None), sky, R,
                      xp.asarray(np.asarray(seeds, dtype=np.uint64)), self._det, up["dt"], *ylm, up["U"], up["V"],
                      ang, buf[0], buf[1], first, frac, A)
-        out = xp.empty((tot, int(run["npts"][0]))) if want_kappa else buf[2]
+        emit = want_kappa or self._bandlimited
+        out = xp.empty((tot, int(run["npts"][0]))) if emit else buf[2]
         ntaps, npts = int(run["ntaps"][0]), int(run["npts"][0])
         ncf, per_row = (npts - 1) * int(run["stride"][0]) + ntaps, -(-n // _GROUP)
         some = max(1, MIX_BYTES // (8 * _GROUP * nd * ncf))
@@ -226,12 +236,35 @@ class FusedRows:
             c = xp.empty((e1 - e0, nd, ncf)) if c is None or len(c) != e1 - e0 else c
             self.k.mix(P, np.int32(g0), np.int32(g1 - g0), np.int32(e0), np.int32(n), np.int32(up["nq"]), up["Q"], A, first, c,
                        ndet=nd, nlm=nlm)
-            self.k.lnL(P, np.int32(e0), np.int32(e1 - e0), self._wt, self._lut, c, buf[1], frac, np.int32(want_kappa), out,
+            self.k.lnL(P, np.int32(e0), np.int32(e1 - e0), self._wt, self._lut, c, buf[1], frac, np.int32(emit), out,
                        shared_doubles=ntaps * nd + int(run["nseg"][0]))
         if want_kappa:
             return out, buf[1]
+        if self._bandlimited:
+            self._integrate_time(P, out, buf, n)
         got = self.k.host(buf)
         return got[2].reshape(nrow, n), got[0].reshape(nrow, n), ang
+
+    def _integrate_time(self, P, kappa, buf, n):
+        from RIFT.likelihood import factored_likelihood as fl
+        from RIFT.likelihood.time_marginalization_quadrature import time_marginalize_bandlimited
+
+        xp = self.xp
+
+        def distance(k, rho):
+            # Reflected FFT slices need not be contiguous. rho is constant along time.
+            result = xp.empty(k.shape, dtype=np.float64)
+            self.k.distance(P, self._lut, xp.ascontiguousarray(k), xp.ascontiguousarray(rho[:, 0]),
+                            np.int32(len(k)), np.int32(k.shape[1]), result)
+            return result
+
+        # Keep FFT groups independent of the other lease rows, even on single-key replay.
+        simps = fl.time_quadrature_rule("bandlimited", xp)
+        for start in range(0, len(kappa), n):
+            sl = slice(start, start + n)
+            buf[2, sl] = time_marginalize_bandlimited(
+                kappa[sl], buf[1, sl, None], self._deltaT, distance,
+                phase_marginalization=False, simps=simps, xpy=xp)
 
     def eval_given(self, pk, ra, dec, phi, incl, psi):
         """ln L of given extrinsic points (device arrays) of one row, as a device array."""
@@ -254,8 +287,13 @@ class FusedRows:
         shape = {(pk[d][0].shape, tuple(map(tuple, pk[d][4]))) for pk in packs for d in self.detectors}
         if len(shape) > 1 and len(packs) > 1:       # points with different modes do not stack
             return [st for pk, seed in zip(packs, seeds) for st in self.begin([pk], [seed], n)]
+        if self._bandlimited and len(packs) > 4:
+            return [st for i in range(0, len(packs), 4)
+                    for st in self.begin(packs[i:i + 4], seeds[i:i + 4], n)]
         up, states = self.upload(packs), []
         per = max(1, MAX_DRAWS_PER_CALL // len(packs))
+        if self._bandlimited:
+            per = BANDLIMITED_DRAWS
         parts = [self.evaluate(up, seeds, s0, min(per, n - s0)) for s0 in range(0, n, per)]
         nd = len(self.detectors)
         for r, seed in enumerate(seeds):
@@ -272,10 +310,13 @@ class FusedRows:
         have = sum(len(p[0]) for p in state["parts"])
         for s0 in range(0, n_tot, tile):
             s1 = min(n_tot, s0 + tile)
-            if s1 > have:
-                ln, lw, ang = self.evaluate(state["up"], [state["seed"]], have, s1 - have)
+            # The stopping tile can be arbitrarily large. Bound the correlation
+            # matrix without moving the tile boundary for reduction or reservoir draws.
+            while s1 > have:
+                count = min(s1 - have, BANDLIMITED_DRAWS) if self._bandlimited else s1 - have
+                ln, lw, ang = self.evaluate(state["up"], [state["seed"]], have, count)
                 state["parts"].append((ln[0], lw[0], ang, 0))
-                have = s1
+                have += count
             lnL, lpq, where = self._slice(state["parts"], s0, s1)
             tot = lnL + lpq
             fin = np.isfinite(tot)
@@ -356,7 +397,7 @@ def for_backend(be, lut, rows_per_call):
 
     if be._phase_marginalization:
         raise ValueError("integrator 'fused' samples the orbital phase; the lookup table marginalizes it (fail-closed)")
-    if be._time_quadrature not in (None, "simpson", "trapezoid"):
+    if be._time_quadrature not in (None, "simpson", "trapezoid", "bandlimited"):
         raise ValueError(f"integrator 'fused' has no time_quadrature {be._time_quadrature!r} (fail-closed)")
     fl, cp = be._fl, be._cp
     rule = fl.time_quadrature_rule(be._time_quadrature or fl.TIME_QUADRATURE_DEFAULT, np)
@@ -364,7 +405,7 @@ def for_backend(be, lut, rows_per_call):
     return FusedRows(CudaKernels(cp), be._detectors, {d: fl._detector_geometry(d, np) for d in be._detectors}, be._event_cfg,
                      lut, be._tref, lal.GreenwichMeanSiderealTime(be._tref), tvals, be._deltaT, be._q_delta_t,
                      fl._simps_weights(rule, len(tvals), be._deltaT, np), fl.distMpcRef, fl.SINC_HALFWIDTH_DEFAULT,
-                     rows_per_call=rows_per_call)
+                     rows_per_call=rows_per_call, bandlimited=be._time_quadrature == "bandlimited")
 
 
 def integrate_row(be, key, point_row, seed, n_max, stop_rule):

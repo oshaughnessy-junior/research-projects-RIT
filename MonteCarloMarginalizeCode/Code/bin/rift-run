@@ -230,9 +230,10 @@ def parse():
                     help="with --resident-precompute heterodyne: frequency bins of the summary data (default 5000; "
                          "heterodyne-modes: spline intervals, default 256, at most 1024)")
     ap.add_argument("--resident-integrator", choices=["fused"],
-                    help="CuPy backend, first start: 'fused' evaluates and integrates a row in three GPU kernels "
+                    help="CuPy backend, first start: 'fused' uses GPU kernels for draws, modes and the time stencil "
                          "(RIFT/ledger/backends/fused_row.py) instead of tile by tile through CuPy: the same "
-                         "likelihood and sky proposal, other random draws, so it changes the rows (default: tiled)")
+                         "likelihood and sky proposal, other random draws, so it changes the rows. Supports "
+                         "simpson, trapezoid and bandlimited time quadrature (default integrator: tiled)")
     ap.add_argument("--resident-fused-rows", type=int,
                     help="with --resident-integrator fused: lease rows evaluated in one GPU call; a row has the "
                          "same bits for any value (default 1)")
