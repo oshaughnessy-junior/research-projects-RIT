@@ -366,6 +366,8 @@ FILES=(
   #    quadpuff carry, puff range and row-coherent pass-through.  12 tests, ~14 driver
   #    subprocesses, ~30 s locally.
   "$C/test/test_cip_extra_grid_columns.py"
+  # -- util_ManualOverlapGrid.py --srate on LALSuite path (#376). 5 tests.
+  "$C/test/test_manual_overlap_grid_srate.py"
 )
 
 # A manifest entry that stops existing is a SILENT no-op: the gate keeps passing while
@@ -710,7 +712,8 @@ done
 # test/ledger (PR #596): a refused start keeps the engine-count record; a bad record falls back (2 cases): +3 tests (no skips) -> PROVISIONAL 2079.
 # test/ledger/test_ledger_tidal_block.py adds 24 tests (no skips; 60 s on a laptop) -> PROVISIONAL 2103.
 # test/ledger/test_hetero_precompute.py (tidal fallback, PR #607): +1 test -> PROVISIONAL 2104.
-EXPECTED_TESTS=2104
+# test_manual_overlap_grid_srate.py (#376): +5 tests -> PROVISIONAL 2109.
+EXPECTED_TESTS=2109
 # Outcomes, not just exit status: a collection floor cannot see a test that collects, runs and
 # asserts nothing, and a pytest.skip can quietly absorb a lost gate.  The 13 skips are
 # environment legs -- cupy in test_seeding_reproducibility, device legs in
@@ -783,7 +786,8 @@ EXPECTED_TESTS=2104
 # test/ledger (PR #596): refused start keeps the engine-count record; bad record falls back: +3 passes -> PROVISIONAL 2043.
 # test/ledger/test_ledger_tidal_block.py: +24 passes -> PROVISIONAL 2067.
 # test/ledger/test_hetero_precompute.py (tidal fallback, PR #607): +1 pass -> PROVISIONAL 2068.
-EXPECTED_PASSED=2068
+# test_manual_overlap_grid_srate.py (#376): +5 passes -> PROVISIONAL 2073.
+EXPECTED_PASSED=2073
 # PR #382: +1 skip, the CuPy leg of test_cached_matern_gp.py (no GPU on the CI runner).
 # The six solver="gs" tests in test_td_inner_product.py need tdanalysis >= 1.1, which this
 # job does not install, so they skip here; ci.yml's time-domain likelihood step runs them
