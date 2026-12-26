@@ -367,3 +367,16 @@ def test_resolved_calibration_policy_refuses_native_without_gwsignal():
     with pytest.raises(SystemExit):
         _resolved_calibration_policy(
             manual_extra_ile_args="--gwsignal-mode-conditioning native")
+
+
+def test_rift_prior_placeholders():
+    import numpy as np
+    from RIFT.calmarg.calibration import rift_log_prior
+
+    with np.errstate(all="raise"):
+        assert rift_log_prior(np.zeros(2), np.zeros(2)) is None
+        p = np.array([0.1, 1.5])
+        np.testing.assert_array_equal(rift_log_prior(p, np.zeros(2)), np.log(p))
+        for bad in (0, -1, np.inf, np.nan):
+            with pytest.raises(ValueError):
+                rift_log_prior(np.array([1, bad]), np.zeros(2))
