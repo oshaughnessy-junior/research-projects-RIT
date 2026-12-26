@@ -1328,6 +1328,42 @@ if puff_requests and (not puff_args or opts.ile_deduplicate_grid or opts.use_ecc
     parser.error("--cip-placement-puff requires ordinary puff arguments and unmodified vacuum BBH grids")
 freeze_args = "".join(f" --internal-puff-grid {it-1}" for it in puff_requests)
 
+# Keep the converter and native stop semantics independent of the fit wrapper.
+feedback = any(t.partition("=")[0] == "--fit-feedback" for t in (test_args or "").split())
+feedback_exe = opts.test_exe
+feedback_io = ""
+if feedback:
+    if (opts.test_exe or opts.ile_deduplicate_grid or opts.use_eccentricity or opts.use_hyperbolic
+            or opts.use_tabular_eos_file or it_start != 0 or opts.n_samples_per_job_threshold):
+        parser.error("fit feedback needs fixed-count, ordinary vacuum BBH grids from iteration zero")
+    feedback_exe = which("convergence_test_fit.py")
+    if not feedback_exe:
+        parser.error("fit feedback requires convergence_test_fit.py")
+    freeze_args = "".join(f" --internal-puff-grid {i}" for i in range(1, opts.n_iterations+1))
+    feedback_io = f" --fit-copies {opts.n_copies}"
+    if "--fit-shuffled-prefix" in test_args.split():
+        group = opts.ile_n_events_to_analyze
+        limit = len(cip_pipeline.worker_partition(opts.n_samples_per_job, group)) * group
+        feedback_io += f" --fit-limit {limit}"
+    feedback_puff_io = feedback_io
+    feedback_io += " --fit-suffix " + grid_suffix
+    feedback_test_args = test_args
+    test_args += feedback_io
+    producer = which("util_RIFT_fit_feedback.py")
+    if not producer:
+        parser.error("fit feedback needs util_RIFT_fit_feedback.py")
+    feedback_job, _ = dag_utils.write_test_sub(
+        tag="fit_weights", samples_files=[], exe=producer, universe=local_worker_universe,
+        no_grid=no_worker_grid, arg_str="--iteration $(macroiteration)" + feedback_io)
+    feedback_job.add_condor_cmd("initialdir", opts.working_directory)
+    for setter, suffix in [(feedback_job.set_log_file, "log"), (feedback_job.set_stderr_file, "err"),
+                           (feedback_job.set_stdout_file, "out")]:
+        setter(opts.working_directory + "/iteration_$(macroiteration)_test/logs/weights-$(cluster)." + suffix)
+    if opts.use_full_submit_paths:
+        feedback_job.set_sub_file(os.path.join(opts.working_directory, feedback_job.get_sub_file()))
+    if opts.condor_containerize_nonworker and singularity_image:
+        feedback_job.add_condor_cmd("+SingularityImage", '"' + nonworker_singularity_image + '"')
+    feedback_job.write_sub_file()
 ##   Fit job: default case
 cip_args_base = cip_args + freeze_args
 cip_request_disk=opts.general_request_disk
@@ -1418,6 +1454,10 @@ if opts.cip_explode_jobs:
 if puff_args and puff_cadence:
     puff_jobs = []
     for stage, stage_args in enumerate(puff_stage_args or [puff_args]):
+        if any(t.partition("=")[0] == "--fit-puff-fraction" for t in stage_args.split()):
+            if not feedback or (opts.puff_exe and os.path.basename(opts.puff_exe) != "util_ParameterPuffball.py"):
+                parser.error("weighted PUFF requires --fit-feedback and native PUFF")
+            stage_args += feedback_puff_io
         puff_job, puff_job_name = dag_utils.write_puff_sub(tag=('PUFF_{}'.format(stage) if puff_stage_args else 'PUFF'),log_dir=None,arg_str=stage_args,request_memory=opts.request_memory_ILE,input_net=opts.working_directory+'/overlap-grid-$(macroiterationnext).{}'.format(grid_suffix),output=opts.working_directory+'/puffball-$(macroiterationnext)',out_dir=opts.working_directory,exe=opts.puff_exe,universe=local_worker_universe,no_grid=no_worker_grid,extra_text=extra_text)
         # Modify: set 'initialdir' to CIP WORKING DIR
         puff_job.add_condor_cmd("initialdir",opts.working_directory+"/iteration_$(macroiteration)_cip")
@@ -1897,7 +1937,7 @@ if opts.test_args:
     _test_samples_files = [
         opts.working_directory+'/posterior_samples-$(macroiteration).dat',
         opts.working_directory+'/posterior_samples-$(macroiterationlast).dat']
-    test_job, test_job_name = dag_utils.write_test_sub(tag='test',log_dir=None,arg_str=test_args,samples_files=_test_samples_files ,out_dir=opts.working_directory,exe=opts.test_exe,universe=local_worker_universe,no_grid=no_worker_grid)
+    test_job, test_job_name = dag_utils.write_test_sub(tag='test',log_dir=None,arg_str=test_args,samples_files=_test_samples_files ,out_dir=opts.working_directory,exe=feedback_exe,universe=local_worker_universe,no_grid=no_worker_grid)
     # Modify: set 'initialdir'
     test_job.add_condor_cmd("initialdir",opts.working_directory+"/iteration_$(macroiteration)_test")
     # Modify output argument: change logs and working directory to be subdirectory for the run
@@ -2458,6 +2498,14 @@ for it in np.arange(it_start,opts.n_iterations):
 
     # add con job
     dag.add_node(con_node)
+    if feedback and it > 0:
+        # Publish once before CIP. TEST and PUFF are parallel readers.
+        weights_node = pipeline.CondorDAGNode(feedback_job)
+        weights_node.add_macro("macroiteration", it)
+        weights_node.add_parent(con_node)
+        weights_node.set_retry(opts.general_retries)
+        dag.add_node(weights_node)
+        unify_node.add_parent(weights_node)
     dag.add_node(unify_node)
     
     # Create fit node, which depends on consolidate node
@@ -2551,7 +2599,7 @@ for it in np.arange(it_start,opts.n_iterations):
                 cmd += " --transfer-file-list {} ".format(opts.transfer_file_list)
         if opts.test_args:
             import re
-            test_args_optin = "X " + test_args  # copy not reference
+            test_args_optin = "X " + (feedback_test_args if feedback else test_args)
             test_args_optin = re.sub('--always-succeed', '', test_args_optin)  # tests must operate
             # remove iteration threshold, so they ALWAYS operate
             test_args_optin = re.sub('--iteration-threshold [1-9] ', '', test_args_optin)
@@ -2570,7 +2618,8 @@ for it in np.arange(it_start,opts.n_iterations):
         cmd += " --n-iterations {} ".format(opts.n_iterations_subdag_max) # default will be 10 iterations, but argument controls
         # 
         print(" SUBDAG COMMAND : ", cmd)
-        os.system(cmd)
+        if os.system(cmd) and feedback:
+            raise RuntimeError("failed to build fit feedback subdag")
         # link the *input* grid in, overwriting the (temporary, placeholder) grid used to create the workflow
         cmd = "ln -sf {}/overlap-grid-{}.{suf} iteration_{}_cip/overlap-grid-0.{suf}".format(opts.working_directory,it,it, suf=grid_suffix)
         os.system(cmd)

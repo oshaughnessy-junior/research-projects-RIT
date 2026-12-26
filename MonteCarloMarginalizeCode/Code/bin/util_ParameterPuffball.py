@@ -81,6 +81,11 @@ parser.add_argument("--mu-puff-transverse-max", type=float, default=1.,
 parser.add_argument("--mu-puff-n-proposals", type=int, default=None,
                     help="Attempted proposal budget in mu mode; default: number of input seeds. No retries after rejection.")
 parser.add_argument("--integration-parameter-range",action='append',default=None,help="Hyperpipe extra grid columns only (named columns that are not ChooseWaveformParams parameters, e.g. lensing lambda carried by ILE/CIP): NAME:[a,b], the range of an extra column puffed with --parameter NAME.  Puffed values outside [a,b] are dropped (or reflected with --reflect-parameter NAME).  Same syntax as CIP.  Extra columns NOT given with --parameter are passed through unchanged, row by row.")
+parser.add_argument("--fit-puff-fraction", type=float)
+parser.add_argument("--fit-puff-mode", choices=("corrected", "residual"), default="corrected")
+parser.add_argument("--fit-puff-min-ess-fraction", type=float)
+parser.add_argument("--fit-copies", type=int, default=1)
+parser.add_argument("--fit-limit", type=int)
 opts=  parser.parse_args()
 if opts.random_seed is not None:
     np.random.seed(opts.random_seed)
@@ -287,6 +292,10 @@ else:
     _hpip_in_columns = None
     # Load data
     P_list = lalsimutils.xml_to_ChooseWaveformParams_array(opts.inj_file)
+
+if opts.fit_puff_fraction is not None:
+    from RIFT.misc import fit_feedback
+    P_list = fit_feedback.mix_grid(P_list, opts, lal.MSUN_SI)
 
 if opts.puff_coordinate_system:
     from RIFT.misc import mu_puffball
