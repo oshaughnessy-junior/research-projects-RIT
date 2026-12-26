@@ -156,6 +156,17 @@ parser.add_argument("--dslice-amp-loss",default="linear",help="dslice-amp: scipy
 parser.add_argument("--dslice-amp-loss-scale",default=1.0,type=float,help="dslice-amp: robust-loss scale in nats.")
 parser.add_argument("--dslice-amp-point-fit",default="scipy",choices=["scipy","batched"],help="dslice-amp: per-point fits by one scipy least_squares call each (default), or all points at once by a batched Levenberg-Marquardt on the same objective (on the GPU under --fit-device gpu). batched is experimental and not for production: it reaches a worse local minimum than scipy on ~0.5%% of points, enough to degrade the distance posterior on some grids.")
 parser.add_argument("--dslice-amp-point-fit-jobs",default=1,type=int,help="dslice-amp, scipy point fits: number of worker processes. Fits are deterministic, so the result equals the serial one.")
+_rf_coordinates = parser.add_mutually_exclusive_group()
+_rf_coordinates.add_argument("--rf-rotate-pair", metavar="A,B",
+                             help="Experimental CPU RF. Validate an orthogonal rotation of two fit "
+                                  "columns after chart conversion. No new dimensions.")
+parser.add_argument("--rf-rotation-window", type=float, metavar="NATS",
+                    help="With --rf-rotate-pair, learn and validate axes within NATS of the "
+                         "pilot training maximum. Preserve the full forest training set.")
+_rf_coordinates.add_argument("--rf-discover-coordinates", action="append", metavar="A,B,...",
+                    help="Experimental CPU RF only. Test a quadratic feature on a comma-separated "
+                         "block of like-scaled fit coordinates and its strongest subset. Repeat for "
+                         "alternative blocks. Keep the original RF if no candidate passes validation.")
 parser.add_argument("--rf-seed",default=None,type=int,help="rf: random_state for the ExtraTrees forest (sklearn or cupy), so a forest can be regrown and scored twice. The same seed on the same data gives the same trees; the cupy grower reproduces predictions bit for bit (integer node sums), sklearn to float roundoff (it sums trees in thread order). Default: unseeded, as before.")
 parser.add_argument("--rf-dslice-tails",default="none",choices=["none","near","far","both"],help="rf on a distance-slice grid only: beyond each nearest grid point's slice range (near: below its closest slice; far: above its farthest), continue from the fit's edge value with the averaged-amplitude distance shape fitted to that point (RIFT.interpolators.dslice_rf_tails) instead of the tree's flat extrapolation. Requires a 'dist' fit coordinate.")
 parser.add_argument("--rf-dslice-tails-fmin",default="shared",choices=["shared","free"],help="--rf-dslice-tails (tail shapes fit as set by --dslice-amp-point-fit/-jobs): share one f_min across the event (median of per-point fits; default) or fit it per point.")
@@ -231,6 +242,13 @@ if opts.fit_method == 'rf' and opts.rf_dslice_tails != 'none':
         parser.error("--rf-dslice-tails needs the per-row sigma column (drop --ignore-errors-in-data)")
     if (opts.parameter or opts.parameter_implied) and 'dist' not in (opts.parameter or []) + (opts.parameter_implied or []):
         parser.error("--rf-dslice-tails needs 'dist' as a fit coordinate (--parameter dist or --parameter-implied dist)")
+if opts.rf_rotation_window is not None and (
+        opts.rf_rotate_pair is None or not np.isfinite(opts.rf_rotation_window) or opts.rf_rotation_window <= 0):
+    parser.error("--rf-rotation-window needs --rf-rotate-pair and a positive finite width")
+if (opts.rf_discover_coordinates or opts.rf_rotate_pair is not None) and (
+        opts.fit_method != 'rf' or opts.fit_device != 'cpu' or opts.rf_fit_backend != 'sklearn'
+        or opts.rf_dslice_tails != 'none' or opts.fit_distance_tail):
+    parser.error("--rf-discover-coordinates or --rf-rotate-pair requires CPU sklearn --fit-method rf without distance tails")
 if opts.rf_seed is not None and opts.fit_method not in ('rf', 'dslice-amp'):
     parser.error("--rf-seed applies to --fit-method rf and dslice-amp (its field forest)")
 if opts.fit_method == 'gp-matern' and 'cupy' in (opts.gp_matern_fit_backend, opts.gp_predict_backend):
@@ -858,7 +876,8 @@ def _rf_fingerprint(trees, seed):
     print(" RF-FOREST seed={} trees={} nodes={} thr_sum={:.17g} leaf_sum={:.12g}".format(seed, len(trees), nodes, thr, leaf))
 
 
-def fit_rf(x,y,y_errors=None,fname_export='nn_fit',device='cpu',backend='sklearn',seed=None):
+def fit_rf(x,y,y_errors=None,fname_export='nn_fit',device='cpu',backend='sklearn',seed=None,
+           groups=None, names=None, rotate_pair=None, rotation_window=None):
 #    from sklearn.ensemble import RandomForestRegressor
     from sklearn.ensemble import ExtraTreesRegressor
     # Instantiate model. Usually not that many structures to find, don't overcomplicate
@@ -879,14 +898,25 @@ def fit_rf(x,y,y_errors=None,fname_export='nn_fit',device='cpu',backend='sklearn
         print( " Demonstrating RF (cupy fit)")
         print( "    std ", np.std(residuals), np.max(y), np.max(fn_return(x)))
         return fn_return
+    projection = None
+    if groups or rotate_pair is not None:
+        import json
+        from RIFT.hyperpipe.rf_coordinates import discover
+        rotate = rotate_pair is not None
+        projection, report = discover(x, y, y_errors, names, [rotate_pair] if rotate else groups,
+                                      seed=0 if seed is None else seed, rotate=rotate,
+                                      window=rotation_window)
+        report["mode"] = "rotation" if rotate else "projection"
+        print("RF-DISCOVERY", json.dumps(report, allow_nan=False))
+    train_x = x if projection is None else projection.transform(x)
     rf = ExtraTreesRegressor(n_estimators=100, verbose=True,n_jobs=-1,random_state=seed)
     if y_errors is None:
-        rf.fit(x,y)
+        rf.fit(train_x,y)
     else:
         # floor sigma so a zero error (placeholder rows can leak into the
         # accumulated marg net with sigma=0) doesn't make sample_weight=1/sigma^2
         # infinite (sklearn rejects inf sample_weight).
-        rf.fit(x,y,sample_weight=1./np.maximum(np.asarray(y_errors,dtype=float),1e-3)**2)
+        rf.fit(train_x,y,sample_weight=1./np.maximum(np.asarray(y_errors,dtype=float),1e-3)**2)
     if seed is not None:
         _rf_fingerprint([e.tree_ for e in rf.estimators_], seed)
 
@@ -900,14 +930,21 @@ def fit_rf(x,y,y_errors=None,fname_export='nn_fit',device='cpu',backend='sklearn
         indx_ok_size = np.all( np.logical_not(np.greater(np.abs(x_in),1e37)), axis=-1)
         indx_ok = np.logical_and(indx_ok, indx_ok_size)
         if np.any(indx_ok):      # sklearn rejects an empty batch
-            f_out[indx_ok] = rf.predict(x_in[indx_ok])
+            points = x_in[indx_ok]
+            if projection is not None:
+                points = projection.transform(points)
+                safe = np.all(np.abs(points) <= 1e37, axis=1)
+                if safe.any():
+                    f_out[np.flatnonzero(indx_ok)[safe]] = rf.predict(points[safe])
+            else:
+                f_out[indx_ok] = rf.predict(points)
         return f_out
 #    fn_return = lambda x_in: rf.predict(x_in) 
     if device == 'gpu':
         fn_return = _device_forest_fit(rf, x, fill=rf_nonfinite_fill)
 
     print( " Demonstrating RF")   # debugging
-    residuals = (fn_return(x) if device == 'gpu' else rf.predict(x))-y
+    residuals = (fn_return(x) if device == 'gpu' else rf.predict(train_x))-y
     print( "    std ", np.std(residuals), np.max(y), np.max(fn_return(x)))
     return fn_return
 
@@ -1092,7 +1129,9 @@ elif opts.fit_method == 'rf':
         Y_err=Y_err[indx]
     if opts.ignore_errors_in_data:
         Y_err=None
-    my_fit = fit_rf(X,Y,y_errors=Y_err,device=opts.fit_device,backend=opts.rf_fit_backend,seed=opts.rf_seed)
+    my_fit = fit_rf(X,Y,y_errors=Y_err,device=opts.fit_device,backend=opts.rf_fit_backend,seed=opts.rf_seed,
+                    groups=opts.rf_discover_coordinates, names=coord_names, rotate_pair=opts.rf_rotate_pair,
+                    rotation_window=opts.rf_rotation_window)
     if opts.rf_dslice_tails != "none":
         if 'dist' not in list(coord_names):
             raise ValueError("--rf-dslice-tails needs 'dist' as a fit coordinate (distance-slice grid)")
