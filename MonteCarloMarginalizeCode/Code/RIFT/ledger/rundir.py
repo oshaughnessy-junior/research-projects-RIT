@@ -23,11 +23,19 @@ CIP_INERT = {
     "--internal-n-comp": 1, "--tripwire-fraction": 1,
 }
 CIP_PRIOR = {"--mc-range": 1, "--eta-range": 1, "--chi-max": 1, "--chi-small-max": 1, "--use-precessing": 0,
+             "--aligned-prior": 1,
              "--input-tides": 0, "--lambda-min": 1, "--lambda-max": 1, "--lambda-small-max": 1,
              "--lambda1-range": 1, "--lambda2-range": 1,
              "--parameter": 1, "--parameter-implied": 1, "--parameter-nofit": 1,
              "--downselect-parameter": 1, "--downselect-parameter-range": 1}
 POLAR_SPINS = {"chi1", "chi2", "cos_theta1", "cos_theta2", "phi1", "phi2"}
+CARTESIAN_SPINS = {"s1x", "s1y", "s1z", "s2x", "s2y", "s2z"}
+ALIGNED_SPINS = {"s1z", "s2z"}
+ALIGNED_PRIOR_MAP = {
+    "uniform": "aligned-uniform",
+    "alignedspin-zprior": "aligned-zprior",
+    "volumetric": "aligned-volumetric",
+}
 TIDAL_SAMPLE = set(TIDAL_COLUMNS)
 def read_args_line(path, which=-1):
     """Tokens of one line of an args file, without the leading iteration-count field."""
@@ -73,22 +81,42 @@ def box_from_cip_tokens(tokens):
             refused.append(opt)
     if refused:
         raise SystemExit("ledger run: the final posterior arguments carry options this stage does not implement: %s. "
-                         "It supports one prior (see RIFT/ledger/space.py) and refuses the rest." % ", ".join(sorted(set(refused))))
-    for need in ("--mc-range", "--eta-range", "--use-precessing"):
+                         "It supports the priors in RIFT/ledger/space.py and refuses the rest." % ", ".join(sorted(set(refused))))
+    for need in ("--mc-range", "--eta-range"):
         if need not in seen:
             raise SystemExit("ledger run: the final posterior arguments lack %s" % need)
-    sampled = set(params["--parameter"] + params["--parameter-nofit"])
-    tidal_sampled = sampled & TIDAL_SAMPLE
-    non_tidal = sampled - tidal_sampled
-    if not {"mc", "delta_mc"} <= non_tidal or not POLAR_SPINS <= non_tidal or non_tidal - POLAR_SPINS - {"mc", "delta_mc"}:
-        raise SystemExit("ledger run: the final posterior line must sample mc, delta_mc and the polar spin "
-                         "coordinates %s (uniform magnitude, isotropic), optionally with %s; it samples %s"
-                         % (sorted(POLAR_SPINS), sorted(TIDAL_SAMPLE), sorted(sampled)))
     def _opt_val(opt):
         vals = seen.get(opt)
         if not vals:
             raise SystemExit("ledger run: option %s requires a value" % opt)
         return vals[0]
+
+    sampled = set(params["--parameter"] + params["--parameter-nofit"])
+    tidal_sampled = sampled & TIDAL_SAMPLE
+    non_tidal = sampled - tidal_sampled
+    masses = {"mc", "delta_mc"}
+    if "--use-precessing" in seen:
+        if "--aligned-prior" in seen:
+            raise SystemExit("ledger run: --aligned-prior cannot be combined with --use-precessing")
+        if non_tidal == masses | POLAR_SPINS:
+            spin_prior = "precessing"
+        elif non_tidal == masses | CARTESIAN_SPINS:
+            spin_prior = "precessing-volumetric"
+        else:
+            raise SystemExit("ledger run: a precessing final posterior line must sample mc, delta_mc and either "
+                             "polar spins %s (uniform magnitude) or Cartesian spins %s (volumetric), optionally "
+                             "with %s; it samples %s"
+                             % (sorted(POLAR_SPINS), sorted(CARTESIAN_SPINS), sorted(TIDAL_SAMPLE), sorted(sampled)))
+    else:
+        if non_tidal != masses | ALIGNED_SPINS:
+            raise SystemExit("ledger run: without --use-precessing, the final posterior line must sample mc, "
+                             "delta_mc and aligned spins %s, optionally with %s; it samples %s"
+                             % (sorted(ALIGNED_SPINS), sorted(TIDAL_SAMPLE), sorted(sampled)))
+        raw_aligned = _opt_val("--aligned-prior") if "--aligned-prior" in seen else "uniform"
+        if raw_aligned not in ALIGNED_PRIOR_MAP:
+            raise SystemExit("ledger run: unsupported --aligned-prior %r (expected one of %s)"
+                             % (raw_aligned, sorted(ALIGNED_PRIOR_MAP)))
+        spin_prior = ALIGNED_PRIOR_MAP[raw_aligned]
 
     chi_max = float(_opt_val("--chi-max")) if "--chi-max" in seen else 1.0
     if "--chi-small-max" in seen and float(_opt_val("--chi-small-max")) != chi_max:
@@ -112,7 +140,7 @@ def box_from_cip_tokens(tokens):
         else:
             l2_range = (0.0, 0.0)
     box = Box(_pair(_opt_val("--mc-range")), _pair(_opt_val("--eta-range")), chi_max,
-              lambda1_range=l1_range, lambda2_range=l2_range)
+              lambda1_range=l1_range, lambda2_range=l2_range, spin_prior=spin_prior)
     # a downselect is a cut on the prior support; accept it only where it cannot bind
     eta_lo = box.eta_range[0]
     m_lo = 0.5 * box.mc_range[0] * eta_lo ** -0.6 * (1 - box.delta_max)      # smallest m2 in the box

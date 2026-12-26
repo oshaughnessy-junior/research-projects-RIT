@@ -124,10 +124,12 @@ def bin_n_eff(w, x, bins=BINS):
         return float(np.where(s2 > 0, s1 ** 2 / s2, 0.0).min())
 
 
-def marginals(grid):
+def marginals(grid, aligned=False):
     """The summaries and the two spin magnitudes, the parameters `bin_n_eff` is checked on."""
     g = np.atleast_2d(grid)
     out = dict(summaries(g), a1=np.linalg.norm(g[:, 2:5], axis=1), a2=np.linalg.norm(g[:, 5:8], axis=1))
+    if aligned:
+        out.pop("chi_p", None)
     # Drop constant tidal summaries (e.g. lambda1 == lambda2 == 0) so bins stay well-defined.
     for k in ("lambda_tilde", "delta_lambda_tilde"):
         if k in out and (len(out[k]) == 0 or float(np.ptp(out[k])) == 0.0):
@@ -157,13 +159,16 @@ def frozen_estimate(cfg, pl, lnl):
     per = len(sel) // cfg["n_streams"]
     groups = [estimate(ln_w[stream == s], {k: v[stream == s] for k, v in par.items()}, n_total=per)
               for s in range(cfg["n_streams"])]
-    c2_params = [k for k in par if k in PARAMS or (len(par[k]) > 0 and float(np.ptp(par[k])) > 0.0)]
+    is_aligned = cfg.get("box", {}).get("spin_prior", "precessing").startswith("aligned-")
+    c2_params = [k for k in par
+                 if (k in PARAMS and not (is_aligned and k == "chi_p"))
+                 or (k not in PARAMS and len(par[k]) > 0 and float(np.ptp(par[k])) > 0.0)]
     c2 = dict(lnZ=chi2([g["lnZ"] for g in groups], [g["lnZ_err"] for g in groups]),
               **{k: chi2([g["params"][k]["mean"] for g in groups], [g["params"][k]["se_mean"] for g in groups])
                  for k in c2_params})
     failed = int((pl["ok"] & ~np.isfinite(lnl)).sum())
     w = np.exp(ln_w - ln_w.max()) if len(ln_w) else ln_w
-    est["bin_n_eff"] = {k: bin_n_eff(w, x) for k, x in marginals(pl["grid"][sel]).items()}
+    est["bin_n_eff"] = {k: bin_n_eff(w, x) for k, x in marginals(pl["grid"][sel], aligned=is_aligned).items()}
     worst, min_bin = min(est["bin_n_eff"].values()), float(cfg.get("min_bin_n_eff", 0.0))
     # a comparison with nan is False, so a check that cannot be computed does not pass
     checks = dict(n_eff=est["n_eff"] >= cfg["target_n_eff"], lnZ_err=est["lnZ_err"] <= cfg["lnz_tol"],
