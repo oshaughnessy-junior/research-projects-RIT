@@ -828,7 +828,7 @@ else:
     lnLoffset_all = 1000
     lnLoffset_early = 500  # a fiducial value, good enough for a wide range of SNRs 
 
-if fit_method =='quadratic' or fit_method =='polynomial' or opts.use_quadratic_early or opts.use_cov_early:
+if ('quadratic' in fit_method) or ('polynomial' in fit_method) or opts.use_quadratic_early or opts.use_cov_early:
     if 'SNR' in event_dict.keys():
         lnLoffset_all = 0.25*2*lnLmax_true  # not that big, only keep some of th epoints
         lnLoffset_early = np.max([0.1*lnLmax_true,10])  # decent enough
@@ -837,6 +837,8 @@ if fit_method =='quadratic' or fit_method =='polynomial' or opts.use_quadratic_e
     else:
         lnLoffset_early = 50   # for reasonable fits, not great for low ampltiude sources
         lnLoffset_all =50 # for reasonable sources, not great for low-amplitude sources, should provide override
+        lnL_start = lnLoffset_all
+        lnL_end = 10
 
 # Estimate signal duration
 t_event = event_dict["tref"]
