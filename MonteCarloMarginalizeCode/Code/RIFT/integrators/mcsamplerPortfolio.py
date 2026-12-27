@@ -1746,10 +1746,13 @@ class MCSampler(SamplerOutputMixin, object):
             outvals = finalize_log(current_log_aggregate,xpy=xpy)
             self.ntotal = current_log_aggregate[0]
             # effective samples
-            maxval = max(maxval, identity_convert(self.xpy.max(log_integrand) ))
+            maxval = max(maxval, float(identity_convert(self.xpy.max(log_integrand) )))
 
             # sum of weights is the integral * the number of points
-            eff_samp = xpy.exp(  outvals[0]+np.log(self.ntotal) - maxval)   # integral value minus floating point, which is maximum
+            if maxval == -np.inf and float(identity_convert(outvals[0])) == -np.inf:
+                eff_samp = 0.0
+            else:
+                eff_samp = xpy.exp(  outvals[0]+np.log(self.ntotal) - maxval)   # integral value minus floating point, which is maximum
 
 
             # Throw exception if we get infinity or nan
@@ -2002,8 +2005,10 @@ class MCSampler(SamplerOutputMixin, object):
                   pass
                 elif (len(self.oracle_realizations) > 0 and it_now <it_max_oracle) or (self.portfolio_weights[indx] > self.portfolio_freeze_wt) or _in_grace or _revive or _varaha_exempt or _climbing:
                   if not(_is_varaha):
-                    # log_weights_train / rvs_train include any oracle proposals appended above
-                    member.update_sampling_prior(log_weights_train, n_history,external_rvs=rvs_train,log_scale_weights=True, **update_dict)
+                    # Skip adaptation on all -inf / zero-weight chunks (nothing to fit; keep current proposal).
+                    if bool(identity_convert(self.xpy.any(self.xpy.isfinite(log_weights_train)))):
+                      # log_weights_train / rvs_train include any oracle proposals appended above
+                      member.update_sampling_prior(log_weights_train, n_history,external_rvs=rvs_train,log_scale_weights=True, **update_dict)
                   else:
                     # just do a single VARAHA step, independent of others.
                     # The member evaluates the SAME lnF, and the common integration block
