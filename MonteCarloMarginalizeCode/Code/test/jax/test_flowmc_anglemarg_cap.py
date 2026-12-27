@@ -135,15 +135,15 @@ def test_flowmc_global_step_batch_is_bounded_by_cap(monkeypatch, sampler, cap, e
     assert calls[0][1].get("n_NFproposal_batch_size") == expected
 
 
-def test_flowmc_split_global_step_gives_identical_samples(monkeypatch):
+def test_flowmc_split_global_step_gives_identical_samples(monkeypatch, tmp_path):
     """Runs flowMC: batch shapes seen by the target, and samples at fixed seed.
 
     Needs flowMC >= 0.5.0; deselected in .travis/test-jax.sh, which has no flowMC.
     """
     pytest.importorskip("flowMC")
+    monkeypatch.chdir(tmp_path)                    # flowMC writes ./outdir
     import jax
     import jax.numpy as jnp
-    from flowMC.resource_strategy_bundle import RQSpline_MALA  # noqa: F401
 
     n_chains, n_global = 4, 6
     batches = set()
