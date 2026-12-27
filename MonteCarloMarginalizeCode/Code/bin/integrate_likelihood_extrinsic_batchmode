@@ -1541,6 +1541,22 @@ if opts.psi_marginalization:
           "removed from the sampled extrinsic parameters; "
           "NetworkLogLikelihoodPolarizationMarginalized replaces it with an exact quadrature "
           "over its uniform [0, pi) prior at each extrinsic point.")
+# --distance-marginalization: implemented only on the xpy / NoLoop likelihood path
+# (--time-marginalization --vectorized --gpu, plus --force-xpy when CuPy/GPU is unavailable).
+# On every other branch sampler.add_parameter("distance", ...) is skipped while
+# likelihood_function still requires 'distance', so every point fails with TypeError (#231).
+if opts.distance_marginalization:
+    _dm_missing = [name for name, ok in (
+        ('--time-marginalization', bool(opts.time_marginalization)),
+        ('--vectorized', bool(opts.vectorized)),
+        ('--gpu (and --force-xpy when CuPy/GPU is unavailable)', bool(opts.gpu)),
+    ) if not ok]
+    if _dm_missing:
+        raise ValueError(
+            "--distance-marginalization was requested, but this configuration does not reach "
+            "the xpy/NoLoop likelihood path (missing: %s). Refusing rather than mismatching "
+            "sampler.params_ordered against a likelihood_function that requires 'distance'."
+            % "; ".join(_dm_missing))
 if opts._time_quadrature == 'bandlimited':
     if opts.time_posterior_export == 'grid':
         raise ValueError(
@@ -5932,6 +5948,11 @@ def analyze_event(P_list, indx_event, data_dict, psd_dict, fmax, opts,inv_spec_t
     # Integrate
     args = likelihood_function.__code__.co_varnames[:likelihood_function.__code__.co_argcount]
     print( " --------> Arguments ", args)
+    _missing_like_args = [p for p in args if (p not in unpinned_params) and (p not in pinned_params)]
+    if _missing_like_args:
+      raise ValueError(
+          "likelihood_function requires argument(s) %r not present in unpinned_params (%r) or pinned_params"
+          % (_missing_like_args, list(unpinned_params)))
     # if exactly zero likelihood function
     like_to_integrate = likelihood_function
     if opts.zero_likelihood:
@@ -7586,7 +7607,10 @@ if opts.extrinsic_proposal_field and hasattr(sampler, 'bootstrap_from_samples'):
 
 _seq_ws_proposal = None   # L1 sequential hot-feed: previous point's extrinsic seed (in-memory)
 _SEQ_WS_PENDING = None    # seed captured INSIDE analyze_event, before it wipes sampler._rvs
+_n_points_attempted = 0
+_n_points_skipped = 0
 for indx in numpy.arange(len(P_list)):
+ _n_points_attempted += 1
  try:
   # UNCONDITIONAL per-point reset.  mcsamplerPortfolio.integrate_log does NOT call self.setup()
   # (it is commented out at mcsamplerPortfolio.py:874), so member state -- including the AV live
@@ -7741,9 +7765,16 @@ for indx in numpy.arange(len(P_list)):
   else:
     print( " Cause not classified -- read the traceback above; it names the failing call.")
   print( " Skipping the following binary! ")
+  _n_points_skipped += 1
   # Zero out extrinsic parameters -- these are CUDA-populated / meaningless, but could cause errors if populated
   P_list[indx].incl = P_list[indx].tref = P_list[indx].dist = P_list[indx].phiref = P_list[indx].psi =P_list[indx].theta = P_list[indx].phi =0
   P_list[indx].print_params()
+
+if _n_points_attempted > 0 and _n_points_skipped == _n_points_attempted:
+  if not (opts.internal_soft_fail_on_cuda_error or opts.internal_make_empty_file_on_error):
+    print(" HARD FAILURE: all {} intrinsic point(s) failed and were skipped; no output produced.".format(
+        _n_points_attempted))
+    sys.exit(1)
 
 
 # ---- Calibration pilot output (Option C / adaptive driver) -------------------------

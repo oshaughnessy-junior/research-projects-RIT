@@ -370,6 +370,8 @@ FILES=(
   "$C/test/test_helper_quadratic_no_snr.py"
   # -- util_ManualOverlapGrid.py --srate on LALSuite path (#376). 5 tests.
   "$C/test/test_manual_overlap_grid_srate.py"
+  # -- ILE --distance-marginalization path guard, signature check, all-skipped exit 1 (#231). 10 tests.
+  "$C/test/test_ile_distmarg_signature_231.py"
 )
 
 # A manifest entry that stops existing is a SILENT no-op: the gate keeps passing while
@@ -716,7 +718,8 @@ done
 # test/ledger/test_hetero_precompute.py (tidal fallback, PR #607): +1 test -> PROVISIONAL 2104.
 # test_helper_quadratic_no_snr.py (#520): +5 tests -> PROVISIONAL 2109.
 # test_manual_overlap_grid_srate.py (#376): +5 tests -> PROVISIONAL 2114.
-EXPECTED_TESTS=2114
+# test_ile_distmarg_signature_231.py (#231): +10 tests -> PROVISIONAL 2124.
+EXPECTED_TESTS=2124
 # Outcomes, not just exit status: a collection floor cannot see a test that collects, runs and
 # asserts nothing, and a pytest.skip can quietly absorb a lost gate.  The 13 skips are
 # environment legs -- cupy in test_seeding_reproducibility, device legs in
@@ -791,7 +794,8 @@ EXPECTED_TESTS=2114
 # test/ledger/test_hetero_precompute.py (tidal fallback, PR #607): +1 pass -> PROVISIONAL 2068.
 # test_helper_quadratic_no_snr.py (#520): +5 passes -> PROVISIONAL 2073.
 # test_manual_overlap_grid_srate.py (#376): +5 passes -> PROVISIONAL 2078.
-EXPECTED_PASSED=2078
+# test_ile_distmarg_signature_231.py (#231): +10 passes -> PROVISIONAL 2088.
+EXPECTED_PASSED=2088
 # PR #382: +1 skip, the CuPy leg of test_cached_matern_gp.py (no GPU on the CI runner).
 # The six solver="gs" tests in test_td_inner_product.py need tdanalysis >= 1.1, which this
 # job does not install, so they skip here; ci.yml's time-domain likelihood step runs them
