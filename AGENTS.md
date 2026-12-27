@@ -107,9 +107,10 @@ two registries, or CI fails:
 before calling a PR green (#483).
 
 ### Options that nothing reads
-`.travis/test-inert-options.py` (in `ci-roster-check`) fails when a `bin/` driver declares an
-option and never reads it. Read the option or delete it; `.travis/inert_options.txt` lists the
-known cases, and only shrinks. If your change makes a listed option work, delete its entry.
+`.travis/test-inert-options.py` (in `ci-roster-check`) fails when it finds no read of an option
+that a `bin/` driver declares. Read the option or delete it; if it is read in a way the checker
+cannot see, add an INDIRECT line to `.travis/inert_options.txt`. If your change makes a listed
+option work, delete its line.
 
 ### Phase signs in RIFT's packed FFT arrays
 RIFT's two-sided packing labels bin k with f = deltaF*(npts/2 - k), the negative
