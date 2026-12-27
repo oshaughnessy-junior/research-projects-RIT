@@ -642,6 +642,7 @@ FILES=(
   "${JAXDIR}/test_flow_reuse_default.py"
   "${JAXDIR}/test_angle_marg_sizing_rule.py"
   "${JAXDIR}/test_anglemarg_buffer_cap.py"
+  "${JAXDIR}/test_flowmc_anglemarg_cap.py"
   "${JAXDIR}/test_angle_marg_smoke.py"
   "${JAXDIR}/test_angle_marg_compile_cost.py"
   "${JAXDIR}/test_angle_marg_block_dispatch.py"
@@ -1262,7 +1263,8 @@ fi
 # Hyperpipe MARG worker -- reads a hyperpipe grid, writes hyperpipe shards that
 # util_HyperCombine consolidates, stays legacy without the flag).  962 + 5 = 967.
 # PR #181 catch-up merge: 1086 + 5 = 1091 (provisional; re-measure).
-EXPECTED_TESTS=1091
+# test_flowmc_anglemarg_cap.py (#253): +7 tests -> PROVISIONAL 1098.
+EXPECTED_TESTS=1098
 
 echo "== collection floor check (expect >= ${EXPECTED_TESTS} tests) =="
 collect_out="$("${PYTHON_BIN}" -m pytest --collect-only -q -p no:cacheprovider "${DESELECT[@]}" "${FILES[@]}" 2>&1)"
