@@ -32,20 +32,25 @@ def _ln_evidence(peak):
     return peak + np.log(np.sum(0.5 * (y[1:] + y[:-1])) * (mc[1] - mc[0]))
 
 
-def _write_ile(path, peak, n=300):
+def _write_ile(path, peak, outlier=None, n=300):
     rng = np.random.default_rng(7)
     mc = rng.uniform(MC_LO + 1, MC_HI - 1, n)
     mc[0] = MC0
     eta = rng.uniform(ETA_RANGE[0], 0.249, n)
+    lnL = _lnL(mc, peak)
+    sigma = np.full(n, 0.01)
+    if outlier:   # one high row: (eta, lnL).  Its error keeps it from bending the quadratic fit.
+        sigma[1] = 0.5
+        mc[1], (eta[1], lnL[1]) = MC0 + 2, outlier
     mtot, delta = mc * eta**-0.6, np.sqrt(1 - 4 * eta)
     z = np.zeros(n)
     np.savetxt(path, np.column_stack([np.arange(n), mtot * (1 + delta) / 2, mtot * (1 - delta) / 2,
-                                      z, z, z, z, z, z, _lnL(mc, peak), z + 0.01, z + 1000, z + 100]))
+                                      z, z, z, z, z, z, lnL, sigma, z + 1000, z + 100]))
 
 
-def _cip(cwd, peak, *extra):
+def _cip(cwd, peak, *extra, **kwargs):
     cwd.mkdir(exist_ok=True)
-    _write_ile(str(cwd / "ile.dat"), peak)
+    _write_ile(str(cwd / "ile.dat"), peak, **kwargs)
     env = dict(os.environ, OMP_NUM_THREADS="1", MPLBACKEND="Agg", MPLCONFIGDIR=str(cwd / "mpl"),
                XDG_CACHE_HOME=str(cwd / "cache"))
     env["PYTHONPATH"] = os.pathsep.join(p for p in (CODE, env.get("PYTHONPATH")) if p)
@@ -62,6 +67,14 @@ def _cip(cwd, peak, *extra):
 
 def _first(path):
     return float(np.atleast_1d(np.genfromtxt(str(path))).ravel()[0])
+
+
+def _check_flag_changes_nothing(tmp_path, peak, *extra):
+    for name, flag in (("off", ()), ("on", (FLAG,))):
+        proc = _cip(tmp_path / name, peak, *(extra + flag))
+        assert proc.returncode == 0, proc.stdout[-3000:]
+    for name in EVIDENCE + ("out_lnL.dat",):
+        assert (tmp_path / "off" / name).read_bytes() == (tmp_path / "on" / name).read_bytes(), name
 
 
 EVIDENCE = ("int.dat", "int+annotation.dat", "int+annotation_ESS.dat", "int_withpriorchange.dat",
@@ -88,9 +101,9 @@ def _check_outputs(cwd, peak, exact=True):
 # The last arm is the pre-existing static option, whose exports also lost the shift.
 @pytest.mark.parametrize("peak,extra", [
     (800.0, (FLAG, "--fit-method", "rf", "--sampler-method", "adaptive_cartesian_gpu")),
-    (3300.0, (FLAG,)),
+    (3300.0, (FLAG, "--sampler-method", "GMM")),
     (400.0, ("--lnL-shift-prevent-overflow", "250")),
-], ids=["linear_overflow", "AV_dynamic", "AV_static"])
+], ids=["linear_overflow", "GMM_dynamic", "AV_static"])
 def test_shift_is_restored_in_every_output(tmp_path, peak, extra):
     proc = _cip(tmp_path / "run", peak, *extra)
     assert proc.returncode == 0, proc.stdout[-3000:]
@@ -102,11 +115,34 @@ def test_shift_is_restored_in_every_output(tmp_path, peak, extra):
 
 def test_quiet_data_is_unchanged(tmp_path):
     """lnLmax < 100: same seed, same bytes, with and without the flag."""
-    for name, extra in (("off", ()), ("on", (FLAG,))):
-        proc = _cip(tmp_path / name, 60.0, *extra)
-        assert proc.returncode == 0, proc.stdout[-3000:]
-    for name in EVIDENCE + ("out_lnL.dat",):
-        assert (tmp_path / "off" / name).read_bytes() == (tmp_path / "on" / name).read_bytes(), name
+    _check_flag_changes_nothing(tmp_path, 60.0, "--sampler-method", "GMM")
+
+
+@pytest.mark.parametrize("extra", [
+    ("--fit-method", "gp", "--lnL-offset", "20", "--n-eff", "300"),
+    ("--fit-method", "rf"),
+    ("--sampler-method", "GMM", "--internal-use-lnL"),
+    ("--sampler-method", "portfolio", "--sampler-portfolio", "AV", "--sampler-portfolio", "GMM"),
+], ids=["AV_gp", "AV_rf", "GMM_lnL", "portfolio"])
+def test_log_integrators_are_unchanged(tmp_path, extra):
+    """Integrators that work in lnL cannot overflow, and a shift changes a zero-mean GP fit."""
+    _check_flag_changes_nothing(tmp_path, 400.0, *extra)
+
+
+def test_high_row_outside_the_sampled_box_does_not_set_the_shift(tmp_path):
+    """--eta-range limits the sampler, not the input rows.  Shifting by such a row leaves the peak no weight,
+    or below the 0 that a GP relaxes to."""
+    proc = _cip(tmp_path / "run", 400.0, FLAG, "--sampler-method", "GMM",
+                outlier=(0.08, 2000.0))
+    assert " lnL_shift  300.0\n" in proc.stdout, proc.stdout[-3000:]
+    assert proc.returncode == 0, proc.stdout[-3000:]
+    assert abs(_first(tmp_path / "run" / "int.dat") - _ln_evidence(400.0)) < 1
+    assert "SUSPECT OUTLIER" not in proc.stdout
+
+
+def test_high_row_inside_the_sampled_box_is_reported(tmp_path):
+    proc = _cip(tmp_path / "run", 400.0, FLAG, "--sampler-method", "GMM", outlier=(0.2, 1200.0))
+    assert "SUSPECT OUTLIER" in proc.stdout, proc.stdout[-3000:]
 
 
 def test_prior_normalization_ignores_the_flag(tmp_path):
@@ -123,7 +159,7 @@ def test_shared_gp_fit_keeps_the_scale(tmp_path, recorded):
     An older pickle has no shift record and holds unshifted lnL (the flag did nothing then).
     """
     import joblib
-    gp = ("--fit-method", "gp", "--lnL-offset", "20", "--n-eff", "300")
+    gp = ("--sampler-method", "GMM", "--fit-method", "gp", "--lnL-offset", "20", "--n-eff", "300")
     saved = _cip(tmp_path / "fit", 400.0, *(gp + ("--fit-save-gp", "shared") + ((FLAG,) if recorded else ())))
     assert saved.returncode == 0, saved.stdout[-3000:]
     path = tmp_path / "fit" / "shared.pkl"
@@ -141,6 +177,6 @@ def test_shared_gp_fit_keeps_the_scale(tmp_path, recorded):
 
 
 def test_fit_that_cannot_be_shifted_says_so(tmp_path):
-    proc = _cip(tmp_path / "run", 400.0, FLAG, "--fit-method", "kde")
+    proc = _cip(tmp_path / "run", 400.0, FLAG, "--sampler-method", "GMM", "--fit-method", "kde")
     assert "WARNING: --lnL-protect-overflow has no effect with this fit" in proc.stdout, proc.stdout[-3000:]
     assert " lnL_shift  0\n" in proc.stdout

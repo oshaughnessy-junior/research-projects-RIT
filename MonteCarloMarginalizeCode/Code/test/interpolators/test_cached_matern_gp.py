@@ -109,9 +109,10 @@ def test_native_loaded_gp_hook(monkeypatch, model):
     monkeypatch.setitem(sys.modules, "RIFT.interpolators.cached_matern_gp", shim)
     opts = SimpleNamespace(gp_predict_backend="cupy", fit_method="gp", fit_load_gp="model.pkl",
                            fit_uncertainty_added=False, protect_coordinate_conversions=False,
-                           gp_predict_batch_size=7)
+                           gp_predict_batch_size=7, lnL_shift_prevent_overflow=None)
     fit, x = model
-    namespace = {"opts": opts, "joblib": SimpleNamespace(load=lambda path: fit), "np": np}
+    namespace = {"opts": opts, "joblib": SimpleNamespace(load=lambda path: fit), "np": np,
+                 "lnL_shift": 0.}
     exec(compile(ast.Module(body=[node], type_ignores=[]), str(cli), "exec"), namespace)
     predict = namespace["fit_gp"](x, np.zeros(len(x)))
     assert called == [("cupy", 7)]

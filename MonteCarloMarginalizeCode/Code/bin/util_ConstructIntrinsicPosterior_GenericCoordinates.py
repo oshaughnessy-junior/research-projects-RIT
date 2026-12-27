@@ -256,7 +256,7 @@ parser.add_argument("--use-precessing",action='store_true')
 parser.add_argument("--lnL-downscale-factor",type=float,default=None,help="Multiply log likelihood by this number.  Intended for early stages of iterative analyses. Broadens the posterior. Assumes lnL is usual scale. Applied by MULTIPLYING INPUT DATA BY THIS FACTOR, before anything else applied.  Note also applied BEFORE MANUAL OFFSETS")
 parser.add_argument("--integrate-prior", action='store_true', help="Replace the fitted likelihood by L=1 while retaining the configured CIP prior, bounds, coordinate Jacobians, and post-integration prior corrections. Intended for an independent prior-normalization run used to report Bayes factors.")
 parser.add_argument("--lnL-shift-prevent-overflow",default=None,type=float,help="Define this quantity to be a large positive number to avoid overflows. Note that we do *not* define this dynamically based on sample values, to insure reproducibility and comparable integral results. BEWARE: If you shift the result to be below zero, because the GP relaxes to 0, you will get crazy answers.")
-parser.add_argument("--lnL-protect-overflow",action='store_true',help="Before fitting, subtract lnLmax - 100 (lnLmax = largest input lnL).  Add this quantity back at the end.  No effect if lnLmax<100. With --lnL-shift-prevent-overflow, the larger shift is used.")
+parser.add_argument("--lnL-protect-overflow",action='store_true',help="Before fitting, subtract lnLmax - 100 (lnLmax = largest input lnL inside the sampled ranges).  Add this quantity back at the end.  No effect if lnLmax<100, or if the integrator works in lnL (--internal-use-lnL, AV, NFlow, portfolio). With --lnL-shift-prevent-overflow, the larger shift is used.")
 parser.add_argument("--lnL-offset",type=float,default=np.inf,help="lnL offset. ONLY POINTS within lnLmax - lnLoffset are used in the calculation!  VERY IMPORTANT - default value chosen to include all points, not viable for production with some fit techniques like gp")
 parser.add_argument("--lnL-offset-n-random",type=int,default=0,help="Add this many random points past the threshold")
 parser.add_argument("--lnL-cut",type=float,default=None,help="lnL cut [MANUAL]. Remove points below this likelihood value from consideration.  Generally should not use")
@@ -2024,10 +2024,10 @@ def fit_gp(x,y,x0=None,symmetry_list=None,y_errors=None,hypercube_rescale=False,
     if opts.fit_load_gp:
         print(" WARNING: Do not re-use fits across architectures or versions : pickling is not transferrable ")
         my_gp=joblib.load(opts.fit_load_gp)
-        # Return this run's shifted lnL.  A pickle without the record predates it, when only the static shift existed.
-        prediction_offset = float(getattr(my_gp, "rift_lnL_shift", opts.lnL_shift_prevent_overflow or 0.)) - lnL_shift
         if getattr(my_gp, "rift_matern_provenance", {}).get("recipe") == "projected Matern5/2":
             raise ValueError("Reload projected means with --fit-method gp-matern to restore coordinates and lnL shift")
+        # Return this run's shifted lnL.  A pickle without the record predates it, when only the static shift existed.
+        prediction_offset = float(getattr(my_gp, "rift_lnL_shift", opts.lnL_shift_prevent_overflow or 0.)) - lnL_shift
         if opts.gp_predict_backend == "cupy":
             from RIFT.interpolators.cached_matern_gp import from_sklearn
             my_gp = from_sklearn(my_gp, backend="cupy", batch_size=opts.gp_predict_batch_size)
@@ -3126,13 +3126,40 @@ X_raw = X.copy()
 
 if opts.lnL_protect_overflow and not opts.integrate_prior:
     # Dynamic sibling of --lnL-shift-prevent-overflow.  Set before any fit, so every use of lnL_shift below sees it.
-    # Skipped where the fit does not follow an additive shift of Y: a stored quadratic ignores Y, kde scales
-    # with lnLmax and needs Y>0, and jax exports do not record their shift.
-    if (opts.fit_load_quadratic is not None or opts.fit_method == 'kde'
+    if opts.internal_use_lnL or opts.sampler_method in ('AV', 'NFlow', 'portfolio'):
+        # These integrate lnL (the last three force internal_use_lnL further down): nothing can overflow, and
+        # a shift would only move a zero-mean GP's targets toward 0.
+        print(" --lnL-protect-overflow: not needed, the integrator works in lnL ")
+    elif (opts.fit_load_quadratic is not None or opts.fit_method == 'kde'
             or (opts.fit_method.startswith('gp-jax') and (opts.fit_load_gp or opts.fit_save_jax))):
+        # The fit does not follow an additive shift of Y: a stored quadratic ignores Y, kde scales
+        # with lnLmax and needs Y>0, and jax exports do not record their shift.
         print(" WARNING: --lnL-protect-overflow has no effect with this fit; use --internal-use-lnL to avoid overflow ")
     else:
-        lnL_shift = max(lnL_shift, float(max_lnL) - 100.)
+        # Only rows the sampler can reach set the scale: a high row outside its box would push the peak below 0.
+        # The 1% margin keeps rows on an edge the ranges just exclude (equal mass).  Skipped: periodic angles
+        # (branch convention) and coordinates whose limits come from the data.
+        in_box = np.ones(len(Y), dtype=bool)
+        for indx, p in enumerate(low_level_coord_names):
+            if (p in opts.parameter_implied or p not in prior_range_map or p in lalsimutils.periodic_params
+                    or p in ('ordering', 'mu1', 'mu2', 'ln_mu1')):
+                continue
+            range_here = prior_range_map[p]
+            if p == 'mc' and opts.mc_range:
+                range_here = eval(opts.mc_range)
+            if p == 'mtot' and opts.mtot_range:
+                range_here = eval(opts.mtot_range)
+            margin = 0.01*(range_here[1]-range_here[0])
+            vals = dat_out_low_level_coord_names[:,indx]
+            in_box = in_box & (vals >= range_here[0]-margin) & (vals <= range_here[1]+margin)
+        if np.any(in_box):
+            Y_top = np.sort(Y[in_box])[-10:]
+            lnL_shift = max(lnL_shift, float(Y_top[-1]) - 100.)
+            if Y_top[-1] - np.median(Y_top) > 100:
+                # The shift leaves the peak at 100, so then most of the best rows are fit below 0.
+                print(" WARNING: --lnL-protect-overflow: SUSPECT OUTLIER.  The largest lnL {} is {} above the median of the best {} rows in the sampled ranges.  If it is spurious, this shift hides the true peak and the result is WRONG.  Check that row, or use --internal-use-lnL ".format(Y_top[-1], Y_top[-1]-np.median(Y_top), len(Y_top)))
+        else:
+            print(" WARNING: --lnL-protect-overflow has no effect: no input row lies inside the sampled ranges ")
     print(" --lnL-protect-overflow: max lnL ", max_lnL, " lnL_shift ", lnL_shift)
 
 my_fit= None
