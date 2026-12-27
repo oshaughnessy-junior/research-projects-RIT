@@ -417,7 +417,7 @@ def _event_for(cfg):
         raise ValueError("heterodyned precompute does not apply extra LAL waveform arguments")
     ref = _aligned(cfg["hetero_ref_row"][:8])       # no tides
     n_bins = int(cfg["hetero_n_bins"])
-    P_ref = cp_._make_waveform_params(ref, cfg, cp_._W_DT, cp_._W_DF)
+    P_ref = cp_._make_waveform_params(ref, dict(cfg, grid_columns=None), cp_._W_DT, cp_._W_DF)
     kw = dict(no_memory=bool(cfg.get("no_memory", False)), skip_interpolation=True,
               extra_waveform_kwargs=dict(cfg.get("extra_waveform_kwargs") or {}))
     args = (P_ref, cp_._W_DATA, cp_._W_PSD, int(cfg["l_max"]), float(cp_._W_FMAX), float(cfg["event_time"]),
@@ -442,6 +442,9 @@ def worker(args):
         if overrides:
             cfg = dict(_CFG)
             cfg.update(overrides)
+        grid_cols = cfg.get("grid_columns")
+        if grid_cols is not None and ("eccentricity" in grid_cols or "meanPerAno" in grid_cols):
+            raise ValueError("heterodyned precompute does not support eccentric rows (fail-closed)")
         if any(float(x) != 0.0 for x in row[8:]) and not _covers_tides(cfg):
             raise ValueError("heterodyned precompute covers tidal rows for %s only, not %s"
                              % (", ".join(cp_.HETERO_TIDAL_APPROX), cfg["approx"]))

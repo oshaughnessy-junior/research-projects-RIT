@@ -117,5 +117,26 @@ def test_pytest_entry_point_collects_against_its_own_checkout():
     assert "test_shape_recovery" in out, out
 
 
+def test_gpu_available_respects_cuda_visible_devices_when_cupy_preloaded(monkeypatch):
+    """Issue #417: if a pytest plugin imports cupy before conftest.py sets
+    CUDA_VISIBLE_DEVICES="", cupy.cuda.runtime.getDeviceCount() still reports the
+    host's GPUs.  _gpu_available() must honour the empty/disabled env var anyway."""
+    import types
+    fake_cupy = types.ModuleType("cupy")
+    fake_cupy.cuda = types.SimpleNamespace(
+        runtime=types.SimpleNamespace(getDeviceCount=lambda: 3)
+    )
+    monkeypatch.setitem(sys.modules, "cupy", fake_cupy)
+
+    for disabled in ("", "  ", "-1", "NoDevFiles"):
+        monkeypatch.setenv("CUDA_VISIBLE_DEVICES", disabled)
+        assert SR._gpu_available() is False, "CUDA_VISIBLE_DEVICES=%r should report no GPU" % (disabled,)
+
+    monkeypatch.delenv("CUDA_VISIBLE_DEVICES", raising=False)
+    assert SR._gpu_available() is True
+    monkeypatch.setenv("CUDA_VISIBLE_DEVICES", "0")
+    assert SR._gpu_available() is True
+
+
 if __name__ == "__main__":
     sys.exit(pytest.main(["-v", __file__]))
