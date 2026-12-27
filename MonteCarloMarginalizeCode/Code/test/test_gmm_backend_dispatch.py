@@ -566,29 +566,6 @@ def test_host_and_device_score_the_same_mixture_alike(on_a_device):
                                X, rtol=1e-12)
 
 
-def test_far_tail_component_is_drawn_and_scored_on_the_device(on_a_device, monkeypatch):
-    """The tilted sampler (#432) for a component rejection cannot finish: all device-side."""
-    rows = []
-    real = GMM._sample_tilted
-    monkeypatch.setattr(GMM, '_sample_tilted', lambda *a: rows.append(a[-1]) or real(*a))
-    bounds = np.array([[0.0, 1.0], [-2.0, 3.0], [1.0, 2.0]])
-    means = [np.array([0.2, 0.1, 0.0]), np.array([-11.0, 0.0, 0.0])]
-    covs = [0.05 * np.eye(3), np.array([[1, .3, .1], [.3, 1, .2], [.1, .2, 1]])]
-    models = []
-    for put in (np.asarray, _device):
-        m = _fixed_model(put(bounds), [put(v) for v in means], [put(c) for c in covs],
-                         put(np.array([0.5, 0.5])))
-        m.d = 3
-        models.append(m)
-    x = models[1].sample(400)
-    assert rows and _is_device(x)
-    xh = _host(x)
-    assert xh.shape == (400, 3) and np.all((xh > bounds[:, 0]) & (xh < bounds[:, 1]))
-    score = models[1].score(x)
-    assert _is_device(score)
-    np.testing.assert_allclose(_host(score), models[0].score(xh), rtol=1e-6)
-
-
 ###
 ### 4. models built by ASSIGNMENT rather than by fit()
 ###

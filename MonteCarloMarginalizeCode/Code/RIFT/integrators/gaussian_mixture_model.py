@@ -92,6 +92,11 @@ def _normal_interval(a, b):
     return sign, p_lo, p_hi, p_hi - p_lo
 
 
+# Below this, a d=1 or d=2 box mass made of CDF differences has lost its accuracy to rounding
+# near 1 (it is exactly 0 on one side of the box), and score() uses the integrals that reflect.
+_SATURATED_MASS = 1e-12
+
+
 def _box_mass(lower, upper, mean, cov, n_points=2**12):
     '''
     Gaussian probability mass of the box [lower, upper]: Genz's separation-of-variables
@@ -844,9 +849,10 @@ class gmm:
                 cov_cpu = _to_host(cov)
                 if self.d == 2:
                     component_mass = mvnun(bounds_norm_cpu[:,0], bounds_norm_cpu[:,1], mean_cpu, cov_cpu)[0]
+                    if component_mass < _SATURATED_MASS:
+                        component_mass = _box_mass(bounds_norm_cpu[:,0], bounds_norm_cpu[:,1], mean_cpu, cov_cpu)
                 else:
                     component_mass = _box_mass(bounds_norm_cpu[:,0], bounds_norm_cpu[:,1], mean_cpu, cov_cpu)
-                component_mass = _refine_small_mass(component_mass, mean_cpu, cov_cpu)
             else:
                 sigma2 = cov[0,0]
                 component_pdf = (1./xpy.sqrt(2*xpy.pi*sigma2)
@@ -856,7 +862,9 @@ class gmm:
                 sigma_cpu = np.sqrt(_to_host(cov)[0,0])
                 my_cdf = norm(loc=mean_cpu, scale=sigma_cpu).cdf
                 component_mass = my_cdf(bounds_norm_cpu[0][1]) - my_cdf(bounds_norm_cpu[0][0])
-                component_mass = _refine_small_mass(component_mass, _to_host(mean), _to_host(cov))
+                if component_mass < _SATURATED_MASS:
+                    component_mass = _normal_interval((bounds_norm_cpu[0][0] - mean_cpu) / sigma_cpu,
+                                                      (bounds_norm_cpu[0][1] - mean_cpu) / sigma_cpu)[3]
         
             # Keep the historical numerical floor for an underflowed bound
             # probability.  A component with zero numerical mass cannot be
@@ -974,234 +982,6 @@ _MAX_CANDIDATES_PER_ROW = 10000
 _MAX_CANDIDATES_PER_ROUND = 2 ** 19
 
 
-# Candidate rows drawn, as a multiple of n, before sample(n) checks whether rejection from the
-# whitened box can finish within _MAX_CANDIDATES_PER_ROW at all (see _tilted_setup).
-_CANDIDATES_PER_ROW_BEFORE_CHECK = 100
-
-
-def _interval_moments(a, b):
-    '''log(Phi(b) - Phi(a)), and the mean and variance of N(0,1) truncated to [a, b],
-    elementwise.  Host side.  Tail intervals go through erfcx, so nothing underflows and the
-    mean keeps full relative accuracy however far out the interval is.'''
-    from scipy.special import ndtr, erfcx
-    sign = np.where(b < 0, -1.0, 1.0)
-    a, b = np.where(sign < 0, -b, a), np.where(sign < 0, -a, b)     # now b > 0
-    tail = a > 0
-    t = np.where(tail, a, 0.0)
-    fall = np.exp(-0.5 * (b - t) * (b + t))         # phi(b) / phi(t)
-    d_tail = erfcx(t / np.sqrt(2.0)) - erfcx(b / np.sqrt(2.0)) * fall
-    p_mid = ndtr(b) - ndtr(a)
-    with np.errstate(divide='ignore', invalid='ignore', over='ignore'):
-        logp = np.where(tail, -0.5 * t**2 + np.log(0.5 * d_tail), np.log(p_mid))
-        pa = np.where(tail, np.sqrt(2.0 / np.pi) / d_tail,
-                      np.exp(-0.5 * a**2) / np.sqrt(2.0 * np.pi) / p_mid)
-        pb = np.where(tail, pa * fall, np.exp(-0.5 * b**2) / np.sqrt(2.0 * np.pi) / p_mid)
-        m = pa - pb
-        v = np.where(a > 100.0, np.minimum(1.0 / np.maximum(a, 1.0)**2, (b - a)**2 / 12.0),
-                     1.0 + a * pa - b * pb - m**2)
-    return logp, sign * m, np.clip(v, 1e-14, 1.0)
-
-
-# Beyond this many sd the tilted sampler draws from a truncated Rayleigh tail instead of
-# inverting the normal CDF, which underflows at 37.
-_TAIL_START = 30.0
-
-
-def _tilted_step(xpy, special, lo, hi, mu, u):
-    '''One coordinate of the tilted proposal on backend `xpy`: y from (nearly) N(mu, 1)
-    truncated to [lo, hi], by inverse CDF of `u`, and log of N(y; 0, 1) over the proposal
-    density.
-
-    An interval further than _TAIL_START from mu uses the density z exp(-z^2/2), whose inverse
-    CDF needs no special function.  Its ratio to the truncated normal is at most
-    1 + 1/_TAIL_START^2, which `bound` in _tilted_setup includes.'''
-    a, b = lo - mu, hi - mu
-    sign = xpy.where(a > 0, -1.0, 1.0)
-    a, b = xpy.where(sign < 0, -b, a), xpy.where(sign < 0, -a, b)
-    tail = b < -_TAIL_START
-    # central branch
-    p_lo = special.ndtr(a)
-    dp = special.ndtr(b) - p_lo
-    some = ~tail & (dp > 0)         # an interval without numerical mass is rejected (ratio 0)
-    z = special.ndtri(xpy.where(some, p_lo + u * dp, 0.5))
-    y = mu + sign * xpy.minimum(xpy.maximum(z, a), b)
-    log_ratio = xpy.where(some, 0.5 * mu**2 - mu * y + xpy.log(xpy.where(some, dp, 1.0)),
-                          -xpy.inf)
-    # tail branch, on [t, T] with t = -b
-    t = xpy.where(tail, -b, _TAIL_START)
-    T = xpy.where(tail, -a, _TAIL_START + 1.0)
-    span = -xpy.expm1(-0.5 * (T - t) * (T + t))
-    e = -xpy.log1p(-u * span)       # (z^2 - t^2) / 2
-    z = xpy.minimum(t + 2.0 * e / (t + xpy.sqrt(t**2 + 2.0 * e)), T)
-    y_tail = mu - sign * z
-    log_ratio_tail = (-0.5 * y_tail**2 - 0.5 * np.log(2.0 * np.pi) - xpy.log(z) + e
-                      + xpy.log(span))
-    return xpy.where(tail, y_tail, y), xpy.where(tail, log_ratio_tail, log_ratio)
-
-
-def _tilted_setup(mean, cov):
-    '''Host-side setup for an exact draw of N(mean, cov) truncated to [-1,1]^d when the mean is
-    far outside the box: minimax exponential tilting, Botev (2017) J. R. Stat. Soc. B 79, 125.
-
-    With cov = L L^T and x = mean + L y, y is drawn one coordinate at a time, y_k from
-    N(mu_k, 1) truncated to the interval the box leaves given y_1..y_{k-1}.  The ratio of the
-    truncated normal to that proposal is exp(psi(y)) up to a constant, with
-        psi(y) = sum_k mu_k^2/2 - mu_k y_k + log P_k(y),   P_k the mass of interval k,
-    so accepting with probability exp(psi(y) - bound) is exact for ANY mu, provided
-    bound >= psi over the box.  psi is concave in y, hence psi(y) <= psi(y0) + g.(y - y0) for
-    any y0 with g the gradient there; `bound` is the maximum of the right side over a box that
-    contains every allowed y.  The Newton solve for the saddle point (y0, mu) therefore only
-    sets the acceptance rate: a poor solve costs candidates, not correctness.
-
-    Returns the coordinate order, the scaled factor and limits, mu and bound.'''
-    mean = np.asarray(mean, dtype=float).reshape(-1)
-    d = len(mean)
-    cov = 0.5 * (cov + cov.T)
-    sd = np.sqrt(np.diag(cov))
-    # least probable coordinate first, as in _box_mass
-    order = np.argsort(_normal_interval((-1.0 - mean) / sd, (1.0 - mean) / sd)[3])
-    mean, cov = mean[order], cov[np.ix_(order, order)]
-    try:
-        L = np.linalg.cholesky(cov)
-    except np.linalg.LinAlgError:
-        raise RuntimeError("gmm.sample: truncated-component acceptance too low, and the "
-                           "covariance is too close to singular for the tilted sampler")
-    D = np.diag(L)
-    lo, hi = (-1.0 - mean) / D, (1.0 - mean) / D
-    S = L / D[:, None] - np.eye(d)          # interval k is [lo_k, hi_k] - S_k.y
-    Linv = np.linalg.inv(L)
-    y_min = np.sum(np.minimum(Linv * (-1.0 - mean), Linv * (1.0 - mean)), axis=1)
-    y_max = np.sum(np.maximum(Linv * (-1.0 - mean), Linv * (1.0 - mean)), axis=1)
-
-    def psi(y, mu):
-        '''psi, d psi/dy, d psi/dmu and the conditional variances.'''
-        shift = S @ y + mu
-        logp, m, v = _interval_moments(lo - shift, hi - shift)
-        return (np.sum(0.5 * mu**2 - mu * y + logp), S.T @ m - mu, mu - y + m, v)
-
-    # Saddle point by damped Newton: minimum over mu, maximum over y, mu_d = 0 (then psi does
-    # not depend on y_d).
-    q = d - 1
-    y, mu = np.zeros(d), np.zeros(d)
-    f, gy, gm, v = psi(y, mu)
-    for _ in range(200):
-        F = np.concatenate([gy[:q], gm[:q]])
-        size = np.linalg.norm(F)
-        if not size > 1e-11 * (1.0 + np.linalg.norm(mu)):
-            break
-        dv = (v - 1.0)[:, None]
-        J = np.block([[(S.T @ (dv * S))[:q, :q], (S.T * dv.T)[:q, :q] - np.eye(q)],
-                      [(dv * S)[:q, :q] - np.eye(q), np.diag(v[:q])]])
-        try:
-            step = np.linalg.solve(J, -F)
-        except np.linalg.LinAlgError:
-            break
-        t = 1.0
-        while t > 1e-10:
-            y_t, mu_t = y.copy(), mu.copy()
-            y_t[:q] += t * step[:q]
-            mu_t[:q] += t * step[q:]
-            trial = psi(y_t, mu_t)
-            size_t = np.linalg.norm(np.concatenate([trial[1][:q], trial[2][:q]]))
-            if size_t < size:
-                break
-            t *= 0.5
-        else:
-            break
-        y, mu = y_t, mu_t
-        f, gy, gm, v = trial
-    # The last two terms cover the Rayleigh tail of _tilted_step and rounding in psi.
-    bound = (f + np.sum(np.maximum(gy * (y_min - y), gy * (y_max - y)))
-             + d * np.log1p(1.0 / _TAIL_START**2) + 1e-9 + 1e-15 * np.sum(mu**2))
-    if not np.isfinite(bound):
-        raise RuntimeError("gmm.sample: truncated-component acceptance too low, and the tilted "
-                           "sampler has no finite bound for it")
-    return order, L, S, lo.tolist(), hi.tolist(), mu.tolist(), bound
-
-
-def _tilted_mass(mean, cov, n_points=2**12):
-    '''Gaussian mass of [-1,1]^d: the integral of _box_mass over the proposal of _tilted_setup,
-    where the integrand is nearly constant however small the mass is.'''
-    import scipy.special
-    order, L, S, lo, hi, mu, bound = _tilted_setup(mean, cov)
-    d = len(mu)
-    j = np.arange(1, n_points + 1)[:, None]
-    w = np.abs(2.0 * np.mod(j * np.sqrt(_LATTICE_PRIMES[:d - 1]) + 0.5, 1.0) - 1.0)  # as _box_mass
-    y = np.zeros((n_points, d))
-    log_ratio = np.zeros(n_points)
-    for i in range(d - 1):
-        shift = y @ S[i]
-        y[:, i], step = _tilted_step(np, scipy.special, lo[i] - shift, hi[i] - shift, mu[i],
-                                     w[:, i])
-        log_ratio += step
-    shift = y @ S[d - 1]
-    log_ratio += _interval_moments(lo[d - 1] - shift, hi[d - 1] - shift)[0]     # mu_d = 0
-    return float(np.exp(logsumexp(log_ratio) - np.log(n_points)))
-
-
-def _refine_small_mass(mass, mean, cov):
-    '''The box mass score() and sample() use for one component: `mass` as computed by the
-    caller, unless it is below 1/_MAX_CANDIDATES_PER_ROW, where the untilted integrals lose
-    relative accuracy (d=1, 2: zero for a mean > 8 sd outside one of the two sides; d>=3: up
-    to 100% low) and _tilted_mass replaces it.  Every component that sample() hands to
-    _sample_tilted is below that limit, since rejection accepts at least the box mass.'''
-    if not float(mass) < 1.0 / _MAX_CANDIDATES_PER_ROW:
-        return mass
-    try:
-        return _tilted_mass(mean, cov)
-    except RuntimeError:        # no tilted proposal; sample() raises for it as well
-        return mass
-
-
-def _sample_tilted(xpy, mean, cov, n):
-    '''n exact draws (n, d) on backend `xpy` from N(mean, cov) truncated to [-1,1]^d, by the
-    accept-reject scheme of _tilted_setup.'''
-    special = _special_for(xpy)
-    d = len(mean)
-    if not _tilted_mass(mean, cov) > 1e-300:
-        # score() floors the mass there, so it could not price these draws.
-        raise RuntimeError("gmm.sample: a component has no numerical mass inside the bounds "
-                           "(mean %s)" % (mean,))
-    lam = np.linalg.eigvalsh(cov)
-    if not lam[0] > 1e6 * np.finfo(float).eps * lam[-1]:
-        # score() drops such an eigenvalue (scipy's allow_singular) and prices the draws at 0.
-        raise RuntimeError("gmm.sample: truncated-component acceptance too low, and the "
-                           "covariance is too close to singular for score()")
-    order, L, S, lo, hi, mu, bound = _tilted_setup(mean, cov)
-    L_x = xpy.asarray(L.T)
-    S_x = xpy.asarray(S.T)
-    mean_x = xpy.asarray(np.asarray(mean, dtype=float)[order])
-    out = xpy.empty((n, d))
-    filled = drawn = accepted = 0
-    m = n
-    while filled < n:
-        u = xpy.random.uniform(0.0, 1.0, (m, d + 1))
-        y = xpy.zeros((m, d))
-        log_ratio = xpy.zeros(m)
-        for i in range(d):
-            shift = xpy.dot(y, S_x[:, i])
-            y[:, i], step = _tilted_step(xpy, special, lo[i] - shift, hi[i] - shift, mu[i],
-                                         u[:, i])
-            log_ratio += step
-        if bool(xpy.any(log_ratio > bound)):
-            raise RuntimeError("gmm.sample: tilted-sampler bound violated; draws would be biased")
-        x = mean_x + xpy.dot(y, L_x)
-        ok = (xpy.log(u[:, d]) < log_ratio - bound) & xpy.all((x > -1.0) & (x < 1.0), axis=1)
-        x = x[ok][:n - filled]
-        out[filled:filled + x.shape[0]] = x
-        filled += x.shape[0]
-        accepted += x.shape[0]
-        drawn += m
-        if filled < n:
-            if drawn > _MAX_CANDIDATES_PER_ROW * n:
-                raise RuntimeError("gmm.sample: truncated-component acceptance too low (tilted "
-                                   "sampler: %d of %d rows still unfilled after %d candidates)"
-                                   % (n - filled, n, drawn))
-            m = int(min(np.ceil(1.5 * (n - filled) * drawn / max(accepted, 1)) + 10,
-                        _MAX_CANDIDATES_PER_ROUND))
-    return out[:, xpy.asarray(np.argsort(order))]
-
-
 def _sample_mixture_normalized(xpy, means, covs, weights, n, use_bounds=True):
     '''n draws (n, d) on backend `xpy` from the mixture in normalized coordinates, each
     component truncated to [-1,1]^d individually (use_bounds) -- the density
@@ -1261,20 +1041,11 @@ def _sample_mixture_normalized(xpy, means, covs, weights, n, use_bounds=True):
     # keeps the first accepted one; rows without an accepted candidate go back in the queue.
     # Every row is filled from its own sequence of independent candidates, so the batching
     # and r change the cost, not the distribution.
+    # A correlated component with some faces of the box violated by many sd is refused below: its
+    # acceptance falls under 1/_MAX_CANDIDATES_PER_ROW (#432).
     todo = xpy.arange(n)
     r = 1
     drawn = 0
-    checked = False
-
-    def tilt(todo, components):
-        '''Fill the rows of `todo` that belong to `components`; return the others.'''
-        for j in components:
-            mine = labels[todo] == int(j)
-            rows, todo = todo[mine], todo[~mine]
-            if rows.shape[0] > 0:
-                out[rows] = _sample_tilted(xpy, means_h[j], covs_h[j], int(rows.shape[0]))
-        return todo
-
     while todo.shape[0] > 0:
         n_cur = int(min(todo.shape[0], max(1, _MAX_CANDIDATES_PER_ROUND // r)))
         cur, rest = todo[:n_cur], todo[n_cur:]
@@ -1292,22 +1063,17 @@ def _sample_mixture_normalized(xpy, means, covs, weights, n, use_bounds=True):
         todo = xpy.concatenate([rest, cur[~got]])
         drawn += m
         if todo.shape[0] > 0:
-            if not checked and drawn > _CANDIDATES_PER_ROW_BEFORE_CHECK * n:
-                # Low acceptance so far: hand components that cannot finish within the
-                # candidate budget to the tilted sampler.  Consumes no random numbers unless
-                # it does.  Exact: the unfilled rows of a component carry no information
-                # about the values they will get, only about its acceptance rate.
-                checked = True
-                left = np.bincount(_to_host(labels[todo]), minlength=k)
-                rate_k = np.ones(k)
-                for j in np.flatnonzero(left):
-                    mass = _refine_small_mass(_box_mass(-np.ones(d), np.ones(d), means_h[j],
-                                                        covs_h[j]), means_h[j], covs_h[j])
-                    rate_k[j] = max(mass / np.prod(setup[j][5]), 1e-300)
-                if np.sum(left / rate_k) > _MAX_CANDIDATES_PER_ROW * n - drawn:
-                    todo = tilt(todo, np.flatnonzero(rate_k < 1.0 / _MAX_CANDIDATES_PER_ROW))
             if drawn > _MAX_CANDIDATES_PER_ROW * n:
-                todo = tilt(todo, range(k))
+                j = int(np.argmax(np.bincount(_to_host(labels[todo]), minlength=k)))
+                sd_out = (np.abs(means_h[j]) - 1.0) / np.sqrt(np.diag(covs_h[j]))
+                mass = _box_mass(-np.ones(d), np.ones(d), means_h[j], covs_h[j])
+                raise RuntimeError("gmm.sample: truncated-component acceptance too low "
+                                   "(%d of %d rows still unfilled after %d candidates): component "
+                                   "%d of %d, normalized mean %s, sd outside the box per axis %s, "
+                                   "box mass ~%.2g, acceptance ~%.2g"
+                                   % (todo.shape[0], n, drawn, j, k, means_h[j],
+                                      np.round(np.maximum(sd_out, 0.0), 2), mass,
+                                      mass / np.prod(setup[j][5])))
             rate = max(int(_to_host(xpy.sum(ok))), 1) / float(m)
             r = int(min(max(1, np.ceil(2.0 / rate)), _MAX_CANDIDATES_PER_ROUND))
     return out
