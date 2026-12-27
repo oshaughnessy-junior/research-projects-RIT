@@ -366,7 +366,11 @@ FILES=(
   #    quadpuff carry, puff range and row-coherent pass-through.  12 tests, ~14 driver
   #    subprocesses, ~30 s locally.
   "$C/test/test_cip_extra_grid_columns.py"
-  # -- statutils init_log/update_log all -inf chunks and log-space samplers (#416). 8 tests.
+  # -- helper_LDG_Events.py no-SNR quadratic/polynomial/early-stage lnL_start/lnL_end (#520). 5 tests.
+  "$C/test/test_helper_quadratic_no_snr.py"
+  # -- util_ManualOverlapGrid.py --srate on LALSuite path (#376). 5 tests.
+  "$C/test/test_manual_overlap_grid_srate.py"
+  # -- statutils init_log/update_log and samplers on all--inf chunks (#416). 8 tests.
   "$C/test/test_statutils_all_neginf.py"
 )
 
@@ -712,8 +716,10 @@ done
 # test/ledger (PR #596): a refused start keeps the engine-count record; a bad record falls back (2 cases): +3 tests (no skips) -> PROVISIONAL 2079.
 # test/ledger/test_ledger_tidal_block.py adds 24 tests (no skips; 60 s on a laptop) -> PROVISIONAL 2103.
 # test/ledger/test_hetero_precompute.py (tidal fallback, PR #607): +1 test -> PROVISIONAL 2104.
-# test_statutils_all_neginf.py (#416): +8 tests -> PROVISIONAL 2112.
-EXPECTED_TESTS=2112
+# test_helper_quadratic_no_snr.py (#520): +5 tests -> PROVISIONAL 2109.
+# test_manual_overlap_grid_srate.py (#376): +5 tests -> PROVISIONAL 2114.
+# test_statutils_all_neginf.py (#416): +8 tests -> PROVISIONAL 2122.
+EXPECTED_TESTS=2122
 # Outcomes, not just exit status: a collection floor cannot see a test that collects, runs and
 # asserts nothing, and a pytest.skip can quietly absorb a lost gate.  The 13 skips are
 # environment legs -- cupy in test_seeding_reproducibility, device legs in
@@ -786,8 +792,10 @@ EXPECTED_TESTS=2112
 # test/ledger (PR #596): refused start keeps the engine-count record; bad record falls back: +3 passes -> PROVISIONAL 2043.
 # test/ledger/test_ledger_tidal_block.py: +24 passes -> PROVISIONAL 2067.
 # test/ledger/test_hetero_precompute.py (tidal fallback, PR #607): +1 pass -> PROVISIONAL 2068.
-# test_statutils_all_neginf.py (#416): +8 passes -> PROVISIONAL 2076.
-EXPECTED_PASSED=2076
+# test_helper_quadratic_no_snr.py (#520): +5 passes -> PROVISIONAL 2073.
+# test_manual_overlap_grid_srate.py (#376): +5 passes -> PROVISIONAL 2078.
+# test_statutils_all_neginf.py (#416): +8 passes -> PROVISIONAL 2086.
+EXPECTED_PASSED=2086
 # PR #382: +1 skip, the CuPy leg of test_cached_matern_gp.py (no GPU on the CI runner).
 # The six solver="gs" tests in test_td_inner_product.py need tdanalysis >= 1.1, which this
 # job does not install, so they skip here; ci.yml's time-domain likelihood step runs them
