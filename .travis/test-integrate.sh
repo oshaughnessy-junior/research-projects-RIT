@@ -84,6 +84,19 @@ if [ "$_CIP_MULTIROW_FOUND" -ne "$_CIP_MULTIROW_EXPECTED" ]; then
 fi
 python -m pytest -q "$_CIP_MULTIROW_TESTS"
 
+# CIP --lnL-protect-overflow (helper_LDG_Events.py passes it for SNR>25; the driver never read it).
+# Eleven short driver runs (~50 s) with a closed-form evidence: the shift is applied and restored in
+# every evidence file and the exported lnL, and quiet data are byte-identical with the flag.
+_CIP_OVERFLOW_TESTS=MonteCarloMarginalizeCode/Code/test/test_cip_lnl_protect_overflow.py
+# Raise EXPECTED by RUNNING collection, never by arithmetic.
+_CIP_OVERFLOW_EXPECTED=8
+_CIP_OVERFLOW_FOUND=$(python -m pytest -q --collect-only "$_CIP_OVERFLOW_TESTS" 2>/dev/null | grep -c '::' || true)
+if [ "$_CIP_OVERFLOW_FOUND" -ne "$_CIP_OVERFLOW_EXPECTED" ]; then
+    echo "cip-overflow gate: collected $_CIP_OVERFLOW_FOUND tests, expected $_CIP_OVERFLOW_EXPECTED" >&2
+    exit 1
+fi
+python -m pytest -q "$_CIP_OVERFLOW_TESTS"
+
 # CIP startup must not import torch/cupy/jax/sklearn unless the options select them (PR #382).
 _CIP_IMPORT_TESTS=MonteCarloMarginalizeCode/Code/test/test_cip_startup_imports.py
 _CIP_IMPORT_FOUND=$(python -m pytest -q --collect-only "$_CIP_IMPORT_TESTS" 2>/dev/null | grep -c '::' || true)
