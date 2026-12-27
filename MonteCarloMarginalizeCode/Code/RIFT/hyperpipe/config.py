@@ -107,7 +107,10 @@ marg-list:
 puff:
   exe: null                     # default = `which util_HyperparameterPuffball.py`
   puff-factor: 0.5
-  force-away: 0.03
+  force-away: 0.03              # tracer updaters: always passed; puffball: see next key
+  # util_HyperparameterPuffball.py ignored --force-away until it was implemented, so
+  # its runs do not get the option unless this is true.
+  apply-force-away: false
   # auto: puff in the coord module's output basis when the MC samples it
   # (needs post.coord-input-parameters); file: data-file columns;
   # plugin: coord-module output basis even when the MC samples file columns.
@@ -258,6 +261,22 @@ def expand_path(p: str, base_dir: str) -> str:
     if os.path.isabs(p):
         return p
     return os.path.normpath(os.path.join(base_dir, p))
+
+
+def puff_force_away(puff: Any) -> Any:
+    """The ``--force-away`` value for args_puff.txt, or None to leave the flag out.
+
+    The tracer updaters always applied it.  util_HyperparameterPuffball.py ignored
+    it, so passing it there now would move the grids of every existing config:
+    that needs ``puff.apply-force-away: true``.
+    """
+    value = puff.get("force-away", 0.03)
+    exe = os.path.basename(str(puff.get("exe") or "util_HyperparameterPuffball.py"))
+    if exe != "util_HyperparameterPuffball.py" or truthy(puff.get("apply-force-away", False)):
+        return value
+    if value:
+        logger.info("puff.force-away=%s is not applied by %s; set puff.apply-force-away=true to apply it.", value, exe)
+    return None
 
 
 def truthy(val: Any) -> bool:

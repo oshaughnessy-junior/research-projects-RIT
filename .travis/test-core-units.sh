@@ -721,7 +721,8 @@ done
 # test_manual_overlap_grid_srate.py (#376): +5 tests -> PROVISIONAL 2114.
 # test/ledger/test_ledger_eccentric.py adds 18 tests (no skips) -> PROVISIONAL 2132.
 # test_statutils_all_neginf.py (#416): +8 tests -> PROVISIONAL 2140.
-EXPECTED_TESTS=2140
+# test_hyperpipe_coordinate_passing.py (puffball --force-away): +14 tests -> PROVISIONAL 2154.
+EXPECTED_TESTS=2154
 # Outcomes, not just exit status: a collection floor cannot see a test that collects, runs and
 # asserts nothing, and a pytest.skip can quietly absorb a lost gate.  The 13 skips are
 # environment legs -- cupy in test_seeding_reproducibility, device legs in
@@ -798,7 +799,8 @@ EXPECTED_TESTS=2140
 # test_manual_overlap_grid_srate.py (#376): +5 passes -> PROVISIONAL 2078.
 # test/ledger/test_ledger_eccentric.py: +18 passes -> PROVISIONAL 2096.
 # test_statutils_all_neginf.py (#416): +8 passes -> PROVISIONAL 2104.
-EXPECTED_PASSED=2104
+# test_hyperpipe_coordinate_passing.py (puffball --force-away): +14 passes -> PROVISIONAL 2118.
+EXPECTED_PASSED=2118
 # PR #382: +1 skip, the CuPy leg of test_cached_matern_gp.py (no GPU on the CI runner).
 # The six solver="gs" tests in test_td_inner_product.py need tdanalysis >= 1.1, which this
 # job does not install, so they skip here; ci.yml's time-domain likelihood step runs them

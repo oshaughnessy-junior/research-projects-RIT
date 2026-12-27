@@ -17,7 +17,7 @@ parser = argparse.ArgumentParser()
 parser.add_argument("--inj-file", help="Name of dat file")
 parser.add_argument("--inj-file-out", default="output-puffball.dat", help="Name of dat file")
 parser.add_argument("--puff-factor", default=1,type=float)
-parser.add_argument("--force-away", default=0,type=float,help="If >0, uses the icov to compute a metric, and discards points which are close to existing points")
+parser.add_argument("--force-away", default=0,type=float,help="If >0, drops puffed points within this Mahalanobis distance of any --inj-file point. The metric is the covariance the puff is drawn from (puff factor included, before --no-correlation), in the puff basis. The output has fewer rows; exits with an error and writes nothing if no row is left.")
 parser.add_argument("--parameter", action='append', help="Parameters used as fitting parameters AND varied at a low level to make a posterior")
 parser.add_argument("--no-correlation", type=str,action='append', help="Pairs of parameters, in format [mc,eta]  The corresponding term in the covariance matrix is eliminated")
 #parser.add_argument("--parameter-implied", action='append', help="Parameter used in fit, but not independently varied for Monte Carlo")
@@ -307,6 +307,7 @@ if len(coord_names) >1:
 else:
     sigma = np.std(X)
     cov = sigma*sigma
+    cov_orig = np.array([[cov]])
     delta_X =np.random.normal(size=len(coord_names), scale=sigma)
     X_out = X+delta_X
 
@@ -323,6 +324,29 @@ for name in names_downselect:
     print('   Increment downselect : {} {} '.format(name, np.sum(indx_ok) ))
 X_out = X_out[indx_ok]
 dat_raw = dat_raw[indx_ok] # must downselect here as well!
+
+# Discard points close to ANY input point, as util_ParameterPuffball.py --force-away does.
+# Whitened k-d tree rather than cdist: no N x N distance matrix.  Scale out the units
+# before inverting: grid columns can differ by many decades.
+if opts.force_away > 0:
+    from scipy.spatial import cKDTree
+    scale = np.sqrt(np.diag(cov_orig))
+    scale = np.where(scale > 0, scale, 1.)
+    w, v = np.linalg.eigh(cov_orig/np.outer(scale, scale))
+    ok = w > len(w)*np.finfo(float).eps
+    dist = np.zeros(len(X_out))  # no spread at all: every point sits on the input
+    if np.any(ok):
+        whiten = v[:,ok]/np.sqrt(w[ok])/scale[:,None]
+        center = np.mean(X, axis=0)
+        dist = cKDTree((X-center) @ whiten).query((X_out-center) @ whiten)[0]
+    indx_far = dist > opts.force_away
+    print(" Puffball distance rejection size change ", np.sum(indx_far), len(indx_far))
+    if not np.any(indx_far):
+        sys.exit("util_HyperparameterPuffball: no puffed point left: {} of {} passed the range cuts, and none of "
+                 "those is farther than --force-away {} from the input points. No output written.".format(
+                     len(indx_far), len(X), opts.force_away))
+    X_out = X_out[indx_far]
+    dat_raw = dat_raw[indx_far]
     
 # Write data back into correct format and save.
 #

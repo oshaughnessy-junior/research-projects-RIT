@@ -417,7 +417,7 @@ class HyperCoordSpec:
                 bits.append(f"--supplementary-likelihood-factor-ini {ini}")
         return " ".join(b for b in bits if b)
 
-    def to_puff_args(self, force_away: float = 0.03, puff_factor: float = 0.5,
+    def to_puff_args(self, force_away: Optional[float] = 0.03, puff_factor: float = 0.5,
                      coord_basis: str = "auto") -> str:
         """Emit the puff-stage arg block.
 
@@ -433,9 +433,12 @@ class HyperCoordSpec:
         :meth:`samples_in_plugin_basis`), or ``coord_basis='plugin'``, the
         puff runs in that basis and gets the coord module, so it can map the
         file columns in and back out.
+
+        ``force_away=None`` omits the flag.
         """
         names, use_plugin = self.puff_basis(coord_basis)
-        bits = [f"--force-away {force_away}", f"--puff-factor {puff_factor}"]
+        bits = [] if force_away is None else [f"--force-away {force_away}"]
+        bits.append(f"--puff-factor {puff_factor}")
         for p in names:
             bits.append(f"--parameter {p}")
         if use_plugin:

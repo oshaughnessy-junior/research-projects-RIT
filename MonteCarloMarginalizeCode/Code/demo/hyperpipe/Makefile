@@ -72,7 +72,7 @@ Gaussian_adaptive_unimodal: blind_gaussian_3d_xy_plus.dat
 	echo "empty_event_file" > $@/my_event_A.txt
 	echo ${HERE}/example_gaussian.py  > $@/args_marg_eos_exe.txt
 	echo --outdir Gaussian_example --conforming-output-name  > $@/args_marg_eos.txt
-	echo " --parameter x --parameter y --parameter z --force-away 0.03 --puff-factor 0.5" > $@/args_puff.txt
+	echo " --parameter x --parameter y --parameter z --puff-factor 0.5" > $@/args_puff.txt
 	echo " --parameter x --parameter y --parameter z --integration-parameter-range x:[-7,7] --integration-parameter-range y:[-7,7] --integration-parameter-range z:[-7,7] " > $@/args_eos_post.txt
 	(cd $@; create_eos_posterior_pipeline --marg-event-exe-list-file `pwd`/args_marg_eos_exe.txt --marg-event-args-list-file  `pwd`/args_marg_eos.txt   --eos-post-args `pwd`/args_eos_post.txt --eos-post-exe `which util_ConstructEOSPosterior.py`  --puff-exe `which util_HyperparameterPuffball.py` --puff-args `pwd`/args_puff.txt --input-grid ${SAMPLE_INPUT_GRID_FOR_GAUSSIAN} --n-samples-per-job 1000 --use-full-submit-paths --working-dir `pwd` --event-file `pwd`/my_event_A.txt --n-iterations 5 --eos-post-explode-jobs 5)
 	(source setup.sh; cd $@; condor_submit_dag -batch-name $@ marginalize_hyperparameters.dag)
@@ -112,7 +112,7 @@ Gaussian_adaptive_bimodal:
 	echo ${HERE}/example_gaussian2.py >> $@/args_marg_eos_exe.txt
 	echo --outdir Gaussian_example --conforming-output-name > $@/args_marg_eos.txt
 	echo --outdir Gaussian_example --conforming-output-name >> $@/args_marg_eos.txt
-	echo " --parameter x --parameter y --parameter z --force-away 0.03 --puff-factor 0.5" > $@/args_puff.txt
+	echo " --parameter x --parameter y --parameter z --puff-factor 0.5" > $@/args_puff.txt
 	echo " --parameter x --parameter y --parameter z --integration-parameter-range x:[-7,7] --integration-parameter-range y:[-7,7] --integration-parameter-range z:[-7,7] " > $@/args_eos_post.txt
 	(cd $@; create_eos_posterior_pipeline --marg-event-exe-list-file `pwd`/args_marg_eos_exe.txt --marg-event-args-list-file  `pwd`/args_marg_eos.txt   --eos-post-args `pwd`/args_eos_post.txt --eos-post-exe `which util_ConstructEOSPosterior.py`  --puff-exe `which util_HyperparameterPuffball.py` --puff-args `pwd`/args_puff.txt --input-grid ${SAMPLE_INPUT_GRID_FOR_GAUSSIAN} --n-samples-per-job 1000 --use-full-submit-paths --working-dir `pwd` --event-file `pwd`/my_event_A.txt --event-file `pwd`/my_event_B.txt --n-iterations 5 --eos-post-explode-jobs 5)
 	(source setup.sh; cd $@; condor_submit_dag -batch-name $@ marginalize_hyperparameters.dag)

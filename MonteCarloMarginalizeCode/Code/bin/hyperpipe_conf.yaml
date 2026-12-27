@@ -51,7 +51,8 @@ marg-list:
 puff:
   exe: null
   puff-factor: 0.5
-  force-away: 0.03
+  force-away: 0.03           # tracer updaters: always passed; puffball: see next key
+  apply-force-away: false    # true: pass force-away to util_HyperparameterPuffball.py too
   extra-args: ""
   # Where the puff/tracer node reads its input from.
   #   posterior : (legacy) reads grid-{k+1}.dat, writes grid_puff-{k+1}.dat
