@@ -25,10 +25,10 @@ def _lnL(mc, peak):
     return peak - 0.5 * ((np.asarray(mc, dtype=float) - MC0) / MC_W) ** 2
 
 
-def _ln_evidence(peak):
+def _ln_evidence(peak, lo=MC_LO, hi=MC_HI):
     """The mc and delta_mc priors are normalized over the sampled box, so only mc contributes."""
-    mc = np.linspace(MC_LO, MC_HI, 100001)
-    y = 2 * mc / (MC_HI**2 - MC_LO**2) * np.exp(_lnL(mc, 0.0))
+    mc = np.linspace(lo, hi, 100001)
+    y = 2 * mc / (hi**2 - lo**2) * np.exp(_lnL(mc, 0.0))
     return peak + np.log(np.sum(0.5 * (y[1:] + y[:-1])) * (mc[1] - mc[0]))
 
 
@@ -179,4 +179,21 @@ def test_shared_gp_fit_keeps_the_scale(tmp_path, recorded):
 def test_fit_that_cannot_be_shifted_says_so(tmp_path):
     proc = _cip(tmp_path / "run", 400.0, FLAG, "--sampler-method", "GMM", "--fit-method", "kde")
     assert "WARNING: --lnL-protect-overflow has no effect with this fit" in proc.stdout, proc.stdout[-3000:]
+    assert " lnL_shift  0\n" in proc.stdout
+
+
+def test_source_frame_mass_range_is_converted(tmp_path):
+    """With --source-redshift the mass limits are source frame, the input rows detector frame."""
+    proc = _cip(tmp_path / "run", 400.0, FLAG, "--sampler-method", "GMM", "--source-redshift", "0.1",
+                "--mc-range", "[24.0,26.8]")   # detector frame 26.4 to 29.48; the unconverted range misses the peak
+    assert proc.returncode == 0, proc.stdout[-3000:]
+    assert " lnL_shift  300.0\n" in proc.stdout, proc.stdout[-3000:]
+    assert abs(_first(tmp_path / "run" / "int.dat") - _ln_evidence(400.0, 26.4, 29.48)) < 0.2
+
+
+def test_sampler_that_ignores_use_lnL_is_named(tmp_path):
+    """adaptive_cartesian integrates lnL as L under --internal-use-lnL (older bug): do not call that safe."""
+    proc = _cip(tmp_path / "run", 400.0, FLAG, "--sampler-method", "adaptive_cartesian", "--internal-use-lnL")
+    assert "adaptive_cartesian does NOT support --internal-use-lnL" in proc.stdout, proc.stdout[-3000:]
+    assert "the integrator works in lnL" not in proc.stdout
     assert " lnL_shift  0\n" in proc.stdout

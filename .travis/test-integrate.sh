@@ -85,11 +85,11 @@ fi
 python -m pytest -q "$_CIP_MULTIROW_TESTS"
 
 # CIP --lnL-protect-overflow (helper_LDG_Events.py passes it for SNR>25; the driver never read it).
-# 21 short driver runs (~75 s) with a closed-form evidence: the shift is applied and restored in
+# 23 short driver runs (~80 s) with a closed-form evidence: the shift is applied and restored in
 # every evidence file and the exported lnL; lnL-mode integrators and quiet data are byte-identical.
 _CIP_OVERFLOW_TESTS=MonteCarloMarginalizeCode/Code/test/test_cip_lnl_protect_overflow.py
 # Raise EXPECTED by RUNNING collection, never by arithmetic.
-_CIP_OVERFLOW_EXPECTED=14
+_CIP_OVERFLOW_EXPECTED=16
 _CIP_OVERFLOW_FOUND=$(python -m pytest -q --collect-only "$_CIP_OVERFLOW_TESTS" 2>/dev/null | grep -c '::' || true)
 if [ "$_CIP_OVERFLOW_FOUND" -ne "$_CIP_OVERFLOW_EXPECTED" ]; then
     echo "cip-overflow gate: collected $_CIP_OVERFLOW_FOUND tests, expected $_CIP_OVERFLOW_EXPECTED" >&2
