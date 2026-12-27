@@ -129,6 +129,8 @@ def init_log(newLogValues_orig,special=scipy.special,xpy=numpy):
   
     n = len(newLogValues)
     lnL_max = xpy_here.max(newLogValues)
+    if bool(lnL_max == -numpy.inf):
+        return (n, lnL_max, lnL_max, lnL_max)
     ratio = newLogValues - lnL_max
     dat = xpy_here.exp(ratio)
     log_mean = xpy_here.log(xpy_here.mean(dat))
@@ -160,18 +162,28 @@ def update_log(existingLogAggregate, newLogValues_orig,special=scipy.special,xpy
     # Evaluate reference scale, B for mean
     nB = len(newLogValues)
     log_refB = xpy_here.max(newLogValues)
-    log_xBmean = logsumexp(newLogValues - log_refB) - xpy_here.log(nB)
-    # compute M2AB after removing scale factor from all the terms
-#    log_M2B = xpy_here.log(xpy_here.var(newLogValues - log_refB)) + xpy_here.log(nB-1)
-    log_M2B = logsumexp( 2*xpy_here.log(xpy_here.abs(xpy_here.exp(newLogValues-log_refB) - xpy_here.exp(log_xBmean) )))
+    a_empty = bool(log_refA == -numpy.inf)
+    b_empty = bool(log_refB == -numpy.inf)
+    if a_empty and b_empty:
+        return (nA + nB, log_refB, log_refB, log_refB)
+    if b_empty:
+        log_xBmean = log_refB
+        log_M2B = log_refB
+    else:
+        log_xBmean = logsumexp(newLogValues - log_refB) - xpy_here.log(nB)
+        # compute M2AB after removing scale factor from all the terms
+#        log_M2B = xpy_here.log(xpy_here.var(newLogValues - log_refB)) + xpy_here.log(nB-1)
+        log_M2B = logsumexp( 2*xpy_here.log(xpy_here.abs(xpy_here.exp(newLogValues-log_refB) - xpy_here.exp(log_xBmean) )))
 
     # Find new common scale factor, and apply it
     #   Warning: cupy.max does not work recently, must cast
     logRef = xpy_here.max(xpy_here.array([log_refA,log_refB]))
-    log_xAmean += -(logRef - log_refA)
-    log_xBmean += -(logRef - log_refB)
-    log_M2A += -2*(logRef-log_refA)  # scale is quadratic
-    log_M2B += -2*(logRef-log_refB)
+    if not a_empty:
+        log_xAmean = log_xAmean + -(logRef - log_refA)
+        log_M2A = log_M2A + -2*(logRef-log_refA)  # scale is quadratic
+    if not b_empty:
+        log_xBmean = log_xBmean + -(logRef - log_refB)
+        log_M2B = log_M2B + -2*(logRef-log_refB)
 
     # Update mean and second moment
     log_xNewMean = logsumexp(xpy_here.array([log_xAmean + xpy_here.log(nA),log_xBmean + xpy_here.log(nB)])) - xpy_here.log(nA+nB)

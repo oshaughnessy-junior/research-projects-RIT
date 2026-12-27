@@ -2579,8 +2579,10 @@ def  DiscreteFactoredLogLikelihoodViaArrayVector(tvals, P_vec, lookupNKDict, rho
 
             lnL = term1+term2
             lnL_array[indx_ex] += lnL  #  copy into array.  Add, because we will get terms from other IFOs
-            maxlnL = np.max(lnL)
-            lnLmargOut[indx_ex] = maxlnL + np.log(my_simps(np.exp(lnL_array[indx_ex] - maxlnL), dx=deltaT))  # integrate term by term, minmize overflows
+
+    if npts_extrinsic > 0:
+      maxlnL = np.max(lnL_array, axis=-1, keepdims=True)
+      lnLmargOut = (maxlnL[:, 0] + np.log(my_simps(np.exp(lnL_array - maxlnL), dx=deltaT, axis=-1))).astype(RiftFloat, copy=False)
 
     return lnLmargOut
 

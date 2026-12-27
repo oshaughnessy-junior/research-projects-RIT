@@ -372,6 +372,10 @@ FILES=(
   "$C/test/test_helper_quadratic_no_snr.py"
   # -- util_ManualOverlapGrid.py --srate on LALSuite path (#376). 5 tests.
   "$C/test/test_manual_overlap_grid_srate.py"
+  # -- statutils all--inf chunk NaN collapse (#416). 8 tests.
+  "$C/test/test_statutils_all_neginf.py"
+  # -- DiscreteFactoredLogLikelihoodViaArrayVector network maxlnL & post-loop Simpson (#236). 5 tests.
+  "$C/test/test_arrayvector_network_maxlnl.py"
 )
 
 # A manifest entry that stops existing is a SILENT no-op: the gate keeps passing while
@@ -719,8 +723,10 @@ done
 # test_helper_quadratic_no_snr.py (#520): +5 tests -> PROVISIONAL 2109.
 # test_manual_overlap_grid_srate.py (#376): +5 tests -> PROVISIONAL 2114.
 # test/ledger/test_ledger_eccentric.py adds 18 tests (no skips) -> PROVISIONAL 2132.
-# test/ledger/test_ledger_spin_priors.py adds 24 tests (no skips) -> PROVISIONAL 2156.
-EXPECTED_TESTS=2156
+# test_statutils_all_neginf.py (#416): +8 tests -> PROVISIONAL 2140.
+# test_arrayvector_network_maxlnl.py (#236): +5 tests -> PROVISIONAL 2145.
+# test/ledger/test_ledger_spin_priors.py adds 24 tests (no skips) -> PROVISIONAL 2169.
+EXPECTED_TESTS=2169
 # Outcomes, not just exit status: a collection floor cannot see a test that collects, runs and
 # asserts nothing, and a pytest.skip can quietly absorb a lost gate.  The 13 skips are
 # environment legs -- cupy in test_seeding_reproducibility, device legs in
@@ -796,8 +802,10 @@ EXPECTED_TESTS=2156
 # test_helper_quadratic_no_snr.py (#520): +5 passes -> PROVISIONAL 2073.
 # test_manual_overlap_grid_srate.py (#376): +5 passes -> PROVISIONAL 2078.
 # test/ledger/test_ledger_eccentric.py: +18 passes -> PROVISIONAL 2096.
-# test/ledger/test_ledger_spin_priors.py: +24 passes -> PROVISIONAL 2120.
-EXPECTED_PASSED=2120
+# test_statutils_all_neginf.py (#416): +8 passes -> PROVISIONAL 2104.
+# test_arrayvector_network_maxlnl.py (#236): +5 passes -> PROVISIONAL 2109.
+# test/ledger/test_ledger_spin_priors.py: +24 passes -> PROVISIONAL 2133.
+EXPECTED_PASSED=2133
 # PR #382: +1 skip, the CuPy leg of test_cached_matern_gp.py (no GPU on the CI runner).
 # The six solver="gs" tests in test_td_inner_product.py need tdanalysis >= 1.1, which this
 # job does not install, so they skip here; ci.yml's time-domain likelihood step runs them
