@@ -114,7 +114,7 @@ class NanOrInf(Exception):
 ### scheduling functions : return probability array, given 
 ###
 
-def portfolio_default_weights(n_ess_list, wt_previous, portfolio_probability_floor=0.01, history_factor=0.5, xpy=xpy_default, identity_convert=lambda x:x, **kwargs):
+def portfolio_default_weights(n_ess_list, wt_previous, portfolio_probability_floor=0.01, history_factor=0.5, xpy=None, identity_convert=lambda x:x, **kwargs):
   assert len(n_ess_list) == len(wt_previous)
 
   vals = n_ess_list
@@ -1303,14 +1303,14 @@ class MCSampler(SamplerOutputMixin, object):
         return joint_p_s, joint_p_prior, rv
 
 
-    def integrate(self, lnF, *args, xpy=xpy_default,**kwargs):
+    def integrate(self, lnF, *args, xpy=None,**kwargs):
         use_lnL = kwargs['use_lnL'] if 'use_lnL' in kwargs else False
         if not(use_lnL):
           raise Exception("mcsamplerPortfolio: must integrate lnL")
         return self.integrate_log(lnF, *args, xpy=xpy, **kwargs)
         
 
-    def integrate_log(self, lnF, *args, xpy=xpy_default,**kwargs):
+    def integrate_log(self, lnF, *args, xpy=None,**kwargs):
         # The portfolio AGGREGATES on the host: draw() brings member draws to the
         # host, so force the running-estimate math onto numpy/scipy regardless of
         # what the driver set self.xpy to (it sets cupy for GPU members).  Members
