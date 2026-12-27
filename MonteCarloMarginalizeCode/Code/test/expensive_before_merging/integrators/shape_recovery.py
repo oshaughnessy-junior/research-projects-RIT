@@ -387,6 +387,11 @@ KNOWN_SAMPLERS = ("AV", "AV2", "GMM", "NF", "portfolio", "portfolio_AV2", "AC", 
 
 
 def _gpu_available():
+    # Treat an explicit empty/disabled CUDA_VISIBLE_DEVICES as no GPU even if
+    # cupy was already imported before conftest.py hid devices (#417).
+    cvd = os.environ.get("CUDA_VISIBLE_DEVICES")
+    if cvd is not None and cvd.strip() in ("", "-1", "NoDevFiles"):
+        return False
     try:
         import cupy
         return cupy.cuda.runtime.getDeviceCount() > 0
