@@ -1214,10 +1214,13 @@ class MCSampler(SamplerOutputMixin, MCSamplerGeneric):
             outvals = finalize_log(current_log_aggregate,xpy=xpy)
             self.ntotal = current_log_aggregate[0]
             # effective samples
-            maxval = max(maxval, identity_convert(self.xpy.max(log_integrand) ))
+            maxval = max(maxval, float(identity_convert(self.xpy.max(log_integrand) )))
 
             # sum of weights is the integral * the number of points
-            eff_samp = xpy.exp(  outvals[0]+np.log(self.ntotal) - maxval)   # integral value minus floating point, which is maximum
+            if maxval == -np.inf and float(identity_convert(outvals[0])) == -np.inf:
+                eff_samp = 0.0
+            else:
+                eff_samp = xpy.exp(  outvals[0]+np.log(self.ntotal) - maxval)   # integral value minus floating point, which is maximum
             if bShowEvaluationLog:
                 print(" :",  self.ntotal, eff_samp, numpy.sqrt(2*maxlnL), numpy.sqrt(2*outvals[0]), outvals[0]-maxlnL, np.exp(outvals[1]/2  - outvals[0]  - np.log(self.ntotal)/2 ))
 

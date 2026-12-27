@@ -975,7 +975,10 @@ class MCSampler(SamplerOutputMixin, object):
             maxval = max(maxval, float(identity_convert(self.xpy.max(log_integrand) )))
 
             # sum of weights is the integral * the number of points
-            eff_samp = xpy.exp(  outvals[0]+np.log(self.ntotal) - maxval)   # integral value minus floating point, which is maximum
+            if maxval == -np.inf and float(identity_convert(outvals[0])) == -np.inf:
+                eff_samp = 0.0
+            else:
+                eff_samp = xpy.exp(  outvals[0]+np.log(self.ntotal) - maxval)   # integral value minus floating point, which is maximum
 
 
             # Throw exception if we get infinity or nan
