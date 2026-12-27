@@ -7,6 +7,7 @@ import contextlib
 import io
 import pathlib
 import runpy
+import subprocess
 import sys
 
 import pytest
@@ -115,3 +116,35 @@ def test_quadratic_with_snr_keeps_snr_derived_offsets(monkeypatch, tmp_path):
     assert res["lnL_start"] == 50
     assert res["lnL_end"] == 10
     assert "--lnL-offset 50" in res["lines"][0]
+
+
+_SPIN = [([], [3, 4, 4]), (["--assume-precessing-spin"], [3, 2, 3, 3])]
+
+
+def _offset(line):
+    return float(line.split("--lnL-offset")[1].split()[0])
+
+
+@pytest.mark.parametrize("fit_method", ["quadratic", "polynomial"])
+@pytest.mark.parametrize("spin,counts", _SPIN)
+def test_spinning_quadratic_repeats_the_last_stage(monkeypatch, tmp_path, fit_method, spin, counts):
+    """With spin, the last CIP stage is repeated once, as one line.  The list used to be
+    extended with the string itself, giving one line per character."""
+    lines = _run_helper_no_snr(monkeypatch, tmp_path, ["--force-fit-method", fit_method] + spin)["lines"]
+    assert len(lines) == len(counts), "%d CIP lines" % len(lines)
+    assert [int(line.split()[0]) for line in lines] == counts   # iterations per stage
+    assert lines[-1].split("--lnL-offset")[0] == lines[-2].split("--lnL-offset")[0]
+    offsets = [_offset(line) for line in lines]
+    assert offsets[0] == 50 and offsets[-1] == 10 and offsets == sorted(offsets, reverse=True)
+
+
+def test_spinning_quadratic_helper_runs_to_completion(tmp_path):
+    """The helper reads the stage counts back to set the convergence-test threshold."""
+    proc = subprocess.run(
+        [sys.executable, str(HELPER), "--event-time", "1400000000", "--fake-data",
+         "--manual-ifo-list", "H1", "--working-directory", str(tmp_path), "--fmin", "20",
+         "--fmin-template", "20", "--no-enforce-duration-bound", "--force-notune-initial-grid",
+         "--propose-fit-strategy", "--force-fit-method", "quadratic", "--assume-precessing-spin"],
+        cwd=str(tmp_path), stdout=subprocess.PIPE, stderr=subprocess.STDOUT, universal_newlines=True)
+    assert proc.returncode == 0, proc.stdout[-2000:]
+    assert "--iteration-threshold 8 " in (tmp_path / "helper_test_args.txt").read_text()
