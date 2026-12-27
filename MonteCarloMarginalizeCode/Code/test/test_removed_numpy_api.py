@@ -1,4 +1,6 @@
-"""No file under Code/ uses a numpy or scipy function that a current release has removed.
+"""No file under Code/ uses the numpy and scipy names listed in NUMPY and SCIPY_INTEGRATE below,
+which current releases have removed.  (np.int and np.float, gone since 1.24, are not listed: two
+old modules still have them.)
 
 Static on purpose.  Most CI jobs run python 3.10, which cannot install numpy newer than 2.2, so
 np.trapz (removed in 2.4) still works there; and the uses that break sit on driver branches no
