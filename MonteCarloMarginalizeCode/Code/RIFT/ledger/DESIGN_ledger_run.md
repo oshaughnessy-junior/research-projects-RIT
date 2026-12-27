@@ -428,8 +428,9 @@ also took a new seed. These runs do not test `mu` above chirp mass 10.7. The def
 
 - Extrinsic samples from the ILE engine; pseudo_pipe refuses `--add-extrinsic` with
   `--ledger-run`. The resident CuPy backend gives them.
-- Priors other than the one in `space.py`: aligned spin, eccentricity,
-  volumetric or tapered spin priors, and extra waveform parameters.
+- Priors other than the ones in `space.py`: aligned spin, volumetric or tapered spin
+  priors, adaptive block-A eccentricity (block-B uniform and log-uniform eccentricity,
+  with optional uniform `meanPerAno`, are implemented), and extra waveform parameters.
 - Samplers other than AV in the engine.
 - A second precision class for points far below the peak with the ILE engine, where
   every point gets the same sample count. The CuPy backend's `--resident-target-sigma`,

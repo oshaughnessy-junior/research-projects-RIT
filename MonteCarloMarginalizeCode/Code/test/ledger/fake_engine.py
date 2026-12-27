@@ -54,6 +54,9 @@ def main():
         m1, m2, l1, l2 = grid[:, 0], grid[:, 1], grid[:, 8], grid[:, 9]
         lt = 16 / 13 * ((m1 + 12 * m2) * m1 ** 4 * l1 + (m2 + 12 * m1) * m2 ** 4 * l2) / (m1 + m2) ** 5
         val = val - 0.5 * ((lt - centre) / sd) ** 2
+    if os.environ.get("LEDGER_FAKE_ECC"):
+        centre, sd = (float(x) for x in os.environ["LEDGER_FAKE_ECC"].split(","))
+        val = val - 0.5 * ((grid[:, 8] - centre) / sd) ** 2
     pause = float(os.environ.get("LEDGER_FAKE_SLEEP", "0"))
     loose = np.random.default_rng() if os.environ.get("LEDGER_FAKE_UNKEYED") else None
     FAIL = float(os.environ.get("LEDGER_FAKE_FAIL", "0"))        # fraction of keys reported FAILED, fixed by the key

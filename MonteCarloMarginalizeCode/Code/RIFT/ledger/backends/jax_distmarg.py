@@ -20,7 +20,12 @@ from typing import Any, Sequence
 
 import numpy as np
 
-from RIFT.ledger.backends._cpu_precompute import SpawnPrecomputePool, parse_ile_event_config, parse_lease_header
+from RIFT.ledger.backends._cpu_precompute import (
+    SpawnPrecomputePool,
+    parse_ile_event_config,
+    parse_lease_columns,
+    parse_lease_header,
+)
 from RIFT.ledger.backends._sky_proposal import (
     Defensive2DNetworkSkyProposal,
     build_network_frame,
@@ -951,6 +956,9 @@ class JaxDistMarg2DSkyBackend(ResidentBackend):
             for k in ("approx", "ampO", "phaseO", "taper")
             if k in meta_hdr
         }
+        grid_cols = parse_lease_columns(header_str)
+        if grid_cols is not None:
+            self._lease_overrides["grid_columns"] = grid_cols
 
         if not rows:
             self._pool.cancel_lease()

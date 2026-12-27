@@ -886,7 +886,9 @@ def extrinsic_table(run, version, pl, sel, ln_w, mine, n_out):
     k = min(len(r["ra"]) for r in recs)
     n = int(k * n_out)
     rng = np.random.default_rng([run.cfg["seed"], 910])
-    text, pick, _ = extrinsic.posterior_table(pl["grid"][sel], recs, ln_w, n, rng, float(recs[0]["tref"]), float(n_out))
+    text, pick, _ = extrinsic.posterior_table(
+        pl["grid"][sel], recs, ln_w, n, rng, float(recs[0]["tref"]), float(n_out),
+        grid_columns=run.box.grid_columns)
     info.update(draws_per_row=k, samples=n, distinct_rows=int(len(set(pick.tolist()))))
     return info, text
 

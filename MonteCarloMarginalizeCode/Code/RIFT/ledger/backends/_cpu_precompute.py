@@ -89,6 +89,21 @@ def parse_lease_header(lease_header: Any) -> dict[str, Any]:
     return {}
 
 
+def parse_lease_columns(lease_header: Any) -> tuple[str, ...] | None:
+    """Return intrinsic grid column names from a Hyperpipe lease header, or None if absent."""
+    head = []
+    for raw in _read_header_lines(lease_header):
+        if not raw.startswith("#"):
+            break
+        head.append(raw.strip())
+    if not head:
+        return None
+    cols = head[-1].lstrip("#").split()
+    if len(cols) >= 10 and cols[:2] == ["lnL", "sigma_lnL"]:
+        return tuple(cols[2:])
+    return None
+
+
 def _resolve_time_interp(raw_interp: str | None, q_factor: int) -> str:
     if q_factor not in Q_TIME_PREGRID_CHOICES:
         raise ValueError(
@@ -521,7 +536,14 @@ def _make_waveform_params(row: Sequence[float], cfg: dict[str, Any], deltaT: flo
     import RIFT.likelihood.factored_likelihood as fl
 
     vals = [float(x) for x in row]
-    if len(vals) not in (8, 10):
+    grid_cols = cfg.get("grid_columns")
+    if grid_cols is not None:
+        cols = tuple(grid_cols)
+        if len(vals) != len(cols):
+            raise ValueError(f"row length {len(vals)} does not match grid_columns {cols!r}")
+        if cols[:8] != ("m1", "m2", "a1x", "a1y", "a1z", "a2x", "a2y", "a2z"):
+            raise ValueError(f"unexpected leading grid_columns {cols[:8]!r}")
+    elif len(vals) not in (8, 10):
         raise ValueError(f"expected 8 or 10 intrinsic grid columns, got {len(vals)}")
     m1, m2, s1x, s1y, s1z, s2x, s2y, s2z = vals[:8]
     P = lalsimutils.ChooseWaveformParams()
@@ -529,7 +551,19 @@ def _make_waveform_params(row: Sequence[float], cfg: dict[str, Any], deltaT: flo
     P.m2 = m2 * lal.MSUN_SI
     P.s1x, P.s1y, P.s1z = s1x, s1y, s1z
     P.s2x, P.s2y, P.s2z = s2x, s2y, s2z
-    if len(vals) == 10:
+    if grid_cols is not None:
+        for name, val in zip(cols[8:], vals[8:]):
+            if name == "eccentricity":
+                P.eccentricity = val
+            elif name == "meanPerAno":
+                P.meanPerAno = val
+            elif name == "lambda1":
+                P.lambda1 = val
+            elif name == "lambda2":
+                P.lambda2 = val
+            else:
+                raise ValueError(f"unsupported intrinsic grid column {name!r}")
+    elif len(vals) == 10:
         P.lambda1, P.lambda2 = vals[8], vals[9]
     P.approx = _resolve_approx(cfg["approx"], lalsim)
     P.ampO = int(cfg["ampO"])

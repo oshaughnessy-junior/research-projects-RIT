@@ -187,6 +187,7 @@ FILES=(
   "$C/test/ledger/test_ledger_ospool.py"
   "$C/test/ledger/test_ledger_osg_extr_tides.py"
   "$C/test/ledger/test_ledger_tidal_block.py"
+  "$C/test/ledger/test_ledger_eccentric.py"
   # -- resident engine (RIFT/ledger/resident.py, RIFT/ledger/backends): the persistent worker with the
   # stand-in backend, and the sky proposal in NumPy.  No GPU, no jax, no cupy.
   "$C/test/ledger/test_resident_engine.py"
@@ -370,7 +371,7 @@ FILES=(
   "$C/test/test_helper_quadratic_no_snr.py"
   # -- util_ManualOverlapGrid.py --srate on LALSuite path (#376). 5 tests.
   "$C/test/test_manual_overlap_grid_srate.py"
-  # -- statutils init_log/update_log and samplers on all--inf chunks (#416). 8 tests.
+  # -- statutils all--inf chunk NaN collapse (#416). 8 tests.
   "$C/test/test_statutils_all_neginf.py"
 )
 
@@ -718,8 +719,9 @@ done
 # test/ledger/test_hetero_precompute.py (tidal fallback, PR #607): +1 test -> PROVISIONAL 2104.
 # test_helper_quadratic_no_snr.py (#520): +5 tests -> PROVISIONAL 2109.
 # test_manual_overlap_grid_srate.py (#376): +5 tests -> PROVISIONAL 2114.
-# test_statutils_all_neginf.py (#416): +8 tests -> PROVISIONAL 2122.
-EXPECTED_TESTS=2122
+# test/ledger/test_ledger_eccentric.py adds 18 tests (no skips) -> PROVISIONAL 2132.
+# test_statutils_all_neginf.py (#416): +8 tests -> PROVISIONAL 2140.
+EXPECTED_TESTS=2140
 # Outcomes, not just exit status: a collection floor cannot see a test that collects, runs and
 # asserts nothing, and a pytest.skip can quietly absorb a lost gate.  The 13 skips are
 # environment legs -- cupy in test_seeding_reproducibility, device legs in
@@ -794,8 +796,9 @@ EXPECTED_TESTS=2122
 # test/ledger/test_hetero_precompute.py (tidal fallback, PR #607): +1 pass -> PROVISIONAL 2068.
 # test_helper_quadratic_no_snr.py (#520): +5 passes -> PROVISIONAL 2073.
 # test_manual_overlap_grid_srate.py (#376): +5 passes -> PROVISIONAL 2078.
-# test_statutils_all_neginf.py (#416): +8 passes -> PROVISIONAL 2086.
-EXPECTED_PASSED=2086
+# test/ledger/test_ledger_eccentric.py: +18 passes -> PROVISIONAL 2096.
+# test_statutils_all_neginf.py (#416): +8 passes -> PROVISIONAL 2104.
+EXPECTED_PASSED=2104
 # PR #382: +1 skip, the CuPy leg of test_cached_matern_gp.py (no GPU on the CI runner).
 # The six solver="gs" tests in test_td_inner_product.py need tdanalysis >= 1.1, which this
 # job does not install, so they skip here; ci.yml's time-domain likelihood step runs them
