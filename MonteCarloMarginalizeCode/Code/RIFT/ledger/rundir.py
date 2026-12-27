@@ -19,11 +19,11 @@ CIP_INERT = {
     "--eccentricity-prior": 1, "--lnL-offset": 1, "--cap-points": 1, "--n-step": 1, "--no-adapt-parameter": 1,
     "--internal-use-lnL": 0, "--internal-correlate-parameters": 1, "--fit-save-gp": 1, "--fname-output-samples": 1,
     "--fname-output-integral": 1, "--verbose": 0, "--lnL-shift-prevent-overflow": 1, "--sigma-cut": 1,
-    "--pool-size": 1, "--rf-n-estimators": 1, "--fit-uncertainty-added": 0, "--no-downselect": 0,
+    "--pool-size": 1, "--rf-n-estimators": 1, "--fit-uncertainty-added": 0,
     "--internal-n-comp": 1, "--tripwire-fraction": 1,
 }
 CIP_PRIOR = {"--mc-range": 1, "--eta-range": 1, "--chi-max": 1, "--chi-small-max": 1, "--use-precessing": 0,
-             "--aligned-prior": 1,
+             "--aligned-prior": 1, "--no-downselect": 0,
              "--input-tides": 0, "--lambda-min": 1, "--lambda-max": 1, "--lambda-small-max": 1,
              "--lambda1-range": 1, "--lambda2-range": 1,
              "--parameter": 1, "--parameter-implied": 1, "--parameter-nofit": 1,
@@ -101,6 +101,9 @@ def box_from_cip_tokens(tokens):
         if non_tidal == masses | POLAR_SPINS:
             spin_prior = "precessing"
         elif non_tidal == masses | CARTESIAN_SPINS:
+            if "--no-downselect" in seen:
+                raise SystemExit("ledger run: --no-downselect with Cartesian spins disables the |s_i| <= chi_max "
+                                 "ball cut in CIP (leaving a cube rather than precessing-volumetric)")
             spin_prior = "precessing-volumetric"
         else:
             raise SystemExit("ledger run: a precessing final posterior line must sample mc, delta_mc and either "
@@ -121,6 +124,9 @@ def box_from_cip_tokens(tokens):
     chi_max = float(_opt_val("--chi-max")) if "--chi-max" in seen else 1.0
     if "--chi-small-max" in seen and float(_opt_val("--chi-small-max")) != chi_max:
         raise SystemExit("ledger run: --chi-small-max differs from --chi-max")
+    if spin_prior == "aligned-volumetric" and chi_max != 1.0:
+        raise SystemExit("ledger run: CIP --aligned-prior volumetric fixes R=1.0 rather than --chi-max (%s); "
+                         "refusing to substitute an R=chi_max volumetric prior" % chi_max)
     l1_range = l2_range = None
     has_tidal_opt = bool(tidal_sampled or "--lambda1-range" in seen or "--lambda2-range" in seen)
     if has_tidal_opt:

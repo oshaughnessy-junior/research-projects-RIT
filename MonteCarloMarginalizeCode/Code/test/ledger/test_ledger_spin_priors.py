@@ -153,7 +153,12 @@ def test_rundir_parses_aligned_and_volumetric_cip_lines_and_refuses_bad_combos()
     assert rundir.box_from_cip_tokens(aligned).spin_prior == "aligned-uniform"
     assert rundir.box_from_cip_tokens(aligned + ["--aligned-prior", "uniform"]).spin_prior == "aligned-uniform"
     assert rundir.box_from_cip_tokens(aligned + ["--aligned-prior", "alignedspin-zprior"]).spin_prior == "aligned-zprior"
-    assert rundir.box_from_cip_tokens(aligned + ["--aligned-prior", "volumetric"]).spin_prior == "aligned-volumetric"
+    aligned_chi1 = ["--mc-range", "[20,40]", "--eta-range", "[0.1,0.25]", "--chi-max", "1.0",
+                    "--parameter", "mc", "--parameter", "delta_mc",
+                    "--parameter-nofit", "s1z", "--parameter-nofit", "s2z"]
+    assert rundir.box_from_cip_tokens(aligned_chi1 + ["--aligned-prior", "volumetric"]).spin_prior == "aligned-volumetric"
+    with pytest.raises(SystemExit, match="fixes R=1.0"):
+        rundir.box_from_cip_tokens(aligned + ["--aligned-prior", "volumetric"])
     # Aligned + tides
     b_at = rundir.box_from_cip_tokens(aligned + ["--input-tides", "--parameter-nofit", "lambda1", "--parameter-nofit", "lambda2"])
     assert b_at.spin_prior == "aligned-uniform" and b_at.has_tides
@@ -162,6 +167,8 @@ def test_rundir_parses_aligned_and_volumetric_cip_lines_and_refuses_bad_combos()
     cart = base + ["--use-precessing", "--parameter-nofit", "s1z", "--parameter-nofit", "s2z",
                    "--parameter", "s1x", "--parameter", "s1y", "--parameter", "s2x", "--parameter", "s2y"]
     assert rundir.box_from_cip_tokens(cart).spin_prior == "precessing-volumetric"
+    with pytest.raises(SystemExit, match="--no-downselect"):
+        rundir.box_from_cip_tokens(cart + ["--no-downselect"])
 
     # Refusals
     polar = base + ["--use-precessing", "--parameter-nofit", "chi1", "--parameter-nofit", "chi2",

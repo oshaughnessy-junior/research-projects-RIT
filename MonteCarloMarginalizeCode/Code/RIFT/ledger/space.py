@@ -1,24 +1,22 @@
 """Prior, coordinates and reported parameters of a ledger run.
 
-One configuration is supported: a quasi-circular precessing binary whose prior is
-uniform in (m1, m2) inside a chirp-mass and symmetric-mass-ratio box, with each spin
-uniform in magnitude on [0, chi_max] and isotropic.  This is the prior of the last
-line of a pseudo_pipe `args_cip_list.txt` built with `--assume-precessing`.
+Supported quasi-circular binary priors are uniform in (m1, m2) inside a chirp-mass and
+symmetric-mass-ratio box, with one of five spin priors (`SPIN_PRIORS`):
+
+- `precessing` (default): isotropic spins uniform in magnitude on [0, chi_max]
+- `precessing-volumetric`: uniform in the 3-D spin balls |s_i| <= chi_max (normalised on the ball)
+- `aligned-uniform`: aligned spins s1z, s2z uniform on [-chi_max, chi_max]
+- `aligned-zprior`: aligned spins with p(sz) = ln(chi_max / |sz|) / (2 chi_max)
+- `aligned-volumetric`: aligned spins with p(sz) = 3/(4 chi_max) * (1 - (sz / chi_max)^2)
 
 An intrinsic point is 8 numbers in two blocks:
 
     block A   mc, delta = (m1 - m2)/(m1 + m2), s1z, s2z
-    block B   s1p, phi1, s2p, phi2      (in-plane spin magnitude and azimuth)
+    block B   s1p, phi1, s2p, phi2      (in-plane spin magnitude and azimuth; zero for aligned)
 
-In these coordinates the prior factorises:
-
-    p(mc, delta)  = mc (1 - delta^2)^(-6/5) / norm
-    p(sz)         = ln(chi_max / |sz|) / (2 chi_max)
-    p(sp | sz)    = sp / (sz^2 + sp^2) / ln(chi_max / |sz|)
-    p(phi)        = 1 / (2 pi)
-
-A proposal acts on block A only.  Block B is drawn from the prior conditional on block
-A, so its factors cancel in a weight.  With a tidal prior, lambda1 and lambda2 are uniform and
+In these coordinates the prior factorises (`p(mc, delta) = mc (1 - delta^2)^(-6/5) / norm`),
+and for precessing priors `draw_B` samples (s_perp, phi) conditionally given sz so block B
+cancels in importance weights.  With a tidal prior, lambda1 and lambda2 are uniform and
 independent, and by default both are in block B.
 
 With `tidal_block` "lambda_tilde" block A has a fifth coordinate, lambda_tilde = w1 lambda1 +
