@@ -723,6 +723,32 @@ def angle_marg_eval_chunk(like, chunk):
     return min(chunk, cap)
 
 
+def check_flowmc_angle_marg_budget(like, n_chains):
+    """Fail-closed preflight check for flowMC's vmapped chain batch (#253).
+
+    ``flowMC`` vmaps the scalar ``logpdf`` closure across all ``n_chains`` chains
+    simultaneously (and differentiates it via MALA), bypassing the host-side
+    chunking in ``eval_lnL*``.  Refuse before compiling or sampling when the
+    requested ``n_chains`` exceeds :func:`angle_marg_eval_chunk`.
+
+    No-op for ``angle_marg_scheme="grid"`` and for likelihoods without an
+    ``angle_marg_scheme`` attribute (returns ``int(n_chains)``).
+    """
+    n_chains = int(n_chains)
+    cap = angle_marg_eval_chunk(like, n_chains)
+    if cap < n_chains:
+        scheme = getattr(like, "angle_marg_scheme", None)
+        raise MemoryError(
+            "flowMC angle-marginalization resource preflight: scheme %r cannot fit "
+            "n_chains=%d simultaneously under the buffer cap (maximum allowed chunk is %d).  "
+            "flowMC vmaps logpdf over all chains at once (plus MALA reverse-mode AD), so "
+            "host-side eval chunking does not bound its peak memory.  Act on one of: "
+            "lower --n-chains to at most %d, switch to --angle-marg-scheme grid, or "
+            "raise RIFT_ANGLEMARG_BUFFER_BYTES / RIFT_ANGLEMARG_BUFFER_FRACTION."
+            % (scheme, n_chains, cap, cap))
+    return cap
+
+
 def eval_lnL(like, theta, chunk=None):
     """Evaluate the distance-marginalized lnL on an ``(N, 5)`` array in chunks.
 
@@ -1336,6 +1362,7 @@ def flowmc_sample(like, d_min, d_max, n_chains=20, n_local_steps=20,
     and ``flow_state`` = ``{'model': <trained flow>, 'positions': (n_chains,5)}``
     to pass as ``reuse_state`` to the next evaluation point.
     """
+    check_flowmc_angle_marg_budget(like, n_chains)
     from flowMC.Sampler import Sampler
     from flowMC.resource_strategy_bundle.RQSpline_MALA import RQSpline_MALA_Bundle
 
@@ -1759,6 +1786,7 @@ def flowmc_sample_phimarg(like, d_min, d_max, n_chains=20, n_local_steps=20,
 
     Returns the same dict as :func:`flowmc_sample` (``theta`` is (N,4)).
     """
+    check_flowmc_angle_marg_budget(like, n_chains)
     from flowMC.Sampler import Sampler
     from flowMC.resource_strategy_bundle.RQSpline_MALA import RQSpline_MALA_Bundle
 
