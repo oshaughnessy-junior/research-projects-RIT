@@ -374,6 +374,8 @@ FILES=(
   "$C/test/test_manual_overlap_grid_srate.py"
   # -- statutils all--inf chunk NaN collapse (#416). 8 tests.
   "$C/test/test_statutils_all_neginf.py"
+  # -- DiscreteFactoredLogLikelihoodViaArrayVector network maxlnL & post-loop Simpson (#236). 5 tests.
+  "$C/test/test_arrayvector_network_maxlnl.py"
 )
 
 # A manifest entry that stops existing is a SILENT no-op: the gate keeps passing while
@@ -722,6 +724,7 @@ done
 # test_manual_overlap_grid_srate.py (#376): +5 tests -> PROVISIONAL 2114.
 # test/ledger/test_ledger_eccentric.py adds 18 tests (no skips) -> PROVISIONAL 2132.
 # test_statutils_all_neginf.py (#416): +8 tests -> PROVISIONAL 2140.
+# test_arrayvector_network_maxlnl.py (#236): +5 tests -> PROVISIONAL 2145.
 # test_helper_quadratic_no_snr.py (repeated last CIP stage): +5 tests -> PROVISIONAL 2145.
 EXPECTED_TESTS=2145
 # Outcomes, not just exit status: a collection floor cannot see a test that collects, runs and
@@ -800,6 +803,7 @@ EXPECTED_TESTS=2145
 # test_manual_overlap_grid_srate.py (#376): +5 passes -> PROVISIONAL 2078.
 # test/ledger/test_ledger_eccentric.py: +18 passes -> PROVISIONAL 2096.
 # test_statutils_all_neginf.py (#416): +8 passes -> PROVISIONAL 2104.
+# test_arrayvector_network_maxlnl.py (#236): +5 passes -> PROVISIONAL 2109.
 # test_helper_quadratic_no_snr.py (repeated last CIP stage): +5 passes -> PROVISIONAL 2109.
 EXPECTED_PASSED=2109
 # PR #382: +1 skip, the CuPy leg of test_cached_matern_gp.py (no GPU on the CI runner).
