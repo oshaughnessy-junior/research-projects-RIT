@@ -124,12 +124,13 @@ def bin_n_eff(w, x, bins=BINS):
         return float(np.where(s2 > 0, s1 ** 2 / s2, 0.0).min())
 
 
-def marginals(grid):
+def marginals(grid, grid_columns=None):
     """The summaries and the two spin magnitudes, the parameters `bin_n_eff` is checked on."""
     g = np.atleast_2d(grid)
-    out = dict(summaries(g), a1=np.linalg.norm(g[:, 2:5], axis=1), a2=np.linalg.norm(g[:, 5:8], axis=1))
-    # Drop constant tidal summaries (e.g. lambda1 == lambda2 == 0) so bins stay well-defined.
-    for k in ("lambda_tilde", "delta_lambda_tilde"):
+    out = dict(summaries(g, grid_columns=grid_columns),
+               a1=np.linalg.norm(g[:, 2:5], axis=1), a2=np.linalg.norm(g[:, 5:8], axis=1))
+    # Drop constant optional summaries (e.g. fixed lambda or fixed eccentricity) so bins stay well-defined.
+    for k in ("lambda_tilde", "delta_lambda_tilde", "eccentricity", "meanPerAno"):
         if k in out and (len(out[k]) == 0 or float(np.ptp(out[k])) == 0.0):
             del out[k]
     return out
@@ -144,13 +145,22 @@ def chi2(values, errors):
     return float(np.sum(((v - mean) / e) ** 2))
 
 
+def _cfg_grid_columns(cfg):
+    hdr = cfg.get("grid_header") if isinstance(cfg, dict) else None
+    if not hdr:
+        return None
+    cols = hdr[-1].split()[1:]
+    return tuple(cols[2:]) if len(cols) >= 10 and cols[:2] == ["lnL", "sigma_lnL"] else None
+
+
 def frozen_estimate(cfg, pl, lnl):
     """Estimate over a complete frozen plan, its stream groups, and the stop decision.
 
     pl: the plan (stream, grid, ok, ln_pq).  lnl: ln L minus the offset, aligned with
     the plan, -inf where the evaluation failed."""
     sel = pl["ok"] & np.isfinite(lnl)
-    par = summaries(pl["grid"][sel])
+    grid_columns = _cfg_grid_columns(cfg)
+    par = summaries(pl["grid"][sel], grid_columns=grid_columns)
     ln_w = lnl[sel] + pl["ln_pq"][sel]
     est = estimate(ln_w, par, n_total=len(sel))
     stream = pl["stream"][sel]
@@ -163,7 +173,7 @@ def frozen_estimate(cfg, pl, lnl):
                  for k in c2_params})
     failed = int((pl["ok"] & ~np.isfinite(lnl)).sum())
     w = np.exp(ln_w - ln_w.max()) if len(ln_w) else ln_w
-    est["bin_n_eff"] = {k: bin_n_eff(w, x) for k, x in marginals(pl["grid"][sel]).items()}
+    est["bin_n_eff"] = {k: bin_n_eff(w, x) for k, x in marginals(pl["grid"][sel], grid_columns=grid_columns).items()}
     worst, min_bin = min(est["bin_n_eff"].values()), float(cfg.get("min_bin_n_eff", 0.0))
     # a comparison with nan is False, so a check that cannot be computed does not pass
     checks = dict(n_eff=est["n_eff"] >= cfg["target_n_eff"], lnZ_err=est["lnZ_err"] <= cfg["lnz_tol"],

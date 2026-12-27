@@ -389,7 +389,7 @@ def check_config(cfg):
 
 
 def _event_for(cp_, cfg):
-    P = cp_._make_waveform_params(cfg["hetero_ref_row"], cfg, cp_._W_DT, cp_._W_DF)
+    P = cp_._make_waveform_params(cfg["hetero_ref_row"], dict(cfg, grid_columns=None), cp_._W_DT, cp_._W_DF)
     args = (int(cfg["l_max"]), float(cp_._W_FMAX), float(cfg["event_time"]),
             float(cfg["internal_data_storage_window_half"]), int(cfg["hetero_n_bins"]))
     kw = dict(cfg.get("extra_waveform_kwargs") or {})
@@ -475,6 +475,8 @@ def worker(args):
         P = cp_._make_waveform_params(row, cfg, cp_._W_DT, cp_._W_DF)
         if P.lambda1 or P.lambda2:
             raise ValueError("heterodyne-modes precompute has no tides, and this row has tidal deformability (fail-closed)")
+        if P.eccentricity or P.meanPerAno:
+            raise ValueError("heterodyne-modes precompute does not support eccentric rows (fail-closed)")
         N = cp_._W_DATA[next(iter(cp_._W_DATA))].data.length
         if N & (N - 1):                             # as lean, or a run would mix refused rows with others
             raise ValueError(f"heterodyne-modes precompute needs a power of two samples, got {N} (fail-closed)")
