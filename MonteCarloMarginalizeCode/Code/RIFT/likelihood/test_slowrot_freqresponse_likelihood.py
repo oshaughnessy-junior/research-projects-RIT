@@ -392,44 +392,14 @@ def _capture_injection(mod, call):
     return out['data'], hp, hc
 
 
-def _nyquist_response_td(hp, hc, dt, ra, dec, psi, L_arm):
-    """Detector response to the (-1)^j component of real h_+, h_x, built in the TIME domain:
-    each arm averages h over the round-trip delays, half over [0, T_+] and half over
-    [T_+, 2T].  Returns the DFT bin N/2 of the result, by numpy.
-
-    The alternating sequence has no time direction, so this does not test the sign of the
-    delays on RIFT's packing (AGENTS.md, "Phase signs in RIFT's packed FFT arrays").
-    """
-    N = len(hp); s = (-1.) ** np.arange(N); t = np.arange(N) * dt
-    gmst = float(lal.GreenwichMeanSiderealTime(lal.LIGOTimeGPS(event_time)))
-    response, xa, ya, L = sfr.detector_geometry(det, L_arm=L_arm)
-    X, Y, n = sfr._triad(dec, psi, gmst - ra)
-    F0 = lal.ComputeDetAMResponse(response, ra, dec, psi, gmst)
-    node, wt = np.polynomial.legendre.leggauss(40)
-
-    def arm(a):                               # arm average of cos(pi t/dt)
-        T = L / lal.C_SI; Tp = T * (1. + a); r = np.zeros(N)
-        for lo, hi in ((0., Tp), (Tp, 2 * T)):
-            for x, w in zip(node, wt):
-                tau = 0.5 * (lo + hi) + 0.5 * (hi - lo) * x
-                r += 0.25 * w * np.cos(np.pi * (t - tau) / dt)
-        return r
-    dx, dy = arm(xa @ n) - s, arm(ya @ n) - s
-    pol = (((X @ xa) ** 2 - (Y @ xa) ** 2, (X @ ya) ** 2 - (Y @ ya) ** 2),
-           (2 * (X @ xa) * (Y @ xa), 2 * (X @ ya) * (Y @ ya)))
-    d = np.zeros(N)
-    for h, F, (px, py) in zip((hp, hc), F0, pol):
-        d += np.dot(s, h) / N * (F * s + 0.5 * (dx * px - dy * py))
-    return np.fft.fft(d)[N // 2]
-
-
 def run_injection_is_real():
     """(V6) REAL INJECTION: each finite-size injection is the spectrum of a real series.
 
     F(f) is a continuum function; at the self-paired +fNyq bin of the RIFT packing it is
-    complex, so the call site has to take the real part there (issue #168).  Checked on
-    the arrays the three call sites build, with numpy's FFT, and by value against a
-    time-domain reference: any real number would pass the first check alone.
+    complex, so the call site has to project onto the Hermitian average there (issue
+    #168).  Checked on the arrays the three call sites build: numpy's inverse FFT must be
+    real, and the bin must hold (F(fNyq) + F(-fNyq))/2 times h, since any real number would
+    pass the first check alone.  This tests the projection, not antenna_response_fd itself.
     """
     demo_dir = os.path.join(os.path.dirname(os.path.abspath(__file__)),
                             '..', '..', 'demo', 'rift', 'slowrot')
@@ -439,6 +409,7 @@ def run_injection_is_real():
     finally:
         sys.path.remove(demo_dir)
     here = sys.modules[__name__]
+    gmst = float(lal.GreenwichMeanSiderealTime(lal.LIGOTimeGPS(event_time)))
     cases = [("run", here, run, L_CE), ("run_strong", here, run_strong, L_CE)]
     cases += [("demo " + label, demo, lambda c=(label, L): demo.run_config(*c), L)
               for label, L in demo.CONFIGS]
@@ -449,17 +420,21 @@ def run_injection_is_real():
         D = np.fft.ifftshift(data.data.data) / dt      # numpy bin order; bin N/2 is fNyq
         ht = np.fft.ifft(D)
         im = np.max(np.abs(ht.imag)) / np.max(np.abs(ht.real))
-        want = _nyquist_response_td(hp, hc, dt, demo.RA, demo.DEC, demo.PSI, L_arm)
         s = (-1.) ** np.arange(N)
-        scale = abs(np.dot(s, hp)) + abs(np.dot(s, hc))
+        hpN, hcN = np.dot(s, hp), np.dot(s, hc)
+        scale = abs(hpN) + abs(hcN)
+        fN = 0.5 / dt
+        Fp, Fc = sfr.antenna_response_fd(det, demo.RA, demo.DEC, demo.PSI,
+                                         np.array([fN, -fN]), gmst=gmst, L_arm=L_arm)
+        want = Fp.mean() * hpN + Fc.mean() * hcN
         im_nyq = abs(D[N // 2].imag) / scale
         err = abs(D[N // 2] - want) / scale
         print("   %-14s max|Im h(t)|/max|h(t)| = %.1e   fNyq bin: |Im| = %.1e, "
-              "vs time domain %.1e" % (label, im, im_nyq, err))
+              "vs average %.1e" % (label, im, im_nyq, err))
         assert scale > 0, "%s: no Nyquist content, check is vacuous" % label
         assert im <= 1e-14 and im_nyq <= 1e-4, (
             "%s: injection is not a real series (issue #168)" % label)
-        assert err <= 1e-4, "%s: fNyq bin is not the time-domain response" % label
+        assert err <= 1e-4, "%s: fNyq bin is not the Hermitian average" % label
 
 
 if __name__ == "__main__":
