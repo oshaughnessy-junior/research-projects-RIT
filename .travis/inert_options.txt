@@ -1,0 +1,106 @@
+# Options that a driver in MonteCarloMarginalizeCode/Code/bin declares and never reads.
+# Checked by .travis/test-inert-options.py (job ci-roster-check).  This list only shrinks: when
+# you fix or delete an option, delete its name here.
+#
+# Format:   <driver>[::function] <dest>[,<dest>...] <CLASS> <reason>
+#
+#   COMPAT    accepted so that a command line written for another program, or for an older
+#             version, still parses.  '*' covers every unread option of the driver or function.
+#   INDIRECT  read in a way the checker cannot see.  The reason must contain
+#             via:<file under Code/>::<source text of the read>, and that text must still be there.
+#   INERT     the user asks for something and gets nothing.  A debt, recorded as one.
+
+# --- ILE's options, re-parsed by the pipeline builders to pick out a few values
+create_event_parameter_pipeline_BasicIteration::parse_ile_args_for_bw * COMPAT copy of ILE's parser, applied to the ILE argument string
+create_event_parameter_pipeline_AlternateIteration::parse_ile_args_for_bw * COMPAT copy of ILE's parser, applied to the ILE argument string
+create_event_parameter_pipeline_BasicMultiApproxIteration::parse_ile_args_for_bw * COMPAT copy of ILE's parser, applied to the ILE argument string
+cepp_basic_htcondor::parse_ile_args_for_bw * COMPAT copy of ILE's parser, applied to the ILE argument string
+create_event_nr_pipeline_with_cip::parse_ile_args_for_bw * COMPAT copy of ILE's parser, applied to the ILE argument string
+create_event_parameter_pipeline_BasicIteration::parse_ile_args_flexible * COMPAT picks --n-eff and --cache-file out of the ILE argument string
+cepp_basic_htcondor::parse_ile_args_flexible * COMPAT picks --n-eff and --cache-file out of the ILE argument string
+
+# --- drivers that take another driver's command line
+integrate_likelihood_extrinsic_no-op * COMPAT stand-in for ILE: accepts ILE's options, integrates a synthetic function
+ile_postproc_add_time amp_order,dump_lnL_time_series,event_time,force_xpy,gpu,maximize_only,output_format,save_P,save_deltalnL,save_samples,skymap_file,time_marginalization COMPAT re-run on an ILE command line
+util_ConstructIntrinsicPosterior_GaussianResampling.py amplitude_order,approx_output,desc_ILE,desc_lalinference,event_num,fail_unless_n_eff,fit_load_gp,fit_order,fit_save_gp,fit_uncertainty_added,fname_rom_samples,ignore_errors_in_data,inj_file,internal_bound_factor_if_n_eff_small,internal_correlate_parameters,internal_gmm_memory_chisquared_factor,internal_n_comp,internal_temper_log,internal_use_lnL,lnL_protect_overflow,n_chunk,n_eff,n_max,no_matter1,no_matter2,not_worker,parameter_implied,parameter_nofit,phase_order,plots_do_not_force_large_range,pool_size,protect_coordinate_conversions,sampler_method,save_plots,tripwire_fraction COMPAT takes CIP's argument line; it has no fit and no integrator, so these do not apply
+util_ConstructIntrinsicPosterior_GaussianResampling.py fixed_parameter,fixed_parameter_value,import_prior_dictionary_file,output_prior_dictionary_file,prior_gaussian_mass_ratio,prior_gaussian_spin1_magnitude,prior_tapered_mass_ratio,prior_tapered_spin1_magnitude,prior_tapered_spin1z,pseudo_gaussian_mass_prior,pseudo_gaussian_mass_prior_mean,pseudo_gaussian_mass_prior_std,downselect_enforce_kerr,report_best_point,fname_output_integral,spin_prior_chizplusminus_alternate_sampling INERT takes CIP's argument line, but these priors, cuts and outputs would apply to it
+
+# --- read through a computed name or directly from sys.argv
+util_RIFT_pseudo_pipe.py force_E0_max,force_E0_min,force_pphi0_max,force_pphi0_min INDIRECT via:bin/util_RIFT_pseudo_pipe.py::getattr(opts, 'force_' + _name)
+integrate_likelihood_extrinsic_batchmode zero_likelihood_data_free INDIRECT via:bin/integrate_likelihood_extrinsic_batchmode::"--zero-likelihood-data-free" not in sys.argv
+integrate_likelihood_extrinsic_jax jax_cache_dir INDIRECT via:RIFT/jax_cache.py::token == "--jax-cache-dir"
+integrate_likelihood_extrinsic_jax no_jax_persistent_cache INDIRECT via:RIFT/jax_cache.py::token == "--no-jax-persistent-cache"
+integrate_likelihood_extrinsic_jax jax_cache_bundle INDIRECT via:bin/integrate_likelihood_extrinsic_jax::argv_option(sys.argv[1:], "--jax-cache-bundle")
+integrate_likelihood_extrinsic_jax jax_cache_profile INDIRECT via:bin/integrate_likelihood_extrinsic_jax::argv_option(sys.argv[1:], "--jax-cache-profile")
+integrate_likelihood_extrinsic_jax resample_time_marginalization,srate_resample_time_marginalization INDIRECT reported as unsupported when set; via:bin/integrate_likelihood_extrinsic_jax::v = getattr(opts, _dest(name), None)
+
+# --- main drivers
+util_RIFT_pseudo_pipe.py link_reference_pe,link_reference_psds INERT creates no links
+util_RIFT_pseudo_pipe.py internal_ile_buffer_after_trigger INERT help says NOT FULLY IMPLEMENTED
+util_RIFT_pseudo_pipe.py verbose INERT no effect
+util_ConstructIntrinsicPosterior_GenericCoordinates.py lnL_protect_overflow INERT emitted by helper_LDG_Events.py for SNR > 25; --lnL-shift-prevent-overflow works
+util_ConstructIntrinsicPosterior_GenericCoordinates.py sampler_oracle_args,tabular_eos_file_format,tabular_eos_order_statistic,fname_rom_samples,save_plots INERT no caller in the repo
+integrate_likelihood_extrinsic_batchmode soft_fail_event_range COMPAT an out-of-range event always exits 0, with or without this option
+integrate_likelihood_extrinsic_batchmode coinc_xml,convergence_tests_on,dump_lnL_time_series,output_format INERT implemented only in the old integrate_likelihood_extrinsic
+integrate_likelihood_extrinsic_batchmode_lisa soft_fail_event_range COMPAT an out-of-range event always exits 0, with or without this option
+integrate_likelihood_extrinsic_batchmode_lisa coinc_xml,convergence_tests_on,dump_lnL_time_series,output_format INERT implemented only in the old integrate_likelihood_extrinsic
+util_ParameterPuffball.py approx_output INERT output keeps the approximant of the input file
+util_HyperparameterPuffball.py force_away INERT always emitted by util_RIFT_hyperpipe.py; no point is dropped
+util_HyperparameterPuffball.py regularize,random_parameter_range INERT --regularize is emitted for puff.settings.regularize
+util_ParameterTracerUpdate.py force_away,regularize,no_correlation,random_parameter,random_parameter_range,reflect_parameter,approx_output INERT the file header claims puffball semantics for --random-parameter, its range and --reflect-parameter
+util_HyperparameterTracerUpdate.py regularize,no_correlation,random_parameter,random_parameter_range INERT the file header claims puffball semantics for these
+util_ConstructEOSPosterior.py aligned_prior,eos_param,fit_order,lambda_max,lnL_cut,lnL_peak_insane_cut,pool_size,save_plots,using_eos_type,verbose INERT copied from CIP
+create_event_parameter_pipeline_BasicIteration bw_post_exe,last_iteration_extrinsic_samples_per_ile_internal INERT emitted by util_RIFT_pseudo_pipe.py
+create_event_parameter_pipeline_BasicIteration ile_batch,ile_group_subdag_check_work,n_post_jobs,workflow INERT no caller in the repo; --ile-batch help says NOT IMPLEMENTED
+create_event_parameter_pipeline_AlternateIteration last_iteration_extrinsic_samples_per_ile_internal,n_iterations_subdag_max COMPAT help says accepted but not acted on
+create_event_parameter_pipeline_AlternateIteration bw_post_exe,cip_explode_jobs_last INERT emitted by util_RIFT_pseudo_pipe.py
+create_event_parameter_pipeline_AlternateIteration ile_batch,n_post_jobs,neff_threshold,subdag_exe,workflow INERT no effect
+create_event_parameter_pipeline_BasicMultiApproxIteration bw_post_exe,ile_batch,n_post_jobs,neff_threshold,workflow INERT as in BasicIteration
+cepp_basic_htcondor bw_post_exe,ile_batch,ile_group_subdag_check_work,last_iteration_extrinsic_samples_per_ile_internal,n_post_jobs,workflow INERT as in BasicIteration
+create_event_nr_pipeline_with_cip bw_post_exe,ile_batch,n_iterations_subdag_max,n_post_jobs,neff_threshold,workflow INERT as in BasicIteration
+create_eos_posterior_pipeline tracer_only_marg,tracer_final_marg_iterations COMPAT help says DEPRECATED no-op
+create_eos_posterior_pipeline eos_post_retries,neff_threshold INERT no caller in the repo
+
+# --- other tools called by the drivers above
+util_AnalyticFisherGrid.py random_parameter,random_parameter_range,enforce_duration_bound INERT emitted by helper_LDG_Events.py --propose-initial-grid-fisher; the grid ignores them
+util_AnalyticFisherGrid.py extra_verbose,fake_data,fname,grid_cartesian,latin_hypercube_sampling,linear_spoked,lmax,match_value,parameter,parameter_range,parameter_value_list,reset_grid_via_match,save_plots,srate,uniform_spoked INERT copied from util_ManualOverlapGrid.py
+convergence_test_samples.py test_output INERT emitted by util_RIFT_hyperpipe.py for test.settings.test-output; no file is written
+convergence_test_samples.py parameter_range INERT no effect
+util_CleanILE.py tabular_eos_file COMPAT the column count already identifies tabular-EOS rows
+util_CIPDirSummarizeEvidence.py internal_fix_double_log COMPAT hidden from --help
+util_RandomizeOverlapOrder.py fref,n_min COMPAT help says may be ignored / NOT USED
+util_BatchConvertResampleILEOutput.py convention COMPAT always writes the LI layout, which is what the builders ask for
+
+# --- the rest: hand-run and older tools
+util_EOBTideWriteFrame.py approx,single_ifo COMPAT help says Unused
+assess_propose_CIP_convergence_sequence.py n_iterations,use_osg_simple_requirements INERT not audited beyond this scan
+convergence_test_lnL.py always_succeed,parameter,test_output,tests,threshold,write_file_on_success INERT not audited beyond this scan
+convergence_test_lnL_vs_post.py always_succeed,d_eff,n_close_min,n_cut_min,test_output,tests,threshold,write_file_on_success INERT not audited beyond this scan
+convert_output_format_allnet2xml use_tides INERT not audited beyond this scan
+create_event_dag_via_grid event,fisher_psd,grid_cartesian,linear_spoked,match_value,produce_plots,uniform_spoked INERT not audited beyond this scan
+helper_OnlinePSDCleanup.py nyquist INERT not audited beyond this scan
+plot_posterior_corner.py no_mod_psi,use_smooth_1d INERT not audited beyond this scan
+util_AMRGrid.py fname_output_integral INERT not audited beyond this scan
+util_CompareWaveformsInDetectors.py align_22,use_hybrid,use_hybrid2,use_hybrid2_method,use_hybrid_method,use_interpolated_overlap INERT not audited beyond this scan
+util_ConstructBNSMarginalEOSRank.py parameter_eos INERT not audited beyond this scan
+util_EOBTideWriteFrame.py incl,srate INERT not audited beyond this scan
+util_FitAndEvaluate_GenericCoordinates.py adapt,event_num,fname_rom_samples,inj_file,mtot_range,n_eff,n_max,plots_do_not_force_large_range,report_best_point,save_plots,trust_sample_parameter_box INERT not audited beyond this scan
+util_GWSignalWriteFrame.py background_add_from_gaussian_psd,psd_file,single_ifo INERT not audited beyond this scan
+util_GenerateMaxlnLWaveform_NRFromIndex.py n_max,use_NR INERT not audited beyond this scan
+util_GridSubsetOfTemplateBank.py grid_cartesian_npts,match_value,parameter,parameter_range,random_parameter,random_parameter_range,verbose INERT not audited beyond this scan
+util_IntermediateEOSIntegralFromFit.py downselect_parameter,downselect_parameter_range,fit_parameter INERT not audited beyond this scan
+util_IterativeFisher.py external_grid_txt,external_grid_xml,grid_cartesian,linear_spoked,parameter_value_list,random_parameter,random_parameter_range,uniform_spoked,use_eos,use_external_NR,use_fisher_resampling INERT not audited beyond this scan
+util_LALCompareApproximantsOnSamples.py srate,use_precessing INERT not audited beyond this scan
+util_LALWriteFrame.py background_add_from_gaussian_psd,fref,psd_file,single_ifo INERT not audited beyond this scan
+util_ManualOverlapGrid.py deff_lambda,eff_lambda,external_grid_xml,grid_cartesian,parameter_value_list,tabular_eos_file_format,use_external_NR INERT not audited beyond this scan
+util_MarginalizedLikelihoodEOSIntegralFromIntermediate.py verbose INERT not audited beyond this scan
+util_NRDumpDetectorResponse.py approx INERT not audited beyond this scan
+util_NRExtrudeOverlapGrid.py external_grid_txt,external_grid_xml,lmax,save_plots,srate INERT not audited beyond this scan
+util_ParameterFilter.py inj,verbose INERT not audited beyond this scan
+util_ParameterRandomize.py approx_output,downselect_parameter,downselect_parameter_range,eta_range,fmin,fref,mc_range,mtot_range INERT not audited beyond this scan
+util_PrintInjection.py alpha,declination,distance,iota,psiJ,psiL,right_ascension,show_fend,thetaJL,thetaJN INERT not audited beyond this scan
+util_RIFT_pseudo_pipe_lowlatency.py extra_args_helper,fix_bns_sky,link_reference_pe,link_reference_psds,verbose INERT not audited beyond this scan
+util_ROMWriteFrame.py fref,single_ifo INERT not audited beyond this scan
+util_RecalibrateDataByMean.py end,start INERT not audited beyond this scan
+util_ResampleILEOutputWithExtrinsic.py save_P INERT not audited beyond this scan
+util_TEOBResumSWriteFrame.py background_add_from_gaussian_psd,fref,psd_file,single_ifo INERT not audited beyond this scan

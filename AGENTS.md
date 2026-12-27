@@ -106,6 +106,11 @@ two registries, or CI fails:
 `jax-ile-check` is the slowest CI job and reports last. Wait for every check
 before calling a PR green (#483).
 
+### Options that nothing reads
+`.travis/test-inert-options.py` (in `ci-roster-check`) fails when a `bin/` driver declares an
+option and never reads it. Read the option or delete it; `.travis/inert_options.txt` lists the
+known cases, and only shrinks. If your change makes a listed option work, delete its entry.
+
 ### Phase signs in RIFT's packed FFT arrays
 RIFT's two-sided packing labels bin k with f = deltaF*(npts/2 - k), the negative
 of LAL's frequency (`lalsimutils.evaluate_fvals`). A phase applied at label +f is

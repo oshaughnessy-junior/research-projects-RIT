@@ -350,6 +350,9 @@ jobs:
           python-version: '3.11'
       - name: Census every test file against the CI roster
         run: python .travis/test-ci-roster.py
+      # A bin/ option that is declared and never read: see .travis/inert_options.txt.
+      - name: Check for options that are declared but never read
+        run: python .travis/test-inert-options.py
 
   roster-verify-check:
     needs: install
@@ -451,6 +454,8 @@ jobs:
         run: python -m pytest -q MonteCarloMarginalizeCode/Code/test/test_lal_waveform_args.py
       - name: Test core collection accounting
         run: python -m pytest -q -p no:cacheprovider .travis/test_core_unit_collection.py
+      - name: Test the inert-option checker
+        run: python -m pytest -q -p no:cacheprovider .travis/test_inert_options.py
       - name: Run core unit gate
         env:
           OMP_NUM_THREADS: 1
