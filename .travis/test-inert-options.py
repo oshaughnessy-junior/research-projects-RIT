@@ -282,7 +282,9 @@ def scan(repo):
         tree = _parse(path)
         sure = _direct_reads(tree, _Namespace(tree))
         maybe, handoff = possible_reads(tree)
-        todo, seen = _rift_modules(tree, code) if handoff else [], set()
+        # Nothing to follow if every option may be read already; a union would lose Everything.
+        follow = handoff and not isinstance(maybe, Everything)
+        todo, seen = _rift_modules(tree, code) if follow else [], set()
         while todo:                              # follow the namespace from module to module
             mod = todo.pop()
             if mod in seen:

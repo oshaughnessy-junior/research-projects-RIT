@@ -111,6 +111,12 @@ def test_read_in_a_rift_module_counts_only_if_the_namespace_goes_there(tmp_path)
                  "def work(d):\n    opts = d\n    return vars(opts)[KEY]\n") == []
 
 
+def test_unpacking_into_an_unknown_function_counts_beside_a_rift_import(tmp_path):
+    src = UNREAD.replace("import argparse\n",
+                         "import argparse\nfrom RIFT import helper\nfrom elsewhere import run\n")
+    assert check(tmp_path, src + "run(**vars(opts))\n", module="X = 1\n") == []
+
+
 @pytest.mark.parametrize("cls", ["INERT", "COMPAT"])
 def test_listed_option_passes(tmp_path, cls):
     assert check(tmp_path, UNREAD, "drv my_flag %s reason\n" % cls) == []
