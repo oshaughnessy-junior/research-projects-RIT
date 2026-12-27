@@ -26,6 +26,7 @@ from __future__ import annotations
 
 import logging
 import os
+import shutil
 from typing import Any, Dict
 
 logger = logging.getLogger(__name__)
@@ -107,7 +108,7 @@ marg-list:
 puff:
   exe: null                     # default = `which util_HyperparameterPuffball.py`
   puff-factor: 0.5
-  force-away: 0.03              # tracer updaters: always passed; puffball: see next key
+  force-away: 0.03              # passed to any other exe (0: off); puffball: see next key
   # util_HyperparameterPuffball.py ignored --force-away until it was implemented, so
   # its runs do not get the option unless this is true.
   apply-force-away: false
@@ -266,13 +267,17 @@ def expand_path(p: str, base_dir: str) -> str:
 def puff_force_away(puff: Any) -> Any:
     """The ``--force-away`` value for args_puff.txt, or None to leave the flag out.
 
-    The tracer updaters always applied it.  util_HyperparameterPuffball.py ignored
-    it, so passing it there now would move the grids of every existing config:
-    that needs ``puff.apply-force-away: true``.
+    util_HyperparameterPuffball.py used to ignore it, so passing it there now would
+    move the grids of every existing config: that needs ``puff.apply-force-away: true``.
+    Any other exe is passed it, as before, whether or not it reads it.  That includes a
+    wrapper script around the puffball, which cannot be recognized: set
+    ``puff.force-away: 0`` there to keep the old grids.
     """
     value = puff.get("force-away", 0.03)
-    exe = os.path.basename(str(puff.get("exe") or "util_HyperparameterPuffball.py"))
-    if exe != "util_HyperparameterPuffball.py" or truthy(puff.get("apply-force-away", False)):
+    puffball = "util_HyperparameterPuffball.py"
+    exe = str(puff.get("exe") or puffball).strip()
+    target = os.path.realpath(shutil.which(exe) or exe)  # a symlink to the puffball counts
+    if puffball not in (os.path.basename(exe), os.path.basename(target)) or truthy(puff.get("apply-force-away", False)):
         return value
     if value:
         logger.info("puff.force-away=%s is not applied by %s; set puff.apply-force-away=true to apply it.", value, exe)

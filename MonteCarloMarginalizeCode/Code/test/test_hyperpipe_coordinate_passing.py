@@ -308,25 +308,38 @@ def _brute_force_kept(X, Y, radius):
     return np.min(cdist(X, Y, metric="mahalanobis", VI=vi), axis=0) > radius
 
 
-@pytest.mark.parametrize("units", [1.0, 1e-6])
+@pytest.mark.parametrize("units", [(1.0, 1.0), (1.0, 1e-6), (1e-9, 1e-9)])
 def test_force_away_matches_brute_force(work, units):
     """Same rule as util_ParameterPuffball.py; also when column units differ by decades."""
     tmp, _, grid = work
     dat = np.loadtxt(grid)
-    dat[:, 3] *= units
-    # 1e-6 also reaches the regularized (eigenvalue < 1e-10) branch, whose added terms are
-    # negligible here: 1e-6 against an inverse variance of order 1/units^2
+    dat[:, 2:] *= units
+    # small units also reach the regularized (eigenvalue < 1e-10) branch, whose added terms are
+    # negligible here: 1e-6 against an inverse variance of order 1/units^2.
+    # (1e-9, 1e-9) needs the unit scaling: every raw eigenvalue is below machine epsilon.
     np.savetxt(grid, dat, header="lnL sigma_lnL x y")
-    cuts = ["--parameter-range", "x:[2.5,3.5]"]
+    cuts = ["--parameter-range", "x:[{},{}]".format(2.5 * units[0], 3.5 * units[0])]
     assert _seeded_puff(tmp, grid, cuts, "all.dat").returncode == 0
     proc = _seeded_puff(tmp, grid, cuts + ["--force-away", "0.05"], "far.dat")
     assert proc.returncode == 0, proc.stdout[-3000:]
     everything, kept = _rows(tmp, "all.dat"), _rows(tmp, "far.dat")
     Y = np.loadtxt(os.path.join(tmp, "all.dat"))[:, 2:]
-    scale = np.array([1.0, units])
-    ok = _brute_force_kept(dat[:, 2:] / scale, Y / scale, 0.05)
+    ok = _brute_force_kept(dat[:, 2:] / units, Y / units, 0.05)
     assert 100 < ok.sum() < len(ok) - 100
     assert kept == everything[:1] + [r for r, k in zip(everything[1:], ok) if k]
+
+
+def test_force_away_metric_ignores_no_correlation(work):
+    """--no-correlation changes the draw, not the metric (as util_ParameterPuffball.py)."""
+    tmp, _, grid = work
+    extra = ["--no-correlation", "['x','y']"]
+    assert _seeded_puff(tmp, grid, extra, "all.dat").returncode == 0
+    proc = _seeded_puff(tmp, grid, extra + ["--force-away", "0.05"], "far.dat")
+    assert proc.returncode == 0, proc.stdout[-3000:]
+    everything = _rows(tmp, "all.dat")
+    ok = _brute_force_kept(np.loadtxt(grid)[:, 2:], np.loadtxt(os.path.join(tmp, "all.dat"))[:, 2:], 0.05)
+    assert 100 < ok.sum() < len(ok) - 100
+    assert _rows(tmp, "far.dat") == everything[:1] + [r for r, k in zip(everything[1:], ok) if k]
 
 
 def test_force_away_zero_and_absent_are_identical(work):
@@ -389,10 +402,11 @@ def _hyperpipe_puff_args(puff):
     ({}, None),
     ({"force-away": 0.03}, None),                              # every shipped config
     ({"exe": "/a/util_HyperparameterPuffball.py", "force-away": 0.1}, None),
+    ({"exe": "util_HyperparameterPuffball.py "}, None),
     ({"force-away": 0.1, "apply-force-away": True}, "0.1"),
     ({"force-away": None, "apply-force-away": True}, None),
     ({"extra-args": "--force-away 0.2"}, "0.2"),
-    # The tracer always read the option: its args must not change.
+    # Any other exe was always passed the option: its args must not change.
     ({"exe": "util_HyperparameterTracerUpdate.py"}, "0.03"),
     ({"exe": "util_HyperparameterTracerUpdate.py", "force-away": 0.1}, "0.1"),
 ])
@@ -401,3 +415,15 @@ def test_hyperpipe_passes_force_away_to_the_puffball_only_on_request(puff, passe
     assert args.count("--force-away") == (passed is not None)
     if passed is not None:
         assert args[args.index("--force-away") + 1] == passed
+
+
+def test_hyperpipe_recognizes_a_symlinked_puffball(tmp_path, monkeypatch):
+    """By path and by bare name on PATH.  A wrapper script is still passed the option."""
+    link, wrapper = tmp_path / "mypuff.py", tmp_path / "wrapper.sh"
+    link.symlink_to(PUFF)
+    wrapper.write_text('#!/bin/sh\nexec %s "$@"\n' % PUFF)
+    wrapper.chmod(0o755)
+    monkeypatch.setenv("PATH", str(tmp_path), prepend=os.pathsep)
+    for exe in (str(link), "mypuff.py"):
+        assert "--force-away" not in _hyperpipe_puff_args({"exe": exe})
+    assert "--force-away" in _hyperpipe_puff_args({"exe": str(wrapper)})

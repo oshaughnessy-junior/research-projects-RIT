@@ -724,8 +724,8 @@ done
 # test/ledger/test_ledger_eccentric.py adds 18 tests (no skips) -> PROVISIONAL 2132.
 # test_statutils_all_neginf.py (#416): +8 tests -> PROVISIONAL 2140.
 # test_arrayvector_network_maxlnl.py (#236): +5 tests -> PROVISIONAL 2145.
-# test_hyperpipe_coordinate_passing.py (puffball --force-away): +14 tests -> PROVISIONAL 2159.
-EXPECTED_TESTS=2159
+# test_hyperpipe_coordinate_passing.py (puffball --force-away): +18 tests -> PROVISIONAL 2163.
+EXPECTED_TESTS=2163
 # Outcomes, not just exit status: a collection floor cannot see a test that collects, runs and
 # asserts nothing, and a pytest.skip can quietly absorb a lost gate.  The 13 skips are
 # environment legs -- cupy in test_seeding_reproducibility, device legs in
@@ -803,8 +803,8 @@ EXPECTED_TESTS=2159
 # test/ledger/test_ledger_eccentric.py: +18 passes -> PROVISIONAL 2096.
 # test_statutils_all_neginf.py (#416): +8 passes -> PROVISIONAL 2104.
 # test_arrayvector_network_maxlnl.py (#236): +5 passes -> PROVISIONAL 2109.
-# test_hyperpipe_coordinate_passing.py (puffball --force-away): +14 passes -> PROVISIONAL 2123.
-EXPECTED_PASSED=2123
+# test_hyperpipe_coordinate_passing.py (puffball --force-away): +18 passes -> PROVISIONAL 2127.
+EXPECTED_PASSED=2127
 # PR #382: +1 skip, the CuPy leg of test_cached_matern_gp.py (no GPU on the CI runner).
 # The six solver="gs" tests in test_td_inner_product.py need tdanalysis >= 1.1, which this
 # job does not install, so they skip here; ci.yml's time-domain likelihood step runs them

@@ -46,7 +46,8 @@ The configuration is organized into six top-level sections.
     puff factor, force-away distance, and (for tracers) sampler
     hyperparameters.
     ``force-away`` reaches ``util_HyperparameterPuffball.py`` only with
-    ``apply-force-away: true``; tracer updaters always get it.
+    ``apply-force-away: true``.  Any other ``puff.exe`` is always passed it: for a
+    wrapper around the puffball, ``force-away: 0`` keeps the old grids.
 
 ``test``
     Convergence-test settings (which stage runs
