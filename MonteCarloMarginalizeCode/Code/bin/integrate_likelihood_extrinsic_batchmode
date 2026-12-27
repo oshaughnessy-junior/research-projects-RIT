@@ -7607,10 +7607,7 @@ if opts.extrinsic_proposal_field and hasattr(sampler, 'bootstrap_from_samples'):
 
 _seq_ws_proposal = None   # L1 sequential hot-feed: previous point's extrinsic seed (in-memory)
 _SEQ_WS_PENDING = None    # seed captured INSIDE analyze_event, before it wipes sampler._rvs
-_n_points_attempted = 0
-_n_points_skipped = 0
 for indx in numpy.arange(len(P_list)):
- _n_points_attempted += 1
  try:
   # UNCONDITIONAL per-point reset.  mcsamplerPortfolio.integrate_log does NOT call self.setup()
   # (it is commented out at mcsamplerPortfolio.py:874), so member state -- including the AV live
@@ -7765,15 +7762,14 @@ for indx in numpy.arange(len(P_list)):
   else:
     print( " Cause not classified -- read the traceback above; it names the failing call.")
   print( " Skipping the following binary! ")
-  _n_points_skipped += 1
   # Zero out extrinsic parameters -- these are CUDA-populated / meaningless, but could cause errors if populated
   P_list[indx].incl = P_list[indx].tref = P_list[indx].dist = P_list[indx].phiref = P_list[indx].psi =P_list[indx].theta = P_list[indx].phi =0
   P_list[indx].print_params()
 
-if _n_points_attempted > 0 and _n_points_skipped == _n_points_attempted:
+if len(P_list) > 0 and not numpy.isfinite(lnL_sofar):
   if not (opts.internal_soft_fail_on_cuda_error or opts.internal_make_empty_file_on_error):
     print(" HARD FAILURE: all {} intrinsic point(s) failed and were skipped; no output produced.".format(
-        _n_points_attempted))
+        len(P_list)))
     sys.exit(1)
 
 

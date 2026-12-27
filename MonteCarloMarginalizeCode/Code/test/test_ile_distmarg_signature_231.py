@@ -104,18 +104,19 @@ def test_signature_agreement_guard_catches_missing_distance():
     exec(compile(block, BIN, "exec"), ns_pinned)
 
 
-def _exec_all_skipped_tail(n_attempted, n_skipped, *, soft_cuda=False, empty_file=False):
+def _exec_all_skipped_tail(n_points, lnL_sofar, *, soft_cuda=False, empty_file=False):
     with open(BIN) as f:
         src = f.read()
-    start = src.index("if _n_points_attempted > 0 and _n_points_skipped == _n_points_attempted:")
+    start = src.index("if len(P_list) > 0 and not numpy.isfinite(lnL_sofar):")
     end = src.index("# ---- Calibration pilot output", start)
     block = src[start:end]
 
     exits = []
     printed = []
     ns = {
-        "_n_points_attempted": n_attempted,
-        "_n_points_skipped": n_skipped,
+        "P_list": [None] * n_points,
+        "lnL_sofar": lnL_sofar,
+        "numpy": np,
         "opts": SimpleNamespace(
             internal_soft_fail_on_cuda_error=soft_cuda,
             internal_make_empty_file_on_error=empty_file,
@@ -128,24 +129,24 @@ def _exec_all_skipped_tail(n_attempted, n_skipped, *, soft_cuda=False, empty_fil
 
 
 def test_all_points_skipped_exits_nonzero():
-    exits, printed = _exec_all_skipped_tail(3, 3)
+    exits, printed = _exec_all_skipped_tail(3, -np.inf)
     assert exits == [1]
     assert any("HARD FAILURE: all 3 intrinsic point(s) failed and were skipped" in s for s in printed)
 
 
 def test_partial_skip_does_not_exit_nonzero():
-    exits, _ = _exec_all_skipped_tail(3, 2)
+    exits, _ = _exec_all_skipped_tail(3, 12.5)
     assert exits == []
 
 
 def test_empty_point_list_does_not_exit_nonzero():
-    exits, _ = _exec_all_skipped_tail(0, 0)
+    exits, _ = _exec_all_skipped_tail(0, -np.inf)
     assert exits == []
 
 
 def test_soft_fail_opt_in_preserves_exit_zero():
-    exits_empty, _ = _exec_all_skipped_tail(2, 2, empty_file=True)
-    exits_cuda, _ = _exec_all_skipped_tail(2, 2, soft_cuda=True)
+    exits_empty, _ = _exec_all_skipped_tail(2, -np.inf, empty_file=True)
+    exits_cuda, _ = _exec_all_skipped_tail(2, -np.inf, soft_cuda=True)
     assert exits_empty == []
     assert exits_cuda == []
 
@@ -154,5 +155,4 @@ def test_unclassified_handler_wording_preserved():
     with open(BIN) as f:
         src = f.read()
     assert "Cause not classified -- read the traceback above; it names the failing call." in src
-    assert "_n_points_attempted += 1" in src
-    assert "_n_points_skipped += 1" in src
+    assert "if len(P_list) > 0 and not numpy.isfinite(lnL_sofar):" in src
