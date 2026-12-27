@@ -393,6 +393,8 @@ def worker(args):
     try:
         name = check_config(cfg)
         P = cp_._make_waveform_params(row, cfg, cp_._W_DT, cp_._W_DF)
+        if P.eccentricity or P.meanPerAno:
+            raise ValueError("lean precompute does not support eccentric rows (fail-closed)")
         ev, cache = _event_for(cp_, cfg, P)
         wf = row_waveform(P, name, int(cfg["l_max"]), cfg.get("extra_waveform_kwargs") or {}, cache)
         arrays = precompute_arrays(ev, wf, scipy.fft)

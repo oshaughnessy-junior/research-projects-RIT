@@ -6,17 +6,19 @@ posterior of a conventional run.  Only the configuration of `space.py` is implem
 so every option on that line must be one known not to change the prior, and anything
 else is refused by name.
 """
+import math
 import re
 import shlex
 
 from .engine import check_ile_arguments
-from .space import GRID_COLUMNS, TIDAL_COLUMNS, TIDAL_GRID_COLUMNS, Box
+from .space import (ECC_COLUMNS, ECC_MPA_COLUMNS, GRID_COLUMNS, TIDAL_COLUMNS,
+                    TIDAL_GRID_COLUMNS, Box)
 
 # Options of the final CIP line that leave the target prior alone, with their value counts.
 CIP_INERT = {
     "--lnL-protect-overflow": 0, "--no-plots": 0, "--fit-method": 1, "--n-output-samples": 1, "--n-eff": 1,
     "--n-max": 1, "--fail-unless-n-eff": 1, "--sampler-method": 1, "--posterior-unique-draw": 0,
-    "--eccentricity-prior": 1, "--lnL-offset": 1, "--cap-points": 1, "--n-step": 1, "--no-adapt-parameter": 1,
+    "--lnL-offset": 1, "--cap-points": 1, "--n-step": 1, "--no-adapt-parameter": 1,
     "--internal-use-lnL": 0, "--internal-correlate-parameters": 1, "--fit-save-gp": 1, "--fname-output-samples": 1,
     "--fname-output-integral": 1, "--verbose": 0, "--lnL-shift-prevent-overflow": 1, "--sigma-cut": 1,
     "--pool-size": 1, "--rf-n-estimators": 1, "--fit-uncertainty-added": 0,
@@ -26,6 +28,8 @@ CIP_PRIOR = {"--mc-range": 1, "--eta-range": 1, "--chi-max": 1, "--chi-small-max
              "--aligned-prior": 1, "--no-downselect": 0,
              "--input-tides": 0, "--lambda-min": 1, "--lambda-max": 1, "--lambda-small-max": 1,
              "--lambda1-range": 1, "--lambda2-range": 1,
+             "--use-eccentricity": 0, "--use-meanPerAno": 0, "--eccentricity-prior": 1,
+             "--ecc-min": 1, "--ecc-max": 1, "--meanPerAno-min": 1, "--meanPerAno-max": 1,
              "--parameter": 1, "--parameter-implied": 1, "--parameter-nofit": 1,
              "--downselect-parameter": 1, "--downselect-parameter-range": 1}
 POLAR_SPINS = {"chi1", "chi2", "cos_theta1", "cos_theta2", "phi1", "phi2"}
@@ -37,6 +41,7 @@ ALIGNED_PRIOR_MAP = {
     "volumetric": "aligned-volumetric",
 }
 TIDAL_SAMPLE = set(TIDAL_COLUMNS)
+ECC_SAMPLE = {"eccentricity", "eccentricity_ln", "eccentricity_squared", "meanPerAno"}
 def read_args_line(path, which=-1):
     """Tokens of one line of an args file, without the leading iteration-count field."""
     lines = [x.strip() for x in open(path) if x.strip()]
@@ -93,14 +98,15 @@ def box_from_cip_tokens(tokens):
 
     sampled = set(params["--parameter"] + params["--parameter-nofit"])
     tidal_sampled = sampled & TIDAL_SAMPLE
-    non_tidal = sampled - tidal_sampled
+    ecc_sampled = sampled & ECC_SAMPLE
+    non_opt = sampled - tidal_sampled - ecc_sampled
     masses = {"mc", "delta_mc"}
     if "--use-precessing" in seen:
         if "--aligned-prior" in seen:
             raise SystemExit("ledger run: --aligned-prior cannot be combined with --use-precessing")
-        if non_tidal == masses | POLAR_SPINS:
+        if non_opt == masses | POLAR_SPINS:
             spin_prior = "precessing"
-        elif non_tidal == masses | CARTESIAN_SPINS:
+        elif non_opt == masses | CARTESIAN_SPINS:
             if "--no-downselect" in seen:
                 raise SystemExit("ledger run: --no-downselect with Cartesian spins disables the |s_i| <= chi_max "
                                  "ball cut in CIP (leaving a cube rather than precessing-volumetric)")
@@ -108,12 +114,12 @@ def box_from_cip_tokens(tokens):
         else:
             raise SystemExit("ledger run: a precessing final posterior line must sample mc, delta_mc and either "
                              "polar spins %s (uniform magnitude) or Cartesian spins %s (volumetric), optionally "
-                             "with %s; it samples %s"
+                             "with %s or eccentricity; it samples %s"
                              % (sorted(POLAR_SPINS), sorted(CARTESIAN_SPINS), sorted(TIDAL_SAMPLE), sorted(sampled)))
     else:
-        if non_tidal != masses | ALIGNED_SPINS:
+        if non_opt != masses | ALIGNED_SPINS:
             raise SystemExit("ledger run: without --use-precessing, the final posterior line must sample mc, "
-                             "delta_mc and aligned spins %s, optionally with %s; it samples %s"
+                             "delta_mc and aligned spins %s, optionally with %s or eccentricity; it samples %s"
                              % (sorted(ALIGNED_SPINS), sorted(TIDAL_SAMPLE), sorted(sampled)))
         raw_aligned = _opt_val("--aligned-prior") if "--aligned-prior" in seen else "uniform"
         if raw_aligned not in ALIGNED_PRIOR_MAP:
@@ -127,6 +133,43 @@ def box_from_cip_tokens(tokens):
     if spin_prior == "aligned-volumetric" and chi_max != 1.0:
         raise SystemExit("ledger run: CIP --aligned-prior volumetric fixes R=1.0 rather than --chi-max (%s); "
                          "refusing to substitute an R=chi_max volumetric prior" % chi_max)
+    ecc_range, ecc_prior, use_mpa = None, "uniform", False
+    has_ecc_opt = bool(ecc_sampled or "--use-eccentricity" in seen or "--use-meanPerAno" in seen
+                       or "--ecc-min" in seen or "--ecc-max" in seen
+                       or "--meanPerAno-min" in seen or "--meanPerAno-max" in seen)
+    if not has_ecc_opt:
+        if "--eccentricity-prior" in seen and _opt_val("--eccentricity-prior") != "uniform":
+            raise SystemExit("ledger run: --eccentricity-prior %s requires sampling eccentricity"
+                             % _opt_val("--eccentricity-prior"))
+    else:
+        ecc_coords = ecc_sampled - {"meanPerAno"}
+        if len(ecc_coords) != 1:
+            raise SystemExit("ledger run: eccentric posterior arguments must sample exactly one of "
+                             "eccentricity or eccentricity_ln; got %s" % sorted(ecc_sampled))
+        ecc_coord = next(iter(ecc_coords))
+        ecc_prior = _opt_val("--eccentricity-prior") if "--eccentricity-prior" in seen else "uniform"
+        if ecc_coord == "eccentricity_squared":
+            if ecc_prior != "log_uniform":
+                raise SystemExit("ledger run: --parameter eccentricity_squared with --eccentricity-prior %s "
+                                 "is uniform in e^2; not implemented" % ecc_prior)
+        elif ecc_coord == "eccentricity_ln":
+            if "--eccentricity-prior" in seen and ecc_prior != "log_uniform":
+                raise SystemExit("ledger run: --parameter eccentricity_ln conflicts with --eccentricity-prior %s"
+                                 % ecc_prior)
+            ecc_prior = "log_uniform"
+        use_mpa = "meanPerAno" in ecc_sampled
+        if "--use-meanPerAno" in seen and not use_mpa:
+            raise SystemExit("ledger run: --use-meanPerAno requires sampling meanPerAno")
+        if use_mpa:
+            if "--meanPerAno-min" in seen and abs(float(_opt_val("--meanPerAno-min")) - 0.0) > 1e-6:
+                raise SystemExit("ledger run: non-default --meanPerAno-min is not implemented")
+            if "--meanPerAno-max" in seen and abs(float(_opt_val("--meanPerAno-max")) - 2.0 * math.pi) > 1e-6:
+                raise SystemExit("ledger run: non-default --meanPerAno-max is not implemented")
+        elif "--meanPerAno-min" in seen or "--meanPerAno-max" in seen:
+            raise SystemExit("ledger run: --meanPerAno-min/--meanPerAno-max require sampling meanPerAno")
+        ecc_min = float(_opt_val("--ecc-min")) if "--ecc-min" in seen else 0.0
+        ecc_max = float(_opt_val("--ecc-max")) if "--ecc-max" in seen else 0.9
+        ecc_range = (ecc_min, ecc_max)
     l1_range = l2_range = None
     has_tidal_opt = bool(tidal_sampled or "--lambda1-range" in seen or "--lambda2-range" in seen)
     if has_tidal_opt:
@@ -145,8 +188,12 @@ def box_from_cip_tokens(tokens):
             l2_range = (lam_min, l2_hi)
         else:
             l2_range = (0.0, 0.0)
-    box = Box(_pair(_opt_val("--mc-range")), _pair(_opt_val("--eta-range")), chi_max,
-              lambda1_range=l1_range, lambda2_range=l2_range, spin_prior=spin_prior)
+    try:
+        box = Box(_pair(_opt_val("--mc-range")), _pair(_opt_val("--eta-range")), chi_max,
+                  lambda1_range=l1_range, lambda2_range=l2_range, spin_prior=spin_prior,
+                  ecc_range=ecc_range, ecc_prior=ecc_prior, use_mean_per_ano=use_mpa)
+    except ValueError as exc:
+        raise SystemExit("ledger run: %s" % exc)
     # a downselect is a cut on the prior support; accept it only where it cannot bind
     eta_lo = box.eta_range[0]
     m_lo = 0.5 * box.mc_range[0] * eta_lo ** -0.6 * (1 - box.delta_max)      # smallest m2 in the box
@@ -188,7 +235,7 @@ def replace_option(tokens, option, value):
 
 def grid_header(path, box=None):
     """Header lines of a hyperpipeline grid, or a synthesized header for BasicIteration when
-    `path` is None.  Checked against the supported (8- or 10-column) grid columns."""
+    `path` is None.  Checked against the supported grid columns."""
     expected = list(box.grid_columns) if box is not None else None
     if path is None:
         cols = expected if expected is not None else list(GRID_COLUMNS)
@@ -201,8 +248,12 @@ def grid_header(path, box=None):
     if not head or head[0].strip() != "# RIFT_HYPERPIPELINE_V1":
         raise SystemExit("ledger run: %s is not a hyperpipeline grid (build with --pipeline-builder Hyperpipe)" % path)
     cols = head[-1].split()[1:]
-    valid = ([["lnL", "sigma_lnL"] + expected] if expected is not None
-             else [["lnL", "sigma_lnL"] + list(GRID_COLUMNS), ["lnL", "sigma_lnL"] + list(TIDAL_GRID_COLUMNS)])
+    if expected is not None:
+        valid = [["lnL", "sigma_lnL"] + expected]
+    else:
+        valid = [["lnL", "sigma_lnL"] + list(GRID_COLUMNS + e + t)
+                 for e in ((), ECC_COLUMNS, ECC_MPA_COLUMNS)
+                 for t in ((), TIDAL_COLUMNS)]
     if cols not in valid:
         want = expected if expected is not None else list(GRID_COLUMNS)
         raise SystemExit("ledger run: grid columns %r are not the supported set %s"

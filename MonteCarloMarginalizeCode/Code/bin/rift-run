@@ -127,6 +127,11 @@ def parse():
                          "(default: precessing)")
     ap.add_argument("--lambda1-range", help="optional [low,high] tidal deformability range for component 1")
     ap.add_argument("--lambda2-range", help="optional [low,high] tidal deformability range for component 2")
+    ap.add_argument("--ecc-range", help="optional [low,high] eccentricity range (0 <= low <= high < 1)")
+    ap.add_argument("--ecc-prior", choices=("uniform", "log_uniform"), default=None,
+                    help="eccentricity prior for --ecc-range (default: uniform)")
+    ap.add_argument("--use-meanPerAno", action="store_true",
+                    help="with --ecc-range, also draw meanPerAno uniformly on [0, 2 pi)")
     ap.add_argument("--ile-exe", default="integrate_likelihood_extrinsic_batchmode")
     ap.add_argument("--ile-n-chunk", type=int, help="replace --n-chunk in the ILE arguments")
     ap.add_argument("--engine-command", help="shell template replacing the ILE engine: any program that reads a lease "
@@ -302,16 +307,27 @@ def first_start(opts, fence=None):
     if opts.prior_args_file:
         if opts.spin_prior is not None:
             raise SystemExit("rift-run: --spin-prior cannot be combined with --prior-args-file")
+        if opts.ecc_range or opts.ecc_prior or opts.use_meanPerAno:
+            raise SystemExit("rift-run: --ecc-range/--ecc-prior/--use-meanPerAno cannot be combined with --prior-args-file")
         box = rundir.box_from_cip_tokens(rundir.read_args_line(opts.prior_args_file))
     elif opts.mc_range and opts.eta_range and opts.chi_max:
         l1 = rundir._pair(opts.lambda1_range) if opts.lambda1_range else None
         l2 = rundir._pair(opts.lambda2_range) if opts.lambda2_range else None
-        box = Box(rundir._pair(opts.mc_range), rundir._pair(opts.eta_range), opts.chi_max,
-                  lambda1_range=l1, lambda2_range=l2, spin_prior=opts.spin_prior or "precessing")
+        ecc = rundir._pair(opts.ecc_range) if opts.ecc_range else None
+        try:
+            box = Box(rundir._pair(opts.mc_range), rundir._pair(opts.eta_range), opts.chi_max,
+                      lambda1_range=l1, lambda2_range=l2, spin_prior=opts.spin_prior or "precessing",
+                      ecc_range=ecc, ecc_prior=opts.ecc_prior or "uniform",
+                      use_mean_per_ano=bool(opts.use_meanPerAno))
+        except ValueError as exc:
+            raise SystemExit("rift-run: %s" % exc)
     else:
         raise SystemExit("rift-run: give --prior-args-file, or --mc-range --eta-range --chi-max")
     if getattr(opts, "resident_precompute", None) in ("lean", "heterodyne-modes") and box.has_tides:
         raise SystemExit("rift-run: --resident-precompute %s does not support tidal priors (lambda1/lambda2)"
+                         % opts.resident_precompute)
+    if getattr(opts, "resident_precompute", None) in ("lean", "heterodyne", "heterodyne-modes") and box.has_eccentricity:
+        raise SystemExit("rift-run: --resident-precompute %s does not support eccentric priors"
                          % opts.resident_precompute)
     header = rundir.grid_header(opts.grid_template, box=box)
     try:
@@ -394,6 +410,8 @@ def first_start(opts, fence=None):
     else:
         if box.has_tides:
             raise SystemExit("rift-run: tidal priors require a resident backend (--resident-backend cupy-noloop-2dsky or fake)")
+        if box.has_eccentricity:
+            raise SystemExit("rift-run: eccentric priors require a resident backend (--resident-backend cupy-noloop-2dsky, jax-distmarg-2dsky, or fake) or --engine-command")
         if not (opts.ile_args_file and opts.grid_template):
             raise SystemExit("rift-run: give --ile-args-file and --grid-template, or --engine-command")
         tokens = rundir.read_args_line(opts.ile_args_file)
@@ -515,6 +533,8 @@ def check_existing_config(opts):
     if opts.prior_args_file:
         if opts.spin_prior is not None:
             raise SystemExit("rift-run: --spin-prior cannot be combined with --prior-args-file")
+        if opts.ecc_range or opts.ecc_prior or opts.use_meanPerAno:
+            raise SystemExit("rift-run: --ecc-range/--ecc-prior/--use-meanPerAno cannot be combined with --prior-args-file")
         req_box = rundir.box_from_cip_tokens(rundir.read_args_line(opts.prior_args_file))
         if req_box.to_json() != stored_box:
             mismatches.append("box")
@@ -531,6 +551,12 @@ def check_existing_config(opts):
             mismatches.append("lambda1_range")
         if opts.lambda2_range and list(rundir._pair(opts.lambda2_range)) != stored_box.get("lambda2_range"):
             mismatches.append("lambda2_range")
+        if opts.ecc_range and list(rundir._pair(opts.ecc_range)) != stored_box.get("ecc_range"):
+            mismatches.append("ecc_range")
+        if opts.ecc_prior and opts.ecc_prior != stored_box.get("ecc_prior"):
+            mismatches.append("ecc_prior")
+        if opts.use_meanPerAno and not stored_box.get("use_mean_per_ano", False):
+            mismatches.append("use_mean_per_ano")
     # Match first_start: the last --set for a key determines its value.
     requested = {}
     for kv in opts.set:

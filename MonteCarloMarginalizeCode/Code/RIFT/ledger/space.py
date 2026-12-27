@@ -36,10 +36,14 @@ import numpy as np
 from scipy import integrate
 
 GRID_COLUMNS = ("m1", "m2", "a1x", "a1y", "a1z", "a2x", "a2y", "a2z")
+ECC_COLUMNS = ("eccentricity",)
+ECC_MPA_COLUMNS = ("eccentricity", "meanPerAno")
+ECC_PRIORS = ("uniform", "log_uniform")
 TIDAL_COLUMNS = ("lambda1", "lambda2")
 TIDAL_GRID_COLUMNS = GRID_COLUMNS + TIDAL_COLUMNS
 PARAMS = ("mc", "q", "chi_eff", "chi_p")
 TIDAL_PARAMS = ("lambda_tilde", "delta_lambda_tilde")
+ECC_PARAMS = ("eccentricity",)
 A_DIM = 4                                     # of block A without a tidal coordinate
 REFLECT = np.array([1.0, -1.0, 1.0, 1.0])     # the fold in delta
 A_COLUMNS = ("mc", "delta", "s1z", "s2z")
@@ -62,11 +66,25 @@ def _validate_tidal_range(name, rng):
     return (lo, hi)
 
 
+def _validate_ecc_range(rng, ecc_prior):
+    if len(rng) != 2:
+        raise ValueError("bad ecc_range %r (expected [low, high])" % (rng,))
+    lo, hi = float(rng[0]), float(rng[1])
+    if ecc_prior == "log_uniform":
+        if not (np.isfinite(lo) and np.isfinite(hi) and 0.0 < lo < hi < 1.0):
+            raise ValueError("log_uniform eccentricity prior requires 0 < ecc_min < ecc_max < 1, got %r" % (rng,))
+    else:
+        if not (np.isfinite(lo) and np.isfinite(hi) and 0.0 <= lo <= hi < 1.0):
+            raise ValueError("bad ecc_range %r (expected 0 <= low <= high < 1)" % (rng,))
+    return (lo, hi)
+
+
 class Box:
     """The prior box.  All densities are functions of block A."""
 
     def __init__(self, mc_range, eta_range, chi_max, lambda1_range=None, lambda2_range=None,
-                 tidal_block="prior", spin_prior="precessing"):
+                 tidal_block="prior", spin_prior="precessing",
+                 ecc_range=None, ecc_prior="uniform", use_mean_per_ano=False):
         self.mc_range = (float(mc_range[0]), float(mc_range[1]))
         self.eta_range = (float(eta_range[0]), float(eta_range[1]))
         self.chi_max = float(chi_max)
@@ -81,30 +99,48 @@ class Box:
         self.spin_prior = spin_prior
         self.is_aligned = spin_prior.startswith("aligned-")
         self.is_precessing = not self.is_aligned
+        if ecc_prior not in ECC_PRIORS:
+            raise ValueError("ecc_prior must be one of %s, got %r" % (ECC_PRIORS, ecc_prior))
+        self.has_eccentricity = ecc_range is not None
+        if self.has_eccentricity:
+            self.ecc_prior = ecc_prior
+            self.ecc_range = _validate_ecc_range(ecc_range, ecc_prior)
+            self.has_mean_per_ano = bool(use_mean_per_ano)
+        else:
+            if ecc_prior != "uniform":
+                raise ValueError("ecc_prior %r requires ecc_range" % (ecc_prior,))
+            if use_mean_per_ano:
+                raise ValueError("use_mean_per_ano requires ecc_range")
+            self.ecc_prior = "uniform"
+            self.ecc_range = None
+            self.has_mean_per_ano = False
         self.has_tides = lambda1_range is not None or lambda2_range is not None
         if self.has_tides:
             self.lambda1_range = _validate_tidal_range("lambda1", (0.0, 0.0) if lambda1_range is None else lambda1_range)
             self.lambda2_range = _validate_tidal_range("lambda2", (0.0, 0.0) if lambda2_range is None else lambda2_range)
-            self.grid_columns = TIDAL_GRID_COLUMNS
         else:
             self.lambda1_range = None
             self.lambda2_range = None
-            self.grid_columns = GRID_COLUMNS
         if tidal_block not in TIDAL_BLOCKS:
             raise ValueError("tidal_block must be one of %s, got %r" % (TIDAL_BLOCKS, tidal_block))
         self.tidal_block, self.a_columns = tidal_block, A_COLUMNS
         spin_a_u = 2 if spin_prior == "aligned-uniform" else 4
         spin_b_u = 0 if self.is_aligned else 4
+        # Match RIFT.misc.hyperpipeline_io.build_column_list order:
+        # m1..a2z, [eccentricity, [meanPerAno]], [lambda1, lambda2].
+        ecc_cols = (ECC_MPA_COLUMNS if self.has_mean_per_ano else ECC_COLUMNS) if self.has_eccentricity else ()
+        tidal_cols = TIDAL_COLUMNS if self.has_tides else ()
+        self.grid_columns = GRID_COLUMNS + ecc_cols + tidal_cols
         if tidal_block == "lambda_tilde":
             if not self.has_tides or (self.lambda1_range[0] == self.lambda1_range[1]
                                       and self.lambda2_range[0] == self.lambda2_range[1]):
                 raise ValueError("tidal_block 'lambda_tilde' needs a tidal prior in which lambda1 or lambda2 varies")
             self.a_columns = A_COLUMNS + ("lambda_tilde",)
             self.a_uniforms = 2 + spin_a_u + 2
-            self.b_uniforms = spin_b_u + 1
+            self.b_uniforms = spin_b_u + len(ecc_cols) + 1
         else:
             self.a_uniforms = 2 + spin_a_u
-            self.b_uniforms = spin_b_u + (2 if self.has_tides else 0)
+            self.b_uniforms = spin_b_u + len(ecc_cols) + (2 if self.has_tides else 0)
         self.a_dim = len(self.a_columns)
         # pseudo_pipe ends the eta range just below 0.25, so delta starts just above zero
         self.delta_min = float(np.sqrt(max(0.0, 1.0 - 4.0 * self.eta_range[1])))
@@ -119,6 +155,10 @@ class Box:
     def to_json(self):
         """The prior.  tidal_block is not part of it: a run records it beside block_a_coords."""
         out = dict(mc_range=list(self.mc_range), eta_range=list(self.eta_range), chi_max=self.chi_max)
+        if self.has_eccentricity:
+            out["ecc_range"] = list(self.ecc_range)
+            out["ecc_prior"] = self.ecc_prior
+            out["use_mean_per_ano"] = self.has_mean_per_ano
         if self.has_tides:
             out["lambda1_range"] = list(self.lambda1_range)
             out["lambda2_range"] = list(self.lambda2_range)
@@ -130,7 +170,9 @@ class Box:
     def from_json(cls, d, tidal_block="prior"):
         return cls(d["mc_range"], d["eta_range"], d["chi_max"], lambda1_range=d.get("lambda1_range"),
                    lambda2_range=d.get("lambda2_range"), tidal_block=tidal_block,
-                   spin_prior=d.get("spin_prior", "precessing"))
+                   spin_prior=d.get("spin_prior", "precessing"),
+                   ecc_range=d.get("ecc_range"), ecc_prior=d.get("ecc_prior", "uniform"),
+                   use_mean_per_ano=bool(d.get("use_mean_per_ano", False)))
 
     def _tidal_widths(self, d):
         """At mass difference d: the weights w1, w2, the smallest lambda_tilde, and the widths a1, a2."""
@@ -198,36 +240,50 @@ class Box:
         return np.array(out)
 
     def draw_B(self, a, u):
-        """Block B, with lambda1 and lambda2 last for a tidal prior, from the prior conditional on
-        block A.  u: (n, `b_uniforms`) uniforms."""
+        """Block B, followed by optional eccentricity[, meanPerAno] and lambda1, lambda2 in
+        `grid_columns` order, from the prior conditional on block A.  u: (n, `b_uniforms`) uniforms."""
         a, u = np.atleast_2d(a), np.atleast_2d(u)
-        out = np.zeros((len(a), 6 if self.has_tides else 4))
+        n_extra = len(self.grid_columns) - len(GRID_COLUMNS)
+        out = np.zeros((len(a), 4 + n_extra))
         if self.spin_prior == "precessing":
-            for j, col in ((0, 2), (2, 3)):
-                sz = np.abs(a[:, col])
+            for j, scol in ((0, 2), (2, 3)):
+                sz = np.abs(a[:, scol])
                 with np.errstate(divide="ignore", invalid="ignore", over="ignore"):
                     out[:, j] = sz * np.sqrt(np.expm1(2.0 * u[:, j] * np.log(self.chi_max / sz)))
                 out[:, j + 1] = 2 * np.pi * u[:, j + 1]
-            tidal_off = 4
+            ui = 4
         elif self.spin_prior == "precessing-volumetric":
-            for j, col in ((0, 2), (2, 3)):
-                out[:, j] = np.sqrt(u[:, j] * np.maximum(0.0, self.chi_max ** 2 - a[:, col] ** 2))
+            for j, scol in ((0, 2), (2, 3)):
+                out[:, j] = np.sqrt(u[:, j] * np.maximum(0.0, self.chi_max ** 2 - a[:, scol] ** 2))
                 out[:, j + 1] = 2 * np.pi * u[:, j + 1]
-            tidal_off = 4
+            ui = 4
         else:
-            tidal_off = 0
+            ui = 0
+        col = 4
+        if self.has_eccentricity:
+            lo, hi = self.ecc_range
+            if self.ecc_prior == "log_uniform":
+                out[:, col] = lo * (hi / lo) ** u[:, ui]
+            else:
+                out[:, col] = lo + u[:, ui] * (hi - lo)
+            col += 1
+            ui += 1
+            if self.has_mean_per_ano:
+                out[:, col] = 2.0 * np.pi * u[:, ui]
+                col += 1
+                ui += 1
         if self.a_dim > A_DIM:
             w1, w2, low, a1, a2 = self._tidal_widths(a[:, 1])
             t = a[:, 4] - low                       # = t1 + t2, with t1 = w1 (lambda1 - lo1) in [0, a1], t2 likewise
             first, last = np.maximum(0.0, t - a2), np.minimum(a1, t)
-            t1 = first + u[:, tidal_off] * (last - first)
-            out[:, 4] = np.clip(self.lambda1_range[0] + t1 / w1, *self.lambda1_range)
-            out[:, 5] = np.clip(self.lambda2_range[0] + (t - t1) / w2, *self.lambda2_range)
+            t1 = first + u[:, ui] * (last - first)
+            out[:, col] = np.clip(self.lambda1_range[0] + t1 / w1, *self.lambda1_range)
+            out[:, col + 1] = np.clip(self.lambda2_range[0] + (t - t1) / w2, *self.lambda2_range)
         elif self.has_tides:
             lo1, hi1 = self.lambda1_range
             lo2, hi2 = self.lambda2_range
-            out[:, 4] = lo1 + u[:, tidal_off] * (hi1 - lo1)
-            out[:, 5] = lo2 + u[:, tidal_off + 1] * (hi2 - lo2)
+            out[:, col] = lo1 + u[:, ui] * (hi1 - lo1)
+            out[:, col + 1] = lo2 + u[:, ui + 1] * (hi2 - lo2)
         return out
 
 
@@ -240,8 +296,8 @@ def to_grid(a, b):
     cols = [0.5 * mtot * (1 + d), 0.5 * mtot * (1 - d),
             b[:, 0] * np.cos(b[:, 1]), b[:, 0] * np.sin(b[:, 1]), s1z,
             b[:, 2] * np.cos(b[:, 3]), b[:, 2] * np.sin(b[:, 3]), s2z]
-    if b.shape[1] >= 6:
-        cols += [b[:, 4], b[:, 5]]
+    for k in range(4, b.shape[1]):
+        cols.append(b[:, k])
     return np.column_stack(cols)
 
 
@@ -252,8 +308,8 @@ def from_grid(g):
     a = np.column_stack([(m1 * m2) ** 0.6 / (m1 + m2) ** 0.2, (m1 - m2) / (m1 + m2), g[:, 4], g[:, 7]])
     b_cols = [np.hypot(g[:, 2], g[:, 3]), np.arctan2(g[:, 3], g[:, 2]) % (2 * np.pi),
               np.hypot(g[:, 5], g[:, 6]), np.arctan2(g[:, 6], g[:, 5]) % (2 * np.pi)]
-    if g.shape[1] >= 10:
-        b_cols += [g[:, 8], g[:, 9]]
+    for k in range(8, g.shape[1]):
+        b_cols.append(g[:, k])
     return a, np.column_stack(b_cols)
 
 
@@ -278,8 +334,9 @@ def tidal_lambda_tilde(m1, m2, l1, l2):
     return lam_til, dlam_til
 
 
-def summaries(g):
-    """Reported parameters from grid rows."""
+def summaries(g, grid_columns=None):
+    """Reported parameters from grid rows.  Pass `grid_columns` when optional columns beyond the
+    base 8 include eccentricity or meanPerAno so column positions stay unambiguous."""
     g = np.atleast_2d(g)
     m1, m2 = g[:, 0], g[:, 1]
     q = m2 / m1
@@ -287,8 +344,19 @@ def summaries(g):
     out = dict(mc=(m1 * m2) ** 0.6 / (m1 + m2) ** 0.2, q=q,
                chi_eff=(m1 * g[:, 4] + m2 * g[:, 7]) / (m1 + m2),
                chi_p=np.maximum(c1p, (4 * q + 3) / (4 + 3 * q) * q * c2p))
-    if g.shape[1] >= 10:
-        lt, dlt = tidal_lambda_tilde(m1, m2, g[:, 8], g[:, 9])
-        out["lambda_tilde"] = lt
-        out["delta_lambda_tilde"] = dlt
+    if grid_columns is None:
+        if g.shape[1] >= 10:
+            lt, dlt = tidal_lambda_tilde(m1, m2, g[:, 8], g[:, 9])
+            out["lambda_tilde"] = lt
+            out["delta_lambda_tilde"] = dlt
+    else:
+        col_idx = {name: i for i, name in enumerate(grid_columns)}
+        if "eccentricity" in col_idx:
+            out["eccentricity"] = g[:, col_idx["eccentricity"]]
+        if "meanPerAno" in col_idx:
+            out["meanPerAno"] = g[:, col_idx["meanPerAno"]]
+        if "lambda1" in col_idx and "lambda2" in col_idx:
+            lt, dlt = tidal_lambda_tilde(m1, m2, g[:, col_idx["lambda1"]], g[:, col_idx["lambda2"]])
+            out["lambda_tilde"] = lt
+            out["delta_lambda_tilde"] = dlt
     return out
