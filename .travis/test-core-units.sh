@@ -156,6 +156,7 @@ FILES=(
   # -- hyperpipe (paper4 area; the hydra leg is rostered OPTDEP, not here)
   "$C/test/hyperpipe/tests/test_config.py"
   "$C/test/hyperpipe/tests/test_coords.py"
+  "$C/test/hyperpipe/tests/test_rf_coordinates.py"
   "$C/test/hyperpipe/tests/test_drivers.py"
   "$C/test/hyperpipe/tests/test_marg_list.py"
   # CONSTRAINT (pytest 9, measured 2026-09-07): every file from a conftest-bearing
