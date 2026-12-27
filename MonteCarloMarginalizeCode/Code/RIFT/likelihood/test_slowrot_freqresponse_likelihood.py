@@ -19,6 +19,8 @@ VALIDATED antenna_response_fd, using a 40-km CE arm.  Then:
   (V4) POSITIVE CONTROL   : run_strong -- in an in-band-effect config (15+13 Msun, fmax=2000,
        loud CE) the finite-size likelihood beats the long-wavelength baseline by a large,
        ASSERTED margin.  This is what validates the finite-L assembly (V1 only tests L->0).
+  (V6) REAL INJECTION     : the injections here and in demo_finite_size.py are spectra of
+       real series, including the self-paired Nyquist bin (issue #168).
 
 All comparisons use the maintained NoLoop path, time-MAXIMIZED (NoLoop point eval is off-peak),
 with cubic sub-bin time interpolation.  Measured: V1 |diff| ~3e-9; V2 (BNS/1024, weak) baseline
@@ -27,6 +29,7 @@ baseline deficit 55.8 -> finite-size 16.9, GAIN +38.9 nats (Qmax=6; residual is 
 truncation at fL/c~0.27).
 """
 from __future__ import print_function, division
+import os
 import sys
 import numpy as np
 import lal, lalsimulation as lalsim
@@ -116,6 +119,8 @@ def run(Qlist=(0, 2, 4, 6, 8)):
     def make_data(Larm, finite=True):
         if finite:
             Fp, Fc = sfr.antenna_response_fd(det, RA, DEC, PSI, fvals, gmst=gmst_ev, L_arm=Larm)
+            nyq = sfr.unpaired_extreme_bin(fvals)      # self-paired bin: must be real (#168)
+            Fp[nyq] = Fp[nyq].real; Fc[nyq] = Fc[nyq].real
         else:
             F0p, F0c = lal.ComputeDetAMResponse(
                 lalsim.DetectorPrefixToLALDetector(det).response, RA, DEC, PSI, gmst_ev)
@@ -252,6 +257,8 @@ def run_strong(fmax=2000., seglen=8., SCALE_strong=40., m1=15., m2=13., Qmax=6):
     hcf = _fwd_fd(-np.imag(Sig_del), data_epoch, dt, nn).data.data
     gmst = float(lal.GreenwichMeanSiderealTime(lal.LIGOTimeGPS(event_time)))
     Fp, Fc = sfr.antenna_response_fd(det, RA, DEC, PSI, fvals, gmst=gmst, L_arm=L_arm)
+    nyq = sfr.unpaired_extreme_bin(fvals)      # self-paired bin: must be real (#168)
+    Fp[nyq] = Fp[nyq].real; Fc[nyq] = Fc[nyq].real
     data = _wrap_fd(Fp * hpf + Fc * hcf, data_epoch, deltaF)
     dd = {det: data}; pdd = {det: psd}
     IPc = lsu.ComplexIP(fmin, fmax, fNyq, data.deltaF, psd, True, False, 0.)
@@ -359,8 +366,105 @@ def run_response_coefficients_block():
     return worst
 
 
+def _capture_injection(mod, call):
+    """Run `call` up to its first PrecomputeLikelihoodTerms and return what it built:
+    (packed FD injection, real h_+(t), real h_x(t)).  This exercises the shipped call
+    site, so a Nyquist repair dropped from one of them is seen."""
+    class Captured(Exception):
+        pass
+    series = []; out = {}
+    fwd, pre = mod._fwd_fd, fl.PrecomputeLikelihoodTerms
+
+    def rec(x, *a):
+        series.append(np.array(x)); return fwd(x, *a)
+
+    def stop(event_time, t_window, P, data_dict, *a, **k):
+        out['data'], = data_dict.values(); raise Captured()
+    mod._fwd_fd = rec; fl.PrecomputeLikelihoodTerms = stop
+    try:
+        call()
+    except Captured:
+        pass
+    finally:
+        mod._fwd_fd = fwd; fl.PrecomputeLikelihoodTerms = pre
+    hp, hc = series[-2:]                      # the last two transforms are h_+ and h_x
+    assert np.isrealobj(hp) and np.isrealobj(hc)
+    return out['data'], hp, hc
+
+
+def _nyquist_response_td(hp, hc, dt, ra, dec, psi, L_arm):
+    """Detector response to the (-1)^j component of real h_+, h_x, built in the TIME domain:
+    each arm averages h over the round-trip delays, half over [0, T_+] and half over
+    [T_+, 2T].  Returns the DFT bin N/2 of the result, by numpy.
+
+    The alternating sequence has no time direction, so this does not test the sign of the
+    delays on RIFT's packing (AGENTS.md, "Phase signs in RIFT's packed FFT arrays").
+    """
+    N = len(hp); s = (-1.) ** np.arange(N); t = np.arange(N) * dt
+    gmst = float(lal.GreenwichMeanSiderealTime(lal.LIGOTimeGPS(event_time)))
+    response, xa, ya, L = sfr.detector_geometry(det, L_arm=L_arm)
+    X, Y, n = sfr._triad(dec, psi, gmst - ra)
+    F0 = lal.ComputeDetAMResponse(response, ra, dec, psi, gmst)
+    node, wt = np.polynomial.legendre.leggauss(40)
+
+    def arm(a):                               # arm average of cos(pi t/dt)
+        T = L / lal.C_SI; Tp = T * (1. + a); r = np.zeros(N)
+        for lo, hi in ((0., Tp), (Tp, 2 * T)):
+            for x, w in zip(node, wt):
+                tau = 0.5 * (lo + hi) + 0.5 * (hi - lo) * x
+                r += 0.25 * w * np.cos(np.pi * (t - tau) / dt)
+        return r
+    dx, dy = arm(xa @ n) - s, arm(ya @ n) - s
+    pol = (((X @ xa) ** 2 - (Y @ xa) ** 2, (X @ ya) ** 2 - (Y @ ya) ** 2),
+           (2 * (X @ xa) * (Y @ xa), 2 * (X @ ya) * (Y @ ya)))
+    d = np.zeros(N)
+    for h, F, (px, py) in zip((hp, hc), F0, pol):
+        d += np.dot(s, h) / N * (F * s + 0.5 * (dx * px - dy * py))
+    return np.fft.fft(d)[N // 2]
+
+
+def run_injection_is_real():
+    """(V6) REAL INJECTION: each finite-size injection is the spectrum of a real series.
+
+    F(f) is a continuum function; at the self-paired +fNyq bin of the RIFT packing it is
+    complex, so the call site has to take the real part there (issue #168).  Checked on
+    the arrays the three call sites build, with numpy's FFT, and by value against a
+    time-domain reference: any real number would pass the first check alone.
+    """
+    demo_dir = os.path.join(os.path.dirname(os.path.abspath(__file__)),
+                            '..', '..', 'demo', 'rift', 'slowrot')
+    sys.path.insert(0, demo_dir)
+    try:
+        import demo_finite_size as demo
+    finally:
+        sys.path.remove(demo_dir)
+    here = sys.modules[__name__]
+    cases = [("run", here, run, L_CE), ("run_strong", here, run_strong, L_CE)]
+    cases += [("demo " + label, demo, lambda c=(label, L): demo.run_config(*c), L)
+              for label, L in demo.CONFIGS]
+    print("\n(V6) finite-size injections are real:")
+    for label, mod, call, L_arm in cases:
+        data, hp, hc = _capture_injection(mod, call)
+        N = data.data.length; dt = 1. / (N * data.deltaF)
+        D = np.fft.ifftshift(data.data.data) / dt      # numpy bin order; bin N/2 is fNyq
+        ht = np.fft.ifft(D)
+        im = np.max(np.abs(ht.imag)) / np.max(np.abs(ht.real))
+        want = _nyquist_response_td(hp, hc, dt, demo.RA, demo.DEC, demo.PSI, L_arm)
+        s = (-1.) ** np.arange(N)
+        scale = abs(np.dot(s, hp)) + abs(np.dot(s, hc))
+        im_nyq = abs(D[N // 2].imag) / scale
+        err = abs(D[N // 2] - want) / scale
+        print("   %-14s max|Im h(t)|/max|h(t)| = %.1e   fNyq bin: |Im| = %.1e, "
+              "vs time domain %.1e" % (label, im, im_nyq, err))
+        assert scale > 0, "%s: no Nyquist content, check is vacuous" % label
+        assert im <= 1e-14 and im_nyq <= 1e-4, (
+            "%s: injection is not a real series (issue #168)" % label)
+        assert err <= 1e-4, "%s: fNyq bin is not the time-domain response" % label
+
+
 if __name__ == "__main__":
     run()
     run_strong()
     run_response_coefficients_block()
+    run_injection_is_real()
     print("\nALL SLOWROT FREQRESPONSE LIKELIHOOD CHECKS PASSED")
