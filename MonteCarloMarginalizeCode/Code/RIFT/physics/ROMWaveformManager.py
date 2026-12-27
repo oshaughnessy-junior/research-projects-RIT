@@ -951,7 +951,7 @@ class WaveformModeCatalog:
                 fudge_factor = 1    # FIXME, TERRIBLE!!!
                 for indx in indx_list_ok: # loop over basis
 #                    print " Adding " , bT[indx].data.length, wfmTS.data.length, indx, " of " ,len(coefs), (coefs[indx]*bT[indx].data.data)[len(bT[indx].data.data)/2]
-                    wfmTS.data.data +=  fudge_factor*m_total_s/distance_s * np.array(coefs[indx]*bT[indx].data.data,dtype=np.cfloat)
+                    wfmTS.data.data +=  fudge_factor*m_total_s/distance_s * np.array(coefs[indx]*bT[indx].data.data,dtype=complex)
 
                 # CLEAN UP
                 # Zero out data after tmax and before tmin

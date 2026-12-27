@@ -21,6 +21,7 @@ import numpy as np, lal, lalsimulation as lalsim
 import RIFT.lalsimutils as lsu
 import RIFT.likelihood.factored_likelihood as fl
 import RIFT.likelihood.factored_likelihood_with_rotation as flwr
+_trapz = getattr(np, 'trapezoid', None) or np.trapz   # numpy 2.4 removed trapz
 fmin=30.;fmax=1700.;event_time=1e9;t_window=0.1;Lmax=2;deltaT=1/4096.;deltaF=1/4.;fNyq=1/2./deltaT
 HARM=(-2,-1,0,1,2); OM=flwr.OMEGA_EARTH
 Psig=lsu.ChooseWaveformParams(fmin=fmin,radec=True,incl=0.3,phiref=0.0,theta=0.2,phi=1.0,psi=0.4,
@@ -80,7 +81,7 @@ def bf_lnLt(det):
         out[j]=IP.ip(hf,data).real-0.5*IP.ip(hf,hf).real
     return out
 bf=sum(bf_lnLt(det) for det in data_dict)
-m=np.max(bf);bf_marg=m+np.log(np.trapz(np.exp(bf-m),dx=deltaT))
+m=np.max(bf);bf_marg=m+np.log(_trapz(np.exp(bf-m),dx=deltaT))
 # ---- vec rotation, real Omega, same window ----
 rint,ct,ctV,rho,meta=flwr.PrecomputeLikelihoodTermsWithRotation(event_time,t_window,Psig,data_dict,psd_dict,Lmax,fmax,harmonics=HARM,p_max=0,f_sidereal=flwr.F_SIDEREAL,analyticPSD_Q=True,verbose=False,quiet=True,skip_interpolation=False)
 lk,rbn,ubn,vbn,ep=flwr.pack_rotation_arrays(meta,rho,ct,ctV)
@@ -89,7 +90,7 @@ for k,v in [('phi',RA),('theta',DEC),('incl',INCL),('phiref',PHIREF),('psi',PSI)
 Pv.tref=event_time;Pv.deltaT=deltaT
 tvals=np.arange(npts)*deltaT-0.02
 vec=flwr.DiscreteFactoredLogLikelihoodViaArrayVectorNoLoopWithRotation(tvals,Pv,meta,lk,rbn,ubn,vbn,ep,Lmax=Lmax,array_output=True)[0]
-mv=np.max(vec);vec_marg=mv+np.log(np.trapz(np.exp(vec-mv),dx=deltaT))
+mv=np.max(vec);vec_marg=mv+np.log(_trapz(np.exp(vec-mv),dx=deltaT))
 worst = float(np.max(np.abs(vec - bf)))
 print("brute-force(real F(t)) : peak=%.4f marg=%.4f" % (np.max(bf), bf_marg))
 print("vec rotation           : peak=%.4f marg=%.4f" % (np.max(vec), vec_marg))

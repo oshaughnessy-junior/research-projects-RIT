@@ -49,6 +49,8 @@ from igwn_ligolw import utils as ligolw_utils
 import RIFT.lalsimutils as lalsimutils
 import RIFT.likelihood.factored_likelihood as FL
 
+_trapz = getattr(np, 'trapezoid', None) or np.trapz   # numpy 2.4 removed trapz
+
 MSUN = lal.MSUN_SI
 PC = lal.PC_SI
 
@@ -104,7 +106,7 @@ def _bruteforce_psi_marginal(rholms_intp, cross_terms, cross_terms_V, P, Lmax, n
         extr.psi = psi
         lnLs[i] = FL.FactoredLogLikelihood(
             extr, None, rholms_intp, cross_terms, cross_terms_V, Lmax, interpolate=True)
-    integral = np.trapz(np.exp(lnLs), psis) / np.pi
+    integral = _trapz(np.exp(lnLs), psis) / np.pi
     return np.log(integral)
 
 

@@ -143,7 +143,7 @@ rand_Mcs = rand_dMcs_MSUN * lal.LAL_MSUN_SI + McSIG # Mc (kg)
 rand_etas = rand_detas + etaSIG # eta
 
 # Prune points with unphysical values of eta from cart_grid
-rand_etas = np.array(map(partial(lsu.sanitize_eta, exception=np.NAN), rand_etas))
+rand_etas = np.array(map(partial(lsu.sanitize_eta, exception=np.nan), rand_etas))
 cart_grid = np.transpose((rand_Mcs,rand_etas))
 phys_cut = ~np.isnan(cart_grid).any(1) # cut to remove unphysical pts
 unphys_cut = np.isnan(cart_grid).any(1) # unphysical pts only
