@@ -240,9 +240,10 @@ def joint_draws(ln_w, n_draws, n_out: int, rng: np.random.Generator):
     return rows, draws
 
 
-def posterior_table(rows_grid, recs, ln_w, n_out: int, rng: np.random.Generator, event_time: float, n_eff: float):
+def posterior_table(rows_grid, recs, ln_w, n_out: int, rng: np.random.Generator, event_time: float, n_eff: float,
+                    grid_columns=None):
     """The extrinsic posterior file's text: header POSTERIOR_HEADER, one line per joint sample.
-    ``rows_grid`` are the frozen round's OK rows (m1 m2 a1x .. a2z), ``recs`` their sidecar lines,
+    ``rows_grid`` are the frozen round's OK rows (m1 m2 a1x .. a2z ...), ``recs`` their sidecar lines,
     ``ln_w`` their weights.  Redshift and source-frame masses use Planck15, as the production
     converter does; p and ps are 0, as in the production extrinsic file (its XML carries neither)."""
     from RIFT import lalsimutils
@@ -255,8 +256,24 @@ def posterior_table(rows_grid, recs, ln_w, n_out: int, rng: np.random.Generator,
     z_of_d = interpolate.interp1d(dv, zv)
     n_draws = [len(r["ra"]) for r in recs]
     pick, which = joint_draws(ln_w, n_draws, n_out, rng)
-    has_tides = len(rows_grid) > 0 and len(rows_grid[0]) >= 10
-    header = POSTERIOR_HEADER + (" lambda1 lambda2 lambda_tilde delta_lambda_tilde" if has_tides else "")
+    if grid_columns is not None:
+        col_idx = {name: i for i, name in enumerate(grid_columns)}
+        ecc_i = col_idx.get("eccentricity")
+        mpa_i = col_idx.get("meanPerAno")
+        l1_i, l2_i = col_idx.get("lambda1"), col_idx.get("lambda2")
+        has_tides = l1_i is not None and l2_i is not None
+    else:
+        ecc_i = mpa_i = None
+        has_tides = len(rows_grid) > 0 and len(rows_grid[0]) >= 10
+        l1_i, l2_i = (8, 9) if has_tides else (None, None)
+    extra_hdr = ""
+    if ecc_i is not None:
+        extra_hdr += " eccentricity"
+        if mpa_i is not None:
+            extra_hdr += " meanPerAno"
+    if has_tides:
+        extra_hdr += " lambda1 lambda2 lambda_tilde delta_lambda_tilde"
+    header = POSTERIOR_HEADER + extra_hdr
     lines = ["# " + header]
     if has_tides:
         from .space import tidal_lambda_tilde
@@ -276,8 +293,12 @@ def posterior_table(rows_grid, recs, ln_w, n_out: int, rng: np.random.Generator,
             float(rec["lnL_draw"][j]), 0.0, 0.0, float(n_eff), mtot, m2 / m1,
             float(P.extract_param("xi")), float(P.extract_param("chi_p")),
             m1 / (1 + z), m2 / (1 + z), mc / (1 + z), mtot / (1 + z), z]
+        if ecc_i is not None:
+            vals.append(float(g[ecc_i]))
+            if mpa_i is not None:
+                vals.append(float(g[mpa_i]))
         if has_tides:
-            l1, l2 = float(g[8]), float(g[9])
+            l1, l2 = float(g[l1_i]), float(g[l2_i])
             lt, dlt = tidal_lambda_tilde(m1, m2, l1, l2)
             vals += [l1, l2, float(lt), float(dlt)]
         lines.append(" ".join(repr(float(v)) for v in vals))

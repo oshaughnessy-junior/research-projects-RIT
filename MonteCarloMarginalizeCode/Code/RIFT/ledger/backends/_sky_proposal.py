@@ -717,8 +717,8 @@ def plan_pilot_rows(run_dir: str, version: int, n: int) -> list[tuple[float, ...
         for r in part:
             if int(r[2]) == 1:
                 row = tuple(float(x) for x in r[at:])
-                if len(row) not in (8, 10):
-                    raise ValueError(f"plan {f!r} has {len(row)} grid columns; expected 8 or 10")
+                if not (8 <= len(row) <= 12):
+                    raise ValueError(f"plan {f!r} has {len(row)} grid columns; expected 8 to 12")
                 out.append(row)
                 if len(out) == n:
                     return out
