@@ -238,20 +238,22 @@ fi
 # lane here rather than a recorded defect.  Needs no network and no real event; about
 # 8-12 s per ILE arm plus ~15 s once for the distance-marginalization lookup table.
 # Its section 4 runs the same answers with a GPU VISIBLE and asserts the child reached one.
-# Those 11 lanes skip on a CPU-only runner and RUN under .gitlab-ci.yml's `gpu_integration` job
+# Section 5 is the option matrix: pairs where one ILE option replaces a likelihood path and another
+# decorates it, on the real NoLoop likelihood where the pair reaches it.  ~2 min on one core.
+# The 11 device lanes skip on a CPU-only runner and RUN under .gitlab-ci.yml's `gpu_integration` job
 # (RIFT_CI_REQUIRE_GPU=1, CUDA_VISIBLE_DEVICES=0, GPU container).  Skipped tests are still
 # collected, so the count below is the same on both; the SKIP GUARD after the run is what stops
 # a CPU-only pass from reading as device coverage.
 _E2E_TESTS=MonteCarloMarginalizeCode/Code/test/test_e2e_analytic_pipeline.py
-_E2E_EXPECTED=29
+_E2E_EXPECTED=42
 _E2E_FOUND=$(python -m pytest -q --collect-only "$_E2E_TESTS" 2>/dev/null | grep -c '::' || true)
 if [ "$_E2E_FOUND" -ne "$_E2E_EXPECTED" ]; then
     echo "e2e analytic gate: collected $_E2E_FOUND tests, expected $_E2E_EXPECTED" >&2
     exit 1
 fi
-# SKIP guard, as above.  This gate skips 11 of 29 on a CPU-only runner, and it has a non-GPU
+# SKIP guard, as above.  This gate skips 11 of 42 on a CPU-only runner, and it has a non-GPU
 # skip path that matters: build_event returns None when lal_path2cache is missing, which skips
-# the WHOLE module -- 29 silent skips under a green exit 0.  So a skip whose reason does not
+# the WHOLE module -- 42 silent skips under a green exit 0.  So a skip whose reason does not
 # name cupy/GPU/CUDA fails the gate.
 # Streamed, not `tee /dev/stderr` -- see the note on the stand-in gate above.  This is the gate
 # that made streaming worth having: 3-9 minutes, and silent when captured.

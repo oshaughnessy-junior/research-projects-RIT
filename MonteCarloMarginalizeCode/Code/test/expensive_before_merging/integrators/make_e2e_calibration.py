@@ -58,6 +58,18 @@ LANES = [
     ("distance-marginalized",                    _AV,        8.0,  2.0, {"_needs_dmarg": True}),
     ("adaptive_cartesian, --n-max 60000",
      _AC, 8.0, 2.0, dict(n_max=gate._AC_N_MAX)),
+    # The honoured rows of the gate's option matrix (section 5): the real NoLoop likelihood.
+    # _gain scales the template through `_through`, and the exact answer with it.
+    ("matrix: factor, GMM",                      _GMM, 2.0, 1.0, {"_matrix": True}),
+    ("matrix: factor, adaptive_cartesian_gpu",   _ACG, 2.0, 1.0, {"_matrix": True}),
+    ("matrix: factor, distance-marg, portfolio", _PORTFOLIO, 2.0, 1.0,
+     {"_matrix": True, "_needs_dmarg": True}),
+    ("matrix: factor, calibration",              _AV, 2.0, 1.0,
+     {"_matrix": True, "_gain": 0.5, "_through": "calibration"}),
+    ("matrix: factor, calibration, dist-marg",   _AV, 2.0, 1.0,
+     {"_matrix": True, "_gain": 0.5, "_through": "calibration", "_needs_dmarg": True}),
+    ("matrix: factor, transform, dist-marg",     _AV, 2.0, 1.0,
+     {"_matrix": True, "_gain": 0.5, "_through": "transform", "_needs_dmarg": True}),
     # DEVICE lanes.  They need --gpu-slot, and are refused rather than skipped without it, for
     # the same reason as a --lane typo: a table that quietly stops covering eight of its rows
     # under a summary line that reads clean is worse than no table.
@@ -176,6 +188,20 @@ def main():
             kw.update(cuda=args.gpu_slot, expect_device=True,
                       extra=tuple(kw.get("extra", ())) + gate._GPU_FLAGS)
         exact = 0.0 if a is None else gate._exact(a, b)
+        run = gate._run_ile
+        if kw.pop("_matrix", False):
+            gain, through = kw.pop("_gain", 1.0), kw.pop("_through", None)
+            exact = gate._exact_signal(a, b, gain)
+            kw["zero_likelihood"] = False
+            if gain < 1:
+                kw["n_max"] = gate._WEAK_N_MAX
+            kw["extra"] = (tuple(gate._NOLOOP + gate._BBH + gate._DIST)
+                           + tuple(kw.get("extra", ())))
+            if through == "calibration":
+                kw["extra"] += tuple(gate._calibration_args(event, gain))
+            elif through == "transform":
+                def run(ev, tg, smp, _gain=gain, **k):
+                    return gate._run_transform(ev, tg, smp, _gain, **k)
         zs, sigs, neffs = [], [], []
         for seed in seeds:
             # `idx` from enumerate, NOT LANES.index(...): index is a first-match lookup, so two
@@ -184,8 +210,7 @@ def main():
             # it is wrong the moment one is duplicated, which is the kind of edit this table
             # invites, and nothing would have said so.
             tag = "cal_%d_%d" % (idx, seed)
-            lnL, sigma, neff = gate._run_ile(event, tag, sampler, a_coeff=a, b_coeff=b,
-                                             seed=seed, **kw)
+            lnL, sigma, neff = run(event, tag, sampler, a_coeff=a, b_coeff=b, seed=seed, **kw)
             zs.append(abs((lnL - exact) / sigma))
             sigs.append(sigma)
             neffs.append(neff)
