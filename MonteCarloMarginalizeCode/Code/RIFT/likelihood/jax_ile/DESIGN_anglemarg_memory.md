@@ -108,6 +108,22 @@ returning a fictitious chunk size of one. This remains a source-level working-se
 model, not a bound on total allocator use; direct `log_likelihood` calls bypass
 the helper altogether.
 
+### flowMC batches (issue #253)
+
+A local (MALA) step evaluates `n_chains` points at once;
+`check_flowmc_angle_marg_budget` refuses the run if that exceeds the cap. The
+global (flow) step evaluates `n_global_steps` proposals per chain, so its batch
+is `n_chains * n_global_steps`: 400 at the driver defaults. When that exceeds
+the cap, `flowmc_global_step_kwargs` passes
+`n_NFproposal_batch_size = cap // n_chains`, and the batch becomes at most the
+cap. When it fits, nothing is passed.
+
+Splitting changes the order of evaluation only for flowMC >= 0.5.0, which draws
+all proposals first. flowMC 0.4.3-0.4.5 also split the flow's random key, so a
+split run there draws different proposals from the same flow. The likelihood
+value of a point can still differ in the last bits with the batch it sits in.
+This bounds a batch size, not allocator use, which has not been measured on a GPU.
+
 ## Peak-local
 
 The u-node axis is already streamed with `U_live<=8`, and phi with `F=16`.
