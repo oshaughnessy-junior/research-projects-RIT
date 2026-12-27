@@ -513,7 +513,9 @@ else:
             P.lambda2 = 0
     else:
         P.approx = lalsim.GetApproximantFromString("TaylorT4")
-P.deltaT=1./16384
+if opts.srate <= 0:
+    parser.error("--srate must be positive, got %r" % (opts.srate,))
+P.deltaT = 1.0 / opts.srate
 P.taper = lalsim.SIM_INSPIRAL_TAPER_START
 P.deltaF = 1./opts.seglen #lalsimutils.findDeltaF(P)
 P.fref = opts.fref
