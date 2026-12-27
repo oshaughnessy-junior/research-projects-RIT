@@ -60,14 +60,11 @@ LANES = [
      _AC, 8.0, 2.0, dict(n_max=gate._AC_N_MAX)),
     # The honoured rows of the gate's option matrix (section 5): the real NoLoop likelihood.
     # _gain scales the template through `_through`, and the exact answer with it.
-    ("matrix: factor, GMM",                      _GMM, 2.0, 1.0, {"_matrix": True}),
     ("matrix: factor, adaptive_cartesian_gpu",   _ACG, 2.0, 1.0, {"_matrix": True}),
     ("matrix: factor, distance-marg, portfolio", _PORTFOLIO, 2.0, 1.0,
      {"_matrix": True, "_needs_dmarg": True}),
     ("matrix: factor, calibration",              _AV, 2.0, 1.0,
      {"_matrix": True, "_gain": 0.5, "_through": "calibration"}),
-    ("matrix: factor, calibration, dist-marg",   _AV, 2.0, 1.0,
-     {"_matrix": True, "_gain": 0.5, "_through": "calibration", "_needs_dmarg": True}),
     ("matrix: factor, transform, dist-marg",     _AV, 2.0, 1.0,
      {"_matrix": True, "_gain": 0.5, "_through": "transform", "_needs_dmarg": True}),
     # DEVICE lanes.  They need --gpu-slot, and are refused rather than skipped without it, for
@@ -139,8 +136,8 @@ def main():
     # WITHOUT --gpu-slot the device rows are dropped, LOUDLY, and the rest are measured.
     # Refusing outright broke the one invocation two comments tell you to run
     # ("RE-DERIVE THIS TABLE, do not trust it" -> `make_e2e_calibration.py --seeds 8`): it
-    # exited 1 having measured nothing, and no single --lane selects the 17 host rows and
-    # excludes the 4 device ones, so the committed host table could not be regenerated at all.
+    # exited 1 having measured nothing, and no single --lane selects the host rows and
+    # excludes the device ones, so the committed host table could not be regenerated at all.
     # A comment demanding re-derivation, next to a command that cannot re-derive, is the exact
     # unfalsifiable claim this script exists to remove.
     #

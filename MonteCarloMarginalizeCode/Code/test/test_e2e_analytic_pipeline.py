@@ -51,6 +51,7 @@ the device lanes skip without one, and a skip there is not a pass.
 import functools
 import json
 import os
+import re
 import shutil
 import subprocess
 import sys
@@ -125,7 +126,7 @@ _LANE_KW = {"adaptive_cartesian": dict(n_max=_AC_N_MAX),
 # ---------------------------------------------------------------------------------------
 # fixtures
 
-def build_event(out, strain_rms=0.0):
+def build_event(out, strain=0.0):
     """Zero-strain H1 frame + PSD + LAL cache in `out`.  Copied in shape from the fixture in
     test_psi_marginalization.py, which is already exercised in CI.
 
@@ -133,8 +134,8 @@ def build_event(out, strain_rms=0.0):
     expensive_before_merging/integrators/make_e2e_calibration.py builds the SAME fixture this
     gate runs on.  A calibration measured on a different fixture would not calibrate anything.
 
-    strain_rms > 0 replaces the zeros by white noise; only the phase-marginalized lane of
-    section 5 uses it, and at an amplitude far too small to move any expected answer."""
+    `strain` replaces the zeros by an array of the segment's length; two lanes of section 5 use
+    it."""
     if shutil.which("lal_path2cache") is None:
         return None
     t0, srate = 1000000000.0, 2048.0
@@ -144,7 +145,7 @@ def build_event(out, strain_rms=0.0):
     npts = int(round(dur / dt))
     ht = lal.CreateREAL8TimeSeries("Zero strain", lal.LIGOTimeGPS(seg_start), 0.0, dt,
                                    lalsimutils.lsu_DimensionlessUnit, npts)
-    ht.data.data = strain_rms * np.random.default_rng(1).standard_normal(npts)
+    ht.data.data = np.zeros(npts) + strain
     frame = out / ("H-fake_strain-%d-%d.gwf" % (int(seg_start), int(dur)))
     lalsimutils.hoft_to_frame_data(str(frame), "H1:FAKE-STRAIN", ht)
     cache = out / "test.cache"
@@ -371,6 +372,7 @@ def _invoke_ile(event, tag, sampler_args, *, a_coeff=None, b_coeff=0.0, incl_is_
                 "--supplementary-likelihood-factor-function", "ln_analytic_factor"]
     proc = subprocess.run(cmd, cwd=str(d), env=env, stdout=subprocess.PIPE,
                           stderr=subprocess.STDOUT, timeout=1800)
+    (d / "ile.log").write_bytes(proc.stdout)
     # The driver CATCHES an exception from analyze_event, prints "FAILED ANALYSIS", skips the
     # point and EXITS 0 -- so in a DAG a crashed configuration is silent.  Absence of the
     # output row, not the exit code, is what says the run failed.
@@ -682,43 +684,52 @@ def test_the_gpu_flags_do_not_decide_the_backend(event, gpu_slot):
 # decorates it, the pair can be inert while the banner reports both.  Every row below is one of
 #
 #   honoured      ln Z matches the closed form, and is REJECTED against the closed form it would
-#                 have had if any one of the options had been dropped (`inert_answers`)
-#   known wrong   the driver accepts the pair and drops one side.  The test asserts the wrong
-#                 behaviour exactly, and FAILS when the pair starts working: promote it then
+#                 have had without the factor, the calibration or the transform (`inert_answers`).
+#                 Distance marginalization and the sampler do not change ln Z, so that they ran is
+#                 read from the driver's own output (`_assert_ran`)
+#   DEFECT        the driver accepts the pair and mishandles it
+#   limit         documented in --help: the option has no effect there
+#   undecided     what the pair should do is a definition nobody has made; only the present
+#                 behaviour is recorded
 #   refused       nonzero exit naming the options.  Every refused pair is already tested
 #                 elsewhere, so none is repeated here; the table says where
+#
+# DEFECT, limit and undecided rows assert the present behaviour, and go red when it changes.
 #
 #   pair                                               outcome      where
 #   zero-likelihood  x factor                          honoured     sections 2 and 3
 #   zero-likelihood  x factor x {time,distance}-marg   honoured     section 3
-#   zero-likelihood  x calibration                     KNOWN WRONG  sigma_lnL only
+#   zero-likelihood  x calibration                     DEFECT       sigma_lnL only, diagnostic mode
 #   zero-likelihood  x waveform transform              refused      test_hlm_transform.py
 #   zero-likelihood  x psi-marg                        refused      test_psi_marginalization.py
-#   time-marg (NoLoop) x factor x {GMM, AC-GPU}        honoured     here
-#   time-marg OFF    x factor                          KNOWN WRONG  here
+#   time-marg (NoLoop) x factor x AC-GPU               honoured     here
+#   time-marg OFF    x factor                          limit        here
 #   time-marg OFF    x calibration                     refused      calmarg/test_option_compat.py
 #   time-marg OFF    x waveform transform              refused      test_hlm_transform.py
 #   distance-marg    x factor x portfolio              honoured     here
-#   distance-marg, phase-marginalized table x factor   KNOWN WRONG  here
-#   distance-marg    x calibration x factor            honoured     here
+#   distance-marg, phase-marginalized table x factor   DEFECT       here
+#   distance-marg    x calibration x factor            honoured     here, on a nonzero signal
 #   distance-marg    x waveform transform x factor     honoured     here
 #   distance-marg    off NoLoop                        issue #231, not covered here
 #   calibration      x factor                          honoured     here
 #   calibration      x waveform transform              refused      test_hlm_transform.py
-#   psi-marg         x factor                          KNOWN WRONG  here
+#   psi-marg         x factor                          limit        here (needs time-marg OFF)
 #   psi-marg         x {calibration, GMM, portfolio}   refused      test_psi_marginalization.py
-#   maximize-only    x --vectorized (so x NoLoop)      KNOWN WRONG  here
-#   maximize-only    x distance-marg                   KNOWN WRONG  here
-#   maximize-only    x factor                          KNOWN WRONG  here
+#   maximize-only    x --vectorized (so x NoLoop)      DEFECT       here
+#   maximize-only    x distance-marg                   DEFECT       here (no message)
+#   maximize-only    x factor                          undecided    here
 #   maximize-only    x waveform transform              refused      test_hlm_transform.py
 #
-# NOT COVERED: maximize-only x zero-likelihood; maximize-only x psi-marg (dies like the NoLoop
-# row, KeyError 'psi'); calibration with a spread wide enough to need the average over
-# realizations; the calibration pilot; rotation-slow and freqresponse; cosine samplers and
-# internal-rotate-phase on the real likelihood; any of these on a device.
+# NOT COVERED: GMM on the real likelihood (its n_eff at this budget is a lottery, 15 to 132 over 17
+# seeds, so a row would go red on any change of random stream); maximize-only x zero-likelihood;
+# maximize-only x psi-marg (dies like the NoLoop row, KeyError 'psi'); the waveform transform on
+# the data overlap; calibration with a spread wide enough to need the average over realizations;
+# the calibration pilot; rotation-slow and freqresponse; cosine samplers and internal-rotate-phase
+# on the real likelihood; any of these on a device.
 #
 # THE REAL LIKELIHOOD.  Sections 1 to 4 run under --zero-likelihood, so none of them evaluates a
-# production likelihood_function.  These rows do.  The data are still zero, so
+# production likelihood_function.  These rows do.  Except in test_matrix_nonzero_signal the data
+# are still zero, so ONLY THE rho^2 TERM is tested: an error in the data overlap Q is invisible.
 #
 #   lnL = -rho^2(ra, dec, psi, iota, d) / 2
 #
@@ -740,9 +751,8 @@ _MATRIX_A, _MATRIX_B = 2.0, 1.0
 _WEAK_N_MAX = 10000        # enough where the template is halved, so the integrand is flatter
 
 
-@functools.lru_cache(maxsize=None)
-def _signal_s2():
-    """Optimal SNR^2 at 1 Gpc, face on and overhead, of the _BBH template."""
+def _template_and_psd():
+    """(df, f, H, S): the _BBH template at 1 Gpc, face on and overhead, on the likelihood band."""
     df, fmin, fmax = 1.0 / 8, 40.0, 1024.0
     m = 5.0 * lal.MSUN_SI
     hp, _ = lalsim.SimInspiralChooseFDWaveform(
@@ -751,11 +761,18 @@ def _signal_s2():
     f = np.arange(hp.data.length) * df
     keep = (f >= fmin) & (f < fmax)
     psd = np.array([lalsim.SimNoisePSDaLIGOZeroDetHighPower(x) for x in f[keep]])
-    return float(4 * df * np.sum(np.abs(hp.data.data[keep]) ** 2 / psd))
+    return df, f[keep], hp.data.data[keep], psd
 
 
 @functools.lru_cache(maxsize=None)
-def _exact_signal(a=0.0, b=0.0, gain=1.0, n=24):
+def _signal_s2():
+    """Optimal SNR^2 at 1 Gpc, face on and overhead, of the _BBH template."""
+    df, _, h, psd = _template_and_psd()
+    return float(4 * df * np.sum(np.abs(h) ** 2 / psd))
+
+
+@functools.lru_cache(maxsize=None)
+def _exact_signal(a=0.0, b=0.0, gain=1.0, n=24, d_avg=None):
     """ln E_prior[ exp(-rho^2/2 + a cos(phi_orb) + b cos(iota)) ] + ln(2w), by quadrature.
 
     rho^2 is even in cos(iota) and in the detector-frame cos(theta), so both run over [0, 1]; its
@@ -772,16 +789,19 @@ def _exact_signal(a=0.0, b=0.0, gain=1.0, n=24):
     y, wy = np.polynomial.legendre.leggauss(100)
     d = 0.5 * (hi - lo) * (y + 1) + lo
     wd = wy * d ** 2 / np.sum(wy * d ** 2)
-    geom = np.linspace(0, 1.0001, 20001)
-    s2 = _signal_s2() * gain ** 2
-    d_avg = np.exp(-0.5 * s2 * geom[:, None] / (d / 1000.0) ** 2) @ wd
+    if d_avg is None:
+        geom = np.linspace(0, 1.0001, 20001)
+        avg = np.exp(-0.5 * _signal_s2() * gain ** 2 * geom[:, None] / (d / 1000.0) ** 2) @ wd
+    else:
+        geom = np.linspace(0, 1.0001, 401)             # the caller's average, e.g. over time too
+        avg = d_avg(geom, _signal_s2(), d / 1000.0, wd)
     z = 0.0
     for sign in (1, -1):
         fplus2 = (u * np.cos(2 * q) - sign * v * np.sin(2 * q)) ** 2
         fcross2 = (u * np.sin(2 * q) + sign * v * np.cos(2 * q)) ** 2
         for c, wc in zip(x, wx):
             g = fplus2 * (0.5 * (1 + c * c)) ** 2 + fcross2 * c * c
-            z += wc * np.cosh(b * c) * np.sum(w_sky * np.interp(g, geom, d_avg))
+            z += wc * np.cosh(b * c) * np.sum(w_sky * np.interp(g, geom, avg))
     return float(np.log(z)) + _exact(a) + _LN_WINDOW
 
 
@@ -816,25 +836,51 @@ def _assert_honoured(tag, result, exact, inert_answers):
     _assert_lnZ(tag, lnL, sigma, neff, exact)
 
 
-def _assert_known_wrong(tag, result, exact, wrong):
-    """The recorded defect, asserted exactly.  Fails if the lane starts to agree with `exact`
-    (promote it to an honoured row) and also if it becomes wrong in some new way."""
+def _assert_recorded(tag, result, exact, recorded):
+    """A recorded departure from `exact` (a DEFECT or a documented limit), asserted exactly.
+    Fails if the lane starts to agree with `exact` (promote it to an honoured row) and also if it
+    departs in some new way."""
     lnL, sigma, neff = result
     assert abs(lnL - exact) > Z_TOLERANCE * sigma, (
         "%s: ln Z = %.4f +- %.4f now agrees with the exact answer %.4f.  This lane was recorded "
-        "as KNOWN WRONG; if the driver was fixed, make it an honoured row."
+        "as departing from it; if the driver was changed, make it an honoured row."
         % (tag, lnL, sigma, exact))
-    _assert_lnZ(tag + " (known wrong value)", lnL, sigma, neff, wrong)
+    _assert_lnZ(tag + " (recorded value)", lnL, sigma, neff, recorded)
 
 
-@pytest.mark.parametrize("sampler", ["GMM", "adaptive_cartesian_gpu"])
-def test_matrix_factor_on_the_noloop_likelihood(event, sampler):
-    """The factor's own NoLoop call site, under the driver's default sampler and under GMM."""
+def _assert_ran(event, tag, sampler, dmarg):
+    """Distance marginalization and the sampler leave ln Z alone, so a run that dropped either
+    would pass the z-test.  Read what ran: the arguments of the likelihood_function the driver
+    built, and output that only the sampler in question produces while integrating."""
+    d = event["dir"] / tag
+    log = (d / "ile.log").read_text()
+    st = json.loads((d / (tag + "_0_integrator_status.json")).read_text())
+    want = ("right_ascension", "declination", "phi_orb", "inclination", "psi") \
+        + (() if dmarg else ("distance",))
+    assert "--------> Arguments  %r" % (want,) in log, (
+        "%s: distance marginalization %s, but the likelihood's arguments are not %r"
+        % (tag, "requested" if dmarg else "not requested", want))
+    shares = re.findall(r"PORTFOLIO support: .*weight_share=\[([^\]]*)\]", log)
+    ran = {
+        # the adaptive volume's own live-point count
+        "AV": "n_live_final" in st,
+        # one weight share per member, both nonzero
+        "portfolio": bool(shares) and [float(x) > 0 for x in shares[-1].split()] == [True, True],
+        # the branch that builds mcsamplerGPU, and its progress line, which AV does not print
+        "adaptive_cartesian_gpu": " ILE: adaptive_cartesian_gpu\n" in log and not shares
+                                  and bool(re.search(r"^ : \d+ ", log, re.M))}
+    assert [k for k in sorted(ran) if ran[k]] == [sampler], (
+        "%s: asked for %s; the output shows %r" % (tag, sampler, ran))
+
+
+def test_matrix_factor_on_the_noloop_likelihood(event):
+    """The factor's own NoLoop call site, under the driver's default sampler."""
     a, b = _MATRIX_A, _MATRIX_B
-    tag = "mx_factor_%s" % sampler
-    res = _run_ile(event, tag, SAMPLER_ARGS[sampler], a_coeff=a, b_coeff=b,
+    tag = "mx_factor_ac_gpu"
+    res = _run_ile(event, tag, _ACG, a_coeff=a, b_coeff=b,
                    zero_likelihood=False, extra=_NOLOOP + _BBH + _DIST)
     _assert_honoured(tag, res, _exact_signal(a, b), {"factor": _exact_signal()})
+    _assert_ran(event, tag, "adaptive_cartesian_gpu", dmarg=False)
 
 
 def test_matrix_factor_with_distance_marginalization_and_portfolio(event, dmarg_table):
@@ -843,18 +889,66 @@ def test_matrix_factor_with_distance_marginalization_and_portfolio(event, dmarg_
     res = _run_ile(event, tag, _PORTFOLIO, a_coeff=a, b_coeff=b, zero_likelihood=False,
                    extra=_NOLOOP + _BBH + _DIST + _dmarg_args(dmarg_table))
     _assert_honoured(tag, res, _exact_signal(a, b), {"factor": _exact_signal()})
+    _assert_ran(event, tag, "portfolio", dmarg=True)
 
 
-@pytest.mark.parametrize("dmarg", [False, True], ids=["sampled-distance", "distance-marg"])
-def test_matrix_calibration_with_factor(event, dmarg_table, dmarg):
-    """Calibration that halves the template: s^2 -> s^2/4, with the factor on."""
+def test_matrix_calibration_with_factor(event):
+    """Calibration that halves the template: s^2 -> s^2/4, with the factor on and distance
+    sampled.  test_matrix_nonzero_signal has the distance-marginalized row."""
     a, b, g = _MATRIX_A, _MATRIX_B, 0.5
-    tag = "mx_cal_factor_%s" % ("dmarg" if dmarg else "dsampled")
+    tag = "mx_cal_factor"
     res = _run_ile(event, tag, _AV, a_coeff=a, b_coeff=b, zero_likelihood=False,
-                   n_max=_WEAK_N_MAX, extra=_NOLOOP + _BBH + _DIST + _calibration_args(event, g)
-                   + (_dmarg_args(dmarg_table) if dmarg else []))
+                   n_max=_WEAK_N_MAX, extra=_NOLOOP + _BBH + _DIST + _calibration_args(event, g))
     _assert_honoured(tag, res, _exact_signal(a, b, g),
                      {"factor": _exact_signal(gain=g), "calibration": _exact_signal(a, b)})
+    _assert_ran(event, tag, "AV", dmarg=False)
+
+
+def test_matrix_nonzero_signal(tmp_path, dmarg_table):
+    """The one row with data in it: signal, calibration, distance marginalization, factor B only.
+
+    The strain is EPS times the template, face on, overhead, 1 Gpc: no noise.  With z(t) the
+    template's complex matched filter against it,
+
+        lnL = Re[ conj(w) z(t) ] g/d - |w|^2 s^2 g^2 / (2 d^2),   |w|^2 = the `geom` of _exact_signal,
+
+    and since phi_orb is uniform and rotates the phase of w, its average is I0(|w| |z| g/d).  The
+    rest is the same quadrature as _exact_signal, with the time integral done here.  A = 0 because
+    the A term would couple to the phase."""
+    from scipy.special import i0e
+    b, g, eps = 2.0, 0.5, 0.6
+    df, f, h, psd = _template_and_psd()
+    n = 16384                                          # 8 s at 2048 Hz, the fixture's segment
+    spec = np.zeros(n // 2 + 1, dtype=complex)
+    spec[np.rint(f / df).astype(int)] = eps * h
+    k = np.arange(n // 2 + 1)
+    # lal's zero of time is the merger; the segment starts 6 s before the event
+    ev = build_event(tmp_path, strain=np.fft.irfft(
+        spec * np.exp(-2j * np.pi * k * df * 6.0), n) * n * df)
+    if ev is None:
+        pytest.skip("lal_path2cache unavailable or failed")
+    overlap = 4 * df * eps * np.abs(h) ** 2 / psd
+    z_t = np.array([abs(np.sum(overlap * np.exp(2j * np.pi * f * t)))
+                    for t in np.arange(-0.075, 0.075, 1.0 / 4096)])
+
+    def d_avg(geom, s2, d_gpc, wd, gain, scale):
+        x = np.sqrt(geom)[:, None] * gain / d_gpc                       # (geom, d)
+        out = np.zeros(x.shape)
+        for zz in scale * z_t:
+            out += i0e(x * zz) * np.exp(x * zz - 0.5 * x ** 2 * s2)
+        return out @ wd / len(z_t)
+
+    def exact(b_, gain, scale=1.0):
+        return _exact_signal(0.0, b_, gain, d_avg=functools.partial(d_avg, gain=gain, scale=scale))
+
+    tag = "mx_signal"
+    res = _run_ile(ev, tag, _AV, a_coeff=0.0, b_coeff=b, zero_likelihood=False,
+                   extra=_NOLOOP + _BBH + _DIST + _calibration_args(ev, g)
+                   + _dmarg_args(dmarg_table))
+    _assert_honoured(tag, res, exact(b, g), {
+        "factor": exact(0.0, g), "calibration": exact(b, 1.0),
+        "data overlap": exact(b, g, scale=0.0)})
+    _assert_ran(ev, tag, "AV", dmarg=True)
 
 
 def _run_transform(event, tag, sampler_args, gain, **kw):
@@ -894,16 +988,17 @@ def test_matrix_waveform_transform_with_factor_and_distance_marginalization(even
                          n_max=_WEAK_N_MAX, extra=_NOLOOP + _BBH + _DIST + _dmarg_args(dmarg_table))
     _assert_honoured(tag, res, _exact_signal(a, b, g),
                      {"factor": _exact_signal(gain=g), "waveform transform": _exact_signal(a, b)})
+    _assert_ran(event, tag, "AV", dmarg=True)
 
 
-def test_matrix_phase_marginalized_table_mishandles_the_factor_is_known_wrong(tmp_path):
+def test_matrix_defect_phase_marginalized_table_fixes_phi_orb_for_the_factor(tmp_path):
     """A lookup table built with --phase-marginalization removes phi_orb, and the driver then
     hands the factor phi_orb = 0 at every sample.  A factor that depends on phi_orb should give
     ln I0(A) (or be refused); it gives A."""
     a, b = _MATRIX_A, _MATRIX_B
     # Not exactly zero data: the phase-marginalized table's lower edge is exactly zero data
     # overlap, and the driver's strict in-bounds test returns -inf there.
-    ev = build_event(tmp_path, strain_rms=1e-26)
+    ev = build_event(tmp_path, strain=1e-26 * np.random.default_rng(1).standard_normal(16384))
     if ev is None:
         pytest.skip("lal_path2cache unavailable or failed")
     table = tmp_path / "phase_marg_lookup.npz"
@@ -915,7 +1010,7 @@ def test_matrix_phase_marginalized_table_mishandles_the_factor_is_known_wrong(tm
     tag = "mx_phasemarg"
     res = _run_ile(ev, tag, _AV, a_coeff=a, b_coeff=b, zero_likelihood=False,
                    extra=_NOLOOP + _BBH + _DIST + _dmarg_args(table))
-    _assert_known_wrong(tag, res, _exact_signal(a, b), _exact_signal(0.0, b) + a)
+    _assert_recorded(tag, res, _exact_signal(a, b), _exact_signal(0.0, b) + a)
 
 
 # The scalar rows cost Python time per sample, hence the small budgets.  On EXACTLY zero data the
@@ -926,9 +1021,9 @@ _SCALAR = dict(zero_likelihood=False, n_max=8000)
 
 @pytest.mark.parametrize("options", [[], ["--psi-marginalization"]],
                          ids=["sampled-psi", "psi-marginalization"])
-def test_matrix_factor_without_time_marginalization_is_known_wrong(event, options):
-    """Neither likelihood_function without --time-marginalization calls the factor, while the
-    startup banner announces it.  test_zero_likelihood_standin.py pins that in the source; this
+def test_matrix_documented_limit_factor_needs_time_marginalization(event, options):
+    """A documented limit, not a defect: --help says the factor is silently ignored without
+    --time-marginalization, which --psi-marginalization requires to be off.  test_zero_likelihood_standin.py pins that in the source; this
     is the number it produces."""
     a, b = _MATRIX_A, _MATRIX_B
     tag = "mx_no_tmarg_%d" % len(options)
@@ -936,10 +1031,10 @@ def test_matrix_factor_without_time_marginalization_is_known_wrong(event, option
                                        extra=_BBH + _DIST + options, **_SCALAR)
     assert rc == 0 and have_row, out[-3000:]
     assert "EXTERNAL SUPPLEMENTARY LIKELIHOOD FACTOR" in out
-    _assert_known_wrong(tag, _read_result(d, tag), _exact(a, b), 0.0)
+    _assert_recorded(tag, _read_result(d, tag), _exact(a, b), 0.0)
 
 
-def test_matrix_zero_likelihood_with_calibration_inflates_sigma_is_known_wrong(event):
+def test_matrix_defect_zero_likelihood_with_calibration_inflates_sigma(event):
     """ln Z is right, but the calibration Monte Carlo error of the REAL likelihood, which this
     run never integrates, is added to its sigma_lnL."""
     a, b = _MATRIX_A, _MATRIX_B
@@ -961,7 +1056,7 @@ def _maximized(d, tag):
     return (d / ("maxpt_%s.xml.gz" % tag)).exists()
 
 
-def test_matrix_maximize_only_fails_on_vectorized_paths_is_known_wrong(event):
+def test_matrix_defect_maximize_only_fails_on_vectorized_paths(event):
     """--maximize-only polishes with the scalar FactoredLogLikelihood, whose interpolants the
     vectorized paths never build.  The evidence row is written and the maximum is not.  The exit
     status (0 when recorded) is not asserted, so that a driver-wide change to it is not read here
@@ -976,21 +1071,25 @@ def test_matrix_maximize_only_fails_on_vectorized_paths_is_known_wrong(event):
         "this to a refusal." % (rc, _maximized(d, tag)))
 
 
-def test_matrix_maximize_only_is_dropped_by_distance_marginalization_is_known_wrong(
+def test_matrix_defect_maximize_only_is_dropped_silently_by_distance_marginalization(
         event, dmarg_table):
-    """--distance-marginalization resets opts.maximize_only to False and does not say so."""
+    """--distance-marginalization resets opts.maximize_only to False on purpose.  The defect is
+    that it does not say so."""
     tag = "mx_max_dmarg"
-    d, rc, out, have_row = _invoke_ile(event, tag, _AV, n_max=4000, extra=_NOLOOP + _BBH + _DIST
-                                       + _dmarg_args(dmarg_table) + ["--maximize-only"])
+    d, rc, out, have_row = _invoke_ile(event, tag, _AV, n_max=4000, zero_likelihood=False,
+                                       extra=_NOLOOP + _BBH + _DIST + _dmarg_args(dmarg_table)
+                                       + ["--maximize-only"])
     assert rc == 0 and have_row and "FAILED ANALYSIS" not in out, out[-3000:]
     assert not _maximized(d, tag) and "maximize" not in out.lower(), (
         "--maximize-only with --distance-marginalization used to be dropped without a word; now "
         "it is either honoured or reported.  Update this row.")
 
 
-def test_matrix_maximize_only_ignores_the_factor_is_known_wrong(event):
-    """Where the polish does run (scalar likelihood), its objective is the signal lnL alone.  The
-    signal is 0 here, so the maximum of what was integrated is A + B, at phi_orb = iota = 0."""
+def test_matrix_undecided_maximize_only_does_not_see_the_factor(event):
+    """Where the polish does run (scalar likelihood), its objective is the signal lnL alone.  That
+    is right for a maximum-LIKELIHOOD point if the factor is a prior, as --help calls it, and not
+    if it is part of the likelihood, as its name says.  Undecided; this records what it does.  The
+    signal is 0 here; the maximum of signal plus factor would be A + B."""
     a, b = _MATRIX_A, _MATRIX_B
     tag = "mx_max_factor"
     d, rc, out, have_row = _invoke_ile(
@@ -1048,12 +1147,13 @@ def test_matrix_maximize_only_ignores_the_factor_is_known_wrong(event):
 # commit adding them.  `make_e2e_calibration.py --lane matrix` re-derives them.
 #
 #   lane                                      max |z|   max sigma   min n_eff
-#   matrix: factor, GMM                          1.94      0.0433          59
 #   matrix: factor, adaptive_cartesian_gpu       1.09      0.0355         131
 #   matrix: factor, distance-marg, portfolio     1.77      0.0271         265
 #   matrix: factor, calibration                  2.65      0.0406         106
-#   matrix: factor, calibration, dist-marg       1.56      0.0271         308
 #   matrix: factor, transform, dist-marg         0.52      0.0269         351
+#
+# test_matrix_nonzero_signal, which the generator does not cover, over seeds 1000-1006: max |z|
+# 1.25, max sigma 0.0307, min n_eff 217.
 #
 # These rows postdate the "worst observed" figures quoted further down.
 #
