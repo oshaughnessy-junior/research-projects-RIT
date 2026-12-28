@@ -479,9 +479,10 @@ def fit_next(run, hist):
         ln_pl.append(lp)
         seen.append(int((~h["plan"]["ok"]).sum() + (h["plan"]["ok"] & ~np.isnan(h["lnl"])).sum()))
     props = [h["prop"] for h in hist]
-    # When all learning versions made the same draws, keep counts=None so `verify` refits
+    # When all learning versions use the fixed learn_per_stream, keep counts=None so `verify` refits
     # runs made before counts existed to the same bytes.
-    counts = seen if (any(h.get("kind") == "frozen" for h in hist) or len(set(seen)) > 1) else None
+    counts = seen if (any(h.get("kind") == "frozen" for h in hist)
+                      or int(run.cfg.get("learn_min_per_stream", 0)) > 0) else None
     ecc_kw = (dict(ecc=np.concatenate(ecc), ecc_range=run.box.ecc_range, ecc_prior=run.box.ecc_prior)
               if adapt_ecc else {})
     prop, info = adapt.next_version(np.vstack(a), np.concatenate(ln_pl), props, run.cfg["seed"] + 1000 * len(props),
