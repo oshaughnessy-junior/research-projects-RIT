@@ -257,7 +257,14 @@ between two nodes.
 The reference is new for each version: the row with the largest ln L and a mass ratio up to
 0.99 of the earlier versions, which are complete before the version has a lease. Every engine, restart, replay
 and final stage reads the same row. The first version has none and runs on `lean`.
-`--resident-hetero-ref-row` fixes one reference for the whole run instead. Each row records
+`--resident-hetero-ref-row` fixes one reference for the whole run instead.
+With `--resident-hetero-n-refs K` (opt-in, 1 to 16, default 1; refused with `--resident-hetero-ref-row`
+for K > 1), each version selects a deterministic medoid bank of up to K references from the earlier
+versions' top-likelihood rows (starting with the best row as medoid 0 and adding farther rows by
+greedy farthest-first traversal in standardized chirp mass, symmetric mass ratio, effective aligned
+spin and effective precession spin). Each trial row ranks the bank by distance in those coordinates
+and tries references in order (reusing the trial's node-frequency modes across references), falling
+back to `lean` only if no reference passes both error limits. Each row records
 its route (`precompute`: `modes` or `lean`) and the key of its reference (`hetero_ref`).
 `rift-run status` counts the routes by version, and `rift-run verify` checks the references.
 At the current limits 91% to 97% of the frozen version's rows took the fast path in six
