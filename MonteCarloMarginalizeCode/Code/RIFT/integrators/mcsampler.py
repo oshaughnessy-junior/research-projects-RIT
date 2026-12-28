@@ -555,8 +555,12 @@ class MCSampler(SamplerOutputMixin, object):
                     params.extend(item)
                 else:
                     params.append(item)
-            unpacked = unpacked0 = numpy.hstack([r.flatten() for r in rv]).reshape(len(args), -1)
-            unpacked = dict(list(zip(params, unpacked)))
+            unpacked0 = numpy.hstack([r.flatten() for r in rv]).reshape(len(args), -1)
+            if unpacked0.dtype == object:
+                # draw() returns object arrays (they allow joint pdfs).  numpy ufuncs such as cos
+                # fail on them, which stopped every precessing CIP run: hand the integrand floats.
+                unpacked0 = unpacked0.astype(numpy.float64)
+            unpacked = dict(list(zip(params, unpacked0)))
             if 'no_protect_names' in kwargs:
                 fval = func(*unpacked0)  # do not protect order
             else:

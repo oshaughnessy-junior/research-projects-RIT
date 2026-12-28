@@ -738,5 +738,10 @@
     "source": "weights_scaled = np.exp(dat_logL - lnLmax)*sampler._rvs[\"joint_prior\"]/sampler._rvs[\"joint_s_prior\"]",
     "verdict": "NO_FAIRDRAW",
     "why": "Verified by grep: neither util_ConstructIntrinsicPosterior_GenericCoordinates nor util_ConstructEOSPosterior passes igrand_fairdraw_samples, so integrate() never runs the rebind and _rvs is still the retained set. (The known CIP posterior-export defect was a different mechanism -- replace=False successive sampling, PR #44 lineage -- not this one.)"
+  },
+  "bin/util_ConstructIntrinsicPosterior_GenericCoordinates.py:<module>:80e2d04dc6": {
+    "source": "ln_wt = np.array(sampler._rvs[\"integrand\"] + np.log(sampler._rvs[\"joint_prior\"]) - np.log(sampler._rvs[\"joint_s_prior\"]), dtype=float)",
+    "verdict": "NO_FAIRDRAW",
+    "why": "Verified by grep: neither util_ConstructIntrinsicPosterior_GenericCoordinates nor util_ConstructEOSPosterior passes igrand_fairdraw_samples, so integrate() never runs the rebind and _rvs is still the retained set. (The known CIP posterior-export defect was a different mechanism -- replace=False successive sampling, PR #44 lineage -- not this one.)"
   }
 }
