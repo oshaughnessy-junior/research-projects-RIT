@@ -12,7 +12,6 @@
 
 import numpy as np
 import pylab as pl
-from scipy.integrate import simps
 from scipy.special import erf
 
 pl.rc('text', usetex=True)

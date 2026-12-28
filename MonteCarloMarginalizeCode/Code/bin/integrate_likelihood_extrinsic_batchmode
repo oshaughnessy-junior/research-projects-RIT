@@ -3139,7 +3139,8 @@ elif not opts.distance_marginalization:
       _pg = numpy.asarray(dist_prior_pdf(_xg), dtype=float)
     except Exception:
       _pg = numpy.array([float(dist_prior_pdf(numpy.array([_x]))[0]) for _x in _xg])
-    _REPARAM_LNF = float(numpy.log(numpy.trapz(_pg, _xg)))
+    _trapz = getattr(numpy, 'trapezoid', None) or numpy.trapz   # numpy 2.4 removed trapz
+    _REPARAM_LNF = float(numpy.log(_trapz(_pg, _xg)))
     print("  [reparam] physical-range prior-mass fraction F={:.4f} (lnF={:.3f}); lnZ normalization matched".format(numpy.exp(_REPARAM_LNF), _REPARAM_LNF))
   #dist_sampler_cdf_inv=None
   sampler.add_parameter("distance", **_dist_kwargs)   # prior_pdf is the only thing physical

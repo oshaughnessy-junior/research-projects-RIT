@@ -111,6 +111,9 @@ python -m pytest -q "$_CIP_IMPORT_TESTS"
 # test).  Covers the analytic marginal against a brute-force quadrature, the driver's
 # refuse-don't-ignore prerequisite checks, and a real subprocess run on synthetic data.
 python -m pytest -q MonteCarloMarginalizeCode/Code/test/test_psi_marginalization.py
+# Static scan for removed numpy/scipy names (np.trapz, np.NINF, integrate.simps): this job's
+# python 3.10 stops at numpy 2.2, where np.trapz still works.
+python -m pytest -q MonteCarloMarginalizeCode/Code/test/test_removed_numpy_api.py
 # Projected-J proposals must reach NoLoop and saved samples as L-frame angles.
 python -m pytest -q MonteCarloMarginalizeCode/Code/test/test_sample_psi_j_driver.py MonteCarloMarginalizeCode/Code/test/test_psi_j.py
 # psi and phi_orb priors derived from their sampling ranges (evidence normalization): the
