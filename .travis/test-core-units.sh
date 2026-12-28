@@ -293,7 +293,7 @@ CORE_UNITS=(
   # Does not require the optional pySEOBNR waveform backend.
   "$C/test/test_gwsignal_seob_conditioning.py 8 0"
   # -- helper_LDG_Events.py no-SNR quadratic/polynomial/early-stage lnL_start/lnL_end (#520). 5 tests.
-  "$C/test/test_helper_quadratic_no_snr.py 5 0"
+  "$C/test/test_helper_quadratic_no_snr.py 10 0"
   # -- extra-parameter waveform-transform seam (--supplementary-waveform-transform-*): F=1 bitwise
   #    U/V/Q, constant-A scaling, pure-delay Q shift vs the evaluate_fvals sign, numpy time-domain
   #    reference, IMRPhenomX(P)HM banks vs a time-domain reference, loader, ILE refusals, and
