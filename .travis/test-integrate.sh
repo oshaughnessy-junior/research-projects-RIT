@@ -155,6 +155,16 @@ if [ "$_GPUBACKEND_FOUND" -ne "$_GPUBACKEND_EXPECTED" ]; then
 fi
 python -m pytest -q "$_GPUBACKEND_TESTS"
 
+# Remaining samplers and likelihood helpers must also avoid import-bound xpy=xpy_default (#413).
+_BACKEND413_TESTS=MonteCarloMarginalizeCode/Code/test/integrators/test_sampler_instance_backend_413.py
+_BACKEND413_EXPECTED=15
+_BACKEND413_FOUND=$(python -m pytest -q --collect-only "$_BACKEND413_TESTS" 2>/dev/null | grep -c '::' || true)
+if [ "$_BACKEND413_FOUND" -ne "$_BACKEND413_EXPECTED" ]; then
+    echo "sampler instance-backend (#413) gate: collected $_BACKEND413_FOUND tests, expected $_BACKEND413_EXPECTED" >&2
+    exit 1
+fi
+python -m pytest -q "$_BACKEND413_TESTS"
+
 # The --zero-likelihood stand-in, checked as WIRING rather than as an answer: its argument order
 # against the driver's own supplemental_ln_likelihood call sites, its generated signature against
 # every live likelihood_function signature, and its array module.  This is the half the

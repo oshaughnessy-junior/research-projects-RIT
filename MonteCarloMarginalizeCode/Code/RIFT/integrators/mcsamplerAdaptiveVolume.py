@@ -13,6 +13,7 @@ import numpy
 np=numpy #import numpy as np
 from RIFT.precision import RiftFloat  # platform-portable replacement for np.float128
 from RIFT.integrators.rvs_record import RvsRecord, SamplerOutputMixin   # see DESIGN_rvs_naming.md
+from RIFT.integrators.mcsampler import infer_array_module
 from scipy import integrate, interpolate, special
 import itertools
 import functools
@@ -235,7 +236,7 @@ def live_volume_collapse_verdict(n_live, ndim, ess=None, khat=None,
 
 ### V. Tiwari routines
 
-def get_likelihood_threshold(lkl, lkl_thr, nsel, discard_prob,xpy_here=xpy_default):
+def get_likelihood_threshold(lkl, lkl_thr, nsel, discard_prob,xpy_here=None):
     """
     Find the likelihood threshold that encolses a probability
     lkl  : array of likelihoods (on bins)
@@ -249,16 +250,17 @@ def get_likelihood_threshold(lkl, lkl_thr, nsel, discard_prob,xpy_here=xpy_defau
         # this apart from a waveform/likelihood failure.
         raise LiveVolumeCollapse("no samples in the live volume: cannot set a likelihood threshold")
 
-    w = xpy_here.exp(lkl - np.max(lkl))
+    xpy_here = infer_array_module(lkl, xpy_here)
+    w = xpy_here.exp(lkl - xpy_here.max(lkl))
     npoints = len(w)
     sumw = xpy_here.sum(w)
     prob = w/sumw
     idx = xpy_here.argsort(prob)
     ecdf = xpy_here.cumsum(prob[idx])
-    F = xpy_here.linspace(np.min(ecdf), 1., npoints)
+    F = xpy_here.linspace(xpy_here.min(ecdf), 1., npoints)
     prob_stop_thr = lkl[idx][ecdf >= discard_prob][0]
 
-    lkl_stop_thr = xpy_here.flip(np.sort(lkl))
+    lkl_stop_thr = xpy_here.flip(xpy_here.sort(lkl))
     if len(lkl_stop_thr)>nsel:
         lkl_stop_thr = lkl_stop_thr[nsel]
     else:
@@ -1402,7 +1404,7 @@ class MCSampler(SamplerOutputMixin, object):
             rest = np.random.choice(rest, size=n_fill, replace=False)
         return np.sort(np.concatenate([must, rest]))
 
-    def update_sampling_prior_selfish(self, lnF, *args, xpy=xpy_default,no_protect_names=True,**kwargs):
+    def update_sampling_prior_selfish(self, lnF, *args, xpy=None,no_protect_names=True,**kwargs):
         """
       update_sampling_prior
 
@@ -1423,6 +1425,8 @@ class MCSampler(SamplerOutputMixin, object):
       reset_selfish_state(), which mcsamplerPortfolio calls at the start of each pass.
       The carried live set is capped (_cap_selfish_live_set) to bound memory and cost.
        """
+        # Keep xpy for API compatibility. A per-call override would switch the
+        # arithmetic without switching the sampler's draws or live-set transfers.
         xpy_here = self.xpy
         enforce_bounds=True
 
@@ -1943,7 +1947,7 @@ class MCSampler(SamplerOutputMixin, object):
 
 
     @profile
-    def integrate_log(self, lnF, *args, xpy=xpy_default,**kwargs):
+    def integrate_log(self, lnF, *args, xpy=None,**kwargs):
         """
         Integrate exp(lnF) returning lnI, by using n sample points, assuming integrand is lnF
         Does NOT allow for tuples of arguments, an unused feature in mcsampler
@@ -1972,6 +1976,8 @@ class MCSampler(SamplerOutputMixin, object):
         """
 
 
+        # Keep xpy for API compatibility. A per-call override would switch the
+        # arithmetic without switching the sampler's draws or live-set transfers.
         xpy_here = self.xpy
 
         # A SECOND integral on the same sampler object (the ILE L0 warm-start rescue) must not
