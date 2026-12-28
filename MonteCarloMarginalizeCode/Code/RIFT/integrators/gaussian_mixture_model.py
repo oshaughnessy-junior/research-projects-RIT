@@ -92,6 +92,11 @@ def _normal_interval(a, b):
     return sign, p_lo, p_hi, p_hi - p_lo
 
 
+# Below this, a d=1 or d=2 box mass made of CDF differences has lost its accuracy to rounding
+# near 1 (it is exactly 0 on one side of the box), and score() uses the integrals that reflect.
+_SATURATED_MASS = 1e-12
+
+
 def _box_mass(lower, upper, mean, cov, n_points=2**12):
     '''
     Gaussian probability mass of the box [lower, upper]: Genz's separation-of-variables
@@ -844,6 +849,8 @@ class gmm:
                 cov_cpu = _to_host(cov)
                 if self.d == 2:
                     component_mass = mvnun(bounds_norm_cpu[:,0], bounds_norm_cpu[:,1], mean_cpu, cov_cpu)[0]
+                    if component_mass < _SATURATED_MASS:
+                        component_mass = _box_mass(bounds_norm_cpu[:,0], bounds_norm_cpu[:,1], mean_cpu, cov_cpu)
                 else:
                     component_mass = _box_mass(bounds_norm_cpu[:,0], bounds_norm_cpu[:,1], mean_cpu, cov_cpu)
             else:
@@ -855,6 +862,9 @@ class gmm:
                 sigma_cpu = np.sqrt(_to_host(cov)[0,0])
                 my_cdf = norm(loc=mean_cpu, scale=sigma_cpu).cdf
                 component_mass = my_cdf(bounds_norm_cpu[0][1]) - my_cdf(bounds_norm_cpu[0][0])
+                if component_mass < _SATURATED_MASS:
+                    component_mass = _normal_interval((bounds_norm_cpu[0][0] - mean_cpu) / sigma_cpu,
+                                                      (bounds_norm_cpu[0][1] - mean_cpu) / sigma_cpu)[3]
         
             # Keep the historical numerical floor for an underflowed bound
             # probability.  A component with zero numerical mass cannot be
@@ -1031,6 +1041,8 @@ def _sample_mixture_normalized(xpy, means, covs, weights, n, use_bounds=True):
     # keeps the first accepted one; rows without an accepted candidate go back in the queue.
     # Every row is filled from its own sequence of independent candidates, so the batching
     # and r change the cost, not the distribution.
+    # A correlated component with some faces of the box violated by many sd is refused below: its
+    # acceptance falls under 1/_MAX_CANDIDATES_PER_ROW (#432).
     todo = xpy.arange(n)
     r = 1
     drawn = 0
@@ -1052,9 +1064,16 @@ def _sample_mixture_normalized(xpy, means, covs, weights, n, use_bounds=True):
         drawn += m
         if todo.shape[0] > 0:
             if drawn > _MAX_CANDIDATES_PER_ROW * n:
+                j = int(np.argmax(np.bincount(_to_host(labels[todo]), minlength=k)))
+                sd_out = (np.abs(means_h[j]) - 1.0) / np.sqrt(np.diag(covs_h[j]))
+                mass = _box_mass(-np.ones(d), np.ones(d), means_h[j], covs_h[j])
                 raise RuntimeError("gmm.sample: truncated-component acceptance too low "
-                                   "(%d of %d rows still unfilled after %d candidates)"
-                                   % (todo.shape[0], n, drawn))
+                                   "(%d of %d rows still unfilled after %d candidates): component "
+                                   "%d of %d, normalized mean %s, sd outside the box per axis %s, "
+                                   "box mass ~%.2g, acceptance ~%.2g"
+                                   % (todo.shape[0], n, drawn, j, k, means_h[j],
+                                      np.round(np.maximum(sd_out, 0.0), 2), mass,
+                                      mass / np.prod(setup[j][5])))
             rate = max(int(_to_host(xpy.sum(ok))), 1) / float(m)
             r = int(min(max(1, np.ceil(2.0 / rate)), _MAX_CANDIDATES_PER_ROUND))
     return out

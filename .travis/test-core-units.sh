@@ -122,6 +122,7 @@ CORE_UNITS=(
   "$C/test/integrators/test_convergence_sample_order.py 5 0"
   "$C/test/integrators/test_extrinsic_phase_group_uniform.py 17 0"
   "$C/test/integrators/test_gmm_adaptive.py 6 0"
+  "$C/test/integrators/test_gmm_sample_far_tail.py 12 0"
   "$C/test/integrators/test_gmm_sample_matches_score.py 17 0"
   "$C/test/integrators/test_gmm_sample_row_independence.py 10 0"
   "$C/test/integrators/test_gmm_score_deterministic.py 23 0"
