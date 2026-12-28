@@ -163,20 +163,35 @@ def _psd_function(fill):
     return lambda x: float(np.interp(x, f, S))
 
 
+def _sigma(P):
+    """(epoch, h_+ - i h_x) as a time series, from the modes the likelihood uses."""
+    hlms, _ = fl.internal_hlm_generator(P.manual_copy(), 2, verbose=False, quiet=True)
+    first = next(iter(hlms.values()))
+    sigma = sum(np.fft.ifft(np.fft.ifftshift(h.data.data)) / P.deltaT
+                * lal.SpinWeightedSphericalHarmonic(P.incl, -P.phiref, -2, l, m)
+                for (l, m), h in hlms.items())
+    return float(first.epoch), sigma
+
+
+def _packed(spectrum, epoch, dt):
+    """RIFT frequency series from a numpy-ordered continuum spectrum."""
+    n = spectrum.size
+    d = lal.CreateCOMPLEX16FrequencySeries('d', epoch, 0.0, 1.0 / (n * dt),
+                                           lsu.lsu_HertzUnit, n)
+    d.data.data[:] = np.fft.fftshift(spectrum)
+    return d
+
+
 def _lal_injection(P, arms):
     """{det: packed FD data} from SimDetectorStrainREAL8TimeSeries with arm lengths `arms`.
 
     LAL's detector is placed at the site and orientation of the cached one; the polarizations
     come from the modes the likelihood uses, and the transforms are numpy's.
     """
-    hlms, _ = fl.internal_hlm_generator(P.manual_copy(), 2, verbose=False, quiet=True)
-    first = next(iter(hlms.values()))
-    n, dt = first.data.length, P.deltaT
-    epoch = lal.LIGOTimeGPS(_TREF) + float(first.epoch)
+    e0, sigma = _sigma(P)
+    n, dt = sigma.size, P.deltaT
+    epoch = lal.LIGOTimeGPS(_TREF) + e0
     f_std = np.fft.fftfreq(n, dt)
-    sigma = sum(np.fft.ifft(np.fft.ifftshift(h.data.data)) / dt
-                * lal.SpinWeightedSphericalHarmonic(P.incl, -P.phiref, -2, l, m)
-                for (l, m), h in hlms.items())
     pols = []
     for x in (sigma.real, -sigma.imag):
         s = lal.CreateREAL8TimeSeries('h', epoch, 0.0, dt, lal.StrainUnit, n)
@@ -197,11 +212,8 @@ def _lal_injection(P, arms):
         strain = lalsim.SimDetectorStrainREAL8TimeSeries(
             pols[0], pols[1], _RA, _DEC, _PSI, detector)
         assert strain.data.length >= n
-        d = lal.CreateCOMPLEX16FrequencySeries('d', epoch, 0.0, 1.0 / (n * dt),
-                                               lsu.lsu_HertzUnit, n)
-        d.data.data[:] = np.fft.fftshift(dt * np.fft.fft(strain.data.data[:n]) * np.exp(
-            -2j * np.pi * f_std * float(strain.epoch - epoch)))
-        out[det] = d
+        out[det] = _packed(dt * np.fft.fft(strain.data.data[:n]) * np.exp(
+            -2j * np.pi * f_std * float(strain.epoch - epoch)), epoch, dt)
     return out
 
 
@@ -227,7 +239,7 @@ def _peak(tvals, vals):
     return float(t[i]), float(sp(t[i]))
 
 
-def _lnL_t(kind, tvals, P, data, psd, fmax, arms, Qmax):
+def _lnL_t(kind, tvals, P, data, psd, fmax, arms, Qmax, f_sidereal=combined.flwr.F_SIDEREAL):
     """lnL(t) at the true sky from one of the maintained NoLoop likelihoods."""
     args = (_TREF, 0.05, P.manual_copy(), data, psd, 2, fmax)
     kw = dict(analyticPSD_Q=True, verbose=False, quiet=True, skip_interpolation=True)
@@ -248,7 +260,7 @@ def _lnL_t(kind, tvals, P, data, psd, fmax, arms, Qmax):
             array_output=True, **ev)[0]
     assert kind == 'rotation+finite-size'
     _, ct, ctv, rho, meta = combined.PrecomputeLikelihoodTermsRotatingFreqResponse(
-        *args, p_max=0, **kw)
+        *args, p_max=0, f_sidereal=f_sidereal, **kw)
     return combined.DiscreteFactoredLogLikelihoodRotatingFreqResponseNoLoop(
         tvals, _at_truth(P), meta,
         *combined.pack_rotating_freqresponse_arrays(meta, rho, ct, ctv),
@@ -296,3 +308,68 @@ def test_unequal_arm_network_recovers_a_lal_injection_at_the_true_sky():
     assert abs(half_dd - 5000.0) < 1.0
     assert -1e-3 < loss['finite-size'] < 1.0, loss
     assert loss['long-wavelength'] > loss['finite-size'] + 0.3, loss
+
+
+def _rotating_photon_path_injection(P, det, L_arm, f_sidereal):
+    """Data from a detector turning at `f_sidereal`, integrated sample by sample.
+
+    Each arm's strain is the wave averaged along the photon's round trip, less one L/c, with
+    the arms oriented as at that sample.  The geocenter delay is held at its _TREF value, as
+    in a p_max=0 template.  No transfer function or RIFT response basis enters.
+    """
+    from scipy.interpolate import make_interp_spline
+    e0, sigma = _sigma(P)
+    n, dt, up = sigma.size, P.deltaT, 4
+    S, Z = np.fft.fft(sigma), np.zeros(n * up, complex)
+    Z[:n // 2], Z[-(n // 2) + 1:] = S[:n // 2], S[-(n // 2) + 1:]
+    scale = np.max(np.abs(sigma))
+    fine = np.fft.ifft(Z) * up / scale
+    wave = make_interp_spline(np.arange(n * up) * dt / up, np.stack([fine.real, -fine.imag], 1),
+                              k=5, check_finite=False)
+    response, x_arm, y_arm, _ = sfr.detector_geometry(det, L_arm=L_arm)
+    t = e0 + np.arange(n) * dt
+    gmst = float(lal.GreenwichMeanSiderealTime(lal.LIGOTimeGPS(_TREF)))
+    X, Y, nhat = sfr._triad(_DEC, _PSI, gmst + 2.0 * np.pi * f_sidereal * t - _RA)
+    geo = float(fl.ComputeArrivalTimeAtDetector(det, _RA, _DEC, _TREF)) - _TREF
+    T = L_arm / lal.C_SI
+    node, weight = np.polynomial.legendre.leggauss(6)
+    strain = np.zeros(n)
+    for arm, sign in ((x_arm, 0.5), (y_arm, -0.5)):
+        a, px, py = nhat @ arm, X @ arm, Y @ arm
+        h = 0.0
+        for z, w in zip(node, weight):
+            tau = 0.5 * T * (1.0 + z)
+            for phase_time in (-T + tau + a * tau, tau + a * (T - tau)):     # out, back
+                u = t - e0 - geo + phase_time
+                h = h + 0.25 * w * np.where((u > 0) & (u < (n - 1) * dt), wave(u).T, 0.0)
+        strain += sign * scale * ((px ** 2 - py ** 2) * h[0] + 2.0 * px * py * h[1])
+    return {det: _packed(dt * np.fft.fft(strain), lal.LIGOTimeGPS(_TREF) + e0, dt)}
+
+
+def test_rotation_with_finite_size_at_a_rate_where_both_matter():
+    """The compound likelihood against a rotating long-arm detector, at 1000x sidereal.
+
+    At the real rate a short segment barely rotates, so the test above cannot tell whether
+    the finite-size weights and the sidereal harmonics compose correctly.
+    """
+    fmax, arms, rate = 1024.0, {'C1': 40000.0}, 1000.0 * combined.flwr.F_SIDEREAL
+    P = _source(1.6, 1.4, 1.05, 100.0, 80.0, 4096.0, 1.0 / 8)
+    psd = {'C1': lalsim.SimNoisePSDaLIGOZeroDetHighPower}
+    data = _rotating_photon_path_injection(P, 'C1', arms['C1'], rate)
+    snr = np.sqrt(2.0 * _half_dd(P, data, psd, fmax))
+    data['C1'].data.data *= 100.0 / snr                     # to SNR 100
+    P.dist *= snr / 100.0
+    half_dd = _half_dd(P, data, psd, fmax)
+    tvals = np.arange(-20, 21) * P.deltaT
+    loss = {}
+    for label, kind, L, f in (('both', 'rotation+finite-size', arms, rate),
+                              ('finite-size only', 'finite-size', arms, None),
+                              ('rotation only', 'rotation+finite-size', {'C1': 1.0}, rate)):
+        tpk, val = _peak(tvals, _lnL_t(kind, tvals, P, data, psd, fmax, L, 2, f_sidereal=f))
+        loss[label] = half_dd - val
+        print("%-17s 0.5<d|d> - max_t lnL = %8.3f of %.0f, peak at %+8.2f us"
+              % (label, loss[label], half_dd, tpk * 1e6))
+        if label == 'both':
+            assert abs(tpk) < 2e-6, "lnL peaks %g s from the true time" % tpk
+    assert loss['both'] > -1e-3, loss
+    assert min(loss['finite-size only'], loss['rotation only']) > loss['both'] + 1.0, loss

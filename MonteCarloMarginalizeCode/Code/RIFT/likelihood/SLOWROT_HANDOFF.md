@@ -97,7 +97,7 @@ Path A + Path B are implemented, validated, and wired into the ILE.  Next work i
    gone.  One detector absorbs it in tc; a network with unequal arms does not.  LAL has a
    closed-form single-arm transfer, lal.ComputeDetArmTransferFunction; the response is tested
    against it and against SimDetectorStrainREAL8TimeSeries in absolute time.  ROUTE DECISION (notes/sec_freqdep.tex): CE -> route (b) sky-harmonic expansion
-   (keeps sky extrinsic; fold the common delay into geocenter time; few angular orders);
+   (keeps sky extrinsic; few angular orders);
    precessing+HM -> route (a) pinned-sky TD fold.
    LIKELIHOOD INTEGRATION DONE + VALIDATED (route b): `factored_likelihood_freqresponse.py`
    (+ `test_slowrot_freqresponse_likelihood.py`).  Power-series the transfer -> sky-independent W_p(f) folded into the FD

@@ -137,7 +137,11 @@ def detector_geometry(det, L_arm=None):
     -------
     response : (3,3) float ndarray   Earth-fixed detector response tensor D (from LAL)
     x_arm, y_arm : (3,) float ndarray  Earth-fixed arm unit vectors
-    L : float                        arm length [m] used for the finite-size transfer
+    L : float                        arm length [m] used for the finite-size transfer.
+                                     One length serves both arms (the x arm's by default).
+                                     LAL uses the mean of the two; of the native detectors
+                                     only K1's differ by more than 0.1 m (3026.5 and
+                                     3023.2 m, so 5.5 ns).
     """
     if not _HAVE_LAL:                                 # pragma: no cover
         raise RuntimeError("lalsimulation is required for detector_geometry")
