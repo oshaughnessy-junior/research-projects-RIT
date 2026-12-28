@@ -1,24 +1,22 @@
 """Prior, coordinates and reported parameters of a ledger run.
 
-One configuration is supported: a quasi-circular precessing binary whose prior is
-uniform in (m1, m2) inside a chirp-mass and symmetric-mass-ratio box, with each spin
-uniform in magnitude on [0, chi_max] and isotropic.  This is the prior of the last
-line of a pseudo_pipe `args_cip_list.txt` built with `--assume-precessing`.
+Supported quasi-circular binary priors are uniform in (m1, m2) inside a chirp-mass and
+symmetric-mass-ratio box, with one of five spin priors (`SPIN_PRIORS`):
+
+- `precessing` (default): isotropic spins uniform in magnitude on [0, chi_max]
+- `precessing-volumetric`: uniform in the 3-D spin balls |s_i| <= chi_max (normalised on the ball)
+- `aligned-uniform`: aligned spins s1z, s2z uniform on [-chi_max, chi_max]
+- `aligned-zprior`: aligned spins with p(sz) = ln(chi_max / |sz|) / (2 chi_max)
+- `aligned-volumetric`: aligned spins with p(sz) = 3/(4 chi_max) * (1 - (sz / chi_max)^2)
 
 An intrinsic point is 8 numbers in two blocks:
 
     block A   mc, delta = (m1 - m2)/(m1 + m2), s1z, s2z
-    block B   s1p, phi1, s2p, phi2      (in-plane spin magnitude and azimuth)
+    block B   s1p, phi1, s2p, phi2      (in-plane spin magnitude and azimuth; zero for aligned)
 
-In these coordinates the prior factorises:
-
-    p(mc, delta)  = mc (1 - delta^2)^(-6/5) / norm
-    p(sz)         = ln(chi_max / |sz|) / (2 chi_max)
-    p(sp | sz)    = sp / (sz^2 + sp^2) / ln(chi_max / |sz|)
-    p(phi)        = 1 / (2 pi)
-
-A proposal acts on block A only.  Block B is drawn from the prior conditional on block
-A, so its factors cancel in a weight.  With a tidal prior, lambda1 and lambda2 are uniform and
+In these coordinates the prior factorises (`p(mc, delta) = mc (1 - delta^2)^(-6/5) / norm`),
+and for precessing priors `draw_B` samples (s_perp, phi) conditionally given sz so block B
+cancels in importance weights.  With a tidal prior, lambda1 and lambda2 are uniform and
 independent, and by default both are in block B.
 
 With `tidal_block` "lambda_tilde" block A has a fifth coordinate, lambda_tilde = w1 lambda1 +
@@ -50,6 +48,13 @@ A_DIM = 4                                     # of block A without a tidal coord
 REFLECT = np.array([1.0, -1.0, 1.0, 1.0])     # the fold in delta
 A_COLUMNS = ("mc", "delta", "s1z", "s2z")
 TIDAL_BLOCKS = ("prior", "lambda_tilde")      # what block A learns of the tides
+SPIN_PRIORS = (
+    "precessing",               # isotropic, uniform spin magnitude on [0, chi_max]
+    "precessing-volumetric",    # uniform in the 3-D spin ball |s_i| <= chi_max
+    "aligned-uniform",          # aligned spins s1z, s2z uniform on [-chi_max, chi_max]
+    "aligned-zprior",           # aligned spins with p(sz) = ln(chi_max / |sz|) / (2 chi_max)
+    "aligned-volumetric",       # aligned spins with p(sz) = 3/(4 chi_max) * (1 - (sz/chi_max)^2)
+)
 
 
 def _validate_tidal_range(name, rng):
@@ -78,7 +83,8 @@ class Box:
     """The prior box.  All densities are functions of block A."""
 
     def __init__(self, mc_range, eta_range, chi_max, lambda1_range=None, lambda2_range=None,
-                 tidal_block="prior", ecc_range=None, ecc_prior="uniform", use_mean_per_ano=False):
+                 tidal_block="prior", spin_prior="precessing",
+                 ecc_range=None, ecc_prior="uniform", use_mean_per_ano=False):
         self.mc_range = (float(mc_range[0]), float(mc_range[1]))
         self.eta_range = (float(eta_range[0]), float(eta_range[1]))
         self.chi_max = float(chi_max)
@@ -88,6 +94,11 @@ class Box:
             raise ValueError("bad eta range %r" % (self.eta_range,))
         if not (0 < self.chi_max <= 1):
             raise ValueError("bad chi_max %r" % (self.chi_max,))
+        if spin_prior not in SPIN_PRIORS:
+            raise ValueError("spin_prior must be one of %s, got %r" % (SPIN_PRIORS, spin_prior))
+        self.spin_prior = spin_prior
+        self.is_aligned = spin_prior.startswith("aligned-")
+        self.is_precessing = not self.is_aligned
         if ecc_prior not in ECC_PRIORS:
             raise ValueError("ecc_prior must be one of %s, got %r" % (ECC_PRIORS, ecc_prior))
         self.has_eccentricity = ecc_range is not None
@@ -113,20 +124,23 @@ class Box:
         if tidal_block not in TIDAL_BLOCKS:
             raise ValueError("tidal_block must be one of %s, got %r" % (TIDAL_BLOCKS, tidal_block))
         self.tidal_block, self.a_columns = tidal_block, A_COLUMNS
-        self.a_uniforms = 6
+        spin_a_u = 2 if spin_prior == "aligned-uniform" else 4
+        spin_b_u = 0 if self.is_aligned else 4
         # Match RIFT.misc.hyperpipeline_io.build_column_list order:
         # m1..a2z, [eccentricity, [meanPerAno]], [lambda1, lambda2].
         ecc_cols = (ECC_MPA_COLUMNS if self.has_mean_per_ano else ECC_COLUMNS) if self.has_eccentricity else ()
         tidal_cols = TIDAL_COLUMNS if self.has_tides else ()
         self.grid_columns = GRID_COLUMNS + ecc_cols + tidal_cols
-        self.b_uniforms = 4 + len(ecc_cols) + (2 if self.has_tides else 0)
         if tidal_block == "lambda_tilde":
             if not self.has_tides or (self.lambda1_range[0] == self.lambda1_range[1]
                                       and self.lambda2_range[0] == self.lambda2_range[1]):
                 raise ValueError("tidal_block 'lambda_tilde' needs a tidal prior in which lambda1 or lambda2 varies")
             self.a_columns = A_COLUMNS + ("lambda_tilde",)
-            self.a_uniforms = 8
-            self.b_uniforms = 4 + len(ecc_cols) + 1
+            self.a_uniforms = 2 + spin_a_u + 2
+            self.b_uniforms = spin_b_u + len(ecc_cols) + 1
+        else:
+            self.a_uniforms = 2 + spin_a_u
+            self.b_uniforms = spin_b_u + len(ecc_cols) + (2 if self.has_tides else 0)
         self.a_dim = len(self.a_columns)
         # pseudo_pipe ends the eta range just below 0.25, so delta starts just above zero
         self.delta_min = float(np.sqrt(max(0.0, 1.0 - 4.0 * self.eta_range[1])))
@@ -148,12 +162,15 @@ class Box:
         if self.has_tides:
             out["lambda1_range"] = list(self.lambda1_range)
             out["lambda2_range"] = list(self.lambda2_range)
+        if self.spin_prior != "precessing":
+            out["spin_prior"] = self.spin_prior
         return out
 
     @classmethod
     def from_json(cls, d, tidal_block="prior"):
         return cls(d["mc_range"], d["eta_range"], d["chi_max"], lambda1_range=d.get("lambda1_range"),
                    lambda2_range=d.get("lambda2_range"), tidal_block=tidal_block,
+                   spin_prior=d.get("spin_prior", "precessing"),
                    ecc_range=d.get("ecc_range"), ecc_prior=d.get("ecc_prior", "uniform"),
                    use_mean_per_ano=bool(d.get("use_mean_per_ano", False)))
 
@@ -179,12 +196,23 @@ class Box:
             raise ValueError("block A has the columns %s; got %d" % (self.a_columns, a.shape[1]))
         mc, d, s1z, s2z = a.T[:4]
         ok = ((mc > self.mc_range[0]) & (mc < self.mc_range[1]) & (d >= self.delta_min) & (d < self.delta_max)
-              & (np.abs(s1z) < self.chi_max) & (np.abs(s2z) < self.chi_max) & (s1z != 0) & (s2z != 0))
+              & (np.abs(s1z) < self.chi_max) & (np.abs(s2z) < self.chi_max))
+        if self.spin_prior in ("precessing", "aligned-zprior"):
+            ok = ok & (s1z != 0) & (s2z != 0)
         out = np.full(len(a), -np.inf)
         with np.errstate(divide="ignore", invalid="ignore"):
-            val = (np.log(mc / self._mc_norm) - 1.2 * np.log1p(-d * d) - np.log(self._delta_norm)
-                   + np.log(np.log(self.chi_max / np.abs(s1z)) / (2 * self.chi_max))
-                   + np.log(np.log(self.chi_max / np.abs(s2z)) / (2 * self.chi_max)))
+            mass_val = np.log(mc / self._mc_norm) - 1.2 * np.log1p(-d * d) - np.log(self._delta_norm)
+            if self.spin_prior in ("precessing", "aligned-zprior"):
+                spin_val = (np.log(np.log(self.chi_max / np.abs(s1z)) / (2 * self.chi_max))
+                            + np.log(np.log(self.chi_max / np.abs(s2z)) / (2 * self.chi_max)))
+            elif self.spin_prior == "aligned-uniform":
+                spin_val = -2.0 * np.log(2.0 * self.chi_max)
+            else:
+                # precessing-volumetric and aligned-volumetric share marginal p(sz) = 3/(4 R) (1 - (sz/R)^2)
+                spin_val = (2.0 * np.log(0.75 / self.chi_max)
+                            + np.log1p(-(s1z / self.chi_max) ** 2)
+                            + np.log1p(-(s2z / self.chi_max) ** 2))
+            val = mass_val + spin_val
         out[ok] = val[ok]
         if self.a_dim > A_DIM and ok.any():
             out[ok] += self.ln_prior_lambda_tilde(d[ok], a[ok, 4])
@@ -193,12 +221,22 @@ class Box:
     def prior_A(self, u):
         """Block A from the prior.  u: `a_uniforms` uniforms."""
         lo, hi = self.mc_range
-        out = [np.sqrt(lo * lo + u[0] * (hi * hi - lo * lo)),
-               np.interp(u[1], self._delta_cdf, self._delta_grid),
-               self.chi_max * u[2] * (2 * u[3] - 1), self.chi_max * u[4] * (2 * u[5] - 1)]
+        mc = np.sqrt(lo * lo + u[0] * (hi * hi - lo * lo))
+        delta = np.interp(u[1], self._delta_cdf, self._delta_grid)
+        if self.spin_prior == "aligned-uniform":
+            s1z, s2z = self.chi_max * (2 * u[2] - 1), self.chi_max * (2 * u[3] - 1)
+            next_u = 4
+        elif self.spin_prior in ("precessing-volumetric", "aligned-volumetric"):
+            s1z = self.chi_max * (u[2] ** (1.0 / 3.0)) * (2 * u[3] - 1)
+            s2z = self.chi_max * (u[4] ** (1.0 / 3.0)) * (2 * u[5] - 1)
+            next_u = 6
+        else:
+            s1z, s2z = self.chi_max * u[2] * (2 * u[3] - 1), self.chi_max * u[4] * (2 * u[5] - 1)
+            next_u = 6
+        out = [mc, delta, s1z, s2z]
         if self.a_dim > A_DIM:
             _, _, low, a1, a2 = self._tidal_widths(out[1])
-            out.append(low + a1 * u[6] + a2 * u[7])
+            out.append(low + a1 * u[next_u] + a2 * u[next_u + 1])
         return np.array(out)
 
     def draw_B(self, a, u):
@@ -206,13 +244,22 @@ class Box:
         `grid_columns` order, from the prior conditional on block A.  u: (n, `b_uniforms`) uniforms."""
         a, u = np.atleast_2d(a), np.atleast_2d(u)
         n_extra = len(self.grid_columns) - len(GRID_COLUMNS)
-        out = np.empty((len(a), 4 + n_extra))
-        for j, col in ((0, 2), (2, 3)):
-            sz = np.abs(a[:, col])
-            with np.errstate(divide="ignore", invalid="ignore", over="ignore"):
-                out[:, j] = sz * np.sqrt(np.expm1(2.0 * u[:, j] * np.log(self.chi_max / sz)))
-            out[:, j + 1] = 2 * np.pi * u[:, j + 1]
-        col, ui = 4, 4
+        out = np.zeros((len(a), 4 + n_extra))
+        if self.spin_prior == "precessing":
+            for j, scol in ((0, 2), (2, 3)):
+                sz = np.abs(a[:, scol])
+                with np.errstate(divide="ignore", invalid="ignore", over="ignore"):
+                    out[:, j] = sz * np.sqrt(np.expm1(2.0 * u[:, j] * np.log(self.chi_max / sz)))
+                out[:, j + 1] = 2 * np.pi * u[:, j + 1]
+            ui = 4
+        elif self.spin_prior == "precessing-volumetric":
+            for j, scol in ((0, 2), (2, 3)):
+                out[:, j] = np.sqrt(u[:, j] * np.maximum(0.0, self.chi_max ** 2 - a[:, scol] ** 2))
+                out[:, j + 1] = 2 * np.pi * u[:, j + 1]
+            ui = 4
+        else:
+            ui = 0
+        col = 4
         if self.has_eccentricity:
             lo, hi = self.ecc_range
             if self.ecc_prior == "log_uniform":
