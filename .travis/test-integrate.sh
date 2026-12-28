@@ -157,7 +157,7 @@ python -m pytest -q "$_GPUBACKEND_TESTS"
 
 # Remaining samplers and likelihood helpers must also avoid import-bound xpy=xpy_default (#413).
 _BACKEND413_TESTS=MonteCarloMarginalizeCode/Code/test/integrators/test_sampler_instance_backend_413.py
-_BACKEND413_EXPECTED=12
+_BACKEND413_EXPECTED=15
 _BACKEND413_FOUND=$(python -m pytest -q --collect-only "$_BACKEND413_TESTS" 2>/dev/null | grep -c '::' || true)
 if [ "$_BACKEND413_FOUND" -ne "$_BACKEND413_EXPECTED" ]; then
     echo "sampler instance-backend (#413) gate: collected $_BACKEND413_FOUND tests, expected $_BACKEND413_EXPECTED" >&2

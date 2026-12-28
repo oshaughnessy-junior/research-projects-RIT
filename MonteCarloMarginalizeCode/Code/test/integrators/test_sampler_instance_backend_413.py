@@ -12,7 +12,7 @@ still bound ``xpy=xpy_default`` / ``xpy_here=xpy_default`` in their signatures:
 - ``factored_likelihood``: ``DiscreteFactoredLogLikelihoodViaArrayVector``
 - ``vectorized_lal_tools``: all 6 functions
 
-All tests here run unconditionally on CPU and GPU hosts.
+Only the device parity test requires a usable CuPy device.
 """
 import ast
 import inspect
@@ -71,7 +71,7 @@ class _RecordingBackend:
 
 class _BrokenSentinel:
     def __getattr__(self, name):
-        raise AssertionError("import-time xpy_default sentinel was accessed: .%s" % name)
+        raise AssertionError("forbidden backend was accessed: .%s" % name)
 
 
 def test_get_likelihood_threshold_infers_numpy_and_honors_explicit_backend(monkeypatch):
@@ -161,3 +161,55 @@ def test_portfolio_default_weights_works_with_default_xpy(monkeypatch):
     )
     assert np.isclose(np.sum(wt), 1.0)
     assert wt[1] > wt[0]
+
+
+@pytest.mark.parametrize("method", ["integrate_log", "update_sampling_prior_selfish"])
+def test_host_av_keeps_instance_backend_with_conflicting_kwarg(monkeypatch, method):
+    """A shared driver kwarg must not switch just the math on a host AV member."""
+    other = mcsamplerAV.cupy if mcsamplerAV.cupy_ok else _BrokenSentinel()
+    monkeypatch.setattr(mcsamplerAV, "cupy_ok", False)
+    monkeypatch.setattr(mcsamplerAV, "identity_convert", lambda x: x)
+    monkeypatch.setattr(mcsamplerAV, "identity_convert_togpu", lambda x: x)
+    sampler = mcsamplerAV.MCSampler(n_chunk=2000)
+    sampler.xpy = np
+    names = ("a", "b")
+    for name in names:
+        sampler.add_parameter(name, pdf=None, left_limit=0., right_limit=1.,
+                              prior_pdf=np.ones_like, adaptive_sampling=True)
+    sampler.setup()
+
+    def lnL(a, b):
+        return 10. - 20. * ((a - .5)**2 + (b - .5)**2)
+
+    state = np.random.get_state()
+    try:
+        np.random.seed(413)
+        if method == "integrate_log":
+            result = sampler.integrate_log(lnL, *names, xpy=other, nmax=4000,
+                                           n=2000, neff=10, no_protect_names=True)
+            assert np.isfinite(result[0])
+        else:
+            sampler.update_sampling_prior_selfish(lnL, xpy=other)
+            assert 0. < sampler.V < 1.
+    finally:
+        np.random.set_state(state)
+
+
+@pytest.mark.skipif(not mcsamplerAV.cupy_ok, reason="requires a usable CuPy device")
+def test_inferred_device_geometry_and_threshold_match_host():
+    cp = mcsamplerAV.cupy
+    ra, dec, psi = np.random.default_rng(413).uniform(-1., 1., (3, 64))
+    loc = np.array([-2.16e6, -3.83e6, 4.60e6])
+    resp = np.diag([.5, -.5, 0.])
+    for fn, args in [(vlt.TimeDelayFromEarthCenter, (loc, ra, dec)),
+                     (vlt.ComputeDetAMResponse, (resp, ra, dec, psi))]:
+        expected = fn(*args, 4.123, xpy=np)
+        actual = fn(*(cp.asarray(x) for x in args), 4.123)
+        assert isinstance(actual, cp.ndarray)
+        np.testing.assert_allclose(cp.asnumpy(actual), expected, atol=1e-12, rtol=1e-12)
+
+    for values in [np.linspace(-10., 0., 64), np.array([42.])]:
+        expected = mcsamplerAV.get_likelihood_threshold(values, -np.inf, 16, .001)
+        actual = mcsamplerAV.get_likelihood_threshold(cp.asarray(values), -np.inf, 16, .001)
+        np.testing.assert_allclose(actual, expected, atol=1e-12, rtol=1e-12)
+        assert actual[0] < values.max()

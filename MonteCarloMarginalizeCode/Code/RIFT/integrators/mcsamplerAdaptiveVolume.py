@@ -1425,7 +1425,9 @@ class MCSampler(SamplerOutputMixin, object):
       reset_selfish_state(), which mcsamplerPortfolio calls at the start of each pass.
       The carried live set is capped (_cap_selfish_live_set) to bound memory and cost.
        """
-        xpy_here = self.xpy if xpy is None else xpy
+        # Keep xpy for API compatibility. A per-call override would switch the
+        # arithmetic without switching the sampler's draws or live-set transfers.
+        xpy_here = self.xpy
         enforce_bounds=True
 
         # VT specific items
@@ -1974,7 +1976,9 @@ class MCSampler(SamplerOutputMixin, object):
         """
 
 
-        xpy_here = self.xpy if xpy is None else xpy
+        # Keep xpy for API compatibility. A per-call override would switch the
+        # arithmetic without switching the sampler's draws or live-set transfers.
+        xpy_here = self.xpy
 
         # A SECOND integral on the same sampler object (the ILE L0 warm-start rescue) must not
         # inherit the first one's 'integrand'.  integrate() writes that key AFTER integrate_log
