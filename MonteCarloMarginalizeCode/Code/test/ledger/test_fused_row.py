@@ -57,6 +57,9 @@ class HostKernels:
     def lnL(self, *args, shared_doubles):
         self._call(self._lib.draw_lnL, args)
 
+    def distance(self, *args):
+        self._call(self._lib.distance_grid, args)
+
     def host(self, a):
         return a
 
@@ -115,13 +118,13 @@ def world():
     shutil.rmtree(d, ignore_errors=True)
 
 
-def _fused(world, interp="sinc", pregrid=1, half=0.05, rows_per_call=1, prop=None):
+def _fused(world, interp="sinc", pregrid=1, half=0.05, rows_per_call=1, prop=None, bandlimited=False):
     cfg, lut = dict(world[0], time_interp=interp), world[1]
     tv = fl.marginalization_time_grid(half, 1.0 / SRATE, xpy=np)
     w = fl._simps_weights(fl.time_quadrature_rule("simpson", np), len(tv), 1.0 / SRATE, np)
     fr = fused_row.FusedRows(_kernels(), DETS, {d: fl._detector_geometry(d, np) for d in DETS}, cfg, lut, TREF,
                              lal.GreenwichMeanSiderealTime(TREF), tv, 1.0 / SRATE, 1.0 / SRATE / pregrid, w, fl.distMpcRef,
-                             fl.SINC_HALFWIDTH_DEFAULT, rows_per_call=rows_per_call)
+                             fl.SINC_HALFWIDTH_DEFAULT, rows_per_call=rows_per_call, bandlimited=bandlimited)
     prop = prop or _prop()
     fr.set_sky(prop, prop.R, prop.gmst)
     return fr
@@ -194,7 +197,7 @@ def test_fused_lnL_is_the_noloop_likelihood(world, interp, pregrid, half):
 def test_for_backend_carries_the_run_s_settings(world, monkeypatch):
     """Protects: the fused integrator built from a backend uses that backend's settings (Q pregrid, time
     rule, the event's own distance range inside the table's, depth rule) and refuses those it does not
-    implement (a phase-marginalized table, refined time rules).  Oracle: reference (the same backend's
+    implement (a phase-marginalized table, peak-local time).  Oracle: reference (the same backend's
     tiled path at the same draws, to 1e-9 nat, where changing the setting moves ln L by far more); for the
     depth rule, a row far below its reference makes the floor's draws and one at its reference makes all."""
     kernels = _kernels()                            # made first: on a GPU this is the class replaced below
@@ -204,6 +207,7 @@ def test_for_backend_carries_the_run_s_settings(world, monkeypatch):
     seen = {}
     for name, pk, interp, pregrid, rule, cfg in (
             ("plain", raw, "cubic", 1, None, {}), ("pregrid", fine, "cubic", 2, None, {}), ("trapezoid", raw, "cubic", 1, "trapezoid", {}),
+            ("bandlimited", raw, "cubic", 1, "bandlimited", {}),
             ("distance", raw, "cubic", 1, "simpson", dict(d_min=200.0, d_max=700.0))):
         be = _tiled(world, interp, pregrid, **cfg)
         be._time_quadrature = rule
@@ -214,7 +218,7 @@ def test_for_backend_carries_the_run_s_settings(world, monkeypatch):
         seen[name] = np.where(fin, want, 0.0)
     assert all(np.max(np.abs(seen[k] - seen["plain"])) > 1e-4 for k in ("trapezoid", "distance"))
 
-    for attr, val in (("_phase_marginalization", True), ("_time_quadrature", "bandlimited"), ("_time_quadrature", "peak-local")):
+    for attr, val in (("_phase_marginalization", True), ("_time_quadrature", "peak-local")):
         be = _tiled(world, "cubic")
         setattr(be, attr, val)
         with pytest.raises(ValueError, match="fail-closed"):
@@ -480,3 +484,64 @@ def test_kept_extrinsic_draws_follow_the_row_weights(world):
     w = np.exp(ln[0] + lw[0] - np.max(ln[0] + lw[0]))
     x, y = np.cos(fr.k.host(ang)[:, 3]), np.cos(s["incl"])
     assert abs(y.mean() - np.sum(w * x) / w.sum()) < 4.0 * y.std() / math.sqrt(4000)
+
+
+def test_bandlimited_sinc_matches_noloop_and_replays(world):
+    """Compare the same angles against NoLoop. A fixed-grid substitution must fail.
+    The same row must replay exactly alone and across the four-row batch boundary."""
+    from RIFT.likelihood import time_marginalization_quadrature as tq
+
+    fr = _fused(world, bandlimited=True)
+    packs = [_packed(i) for i in range(5)]
+    ang = _angles(256, 11)
+    be = _tiled(world, "sinc")
+    coarse = _tiled_lnL(be, packs[0], ang)
+    be._time_quadrature = "bandlimited"
+    want = _tiled_lnL(be, packs[0], ang)
+    got = _given(fr, packs[0], ang)
+    assert tq.last_report()["n_refined_rows"] > 0
+    assert np.max(np.abs(want[np.isfinite(want)] - coarse[np.isfinite(want)])) > 1e-4
+    np.testing.assert_allclose(got, want, rtol=0, atol=1e-9, equal_nan=False)
+    seeds = list(range(11, 16))
+    alone = [_rows(fr, [pk], [seed], 129)[0] for pk, seed in zip(packs, seeds)]
+    assert _rows(fr, packs, seeds, 129) == alone
+    assert _rows(fr, packs[::-1], seeds[::-1], 129) == alone[::-1]
+
+
+def test_bandlimited_target_extension_bounds_work_and_keeps_tile(world, monkeypatch):
+    """A large target-sigma tile must not allocate the whole draw-by-time matrix.
+    Subdivision must preserve the draw indices, tile reduction and stop decision."""
+    fr = _fused(world, bandlimited=True)
+    pk = _packed(11)
+    tile = 129
+    evaluate = fr.evaluate
+    calls = []
+
+    def record(up, seeds, i0, n, **kwargs):
+        calls.append((i0, n))
+        return evaluate(up, seeds, i0, n, **kwargs)
+
+    monkeypatch.setattr(fr, "evaluate", record)
+    monkeypatch.setattr(fused_row, "BANDLIMITED_DRAWS", 64)
+    state = fr.begin([pk], [37], tile)[0]
+    got = fr.finish(state, 3 * tile, tile, stop=lambda sw, sw2, m, n: n == 2 * tile)
+    assert calls == [(0, 64), (64, 64), (128, 1), (129, 64), (193, 64), (257, 1)]
+    expected = _rows(fr, [pk], [37], 2 * tile, tile)[0]
+    np.testing.assert_allclose(got, expected, rtol=1e-12, atol=1e-12)
+
+
+def test_bandlimited_pregrid_and_kept_correlations(world):
+    """Exercise a long, partly zero-extended window and a refined Q grid.
+    Conditional reconstruction must receive the original samples, without quadrature."""
+    raw = _packed(17)
+    fine = {d: (np.ascontiguousarray(fl.build_reflected_q_pregrid(v[0].T, factor=2, xpy=np)[0].T), *v[1:])
+            for d, v in raw.items()}
+    ang = _angles(33, 9)
+    be = _tiled(world, "cubic", 2, half=0.32)
+    be._time_quadrature = "bandlimited"
+    fr = _fused(world, "cubic", 2, half=0.32, bandlimited=True)
+    np.testing.assert_allclose(_given(fr, fine, ang), _tiled_lnL(be, fine, ang), rtol=0, atol=1e-9, equal_nan=False)
+    fixed = _fused(world, "cubic", 2, half=0.32)
+    slots = dict(zip(("ra", "dec", "phiorb", "incl", "psi"), ang.T))
+    for x, y in zip(fr.kappa_rho(fr.upload([fine]), [slots]), fixed.kappa_rho(fixed.upload([fine]), [slots])):
+        np.testing.assert_array_equal(fr.k.host(x), fixed.k.host(y))
