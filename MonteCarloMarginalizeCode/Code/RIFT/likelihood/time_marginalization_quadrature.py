@@ -1235,7 +1235,9 @@ def draw_piecewise_linear_log_posterior(lnL_t, dx, t0=0.0,
 def time_marginalize_bandlimited(kappa, rho_sq, deltaT, loglikelihood,
                                  phase_marginalization=False, simps=None,
                                  lnL_coarse=None, return_time_draw=False,
-                                 draw_uniforms=None, t0=0.0, xpy=np):
+                                 draw_uniforms=None, t0=0.0, xpy=np,
+                                 min_refine_lnL=None,
+                                 refine_floor_delta_lnL=None):
     """``log \\int dt exp(lnL(t))`` with the time grid refined to the integrand.
 
     Parameters
@@ -1271,6 +1273,17 @@ def time_marginalize_bandlimited(kappa, rho_sq, deltaT, loglikelihood,
         numpy's global RNG, matching the batch driver's ``--seed`` behavior.
     t0 : float, optional
         Time of the first coarse knot; returned draws are in this coordinate.
+    min_refine_lnL : float, optional
+        Opt-in selective pruning threshold (batch-size- and replay-invariant).
+        A row whose conservative continuous-peak upper bound
+        ``max_t(lnL_coarse) + 0.25 * (deltaT / sigma_t)**2`` falls strictly
+        below ``min_refine_lnL`` skips dense FFT refinement and keeps its
+        coarse Simpson integral.  Rows with non-finite or non-positive
+        ``sigma_t`` are never pruned.  Default ``None`` disables pruning.
+    refine_floor_delta_lnL : float, optional
+        Mutually exclusive convenience threshold: sets ``min_refine_lnL`` to
+        ``max_finite(lnL_coarse) - refine_floor_delta_lnL`` for this call.
+        Must be finite and strictly positive.  Default ``None`` disables pruning.
 
     Returns
     -------
@@ -1278,6 +1291,23 @@ def time_marginalize_bandlimited(kappa, rho_sq, deltaT, loglikelihood,
         With ``return_time_draw=True``, returns
         ``(lnL, time_draw, lnL_at_draw)``.
     """
+    if min_refine_lnL is not None and refine_floor_delta_lnL is not None:
+        raise ValueError(
+            "min_refine_lnL and refine_floor_delta_lnL are mutually exclusive"
+        )
+    if min_refine_lnL is not None:
+        min_refine_lnL = float(min_refine_lnL)
+        if not np.isfinite(min_refine_lnL):
+            raise ValueError(
+                f"min_refine_lnL must be finite, got {min_refine_lnL!r}"
+            )
+    if refine_floor_delta_lnL is not None:
+        refine_floor_delta_lnL = float(refine_floor_delta_lnL)
+        if not np.isfinite(refine_floor_delta_lnL) or refine_floor_delta_lnL <= 0.0:
+            raise ValueError(
+                f"refine_floor_delta_lnL must be finite and positive, got {refine_floor_delta_lnL!r}"
+            )
+
     simps = _default_simps(simps, xpy)
 
     kappa = xpy.asarray(kappa)
@@ -1313,6 +1343,28 @@ def time_marginalize_bandlimited(kappa, rho_sq, deltaT, loglikelihood,
     # Simpson's 5e-6 the other way -- so this trades nothing measurable for an
     # auditable claim.)
     refined = has_peak & (factors > 1)
+
+    eff_min_refine = min_refine_lnL
+    if refine_floor_delta_lnL is not None:
+        finite_coarse = xpy.isfinite(lnL_coarse)
+        if bool(xpy.any(finite_coarse)):
+            batch_max = float(xpy.max(xpy.where(finite_coarse, lnL_coarse, -np.inf)))
+            eff_min_refine = batch_max - refine_floor_delta_lnL
+
+    pruned = xpy.zeros((n_rows,), dtype=bool)
+    if eff_min_refine is not None and bool(xpy.any(refined)):
+        finite_coarse = xpy.isfinite(lnL_coarse)
+        row_max = xpy.max(xpy.where(finite_coarse, lnL_coarse, -np.inf), axis=-1)
+        # Conservative upper bound on worst-case sub-sample peak miss between
+        # coarse knots: a Gaussian peak centered at midpoint deltaT/2 misses
+        # 0.125 * (deltaT / sigma)**2; we double that margin to 0.25 * (deltaT / sigma)**2
+        # so sharp high-SNR peaks that fell off-grid are automatically protected.
+        good_sigma = xpy.isfinite(sigma) & (sigma > 0.0)
+        safe_sigma = xpy.where(good_sigma, sigma, 1.0)
+        miss_bound = xpy.where(good_sigma, 0.25 * (deltaT / safe_sigma) ** 2, np.inf)
+        peak_upper = row_max + miss_bound
+        pruned = refined & (peak_upper < float(eff_min_refine))
+        refined = refined & (~pruned)
 
     # Do not pay for the historical coarse-grid integral on rows that we already
     # know will be overwritten by the dense reconstruction below.  In ordinary
@@ -1399,6 +1451,7 @@ def time_marginalize_bandlimited(kappa, rho_sq, deltaT, loglikelihood,
         n_unmeasurable_rows=int(xpy.sum(unmeasurable)),
         n_flat_rows=int(xpy.sum(flat)),
         n_refined_rows=int(xpy.sum(refined)),
+        n_pruned_rows=int(xpy.sum(pruned)),
         cpu_fft_workers=(_cpu_fft_workers() if xpy is np else None),
         **transform_report
     )

@@ -51,8 +51,10 @@ _LOG_4PI = float(math.log(4.0 * math.pi))
 # so the tile size changes the rows.  An engine.json key (bin/rift-run --resident-cupy-tile).
 CUPY_DEFAULTS = {"cupy_tile": 4096, "sky_refit": "once", "target_sigma": None, "target_min_draws": None,
                  "target_depth": None, "target_unreferenced": None, "extrinsic_draws": None,
-                 "time_quadrature": None, "precompute": None, "hetero_ref_row": None, "hetero_n_bins": None,
-                 "hetero_n_refs": None, "extrinsic_method": None, "integrator": None, "fused_rows": None}
+                 "time_quadrature": None, "bandlimited_prune_nats": None, "precompute": None,
+                 "hetero_ref_row": None, "hetero_n_bins": None, "hetero_n_refs": None,
+                 "extrinsic_method": None, "integrator": None, "fused_rows": None}
+BANDLIMITED_PRUNE_NATS_MIN = 20.0
 # Replacements for RIFT's row precompute (None: RIFT's own, PrecomputeLikelihoodTerms).
 PRECOMPUTE_CHOICES = ("heterodyne", "lean", "heterodyne-modes")
 HETERO_N_BINS_DEFAULT = 5000
@@ -230,13 +232,15 @@ def cupy_settings(meta: dict[str, Any] | None, first_start: bool = False) -> dic
         if isinstance(n_rows, bool) or float(n_rows) != int(float(n_rows)) or int(float(n_rows)) < 1:
             raise ValueError(f"fused_rows must be a positive integer, got {n_rows!r} (fail-closed)")
         n_rows = int(float(n_rows))
+    tq = _validate_time_quadrature(meta.get("time_quadrature"))
+    prune_nats = _validate_bandlimited_prune_nats(meta.get("bandlimited_prune_nats"), integ, tq)
     return {"integrator": integ, "fused_rows": n_rows, "precompute": pre, "hetero_ref_row": ref, "hetero_n_bins": nb,
             "hetero_n_refs": n_refs, "cupy_tile": int(float(val)), "sky_refit": str(refit),
             "target_sigma": None if tgt is None else float(tgt), "target_min_draws": mind,
             "target_depth": None if depth is None else float(depth), "target_unreferenced": unref,
             "extrinsic_draws": validate_draws(meta.get("extrinsic_draws")),
             "extrinsic_method": _validate_extrinsic_method(meta.get("extrinsic_method"), meta.get("extrinsic_draws")),
-            "time_quadrature": _validate_time_quadrature(meta.get("time_quadrature"))}
+            "time_quadrature": tq, "bandlimited_prune_nats": prune_nats}
 
 
 def _validate_extrinsic_method(val, draws):
@@ -255,6 +259,22 @@ def _validate_time_quadrature(val):
     if val not in TIME_QUADRATURE_CHOICES:
         raise ValueError(f"time_quadrature must be one of {TIME_QUADRATURE_CHOICES} or None, got {val!r} (fail-closed)")
     return str(val)
+
+
+def _validate_bandlimited_prune_nats(val, integrator, time_quadrature):
+    if val is None:
+        return None
+    if isinstance(val, bool):
+        raise ValueError(f"bandlimited_prune_nats must be a finite number >= {BANDLIMITED_PRUNE_NATS_MIN:g}, got {val!r} (fail-closed)")
+    try:
+        out = float(val)
+    except (TypeError, ValueError):
+        raise ValueError(f"bandlimited_prune_nats must be a finite number >= {BANDLIMITED_PRUNE_NATS_MIN:g}, got {val!r} (fail-closed)") from None
+    if not math.isfinite(out) or out < BANDLIMITED_PRUNE_NATS_MIN:
+        raise ValueError(f"bandlimited_prune_nats must be finite and at least {BANDLIMITED_PRUNE_NATS_MIN:g}, got {val!r} (fail-closed)")
+    if integrator != "fused" or time_quadrature != "bandlimited":
+        raise ValueError("bandlimited_prune_nats requires integrator 'fused' and time_quadrature 'bandlimited' (fail-closed)")
+    return out
 
 
 
@@ -623,7 +643,10 @@ class CupyNoLoop2DSkyBackend(ResidentBackend):
         if cupy_settings(self._meta)["integrator"] == "fused":
             if self._sky_proposal_mode != "network-2d":
                 raise ValueError("integrator 'fused' needs the 2D sky proposal (fail-closed)")
-            self._fused = fused_row.for_backend(self, lut, cupy_settings(self._meta)["fused_rows"])
+            _cs = cupy_settings(self._meta)
+            self._fused = fused_row.for_backend(
+                self, lut, _cs["fused_rows"],
+                bandlimited_prune_nats=_cs["bandlimited_prune_nats"])
 
         if self._sky_proposal_mode == "none":
             import RIFT.integrators.mcsamplerAdaptiveVolume as mcsamplerAV
