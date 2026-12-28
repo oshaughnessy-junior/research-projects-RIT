@@ -168,6 +168,7 @@ def test_host_av_keeps_instance_backend_with_conflicting_kwarg(monkeypatch, meth
     """A shared driver kwarg must not switch just the math on a host AV member."""
     other = mcsamplerAV.cupy if mcsamplerAV.cupy_ok else _BrokenSentinel()
     monkeypatch.setattr(mcsamplerAV, "cupy_ok", False)
+    monkeypatch.setattr(mcsamplerAV, "xpy_default", np)
     monkeypatch.setattr(mcsamplerAV, "identity_convert", lambda x: x)
     monkeypatch.setattr(mcsamplerAV, "identity_convert_togpu", lambda x: x)
     sampler = mcsamplerAV.MCSampler(n_chunk=2000)
