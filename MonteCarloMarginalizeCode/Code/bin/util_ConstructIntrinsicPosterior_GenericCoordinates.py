@@ -256,7 +256,7 @@ parser.add_argument("--use-precessing",action='store_true')
 parser.add_argument("--lnL-downscale-factor",type=float,default=None,help="Multiply log likelihood by this number.  Intended for early stages of iterative analyses. Broadens the posterior. Assumes lnL is usual scale. Applied by MULTIPLYING INPUT DATA BY THIS FACTOR, before anything else applied.  Note also applied BEFORE MANUAL OFFSETS")
 parser.add_argument("--integrate-prior", action='store_true', help="Replace the fitted likelihood by L=1 while retaining the configured CIP prior, bounds, coordinate Jacobians, and post-integration prior corrections. Intended for an independent prior-normalization run used to report Bayes factors.")
 parser.add_argument("--lnL-shift-prevent-overflow",default=None,type=float,help="Define this quantity to be a large positive number to avoid overflows. Note that we do *not* define this dynamically based on sample values, to insure reproducibility and comparable integral results. BEWARE: If you shift the result to be below zero, because the GP relaxes to 0, you will get crazy answers.")
-parser.add_argument("--lnL-protect-overflow",action='store_true',help="Before fitting, subtract lnLmax - 100.  Add this quantity back at the end.")
+parser.add_argument("--lnL-protect-overflow",action='store_true',help="Before fitting, subtract lnLmax - 100 (lnLmax = largest input lnL inside the sampled ranges).  Add this quantity back at the end.  No effect if lnLmax<100, or if the integrator works in lnL (AV, NFlow, portfolio, or --internal-use-lnL). With --lnL-shift-prevent-overflow, the larger shift is used.")
 parser.add_argument("--lnL-offset",type=float,default=np.inf,help="lnL offset. ONLY POINTS within lnLmax - lnLoffset are used in the calculation!  VERY IMPORTANT - default value chosen to include all points, not viable for production with some fit techniques like gp")
 parser.add_argument("--lnL-offset-n-random",type=int,default=0,help="Add this many random points past the threshold")
 parser.add_argument("--lnL-cut",type=float,default=None,help="lnL cut [MANUAL]. Remove points below this likelihood value from consideration.  Generally should not use")
@@ -1758,7 +1758,7 @@ def fit_quadratic_alt(x,y,y_err=None,x0=None,symmetry_list=None,verbose=False,ha
     the_quadratic_results = BayesianLeastSquares.fit_quadratic( x, y,gamma_x=gamma_x,verbose=verbose,hard_regularize_negative=hard_regularize_negative)#x0=None)#x0_val_here)
     peak_val_est, best_val_est, my_fisher_est, linear_term_est,fn_estimate = the_quadratic_results
 
-    np.savetxt("lnL_peakval.dat",[peak_val_est])   # generally not very useful
+    np.savetxt("lnL_peakval.dat",[peak_val_est+lnL_shift])   # generally not very useful
     np.savetxt("lnL_bestpt.dat",best_val_est)  
     np.savetxt("lnL_gamma.dat",my_fisher_est,header=' '.join(coord_names))
         
@@ -2026,13 +2026,15 @@ def fit_gp(x,y,x0=None,symmetry_list=None,y_errors=None,hypercube_rescale=False,
         my_gp=joblib.load(opts.fit_load_gp)
         if getattr(my_gp, "rift_matern_provenance", {}).get("recipe") == "projected Matern5/2":
             raise ValueError("Reload projected means with --fit-method gp-matern to restore coordinates and lnL shift")
+        # Return this run's shifted lnL.  A pickle without the record predates it, when only the static shift existed.
+        prediction_offset = float(getattr(my_gp, "rift_lnL_shift", opts.lnL_shift_prevent_overflow or 0.)) - lnL_shift
         if opts.gp_predict_backend == "cupy":
             from RIFT.interpolators.cached_matern_gp import from_sklearn
             my_gp = from_sklearn(my_gp, backend="cupy", batch_size=opts.gp_predict_batch_size)
             print(" Cached CUDA Matérn GP means: float64, prediction batch ", opts.gp_predict_batch_size)
         if opts.protect_coordinate_conversions:
-            return lalsimutils.RangeProtectReduce(lambda x: my_gp.predict(x), -np.inf)
-        return lambda x:my_gp.predict(x)
+            return lalsimutils.RangeProtectReduce(lambda x: my_gp.predict(x)+prediction_offset, -np.inf)
+        return lambda x:my_gp.predict(x)+prediction_offset
 
     # Amplitude: 
     #   - We are fitting lnL.  
@@ -2091,6 +2093,7 @@ def fit_gp(x,y,x0=None,symmetry_list=None,y_errors=None,hypercube_rescale=False,
 
         if opts.fit_save_gp:
             print(" Attempting to save fit ", opts.fit_save_gp+".pkl")
+            gp.rift_lnL_shift = float(lnL_shift)
             joblib.dump(gp,opts.fit_save_gp+".pkl")
         
         if not (opts.fit_uncertainty_added):
@@ -3120,6 +3123,49 @@ elif sum(indx_ok) < 5*len(X[0])**2: # and max_lnL > 30:
     # Reset indx_ok, so it operates correctly later
     indx_ok = np.ones(len(Y), dtype=bool)
 X_raw = X.copy()
+
+if opts.lnL_protect_overflow and not opts.integrate_prior:
+    # Dynamic sibling of --lnL-shift-prevent-overflow.  Set before any fit, so every use of lnL_shift below sees it.
+    if opts.internal_use_lnL and opts.sampler_method == 'adaptive_cartesian':
+        # mcsampler ignores use_lnL and integrates lnL as if it were L; shifting lnL cannot repair that.
+        print(" WARNING: --lnL-protect-overflow not applied.  --sampler-method adaptive_cartesian does NOT support --internal-use-lnL and its result is WRONG: use AV, GMM or adaptive_cartesian_gpu ")
+    elif opts.internal_use_lnL or opts.sampler_method in ('AV', 'NFlow', 'portfolio'):
+        # These integrate lnL (the last three force internal_use_lnL further down): nothing can overflow, and
+        # a shift would only move a zero-mean GP's targets toward 0.
+        print(" --lnL-protect-overflow: not needed, the integrator works in lnL ")
+    elif (opts.fit_load_quadratic is not None or opts.fit_method == 'kde'
+            or (opts.fit_method.startswith('gp-jax') and (opts.fit_load_gp or opts.fit_save_jax))):
+        # The fit does not follow an additive shift of Y: a stored quadratic ignores Y, kde scales
+        # with lnLmax and needs Y>0, and jax exports do not record their shift.
+        print(" WARNING: --lnL-protect-overflow has no effect with this fit; to avoid overflow use --sampler-method AV, or GMM or adaptive_cartesian_gpu with --internal-use-lnL ")
+    else:
+        # Only rows the sampler can reach set the scale: a high row outside its box would push the peak below 0.
+        # The 1% margin keeps rows on an edge the ranges just exclude (equal mass).  Skipped: periodic angles
+        # (branch convention) and coordinates whose limits come from the data.
+        in_box = np.ones(len(Y), dtype=bool)
+        for indx, p in enumerate(low_level_coord_names):
+            if (p in opts.parameter_implied or p not in prior_range_map or p in lalsimutils.periodic_params
+                    or p in ('ordering', 'mu1', 'mu2', 'ln_mu1')):
+                continue
+            range_here = prior_range_map[p]
+            if p == 'mc' and opts.mc_range:
+                range_here = eval(opts.mc_range)
+            if p == 'mtot' and opts.mtot_range:
+                range_here = eval(opts.mtot_range)
+            if p in ('mc', 'mtot', 'm1', 'm2') and opts.source_redshift>0:
+                range_here = np.array(range_here)*(1+opts.source_redshift)   # limits are source frame, rows detector frame
+            margin = 0.01*(range_here[1]-range_here[0])
+            vals = dat_out_low_level_coord_names[:,indx]
+            in_box = in_box & (vals >= range_here[0]-margin) & (vals <= range_here[1]+margin)
+        if np.any(in_box):
+            Y_top = np.sort(Y[in_box])[-10:]
+            lnL_shift = max(lnL_shift, float(Y_top[-1]) - 100.)
+            if Y_top[-1] - np.median(Y_top) > 100:
+                # The shift leaves the peak at 100, so then most of the best rows are fit below 0.
+                print(" WARNING: --lnL-protect-overflow: SUSPECT OUTLIER.  The largest lnL {} is {} above the median of the best {} rows in the sampled ranges.  If it is spurious, this shift hides the true peak and the result is WRONG.  Check that row, or use --sampler-method AV, or GMM or adaptive_cartesian_gpu with --internal-use-lnL ".format(Y_top[-1], Y_top[-1]-np.median(Y_top), len(Y_top)))
+        else:
+            print(" WARNING: --lnL-protect-overflow has no effect: no input row lies inside the sampled ranges ")
+    print(" --lnL-protect-overflow: max lnL ", max_lnL, " lnL_shift ", lnL_shift)
 
 my_fit= None
 if opts.integrate_prior:
@@ -4363,7 +4409,8 @@ else:
 if supplemental_ln_likelihood_offset_fn and not opts.integrate_prior:
     supplemental_ln_likelihood_offset = float(supplemental_ln_likelihood_offset_fn())
     print(" EXTERNAL SUPPLEMENTARY LIKELIHOOD FACTOR : restoring offset {} in reported lnL/evidence ".format(supplemental_ln_likelihood_offset))
-ln_integrand_value_absolute = ln_integrand_value + supplemental_ln_likelihood_offset
+# lnL_shift was subtracted before the fit: restored here, once, for every evidence file.
+ln_integrand_value_absolute = ln_integrand_value + supplemental_ln_likelihood_offset + lnL_shift
 sigma_integral = relative_mc_error(res, var, log_space=opts.internal_use_lnL)
 
 # Opt-in Kish acceptance uses the selected integration statistic.  The native
@@ -4475,9 +4522,9 @@ if cip_acceptance_neff < opts.n_eff:
 # Save result -- needed for odds ratios, etc.
 #   Warning: integral_result.dat uses *original* prior, before any reweighting
 if opts.chunk_save:
-    _chunk_dat.append(ln_integrand_value_absolute+lnL_shift)   # written once, after the row loop
+    _chunk_dat.append(ln_integrand_value_absolute)   # written once, after the row loop
 elif not opts.save_hyperfile_only:
-    np.savetxt(opts.fname_output_integral+".dat", [ln_integrand_value_absolute+lnL_shift])
+    np.savetxt(opts.fname_output_integral+".dat", [ln_integrand_value_absolute])
 
 
 
@@ -5139,8 +5186,8 @@ np.savetxt(opts.fname_output_samples+"+annotation_export.dat", [[opts.n_output_s
 # Absolute lnL for every exported product.  Same correction as for the evidence above, and needed
 # for the same reason: the exported lnL column, the _lnL.dat sidecar and best_point_by_lnL_value.dat
 # are all read as absolute lnL by the next stage, so a plugin's internal centring must not reach
-# them.  Adds 0.0 unless a supplementary-likelihood plugin reported an offset.
-lnL_list = np.array(lnL_list,dtype=internal_dtype) + supplemental_ln_likelihood_offset
+# them.  Adds 0.0 unless a supplementary-likelihood plugin reported an offset.  lnL_shift likewise.
+lnL_list = np.array(lnL_list,dtype=internal_dtype) + supplemental_ln_likelihood_offset + lnL_shift
 if eos_affine_central and opts.eos_branch_prior == "mass-per-branch":
     # Branch multiplicity is a prior measure; exported lnL is the physical event likelihood.
     lnL_list -= np.log(np.prod(np.asarray(eos_branch_list, dtype=float)[:, 2:], axis=1))
@@ -5175,7 +5222,7 @@ if opts.internal_puff_grid and not opts.integrate_prior:
                 or opts.fit_uncertainty_added or _extra_fit_names):
             raise ValueError("targeted puff requires vacuum BBH likelihoods without extra factors")
         freeze(opts.fname_output_samples + (".dat" if _use_hpip else ".xml.gz"),
-               lnL_list[:n_output_size], lnL_shift, opts.lnL_downscale_factor or 1.)
+               lnL_list[:n_output_size], 0., opts.lnL_downscale_factor or 1.)   # lnL_shift already restored
 np.savetxt(opts.fname_output_samples+"_lnL.dat", lnL_list)
 if eos_affine_central:
     # sim_inspiral XML has no branch column: sidecar aligned row-for-row with the XML export.
