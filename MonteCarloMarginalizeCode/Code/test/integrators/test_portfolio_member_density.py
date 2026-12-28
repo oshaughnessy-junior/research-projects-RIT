@@ -44,6 +44,8 @@ import RIFT.integrators.mcsamplerAdaptiveVolume as mcsamplerAV
 import RIFT.integrators.mcsamplerEnsemble as mcsamplerGMM
 import RIFT.integrators.mcsamplerPortfolio as mcsamplerPortfolio
 
+_trapz = getattr(np, 'trapezoid', None) or np.trapz   # numpy 2.4 removed trapz
+
 # a genuinely non-square box, so nothing here can be satisfied by tuning to V = 4
 BOX = ((-1.0, 3.0), (-2.0, 0.5))
 V_BOX = (BOX[0][1] - BOX[0][0]) * (BOX[1][1] - BOX[1][0])    # 10.0
@@ -164,7 +166,7 @@ def test_gpu_sampling_density_integrates_to_one():
     yg = np.linspace(BOX[1][0], BOX[1][1], ny)
     XX, YY = np.meshgrid(xg, yg, indexing="ij")
     q = s.sampling_density(np.column_stack([XX.ravel(), YY.ravel()])).reshape(nx, ny)
-    total = np.trapz(np.trapz(q, yg, axis=1), xg)
+    total = _trapz(_trapz(q, yg, axis=1), xg)
     assert np.isclose(total, 1.0, rtol=1e-5), \
         "mcsamplerGPU.sampling_density integrates to %r over its own box, not 1" % total
 
@@ -401,8 +403,8 @@ def test_sampling_density_works_in_one_dimension():
     xg = np.linspace(lo, hi, 20001)
     q = s.sampling_density(xg.reshape(-1, 1))
     assert q is not None, "sampling_density returned None for a 1-D sampler"
-    assert np.isclose(np.trapz(q, xg), 1.0, rtol=1e-5), \
-        "1-D sampling_density integrates to %r, not 1" % float(np.trapz(q, xg))
+    assert np.isclose(_trapz(q, xg), 1.0, rtol=1e-5), \
+        "1-D sampling_density integrates to %r, not 1" % float(_trapz(q, xg))
     p_s, _, rv = s.draw_simplified(4000, "xx")
     assert np.allclose(np.asarray(p_s, dtype=float),
                        s.sampling_density(np.asarray(rv, dtype=float).reshape(-1, 1)), rtol=1e-8)
@@ -435,7 +437,7 @@ def test_supplied_cdf_inv_with_unnormalized_pdf_is_the_known_hole():
     assert np.isclose(float(s._pdf_norm["xx"]), 1.0), \
         "_pdf_norm was populated after all; this hole may be closed and the test should change"
     xg = np.linspace(lo, hi, 20001)
-    total = float(np.trapz(s.sampling_density(xg.reshape(-1, 1)), xg))
+    total = float(_trapz(s.sampling_density(xg.reshape(-1, 1)), xg))
     assert np.isclose(total, hi - lo, rtol=1e-5), \
         "supplied-cdf_inv sampling_density integrates to %r; expected the caller's pdf mass %r" % (
             total, hi - lo)

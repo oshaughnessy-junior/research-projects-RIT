@@ -485,7 +485,7 @@ class WeightedGMM(BaseEstimator):
                 'GMM estimation with %s components, but got only %s samples' %
                 (self.n_components, X.shape[0]))
 
-        max_log_prob = -np.infty
+        max_log_prob = -np.inf
 
         if self.verbose > 0:
             print('Expectation-maximization algorithm started.')

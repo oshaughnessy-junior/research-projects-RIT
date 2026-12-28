@@ -5,6 +5,8 @@ from scipy.integrate import quad
 
 from RIFT.interpolators.dslice_amplitude_model import DistanceAmplitudeModel, fit_point, log_model
 
+_trapz = getattr(np, 'trapezoid', None) or np.trapz   # numpy 2.4 removed trapz
+
 
 def test_closed_form_matches_quadrature_including_deep_tails():
     R, us, fm = 40.0, 1 / 3000.0, 0.4
@@ -74,7 +76,7 @@ def test_decomposition_makes_the_intrinsic_marginal_the_interpolated_M():
     x0 = 0.1
     dg = np.linspace(500, 10000, 4000)
     lnl = m.predict(np.column_stack([np.full(len(dg), x0), dg]))
-    marg = np.log(np.trapz(np.exp(lnl) * dg ** 2, dg))
+    marg = np.log(_trapz(np.exp(lnl) * dg ** 2, dg))
     M = m.rf.predict(np.array([[x0]]))[0, 3]
     assert abs(marg - M) < 0.02, (marg, M)
 
@@ -273,7 +275,7 @@ def test_normalization_grid_refines_for_narrow_distance_peaks():
         dg = np.linspace(1.0, 2000.0, 400000)
         lnl = m.predict(np.column_stack([np.full(len(dg), x0), dg]))
         top = lnl.max()
-        marg = top + np.log(np.trapz(np.exp(lnl - top) * dg ** 2, dg))
+        marg = top + np.log(_trapz(np.exp(lnl - top) * dg ** 2, dg))
         assert abs(marg - m.rf.predict(np.array([[x0]]))[0, 3]) < 0.05, (x0, marg)
 
 
