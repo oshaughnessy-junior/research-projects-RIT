@@ -88,7 +88,7 @@ python -m pytest -q "$_CIP_MULTIROW_TESTS"
 # closed form, for each sampler, and adaptive_cartesian on precessing coordinates (~45 s).
 _CIP_REWEIGHT_TESTS=MonteCarloMarginalizeCode/Code/test/test_cip_reweighted_evidence.py
 # Raise EXPECTED by RUNNING collection, never by arithmetic.
-_CIP_REWEIGHT_EXPECTED=11
+_CIP_REWEIGHT_EXPECTED=13
 _CIP_REWEIGHT_FOUND=$(python -m pytest -q --collect-only "$_CIP_REWEIGHT_TESTS" 2>/dev/null | grep -c '::' || true)
 if [ "$_CIP_REWEIGHT_FOUND" -ne "$_CIP_REWEIGHT_EXPECTED" ]; then
     echo "cip-reweighted-evidence gate: collected $_CIP_REWEIGHT_FOUND tests, expected $_CIP_REWEIGHT_EXPECTED" >&2

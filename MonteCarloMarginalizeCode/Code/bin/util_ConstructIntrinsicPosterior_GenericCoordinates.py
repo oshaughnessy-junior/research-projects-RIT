@@ -530,6 +530,8 @@ lnL_shift = 0
 lnL_default_large_negative = -500
 if opts.lnL_shift_prevent_overflow:
     lnL_shift  = opts.lnL_shift_prevent_overflow
+if opts.integrate_prior and opts.sampler_method == 'adaptive_cartesian':
+    opts.internal_use_lnL = False   # no lnL mode: it would integrate lnL=0 and stop with "no contribution"
 if opts.integrate_prior:
     # No fitted likelihood is evaluated in this mode, so no likelihood-scale
     # shift or supplementary-likelihood constant belongs in the result.
@@ -4352,6 +4354,16 @@ if opts.internal_use_lnL:  # eg, AV integrator, etc
     ln_integrand_value = res
 else:
     ln_integrand_value = np.log(res)
+sigma_integral = relative_mc_error(res, var, log_space=opts.internal_use_lnL)
+if opts.internal_use_lnL and opts.sampler_method == 'adaptive_cartesian':
+    # This sampler has no lnL mode: it integrated lnL itself, so res is not ln Z (and neff describes
+    # lnL, not L).  Its rows are sound; the ones it dropped have the lowest lnL.
+    print(" WARNING: adaptive_cartesian has no --internal-use-lnL mode.  ln Z is rebuilt from its samples; n_eff is not that of the posterior.  Prefer AV or GMM. ")
+    ln_wt = np.array(sampler._rvs["integrand"] + np.log(sampler._rvs["joint_prior"]) - np.log(sampler._rvs["joint_s_prior"]), dtype=float)
+    wt = np.exp(ln_wt - np.max(ln_wt))
+    ln_integrand_value = np.max(ln_wt) + np.log(np.sum(wt)/sampler.ntotal)
+    sigma_integral = np.sqrt(max(np.sum(wt**2)/np.sum(wt)**2 - 1./sampler.ntotal, 0))
+    del ln_wt, wt
 
 # Absolute scale of everything reported below.  A supplementary-likelihood plugin may subtract a
 # constant from its own lnL to keep the exponentiated integrand in float64 range (see the
@@ -4364,7 +4376,6 @@ if supplemental_ln_likelihood_offset_fn and not opts.integrate_prior:
     supplemental_ln_likelihood_offset = float(supplemental_ln_likelihood_offset_fn())
     print(" EXTERNAL SUPPLEMENTARY LIKELIHOOD FACTOR : restoring offset {} in reported lnL/evidence ".format(supplemental_ln_likelihood_offset))
 ln_integrand_value_absolute = ln_integrand_value + supplemental_ln_likelihood_offset
-sigma_integral = relative_mc_error(res, var, log_space=opts.internal_use_lnL)
 
 # Opt-in Kish acceptance uses the selected integration statistic.  The native
 # third return and evidence annotations retain their historical max-weight value.

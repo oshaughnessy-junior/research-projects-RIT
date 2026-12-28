@@ -59,12 +59,13 @@ def _cip(cwd, sampler, *extra, **kwargs):
 
 @pytest.mark.parametrize("sampler,extra", [
     ("adaptive_cartesian", ()),
+    ("adaptive_cartesian", ("--internal-use-lnL",)),   # it integrates lnL: ln Z comes from the rows
     ("adaptive_cartesian_gpu", ()),
     ("GMM", ()),
     ("AV", ()),
     ("portfolio", ("--sampler-portfolio", "AV", "--sampler-portfolio", "GMM")),
     ("AV", ("--lnL-offset", "3")),
-], ids=["adaptive_cartesian", "adaptive_cartesian_gpu", "GMM", "AV", "portfolio", "AV_lnL_offset"])
+], ids=["adaptive_cartesian", "adaptive_cartesian_lnL", "adaptive_cartesian_gpu", "GMM", "AV", "portfolio", "AV_lnL_offset"])
 def test_no_prior_change_reproduces_the_integral(tmp_path, sampler, extra):
     """Rows dropped after the integral (threshold_p, --lnL-offset) must not raise the evidence."""
     lnZ, reweighted = _cip(tmp_path / "run", sampler, *extra)
@@ -82,10 +83,11 @@ def test_prior_change_agrees_between_samplers(tmp_path):
     assert abs(reweighted - reference) < 0.2, (reweighted, reference)
 
 
-@pytest.mark.parametrize("sampler", ["adaptive_cartesian", "AV"])
-def test_prior_integral_is_one(tmp_path, sampler):
-    """The DAG divides by this L=1 integral to normalize the evidence."""
-    _, reweighted = _cip(tmp_path / "run", sampler, "--integrate-prior")
+@pytest.mark.parametrize("sampler,extra", [("adaptive_cartesian", ()), ("AV", ()),
+                                           ("adaptive_cartesian", ("--internal-use-lnL",))])
+def test_prior_integral_is_one(tmp_path, sampler, extra):
+    """The DAG divides by this L=1 integral to normalize the evidence, and reuses the last CIP arguments."""
+    _, reweighted = _cip(tmp_path / "run", sampler, "--integrate-prior", *extra)
     assert abs(reweighted) < 0.1
 
 

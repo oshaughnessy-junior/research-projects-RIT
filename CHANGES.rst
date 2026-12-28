@@ -118,11 +118,15 @@ development tree is rift_O4d; PRs refer to oshaughn/research-projects-RIT.
      publishes neither bound is unaffected.
    - Correct the CIP evidence written to _withpriorchange (the value DAG evidence consolidation
      reports).  It averaged over the samples kept after thinning, not over all draws, so it was too
-     high: 2.6 and 3.2 in ln Z for adaptive_cartesian in two test DAGs.  adaptive_cartesian_gpu,
-     portfolio and any run with --lnL-offset were also affected.  AV and GMM without --lnL-offset, and all
-     posteriors, do not change.  In older runs without a prior change, read +annotation.dat instead.
-   - adaptive_cartesian (the CIP default sampler) runs precessing coordinates again; it stopped
-     with a TypeError.
+     high: 2.6 and 3.2 in ln Z for adaptive_cartesian in two test DAGs.  adaptive_cartesian_gpu and
+     portfolio were also affected, as was any sampler whose rows are cut later, for example by
+     --lnL-offset, which the pipeline helper can add.  Posteriors do not change.  For older runs
+     without a prior change, read +annotation.dat instead, except for the next item.
+   - adaptive_cartesian with --internal-use-lnL integrates lnL, so .dat and +annotation.dat were
+     wrong (_withpriorchange was close).  CIP now rebuilds ln Z from the samples and warns that n_eff
+     is not that of the posterior.  Its --integrate-prior run no longer fails.
+   - adaptive_cartesian (the CIP default sampler) runs precessing coordinates; it stopped with a
+     TypeError.
 
 0.0.17.12
 ---------
