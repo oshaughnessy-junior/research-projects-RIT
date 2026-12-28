@@ -47,11 +47,21 @@ were not applied there. On a loud synthetic neutron-star signal, "mc" stopped un
 λ ranges that are both narrow and far from zero leave Λ̃ a thin band that moves with δ, and
 almost every draw falls outside it. Use "prior" there.
 
+With an eccentric prior whose eccentricity varies, the opt-in setting `eccentric_block` "adaptive"
+replaces the block-B eccentricity prior on fitted versions with a bounded 1-D defensive mixture
+(`proposal.EccentricProposal`): a mixture of the uniform prior floor, a truncated Student-t (df = 4),
+and a truncated 1-D Gaussian mixture (at most 4 components by BIC) on `[e_min, e_max]` in `e`
+(uniform prior) or `ln e` (log-uniform prior, with the exact `-ln e` Jacobian). `meanPerAno`, if
+present, stays on its uniform `[0, 2π)` prior. Because every component is normalized on `[e_min, e_max]`,
+no eccentricity draw falls outside support, `p(e) / q(e) <= 1 / w_prior` everywhere, and `ln p - ln q`
+carries the exact `ln p(e) - ln q(e)` term; `ln_psi` and `own_tail` include each version's eccentricity
+density. Draws are deterministic and index-addressable via exact inverse CDF (no SVD).
+
 | Stage | Rule |
 |---|---|
-| Version 1 | block A from the prior |
-| Learning version | `learn_per_stream` draws on each of `n_streams` streams from the current proposal |
-| Next proposal | tempered weights against the mean density of all earlier versions; a Gaussian mixture of at most four components plus a Student-t (`adapt.py`) |
+| Version 1 | block A and block B from the prior |
+| Learning version | `learn_per_stream` draws on each of `n_streams` streams from the current proposal; with `learn_min_per_stream > 0`, 1-indexed learning version `v` draws `min(learn_per_stream, learn_min_per_stream * 2**(v - 1))` per stream and `psi` weights earlier versions by their draw counts |
+| Next proposal | tempered weights against the mean density of all earlier versions (weighted by draw counts when versions differ); a Gaussian mixture of at most four components plus a Student-t (`adapt.py`), plus `EccentricProposal` when `eccentric_block` is "adaptive" |
 | Freeze | the temper reaches 1 on two consecutive fits and the tail index is below 0.7; with `freeze_check` "own", also the tail index of the newest learning version's own rows against that version's density, an out-of-sample check |
 | Frozen round | draws from the frozen proposal only; no row of it enters a fit |
 | Stop | n_eff, ln Z error, tail index and stream agreement all pass (`estimator.py`) |
@@ -406,10 +416,12 @@ since the last one, because rows do not name the command that made them.
 | Key | Value | Source |
 |---|---|---|
 | `n_streams`, `learn_per_stream`, `frozen_per_stream` | 4, 375, 375 | gate G2 ran 1500 draws per version |
+| `learn_min_per_stream` | 0 | disabled by default (constant `learn_per_stream`); when `> 0`, requires `>= 16`, `< learn_per_stream`, and `learn_min_per_stream * n_streams >= n_fit(a_dim)`, ramping early learning waves by powers of two |
 | `target_n_eff`, `lnz_tol`, `k_max`, `chi2_max` | 1000, 0.05, 0.7, 11.3 | gate G7 |
 | `max_learn_versions`, `max_frozen_per_stream` | 12, 2000 | gate G7 |
 | `freeze_check`, `block_a_coords` | "psi", "mc" | the behaviour before the settings; "own" and "mu" are for low-mass binaries, where "mu" is recommended (below) |
 | `tidal_block` | "prior" | the behaviour before the setting; "lambda_tilde" needs a tidal prior. Held-out rows of GW190425 predict an efficiency of 0.66 with it and 0.016 without (measured without: 0.018) |
+| `eccentric_block` | "prior" | the behaviour before the setting; "adaptive" fits a bounded 1-D defensive eccentricity proposal and requires a varying eccentric prior |
 | `min_bin_n_eff` | 10 | GWTC-3 catalog: 11 of 49 certificate-stage runs fall below it, among them the two low-mass runs (5.3, 6.6) whose a1 tail disagreed with the release; 1 of 39 final stages, a failed one |
 | `extension_factor`, `extension_margin`, `min_extension` | 1.5, 1.1, 64 | null worlds, `m0_delivery/null_extension.py` |
 | `n_max_samples` | 400000 | gate G3: the cost of n_eff 40; gate G2: enough near the peak |
@@ -443,9 +455,9 @@ also took a new seed. These runs do not test `mu` above chirp mass 10.7. The def
   `--ledger-run`. The resident CuPy backend gives them.
 - Priors other than those in `space.py` (uniform-magnitude precessing, volumetric
   precessing, and aligned-spin uniform/zprior/volumetric, with optional tides and
-  block-B uniform/log-uniform eccentricity with optional uniform `meanPerAno`):
-  zero-spin, adaptive block-A eccentricity, tapered spin priors, and extra waveform
-  parameters.
+  block-B uniform/log-uniform eccentricity, prior or adaptive, with optional uniform
+  `meanPerAno`): zero-spin, joint block-A eccentricity, tapered spin priors, and extra
+  waveform parameters.
 - Samplers other than AV in the engine.
 - A second precision class for points far below the peak with the ILE engine, where
   every point gets the same sample count. The CuPy backend's `--resident-target-sigma`,
