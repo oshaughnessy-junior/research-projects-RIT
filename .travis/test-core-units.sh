@@ -309,6 +309,8 @@ CORE_UNITS=(
   "$C/test/test_hyperpipe_coordinate_passing.py 34 0"
   "$C/test/test_hyperpipeline_grid_metadata.py 16 0"
   "$C/test/test_hyperpipeline_io.py 23 0"
+  # -- ILE --distance-marginalization startup prerequisite guard and nonzero exit (#231).
+  "$C/test/test_ile_distmarg_signature_231.py 10 0"
   "$C/test/test_ile_early_exit_order.py 5 0"
   "$C/test/test_ile_scalar_edge_cases.py 3 0"
   # -- hlmoft_IMRPv2_dict ignores garbage in its uninitialized mode buffers (#488).
