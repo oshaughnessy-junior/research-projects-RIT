@@ -246,7 +246,7 @@ def test_median_reference_is_made_and_checked_from_the_ledger(tmp_path):
 
 
 def test_median_reference_is_a_physical_spin():
-    """Protects: LAL refuses a spin above 1, which a median by components can reach (1.21 here for the
+    """Protects: LAL refuses a spin above 1, which a median by components can reach (1.16 here for the
     heavier body), and so can rounding.  Oracle: each body's longest spin among the rows."""
     a, b = 0.95 / 2 ** 0.5, 0.5 / 2 ** 0.5
     rows = [[20.0, 10.0, *(a * x for x in s), *(b * x for x in s)] for s in ((1, 1, 0), (1, 0, 1), (0, 1, 1))]
