@@ -243,9 +243,18 @@ between two nodes.
 
 The reference is new for each version: the row with the largest ln L and a mass ratio up to
 0.99 of the earlier versions, which are complete before the version has a lease. Every engine, restart, replay
-and final stage reads the same row. The first version has none and runs on `lean`.
-`--resident-hetero-ref-row` fixes one reference for the whole run instead. Each row records
-its route (`precompute`: `modes` or `lean`) and the key of its reference (`hetero_ref`).
+and final stage reads the same row. The first version has none and runs on `lean`. Each row records
+its route (`precompute`: `modes` or `lean`) and its reference (`hetero_ref`): the key of that row,
+or the eight numbers of a median. `--resident-hetero-ref-row` changes the choice:
+
+| Value | Reference |
+|---|---|
+| `version` (default) | the best row of the earlier versions |
+| `version-median` | those rows' median in chirp mass, mass ratio and each spin component, weighted by likelihood |
+| eight numbers | that point, for the whole run |
+
+On a low-SNR event the best row can lie at the edge of the posterior, far from most rows, which
+then fail the limits. The median lies near the middle.
 `rift-run status` counts the routes by version, and `rift-run verify` checks the references.
 At the current limits 91% to 97% of the frozen version's rows took the fast path in six
 events; in a blind test of 12 events two had 69% and 72% (RIFT_roboto_paper

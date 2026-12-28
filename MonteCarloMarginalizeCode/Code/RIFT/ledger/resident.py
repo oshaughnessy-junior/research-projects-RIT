@@ -237,7 +237,7 @@ def execute_lease(
             if res.get("precompute") is not None:
                 row["precompute"] = str(res["precompute"])     # the route the row's precompute took
             if res.get("hetero_ref") is not None:
-                row["hetero_ref"] = [int(x) for x in res["hetero_ref"]]    # the key of its reference row
+                row["hetero_ref"] = list(res["hetero_ref"])    # its reference: a row's key, or a point
             try:
                 finite = lnl is not None and bool(np.isfinite(float(lnl)))
             except (TypeError, ValueError):

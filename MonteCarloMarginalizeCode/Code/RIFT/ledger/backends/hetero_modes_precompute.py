@@ -25,8 +25,9 @@ version's rows in six events, but 69% and 72% in two of 12 events of a blind tes
 
 Use with the resident ledger engine: ``rift-run --resident-precompute heterodyne-modes`` (engine
 settings precompute, hetero_ref_row, hetero_n_bins).  The reference is the best row of the earlier
-versions (``version_reference``), and the first version runs on lean; --resident-hetero-ref-row fixes
-one reference for the whole run instead.
+versions (``version_reference``), and the first version runs on lean.  With --resident-hetero-ref-row
+version-median it is their likelihood-weighted median point (``_median_point``); eight numbers there
+fix one reference for the whole run.
 Measurements: RIFT_roboto_paper analyses/ledger_speed_20261221/prechet.
 """
 import json
@@ -46,6 +47,7 @@ MAX_TAPER_ERROR = 0.002
 # Above this mass ratio LAL's precession angles can swing within 1 Hz, between the nodes, where the
 # error estimate does not see it: such rows take the lean route, and none is a version's reference.
 MAX_MASS_RATIO = 0.99
+VERSION_RULES = ("version", "version-median")       # how a version's reference is made from earlier rows
 FLOOR = 1e-2                        # of the reference amplitude's power law
 _BLOCK = 16                         # nodes; a cardinal spline falls by 0.27 per node
 
@@ -402,12 +404,14 @@ def _event_for(cp_, cfg):
     return _EVENTS[key]
 
 
-def version_reference(run_dir, version):
-    """(key, point) of the reference for rows of ``version``: the OK row of earlier versions with the
-    largest ln L and mass ratio up to MAX_MASS_RATIO, the lowest key on a tie.  None if there is none, as for the first version.  Those
-    versions are complete before ``version`` has a lease, so every engine, restart, replay and final
-    stage reads the same row (as _sky_proposal.target_reference).  A key's row is its first line in
-    shard-name order, as Run.ledger reads it, so verify_references expects the same row."""
+def version_reference(run_dir, version, rule="version"):
+    """(name, point) of the reference for rows of ``version``, from the OK rows of earlier versions with
+    mass ratio up to MAX_MASS_RATIO.  Rule "version": the row with the largest ln L, the lowest key on
+    a tie, named by its key.  "version-median": _median_point, named by its eight numbers.  None if
+    there is no such row, as for the first version.  Those versions are complete before ``version`` has
+    a lease, so every engine, restart, replay and final stage makes the same reference (as
+    _sky_proposal.target_reference).  A key's row is its first line in shard-name order, as Run.ledger
+    reads it, so verify_references expects the same one."""
     from RIFT.ledger.backends._sky_proposal import _shard_rows
 
     first = {}
@@ -420,37 +424,68 @@ def version_reference(run_dir, version):
             continue
         if key[0] < int(version):
             first.setdefault(key, r)
-    return _best_row(first.values())
+    return _reference(first.values(), rule)
 
 
 def _near_equal_mass(point):
     return min(point[:2]) > MAX_MASS_RATIO * max(point[:2])
 
 
-def _best_row(rows):
-    best = None
+def _reference(rows, rule):
+    if rule not in VERSION_RULES:
+        raise ValueError(f"unknown rule for a version's reference: {rule!r} (fail-closed)")
+    use = []
     for r in rows:
         lnl = r.get("lnL")
         if r.get("status") != "OK" or lnl is None or not math.isfinite(float(lnl)) or _near_equal_mass(r["point"]):
             continue
-        key = tuple(int(r[k]) for k in "vsi")
-        if best is None or (-float(lnl), key) < best[0]:
-            best = (-float(lnl), key), [float(x) for x in r["point"]]
-    return None if best is None else (best[0][1], best[1])
+        use.append((-float(lnl), tuple(int(r[k]) for k in "vsi"), [float(x) for x in r["point"]]))
+    if not use:
+        return None
+    if rule == "version":
+        _, key, point = min(use)
+        return key, point
+    use.sort()                                      # one order whatever the shards', so one result
+    point = _median_point([u[2] for u in use], [-u[0] for u in use])
+    return point, point
 
 
-def verify_references(rows, per_version):
+def _median_point(points, lnl):
+    """The median of the points in chirp mass, mass ratio and each spin component, each point weighted
+    by its likelihood, as m1 m2 s1x s1y s1z s2x s2y s2z with m1 >= m2.  The best row can lie at the edge
+    of a wide posterior; this lies near its middle.  Six digits are kept, so the last bits of a host's
+    math library do not reach the rows."""
+    X = []
+    for p in points:
+        (a, *s), (b, *t) = sorted(([p[0], *p[2:5]], [p[1], *p[5:8]]), key=lambda z: -z[0])
+        X.append([(a * b) ** 0.6 / (a + b) ** 0.2, b / a, *s, *t])
+    X, w = np.array(X), np.exp(np.array(lnl) - max(lnl))
+    med = []
+    for x in X.T:
+        o = np.argsort(x, kind="stable")
+        c = np.cumsum(w[o])
+        med.append(float(x[o][np.searchsorted(c, 0.5 * c[-1])]))
+    mc, q = med[:2]
+    m1 = mc * (1.0 + q) ** 0.2 / q ** 0.6
+    out = [m1, m1 * q]
+    for k in (2, 5):                                # a median by components can be longer than every spin in it
+        size, most = math.hypot(*med[k:k + 3]), float(np.sqrt((X[:, k:k + 3] ** 2).sum(axis=1)).max())
+        out += [x * min(1.0, most / size) if size else 0.0 for x in med[k:k + 3]]
+    return [float("%.6g" % x) for x in out]
+
+
+def verify_references(rows, rule):
     """Check the reference each row names (``hetero_ref``) against the ledger, and count the rows of
-    each version by the route their precompute took."""
+    each version by the route their precompute took.  ``rule`` is the engine's hetero_ref_row."""
     want, bad, routes = {}, {}, {}
     for (v, _s, _i), r in rows.items():
         if r.get("status") != "OK":
             continue
         count = routes.setdefault(str(v), {})
         count[str(r.get("precompute"))] = count.get(str(r.get("precompute")), 0) + 1
-        if per_version:
+        if isinstance(rule, str):
             if v not in want:
-                got = _best_row(x for k, x in rows.items() if k[0] < v)
+                got = _reference((x for k, x in rows.items() if k[0] < v), rule)
                 want[v] = None if got is None else list(got[0])
             if r.get("hetero_ref") != want[v]:
                 bad.setdefault(str(v), dict(recorded=r.get("hetero_ref"), want=want[v]))
@@ -470,7 +505,7 @@ def worker(args):
     try:
         check_config(cfg)
         ref = cfg["hetero_ref_row"]
-        if ref == "version":
+        if isinstance(ref, str):
             raise ValueError("a heterodyne-modes row came without its version's reference (fail-closed)")
         P = cp_._make_waveform_params(row, cfg, cp_._W_DT, cp_._W_DF)
         if P.lambda1 or P.lambda2:

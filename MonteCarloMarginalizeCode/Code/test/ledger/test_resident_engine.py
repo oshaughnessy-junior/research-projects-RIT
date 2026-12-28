@@ -992,6 +992,18 @@ def test_resident_settings_recorded_at_first_start_and_read_from_the_record(tmp_
         assert "--resident-precompute" in str(exc)
     else:
         raise AssertionError("a later start turned the heterodyned precompute on")
+    # heterodyne-modes takes the rule for its references by name; no other word, and no change later.
+    med_dir = tmp_path / "cupy_med"
+    ile.write_text(ile_line.replace("X ", "X --approximant IMRPhenomXPHM ", 1))
+    med_cli = ["--run-dir", med_dir, "--resident-backend", "cupy-noloop-2dsky", "--resident-precompute", "heterodyne-modes"]
+    cli.first_start(_parse_rift_run(cli, med_cli + ["--resident-hetero-ref-row", "version-median"] + common))
+    ile.write_text(ile_line)
+    eng_m = json.loads((med_dir / "engine.json").read_text(encoding="utf-8"))
+    assert eng_m["hetero_ref_row"] == "version-median"
+    with pytest.raises(SystemExit, match="--resident-hetero-ref-row"):
+        cli.check_resident_settings(_parse_rift_run(cli, ["--run-dir", med_dir, "--resident-hetero-ref-row", "version"]), eng_m)
+    with pytest.raises(SystemExit), contextlib.redirect_stderr(io.StringIO()):
+        _parse_rift_run(cli, med_cli + ["--resident-hetero-ref-row", "median"] + common)
     # A tidal prior is accepted with a tidal model the heterodyne covers and refused, before the
     # run directory is made, with any other.
     tidal_grid = tmp_path / "tidal_grid.dat"

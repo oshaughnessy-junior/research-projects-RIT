@@ -15,7 +15,7 @@ import RIFT.ledger.backends._cpu_precompute as cpre
 import RIFT.ledger.backends.hetero_modes_precompute as modes
 import RIFT.ledger.backends.lean_precompute as lean
 import RIFT.likelihood.factored_likelihood as fl
-from RIFT.ledger.backends.cupy_noloop import _precompute_pool_setup, cupy_settings
+from RIFT.ledger.backends.cupy_noloop import HETERO_VERSION_RULES, _precompute_pool_setup, cupy_settings
 from test_hetero_precompute import CFG as HETERO_CFG, EVENT_TIME, FMAX, SEGLEN, SRATE, _event
 
 REF_ROW = (14.0, 12.0, 0.1, 0.05, 0.05, -0.1, 0.0, -0.03)
@@ -174,10 +174,55 @@ def test_reference_is_the_best_row_of_earlier_versions(tmp_path):
         if want[r["v"]] is not None:
             r["hetero_ref"] = list(want[r["v"]][0])
     ledger = {(r["v"], r["s"], r["i"]): r for r in rows}
-    assert modes.verify_references(ledger, True) == dict(routes={"1": {"modes": 3}, "2": {"modes": 3}, "3": {"modes": 3}},
+    assert modes.verify_references(ledger, "version") == dict(routes={"1": {"modes": 3}, "2": {"modes": 3}, "3": {"modes": 3}},
                                                          versions_wrong={}, ok=True)
     rows[8]["hetero_ref"] = [1, 0, 1]
-    assert list(modes.verify_references(ledger, True)["versions_wrong"]) == ["3"]
+    assert list(modes.verify_references(ledger, "version")["versions_wrong"]) == ["3"]
+
+
+def test_median_reference_is_the_likelihood_weighted_median_of_earlier_rows(tmp_path):
+    """Protects: "version-median" makes one reference for every engine, restart and replay, near the
+    middle of the likelihood, and verify sees a row that used another.  Oracle: weights 4:3:2 by ln L, so
+    the median of three values is the middle one; the numbers are worked out by hand from it."""
+    def row(v, i, like, point, st="OK"):
+        return dict(v=v, s=0, i=i, status=st, lnL=None if like is None else 100.0 + float(np.log(like)), point=point, precompute="modes")
+    rows = [row(1, 0, 4.0, [20.0, 10.0, 0.1, 0.0, 0.5, 0.0, 0.3, -0.1]),        # the best row, at the edge in both masses
+            row(1, 1, 3.0, [12.0, 24.0 * 0.75 / 1.125, 0.2, 0.0, 0.4, -0.4, 0.2, 0.3]),    # 12, 16: labels the other way
+            row(2, 0, 2.0, [40.0, 32.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0]),
+            row(2, 1, 9.0, [20.0, 19.9] + [0.9] * 6), row(2, 2, None, [5.0, 1.0] + [0.9] * 6, "FAILED"),   # neither counts
+            row(3, 0, 1.0, [30.0, 20.0] + [0.0] * 6)]
+    # chirp masses 12.17, 12.04, 31.1: the median is the first row's; mass ratios 0.5, 0.75, 0.8: the second's.
+    # The heavier body's spins: (0.1, 0, 0.5), (-0.4, 0.2, 0.3), 0; the lighter's: (0, 0.3, -0.1), (0.2, 0, 0.4), 0.
+    m1 = 200.0 ** 0.6 / 30.0 ** 0.2 * 1.75 ** 0.2 / 0.75 ** 0.6
+    want = [m1, 0.75 * m1, 0.0, 0.0, 0.3, 0.0, 0.0, 0.0]
+    (tmp_path / "ledger").mkdir()
+    refs = []
+    for order in (1, -1):                                       # the order of shards and lines does not matter
+        for n, part in enumerate((rows[3:], rows[:3])[::order]):
+            (tmp_path / "ledger" / ("shard-v01-n%04d.jsonl" % n)).write_text("".join(json.dumps(r) + "\n" for r in part[::order]))
+        assert modes.version_reference(str(tmp_path), 1, "version-median") is None
+        refs.append(modes.version_reference(str(tmp_path), 3, "version-median"))
+    assert refs[0] == refs[1] and refs[0][0] == refs[0][1]
+    np.testing.assert_allclose(refs[0][1], want, rtol=5e-6, atol=1e-12)
+    assert refs[0][1] == [float("%.6g" % x) for x in refs[0][1]]    # so a host's last bits do not reach the rows
+    first = modes.version_reference(str(tmp_path), 2, "version-median")[0]
+    for r in rows:
+        r["hetero_ref"] = {1: None, 2: first, 3: refs[0][0]}[r["v"]]
+    ledger = {(r["v"], r["s"], r["i"]): r for r in rows}
+    assert modes.verify_references(ledger, "version-median")["ok"]
+    assert list(modes.verify_references(ledger, "version")["versions_wrong"]) == ["2", "3"]
+    rows[-1]["hetero_ref"] = [refs[0][0][0] + 1e-4] + refs[0][0][1:]
+    assert list(modes.verify_references(ledger, "version-median")["versions_wrong"]) == ["3"]
+    with pytest.raises(ValueError, match="unknown rule"):
+        modes.version_reference(str(tmp_path), 3, "median")
+
+
+def test_median_reference_is_a_physical_spin():
+    """Protects: LAL refuses a spin above 1, which a median by components can reach (here 1.21).  Oracle:
+    the longest spin among the rows, 0.99."""
+    a = 0.99 / 2 ** 0.5
+    got = modes._median_point([[20.0, 10.0, *s, *s] for s in ((a, a, 0.0), (a, 0.0, a), (0.0, a, a))], [0.0] * 3)
+    np.testing.assert_allclose(got[2:], [0.99 / 3 ** 0.5] * 6, rtol=1e-5)
 
 
 def test_reference_reads_a_keys_first_line_as_the_ledger_does(tmp_path):
@@ -198,7 +243,7 @@ def test_reference_reads_a_keys_first_line_as_the_ledger_does(tmp_path):
     assert ref == ((1, 0, 0), shards[0][0]["point"])
     ledger[(2, 0, 0)] = dict(v=2, s=0, i=0, status="OK", lnL=1.0, point=[12.0, 5.0] + [0.0] * 6,
                              precompute="modes", hetero_ref=list(ref[0]))
-    assert modes.verify_references(ledger, True)["ok"]
+    assert modes.verify_references(ledger, "version")["ok"]
 
 
 def _echo_reference(args):
@@ -209,15 +254,16 @@ def _no_init(_cfg):
     pass
 
 
-def test_rows_of_a_mixed_lease_use_and_record_their_own_versions_reference(tmp_path):
+@pytest.mark.parametrize("rule", modes.VERSION_RULES)
+def test_rows_of_a_mixed_lease_use_and_record_their_own_versions_reference(tmp_path, rule):
     """Protects: replay, whose lease mixes versions, repeats rows exactly.  The lease goes through
     resident.execute_lease and the real process pool, whose workers answer with the reference they were
-    given.  Oracle: version_reference."""
+    given.  Oracle: the last earlier row, which is the best one and holds most of the weight."""
     from RIFT.ledger.backends.cupy_noloop import CupyNoLoop2DSkyBackend
     from RIFT.ledger.resident import execute_lease
 
     (tmp_path / "ledger").mkdir()
-    old = [dict(v=v, s=0, i=0, status="OK", lnL=float(v), point=[10.0 + v, 5.0] + [0.0] * 6) for v in (1, 2)]
+    old = [dict(v=v, s=0, i=0, status="OK", lnL=float(v), point=[10.5 + v, 5.25] + [0.0] * 6) for v in (1, 2)]
     (tmp_path / "ledger" / "shard-v01-n0000.jsonl").write_text("".join(json.dumps(r) + "\n" for r in old))
     versions = [3, 1, 2, 3, 2, 3, 1]                            # more rows than the pool has in flight
     grid = [[20.0 + j, 10.0] + [0.0] * 6 for j in range(len(versions))]
@@ -226,6 +272,7 @@ def test_rows_of_a_mixed_lease_use_and_record_their_own_versions_reference(tmp_p
                                                          keys=[[0, i] for i in range(len(versions))])))
     be = CupyNoLoop2DSkyBackend()
     be._run_dir, be._event_cfg, be._hetero_refs = str(tmp_path), {"manual_logarithm_offset": 0.0}, {}
+    be._meta = {"precompute": "heterodyne-modes", "hetero_ref_row": rule}
     be._sky_proposal_mode, be._integrate_av_tiled = "none", lambda *_: (1.0, 0.1, 50.0, 0.0)
     be._cp = types.SimpleNamespace(cuda=types.SimpleNamespace(Stream=types.SimpleNamespace(
         null=types.SimpleNamespace(synchronize=lambda: None))))
@@ -238,7 +285,8 @@ def test_rows_of_a_mixed_lease_use_and_record_their_own_versions_reference(tmp_p
     rows = [json.loads(x) for x in (tmp_path / "rows.jsonl").read_text().splitlines()]
     want = {1: None, 2: old[0], 3: old[1]}
     assert [json.loads(r["precompute"]) for r in rows] == [want[v] and want[v]["point"] for v in versions]
-    assert [r.get("hetero_ref") for r in rows] == [want[v] and [want[v][k] for k in "vsi"] for v in versions]
+    assert [r.get("hetero_ref") for r in rows] == [want[v] and (want[v]["point"] if rule == "version-median" else
+                                                               [want[v][k] for k in "vsi"]) for v in versions]
     assert again == old[0]["point"]
 
 
@@ -253,6 +301,12 @@ def test_bins_are_bounded_for_heterodyne_modes_only():
 
 def test_setting_selects_the_worker_and_refuses_other_configurations(stock, monkeypatch):
     assert cupy_settings({"precompute": "heterodyne-modes"})["hetero_ref_row"] == "version"
+    assert HETERO_VERSION_RULES == modes.VERSION_RULES
+    for rule in modes.VERSION_RULES:
+        named = cupy_settings({"precompute": "heterodyne-modes", "hetero_ref_row": rule})
+        assert named["hetero_ref_row"] == rule and _precompute_pool_setup(named, CFG)[0]["hetero_ref_row"] == rule
+        with pytest.raises(ValueError, match="eight numbers"):          # the plain heterodyne has one reference
+            cupy_settings({"precompute": "heterodyne", "hetero_ref_row": rule})
     settings = cupy_settings({"precompute": "heterodyne-modes", "hetero_ref_row": REF_ROW})
     assert settings["hetero_n_bins"] == 256 and settings["hetero_ref_row"] == list(REF_ROW)
     assert _precompute_pool_setup(settings, CFG)[1] == {"worker_fn": modes.worker, "worker_init_fn": modes.worker_init}
@@ -263,7 +317,8 @@ def test_setting_selects_the_worker_and_refuses_other_configurations(stock, monk
         with pytest.raises(ValueError):
             _precompute_pool_setup(settings, dict(CFG, **over))
     # a row sent without its version's reference is an error; one whose version has none takes lean
-    assert "without its version" in modes.worker((ROWS["precessing"], {"hetero_ref_row": "version"}))[0]["_error"]
+    for rule in modes.VERSION_RULES:
+        assert "without its version" in modes.worker((ROWS["precessing"], {"hetero_ref_row": rule}))[0]["_error"]
     assert modes.worker((ROWS["precessing"], {"hetero_ref_row": None}))[0]["_route"] == "lean"
     assert "no tides" in modes.worker((ROWS["precessing"] + (400.0, 0.0), {}))[0]["_error"]
     odd = types.SimpleNamespace(data=types.SimpleNamespace(length=3 * 2 ** 12))

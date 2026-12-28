@@ -52,6 +52,7 @@ CUPY_DEFAULTS = {"cupy_tile": 4096, "sky_refit": "once", "target_sigma": None, "
 PRECOMPUTE_CHOICES = ("heterodyne", "lean", "heterodyne-modes")
 HETERO_N_BINS_DEFAULT = 5000
 HETERO_MODES_N_BINS_DEFAULT = 256
+HETERO_VERSION_RULES = ("version", "version-median")      # hetero_modes_precompute.VERSION_RULES
 HETERO_MODES_N_BINS_MAX = 1024          # heterodyne-modes memory grows with the bins squared
 SKY_REFIT_CHOICES = ("once", "version")
 # How the time and distance of a row's kept draws are computed (None: draw by draw on the host).
@@ -136,7 +137,8 @@ def cupy_settings(meta: dict[str, Any] | None, first_start: bool = False) -> dic
     "heterodyne-modes" is backends/hetero_modes_precompute.py, the same idea for precessing
     IMRPhenomXPHM through its coprecessing modes (hetero_n_bins default 256, at most 1024).  Its hetero_ref_row is
     "version" by default: each version's reference is the best row of the earlier versions, and the
-    first version takes the lean route, as does any row the nodes do not resolve.  It changes the rows.
+    first version takes the lean route, as does any row the nodes do not resolve.  "version-median"
+    takes the likelihood-weighted median point of those rows instead.  It changes the rows.
 
     integrator: None is the tiled integrator of this module.  "fused" is backends/fused_row.py: the
     same likelihood and sky proposal in three GPU kernels, with draws from a counter-based generator.
@@ -179,9 +181,8 @@ def cupy_settings(meta: dict[str, Any] | None, first_start: bool = False) -> dic
         raise ValueError(f"precompute must be one of {PRECOMPUTE_CHOICES} or None, got {pre!r} (fail-closed)")
     if pre not in ("heterodyne", "heterodyne-modes") and (ref is not None or nb is not None):
         raise ValueError("hetero_ref_row and hetero_n_bins need precompute 'heterodyne' or 'heterodyne-modes' (fail-closed)")
-    per_version = pre == "heterodyne-modes" and ref in (None, "version")
-    if per_version:
-        ref = "version"
+    if pre == "heterodyne-modes" and (ref is None or ref in HETERO_VERSION_RULES):
+        ref = "version" if ref is None else ref
     elif pre in ("heterodyne", "heterodyne-modes"):
         try:
             ref = [float(x) for x in ref]
@@ -248,7 +249,7 @@ def _precompute_pool_setup(settings, event_cfg):
         lean_precompute.check_config(event_cfg)
         return event_cfg, {"worker_fn": lean_precompute.worker, "worker_init_fn": lean_precompute.worker_init}
     ref = settings["hetero_ref_row"]
-    cfg = dict(event_cfg, hetero_ref_row=ref if ref == "version" else list(ref), hetero_n_bins=int(settings["hetero_n_bins"]))
+    cfg = dict(event_cfg, hetero_ref_row=ref if isinstance(ref, str) else list(ref), hetero_n_bins=int(settings["hetero_n_bins"]))
     if settings["precompute"] == "heterodyne-modes":
         from . import hetero_modes_precompute
 
@@ -478,7 +479,7 @@ class CupyNoLoop2DSkyBackend(ResidentBackend):
         self._sky_version: int | None = None                  # sky_refit "version": whose proposal is in use
         self._sky_by_version: dict[int, Defensive2DNetworkSkyProposal] = {}
         self._lease_overrides: dict[str, Any] = {}
-        self._hetero_refs: dict[int, tuple | None] | None = None      # version -> (key, point) (heterodyne-modes)
+        self._hetero_refs: dict[int, tuple | None] | None = None      # version -> (name, point) (heterodyne-modes)
         self._row_overrides: dict[tuple[float, ...], dict] = {}       # a lease row's own precompute settings
         self._routes: dict[tuple[float, ...], str] = {}               # the precompute route a fetched row took
         self._row_idx_queue: dict[tuple[float, ...], deque[int]] = {}
@@ -556,7 +557,7 @@ class CupyNoLoop2DSkyBackend(ResidentBackend):
         n_workers = self._meta.get("precompute_workers")
         settings = cupy_settings(self._meta)
         pool_cfg, pool_kw = _precompute_pool_setup(settings, self._event_cfg)
-        if settings["precompute"] == "heterodyne-modes" and settings["hetero_ref_row"] == "version":
+        if settings["precompute"] == "heterodyne-modes" and isinstance(settings["hetero_ref_row"], str):
             self._hetero_refs = {}
         self._pool = SpawnPrecomputePool(
             pool_cfg,
@@ -1303,10 +1304,12 @@ class CupyNoLoop2DSkyBackend(ResidentBackend):
         if version not in self._hetero_refs:
             from RIFT.ledger.backends.hetero_modes_precompute import version_reference
 
-            ref = version_reference(str(self._run_dir), version) if self._run_dir else None
+            rule = cupy_settings(self._meta)["hetero_ref_row"]
+            ref = version_reference(str(self._run_dir), version, rule) if self._run_dir else None
             self._hetero_refs[version] = ref
-            print("[heterodyne-modes] version %d: %s" % (version, "no reference, lean precompute" if ref is None else
-                                                         "reference row %s at %s" % ref), flush=True)
+            print("[heterodyne-modes] version %d: %s" % (
+                version, "no reference, lean precompute" if ref is None else "reference row %s at %s" % ref
+                if rule == "version" else "reference at the weighted median %s" % ref[1]), flush=True)
         ref = self._hetero_refs[version]
         return {"hetero_ref_row": None if ref is None else ref[1]}
 
