@@ -4357,8 +4357,9 @@ else:
 sigma_integral = relative_mc_error(res, var, log_space=opts.internal_use_lnL)
 if opts.internal_use_lnL and opts.sampler_method == 'adaptive_cartesian':
     # This sampler has no lnL mode: it integrated lnL itself, so res is not ln Z (and neff describes
-    # lnL, not L).  Its rows are sound; the ones it dropped have the lowest lnL.
-    print(" WARNING: adaptive_cartesian has no --internal-use-lnL mode.  ln Z is rebuilt from its samples; n_eff is not that of the posterior.  Prefer AV or GMM. ")
+    # lnL, not L).  Its rows are sound, but it drops rows by lnL*prior: when lnL<0 over much of the
+    # range, that can cut rows near the peak (seen: ln Z low by 0.5 at a peak lnL of 13).
+    print(" WARNING: adaptive_cartesian has no --internal-use-lnL mode.  ln Z is rebuilt from its samples, and can be low if lnL is negative over much of the prior range; n_eff is not that of the posterior.  Prefer AV or GMM. ")
     ln_wt = np.array(sampler._rvs["integrand"] + np.log(sampler._rvs["joint_prior"]) - np.log(sampler._rvs["joint_s_prior"]), dtype=float)
     wt = np.exp(ln_wt - np.max(ln_wt))
     ln_integrand_value = np.max(ln_wt) + np.log(np.sum(wt)/sampler.ntotal)
