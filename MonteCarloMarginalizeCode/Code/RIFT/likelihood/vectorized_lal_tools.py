@@ -1,3 +1,4 @@
+import sys
 import numpy
 try:
     import cupy
@@ -7,13 +8,25 @@ except:
     xpy_default=numpy
 
 
+def _infer_xpy(arr, xpy=None):
+    """Resolve the array module at call time instead of binding ``xpy_default`` at import."""
+    if xpy is not None:
+        return xpy
+    mod_name = type(arr).__module__.split('.')[0]
+    if mod_name in ('numpy', 'builtins'):
+        return numpy
+    mod = sys.modules.get(mod_name)
+    if mod is not None and hasattr(mod, 'asarray') and hasattr(mod, 'cos'):
+        return mod
+    return numpy
+
 
 def TimeDelayFromEarthCenter(
         detector_earthfixed_xyz_metres,
         source_right_ascension_radians,
         source_declination_radians,
         greenwich_mean_sidereal_time,
-        xpy=xpy_default, dtype=numpy.float64,
+        xpy=None, dtype=numpy.float64,
     ):
     """
 
@@ -35,6 +48,7 @@ def TimeDelayFromEarthCenter(
     -------
     time_delay_from_earth_center : array_like, shape = det_shape + sample_shape
     """
+    xpy = _infer_xpy(source_right_ascension_radians, xpy)
     ehat_src = SourcePropagationDirection(
         source_right_ascension_radians, source_declination_radians,
         greenwich_mean_sidereal_time, xpy=xpy, dtype=dtype,
@@ -48,7 +62,7 @@ def SourcePropagationDirection(
         source_right_ascension_radians,
         source_declination_radians,
         greenwich_mean_sidereal_time,
-        xpy=xpy_default, dtype=numpy.float64,
+        xpy=None, dtype=numpy.float64,
     ):
     """Unit vector from Earth's center towards the source, in Earth-fixed frame.
 
@@ -61,6 +75,7 @@ def SourcePropagationDirection(
     -------
     ehat_src : array_like, shape = sample_shape + (3,)
     """
+    xpy = _infer_xpy(source_right_ascension_radians, xpy)
     sample_shape = source_right_ascension_radians.shape
 
     cos_dec = xpy.cos(source_declination_radians)
@@ -79,7 +94,7 @@ def SourcePropagationDirection(
 
 
 def TimeDelayFromEarthCenterPrecomputed(
-        detector_earthfixed_xyz_metres, ehat_src, xpy=xpy_default,
+        detector_earthfixed_xyz_metres, ehat_src, xpy=None,
     ):
     """Per-detector half of :func:`TimeDelayFromEarthCenter`.
 
@@ -87,6 +102,7 @@ def TimeDelayFromEarthCenterPrecomputed(
     same ``inner`` contraction the combined function performs, so results are bitwise
     identical to calling ``TimeDelayFromEarthCenter`` directly.
     """
+    xpy = _infer_xpy(ehat_src, xpy)
     negative_speed_of_light = xpy.asarray(-299792458.0)
 
     neg_separation = xpy.inner(detector_earthfixed_xyz_metres, ehat_src)
@@ -102,7 +118,7 @@ def ComputeDetAMResponse(
         source_declination_radians,
         source_polarization_radians,
         greenwich_mean_sidereal_time,
-        xpy=xpy_default, dtype_real=numpy.float64, dtype_complex=numpy.complex128,
+        xpy=None, dtype_real=numpy.float64, dtype_complex=numpy.complex128,
     ):
     """
     Parameters
@@ -126,6 +142,7 @@ def ComputeDetAMResponse(
     -------
     F : array_like, shape = det_shape + sample_shape
     """
+    xpy = _infer_xpy(source_right_ascension_radians, xpy)
     X, Y = SourcePolarizationBasis(
         source_right_ascension_radians, source_declination_radians,
         source_polarization_radians, greenwich_mean_sidereal_time,
@@ -141,7 +158,7 @@ def SourcePolarizationBasis(
         source_declination_radians,
         source_polarization_radians,
         greenwich_mean_sidereal_time,
-        xpy=xpy_default, dtype_real=numpy.float64,
+        xpy=None, dtype_real=numpy.float64,
     ):
     """The (X, Y) polarization basis vectors in the Earth-fixed frame.
 
@@ -153,6 +170,7 @@ def SourcePolarizationBasis(
     -------
     X, Y : array_like, shape = sample_shape + (3,)
     """
+    xpy = _infer_xpy(source_right_ascension_radians, xpy)
     sample_shape = source_right_ascension_radians.shape
 
     # Initialize trig matrices.
@@ -185,7 +203,7 @@ def SourcePolarizationBasis(
 
 
 def ComputeDetAMResponsePrecomputed(
-        detector_response_matrix, X, Y, xpy=xpy_default,
+        detector_response_matrix, X, Y, xpy=None,
     ):
     """Per-detector half of :func:`ComputeDetAMResponse`.
 
@@ -195,6 +213,7 @@ def ComputeDetAMResponsePrecomputed(
     over stacked detectors would be fewer launches still, but reassociates the
     contraction and is only equal to ~4e-16; that is deliberately not done here.)
     """
+    xpy = _infer_xpy(X, xpy)
     # Compute F for each polarization state.
     F_plus = (
         X*xpy.inner(X, detector_response_matrix) -

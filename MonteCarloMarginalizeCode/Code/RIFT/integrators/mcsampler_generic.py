@@ -139,12 +139,12 @@ class MCSamplerGeneric(object):
         #return joint_p_s, joint_p_prior, rv
         raise Exception(" - mcsampler_generic : not implemented: draw")
 
-    def integrate(self, lnF, *args, xpy=xpy_default,**kwargs):
+    def integrate(self, lnF, *args, xpy=None,**kwargs):
         use_lnL = kwargs['use_lnL'] if 'use_lnL' in kwargs else False
         raise Exception(" - mcsampler_generic : not implemented: integrate")
         
 
-    def integrate_log(self, lnF, *args, xpy=xpy_default,**kwargs):
+    def integrate_log(self, lnF, *args, xpy=None,**kwargs):
         raise Exception(" - mcsampler_generic : not implemented: integrate_log")
         xpy_here = self.xpy
         

@@ -22,9 +22,9 @@ monotonically with the arm length -- i.e. with fL/c, the in-band light-crossing 
 tens of nats for a 40-km Cosmic Explorer.  That is exactly the SNR the LWL analysis throws
 away on a 3G detector, and what --freqresponse recovers.
 
-The effect that matters is the DIRECTION-DEPENDENT part of the response; the common
-e^{-i2pi f L/c} light-crossing delay is degenerate with the arrival time and is absorbed by
-BOTH likelihoods' time maximization, so it does not inflate the gain.
+The effect that matters is the change of the response's SHAPE with frequency; any overall
+arrival-time shift is absorbed by BOTH likelihoods' time maximization, so it does not inflate
+the gain.
 
 Run:  python demo_finite_size.py      (writes outputs/finite_size_gain_vs_arm.{txt,png})
 
@@ -129,7 +129,8 @@ def run_config(label, L_arm):
     data_epoch = lal.LIGOTimeGPS(e0 + EVENT_TIME)
     fvals = flfr.evaluate_fvals_from_length(nn, deltaF)
     Sig_fd = _fwd_fd(Sig, data_epoch, dt, nn).data.data
-    Sig_del = _rev_td(_wrap_fd(Sig_fd * np.exp(-1j * 2 * np.pi * fvals * dt_geo), data_epoch, deltaF)).data.data
+    # delay by dt_geo: plus sign, since fvals = -f_standard on the packed axis
+    Sig_del = _rev_td(_wrap_fd(Sig_fd * np.exp(1j * 2 * np.pi * fvals * dt_geo), data_epoch, deltaF)).data.data
     hpf = _fwd_fd(np.real(Sig_del), data_epoch, dt, nn).data.data
     hcf = _fwd_fd(-np.imag(Sig_del), data_epoch, dt, nn).data.data
     gmst = float(lal.GreenwichMeanSiderealTime(lal.LIGOTimeGPS(EVENT_TIME)))

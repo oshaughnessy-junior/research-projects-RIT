@@ -19,11 +19,11 @@ finite_size_beta):
     F(f;sky) = sum_p b_p(sky) W_p(f) ,     Fbar(f;sky) = sum_p conj(b_p) W_p(f) ,
 
     p=0        : W_0 = 1,                       b_0 = F0  (exact lal ComputeDetAMResponse)
-    p=1+q      : W_{1+q} = e^{-i2pi f T} c_q(f) - [q==0],  b_{1+q} = beta_q (arm expansion)
+    p=1+q      : W_{1+q} = c_q(f) - [q==0],  b_{1+q} = beta_q (arm expansion)
 
-with T = L/c the common (direction-independent) light-crossing delay folded into W_p as
-a linear FD phase, and c_q(f) the sky-independent power-series basis of the single-arm
-transfer.  Every W_p is Hermitian, so -- UNLIKE the sidereal-rotation case -- the V cross
+with c_q(f) the sky-independent power-series basis of the single-arm transfer, on the
+packed frequency axis and with LAL's time reference (no L/c delay; see the "Time
+reference" section of slowrot_freqresponse.py).  Every W_p is Hermitian, so -- UNLIKE the sidereal-rotation case -- the V cross
 term needs NO harmonic reflection.
 
 This module is the DIRECT analogue of factored_likelihood_with_rotation: it folds each

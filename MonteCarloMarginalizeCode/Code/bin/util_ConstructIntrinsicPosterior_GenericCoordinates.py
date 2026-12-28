@@ -530,6 +530,8 @@ lnL_shift = 0
 lnL_default_large_negative = -500
 if opts.lnL_shift_prevent_overflow:
     lnL_shift  = opts.lnL_shift_prevent_overflow
+if opts.integrate_prior and opts.sampler_method == 'adaptive_cartesian':
+    opts.internal_use_lnL = False   # no lnL mode: it would integrate lnL=0 and stop with "no contribution"
 if opts.integrate_prior:
     # No fitted likelihood is evaluated in this mode, so no likelihood-scale
     # shift or supplementary-likelihood constant belongs in the result.
@@ -4352,6 +4354,17 @@ if opts.internal_use_lnL:  # eg, AV integrator, etc
     ln_integrand_value = res
 else:
     ln_integrand_value = np.log(res)
+sigma_integral = relative_mc_error(res, var, log_space=opts.internal_use_lnL)
+if opts.internal_use_lnL and opts.sampler_method == 'adaptive_cartesian':
+    # This sampler has no lnL mode: it integrated lnL itself, so res is not ln Z (and neff describes
+    # lnL, not L).  Its rows are sound, but it drops rows by lnL*prior: when lnL<0 over much of the
+    # range, that can cut rows near the peak (seen: ln Z low by 0.5 at a peak lnL of 13).
+    print(" WARNING: adaptive_cartesian has no --internal-use-lnL mode.  ln Z is rebuilt from its samples, and can be low if lnL is negative over much of the prior range; n_eff is not that of the posterior.  Prefer AV or GMM. ")
+    ln_wt = np.array(sampler._rvs["integrand"] + np.log(sampler._rvs["joint_prior"]) - np.log(sampler._rvs["joint_s_prior"]), dtype=float)
+    wt = np.exp(ln_wt - np.max(ln_wt))
+    ln_integrand_value = np.max(ln_wt) + np.log(np.sum(wt)/sampler.ntotal)
+    sigma_integral = np.sqrt(max(np.sum(wt**2)/np.sum(wt)**2 - 1./sampler.ntotal, 0))
+    del ln_wt, wt
 
 # Absolute scale of everything reported below.  A supplementary-likelihood plugin may subtract a
 # constant from its own lnL to keep the exponentiated integrand in float64 range (see the
@@ -4364,7 +4377,6 @@ if supplemental_ln_likelihood_offset_fn and not opts.integrate_prior:
     supplemental_ln_likelihood_offset = float(supplemental_ln_likelihood_offset_fn())
     print(" EXTERNAL SUPPLEMENTARY LIKELIHOOD FACTOR : restoring offset {} in reported lnL/evidence ".format(supplemental_ln_likelihood_offset))
 ln_integrand_value_absolute = ln_integrand_value + supplemental_ln_likelihood_offset
-sigma_integral = relative_mc_error(res, var, log_space=opts.internal_use_lnL)
 
 # Opt-in Kish acceptance uses the selected integration statistic.  The native
 # third return and evidence annotations retain their historical max-weight value.
@@ -4611,6 +4623,7 @@ ps =samples["joint_s_prior"]
 lnL = dat_logL
 lnLmax = np.max(lnL)
 weights = np.exp(lnL-lnLmax)*p/ps
+sum_weights_sampled_prior = np.sum(weights)   # before any prior change below; normalizes log_res_reweighted
 
 
 # If we are using pseudo uniform spin magnitude, reweight
@@ -4717,10 +4730,13 @@ if opts.pseudo_gaussian_mass_prior:
 # Integral result v2: using modified prior. 
 # Note also downselects NOT applied: no range cuts, unless applied as part of aligned_prior, etc.  
 #   - use for Bayes factors with GREAT CARE for this reason; should correct for with the indx_in_range cuts above
-# Same absolute-scale restoration as for the integral above: lnLmax here is a maximum of the
-# CENTRED integrand, and this file is documented to agree with integral_result.dat -- so leaving the
-# plugin's constant out of one and not the other turns a check into a spurious disagreement.
-log_res_reweighted = lnLmax + np.log(np.mean(weights)) + supplemental_ln_likelihood_offset + lnL_shift
+# The sampler's integral times the ratio of the weight sums, NOT np.mean(weights): the samplers drop
+# the rows holding the last igrand_threshold_p of the weight (most of the rows, for
+# adaptive_cartesian), and --lnL-offset drops more, so a mean over what is left is too high by
+# ln(drawn/kept).  With no prior change the ratio is 1 and this equals integral_result.dat.
+# Same absolute-scale restoration as for the integral above: ln_integrand_value is CENTRED, so the
+# plugin's constant must go back into both files.
+log_res_reweighted = ln_integrand_value + np.log(np.sum(weights)/sum_weights_sampled_prior) + supplemental_ln_likelihood_offset + lnL_shift
 sigma_reweighted= np.std(weights,dtype=RiftFloat)/np.mean(weights)
 if opts.integrate_prior:
     # The L=1 result is a fresh importance-sampling mean.  Its fractional

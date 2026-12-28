@@ -12,7 +12,7 @@ VALIDATED antenna_response_fd, using a 40-km CE arm.  Then:
   (V2) GROUND TRUTH       : the finite-size NoLoop likelihood reconstructs the finite-size
        injection -- deficit vs 0.5<d|d> converges as Qmax grows.  NOTE this default config
        (1.6+1.4 BNS, fmax=1024) is a WEAK demonstration: the model-distinguishing part of
-       the response (beyond the common e^{-i2pi f L/c} light-crossing delay, which the
+       the response (beyond an arrival-time shift, which the
        baseline absorbs by time-marginalization) is only ~0.1% in-band, so finite-size ~=
        baseline here and no gain is expected.  The meaningful demonstration is run_strong (V4).
   (V3) CAUCHY-SCHWARZ     : every lnL <= 0.5<d|d> (network).  A violation => a wrong term.
@@ -22,9 +22,9 @@ VALIDATED antenna_response_fd, using a 40-km CE arm.  Then:
 
 All comparisons use the maintained NoLoop path, time-MAXIMIZED (NoLoop point eval is off-peak),
 with cubic sub-bin time interpolation.  Measured: V1 |diff| ~3e-9; V2 (BNS/1024, weak) baseline
-deficit 7.76 -> finite-size 7.80 (no gain, as expected); V3 bound respected; V4 (15+13/2000)
-baseline deficit 55.8 -> finite-size 16.9, GAIN +38.9 nats (Qmax=6; residual is series
-truncation at fL/c~0.27).
+deficit 7.26 -> finite-size 6.58 (little gain, as expected); V3 bound respected; V4 (15+13/2000)
+baseline deficit 55.4 -> finite-size 16.7, GAIN +38.7 nats (Qmax=6).  The remaining deficits
+do not fall with Qmax; the time series are sampled at the Nyquist rate of the band.
 """
 from __future__ import print_function, division
 import sys
@@ -102,10 +102,10 @@ def run(Qlist=(0, 2, 4, 6, 8)):
     dt_geo = float(fl.ComputeArrivalTimeAtDetector(det, RA, DEC, event_time)) - event_time
     data_epoch = lal.LIGOTimeGPS(e0 + event_time)
 
-    # Sigma delayed by the geometric delay: e^{-i2pi f dt_geo} in FD (packed fvals)
+    # Sigma delayed by the geometric delay: e^{+i2pi f dt_geo}, since fvals = -f_standard
     fvals = flfr.evaluate_fvals_from_length(nn, deltaF)
     Sig_fd = _fwd_fd(Sig, data_epoch, dt, nn).data.data          # FD of complex Sigma(t)
-    Sig_del_fd = Sig_fd * np.exp(-1j * 2.0 * np.pi * fvals * dt_geo)
+    Sig_del_fd = Sig_fd * np.exp(1j * 2.0 * np.pi * fvals * dt_geo)
     Sig_del = _rev_td(_wrap_fd(Sig_del_fd, data_epoch, deltaF)).data.data   # complex TD, delayed
     hplus_t = np.real(Sig_del); hcross_t = -np.imag(Sig_del)     # real polarization series
 
@@ -215,14 +215,13 @@ def run_strong(fmax=2000., seglen=8., SCALE_strong=40., m1=15., m2=13., Qmax=6):
     than the long-wavelength baseline.
 
     This is the meaningful demonstration of the finite-size likelihood.  The default `run()`
-    at BNS/fmax=1024 is a WEAK config: there the model-distinguishing effect (beyond the
-    common e^{-i2pi f L/c} light-crossing delay, which the baseline absorbs by
+    at BNS/fmax=1024 is a WEAK config: there the model-distinguishing effect (beyond an
+    arrival-time shift, which the baseline absorbs by
     time-marginalization) is ~0.1% in-band -- below the peak-resolution floor -- so
     finite-size ~= baseline there and NO gain is expected (or asserted).
 
-    Measured (H1, 40-km CE arm, 15+13 Msun, fmax=2000, loud): baseline deficit ~55.8,
-    finite-size deficit ~16.9 -> gain ~+38.9 nats (Qmax=6; residual is series truncation at
-    fL/c~0.27, shrinks with Qmax).
+    Measured (H1, 40-km CE arm, 15+13 Msun, fmax=2000, loud): baseline deficit ~55.4,
+    finite-size deficit ~16.7 -> gain ~+38.7 nats (Qmax=6).
     """
     event_time = 1e9; t_window = 0.1; det = 'H1'; L_arm = L_CE
     deltaT = 1. / (2. * fmax); fmin = 30.
@@ -247,7 +246,7 @@ def run_strong(fmax=2000., seglen=8., SCALE_strong=40., m1=15., m2=13., Qmax=6):
     data_epoch = lal.LIGOTimeGPS(e0 + event_time)
     fvals = flfr.evaluate_fvals_from_length(nn, deltaF)
     Sig_fd = _fwd_fd(Sig, data_epoch, dt, nn).data.data
-    Sig_del = _rev_td(_wrap_fd(Sig_fd * np.exp(-1j * 2 * np.pi * fvals * dt_geo), data_epoch, deltaF)).data.data
+    Sig_del = _rev_td(_wrap_fd(Sig_fd * np.exp(1j * 2 * np.pi * fvals * dt_geo), data_epoch, deltaF)).data.data
     hpf = _fwd_fd(np.real(Sig_del), data_epoch, dt, nn).data.data
     hcf = _fwd_fd(-np.imag(Sig_del), data_epoch, dt, nn).data.data
     gmst = float(lal.GreenwichMeanSiderealTime(lal.LIGOTimeGPS(event_time)))
