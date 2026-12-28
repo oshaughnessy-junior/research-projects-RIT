@@ -30,6 +30,12 @@ development tree is rift_O4d; PRs refer to oshaughn/research-projects-RIT.
      fd_centering_factor=0.9 (util_LALWriteFrame --use-hlms-as-injections, ile_postproc_add_time)
      were affected at every length, e.g. 195 us at 8 s.  The error is a common time shift:
      intrinsic posteriors and time-marginalized lnL do not change (fork PR #561, issue #559).
+   - **CHANGES --freqresponse RESULTS**: finite-size templates no longer arrive L/c early (13 us
+     for a 4-km arm, 133 us for 40 km); arrival times now follow LAL's convention.  Networks
+     with unequal arm lengths change in lnL, lnZ and sky position.  For equal arms, or one
+     detector, only the reported coalescence time moves, earlier by L/c.  Regenerate injections
+     built with the old response: analysing them with this version puts the error back with the
+     opposite sign (fork PR #634).
    - Tile the CPU (numpy) Q-window contraction in NoLoop, the calmarg loop and fused reductions,
      the time-indexed self terms, slow rotation and finite-size response.  The full
      (n_extrinsic, npts, n_lm) window and a same-sized temporary are no longer built.  With 21
