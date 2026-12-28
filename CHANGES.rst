@@ -116,6 +116,13 @@ development tree is rift_O4d; PRs refer to oshaughn/research-projects-RIT.
      Testing the converted coordinates instead was not enough: with a mass-only fit
      basis the EOS's flag rides in lambda, which the conversion discards.  An EOS that
      publishes neither bound is unaffected.
+   - Correct the CIP evidence written to _withpriorchange (the value DAG evidence consolidation
+     reports).  It averaged over the samples kept after thinning, not over all draws, so it was too
+     high: 2.6 and 3.2 in ln Z for adaptive_cartesian in two test DAGs.  adaptive_cartesian_gpu,
+     portfolio and any run with --lnL-offset were also affected.  AV and GMM without --lnL-offset, and all
+     posteriors, do not change.  In older runs without a prior change, read +annotation.dat instead.
+   - adaptive_cartesian (the CIP default sampler) runs precessing coordinates again; it stopped
+     with a TypeError.
 
 0.0.17.12
 ---------

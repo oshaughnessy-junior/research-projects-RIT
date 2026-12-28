@@ -4611,6 +4611,7 @@ ps =samples["joint_s_prior"]
 lnL = dat_logL
 lnLmax = np.max(lnL)
 weights = np.exp(lnL-lnLmax)*p/ps
+sum_weights_sampled_prior = np.sum(weights)   # before any prior change below; normalizes log_res_reweighted
 
 
 # If we are using pseudo uniform spin magnitude, reweight
@@ -4717,10 +4718,13 @@ if opts.pseudo_gaussian_mass_prior:
 # Integral result v2: using modified prior. 
 # Note also downselects NOT applied: no range cuts, unless applied as part of aligned_prior, etc.  
 #   - use for Bayes factors with GREAT CARE for this reason; should correct for with the indx_in_range cuts above
-# Same absolute-scale restoration as for the integral above: lnLmax here is a maximum of the
-# CENTRED integrand, and this file is documented to agree with integral_result.dat -- so leaving the
-# plugin's constant out of one and not the other turns a check into a spurious disagreement.
-log_res_reweighted = lnLmax + np.log(np.mean(weights)) + supplemental_ln_likelihood_offset + lnL_shift
+# The sampler's integral times the ratio of the weight sums, NOT np.mean(weights): the samplers drop
+# the rows holding the last igrand_threshold_p of the weight (most of the rows, for
+# adaptive_cartesian), and --lnL-offset drops more, so a mean over what is left is too high by
+# ln(drawn/kept).  With no prior change the ratio is 1 and this equals integral_result.dat.
+# Same absolute-scale restoration as for the integral above: ln_integrand_value is CENTRED, so the
+# plugin's constant must go back into both files.
+log_res_reweighted = ln_integrand_value + np.log(np.sum(weights)/sum_weights_sampled_prior) + supplemental_ln_likelihood_offset + lnL_shift
 sigma_reweighted= np.std(weights,dtype=RiftFloat)/np.mean(weights)
 if opts.integrate_prior:
     # The L=1 result is a fresh importance-sampling mean.  Its fractional

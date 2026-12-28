@@ -84,6 +84,18 @@ if [ "$_CIP_MULTIROW_FOUND" -ne "$_CIP_MULTIROW_EXPECTED" ]; then
 fi
 python -m pytest -q "$_CIP_MULTIROW_TESTS"
 
+# CIP _withpriorchange evidence (what util_CIPDirSummarizeEvidence.py, so the DAG, reports) against a
+# closed form, for each sampler, and adaptive_cartesian on precessing coordinates (~45 s).
+_CIP_REWEIGHT_TESTS=MonteCarloMarginalizeCode/Code/test/test_cip_reweighted_evidence.py
+# Raise EXPECTED by RUNNING collection, never by arithmetic.
+_CIP_REWEIGHT_EXPECTED=11
+_CIP_REWEIGHT_FOUND=$(python -m pytest -q --collect-only "$_CIP_REWEIGHT_TESTS" 2>/dev/null | grep -c '::' || true)
+if [ "$_CIP_REWEIGHT_FOUND" -ne "$_CIP_REWEIGHT_EXPECTED" ]; then
+    echo "cip-reweighted-evidence gate: collected $_CIP_REWEIGHT_FOUND tests, expected $_CIP_REWEIGHT_EXPECTED" >&2
+    exit 1
+fi
+python -m pytest -q "$_CIP_REWEIGHT_TESTS"
+
 # CIP startup must not import torch/cupy/jax/sklearn unless the options select them (PR #382).
 _CIP_IMPORT_TESTS=MonteCarloMarginalizeCode/Code/test/test_cip_startup_imports.py
 _CIP_IMPORT_FOUND=$(python -m pytest -q --collect-only "$_CIP_IMPORT_TESTS" 2>/dev/null | grep -c '::' || true)
