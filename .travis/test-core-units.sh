@@ -171,6 +171,7 @@ CORE_UNITS=(
   # (test_ledger_run, _spool, _ospool) so that --dist loadfile puts them on three workers: as one
   # file they took 486 s on a laptop and set this job's wall time.
   "$C/test/ledger/test_ledger_run.py 110 0"
+  "$C/test/ledger/test_ledger_spin_priors.py 24 0"
   "$C/test/ledger/test_ledger_spool.py 46 0"
   "$C/test/ledger/test_ledger_tidal_block.py 24 0"
   # -- resident engine (RIFT/ledger/resident.py, RIFT/ledger/backends): the persistent worker with the
