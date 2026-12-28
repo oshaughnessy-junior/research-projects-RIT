@@ -49,15 +49,14 @@ light-crossing phase. 15+13 M☉, fmax=2000 Hz, loud (SNR≈320), Qmax=6:
 
 | detector | arm L | fL/c @ fmax | gain `lnL_finite − lnL_LWL` |
 |---|---|---|---|
-| LIGO | 4 km  | 0.027 | +0.25 (null control) |
+| LIGO | 4 km  | 0.027 | +0.6 (null control) |
 | ET   | 10 km | 0.067 | +3.5 |
-| CE   | 20 km | 0.133 | +12.4 |
-| CE   | 40 km | 0.267 | +39.6 |
+| CE   | 20 km | 0.133 | +12.6 |
+| CE   | 40 km | 0.267 | +38.8 |
 
-Null at the 4-km LIGO arm; tens of nats at a 40-km Cosmic Explorer. Only the
-**direction-dependent** part of the response contributes — the common `e^{−i2πfL/c}`
-light-crossing delay is degenerate with arrival time and is absorbed by both likelihoods'
-time maximization, so it does not inflate the gain. Figure:
+Null at the 4-km LIGO arm; tens of nats at a 40-km Cosmic Explorer. Only the change of the
+response's shape with frequency contributes: an overall arrival-time shift is absorbed by both
+likelihoods' time maximization, so it does not inflate the gain. Figure:
 `outputs/finite_size_gain_vs_arm.png`. ILE: `--freqresponse`
 `--freqresponse-arm-length 40000` `--freqresponse-qmax 6`.
 
@@ -103,7 +102,7 @@ both paths (see `../slowrot_gpu_validate/`, `make local-gpu` and `make e2e`).
 - `test_slowrot_noloop.py` — rotation NoLoop == baseline at f_sidereal=0 (3.6e-12).
 - `test_slowrot_headtohead.py` — matched-sample rotation vs baseline; Cauchy-Schwarz bound.
 - `test_slowrot_freqresponse_likelihood.py` — finite-size: L→0 reduces to baseline (3e-9),
-  bound respected, and a **V4 positive control** asserting finite-size beats LWL by +38.9 nats
+  bound respected, and a **V4 positive control** asserting finite-size beats LWL by +38.7 nats
   in an in-band-effect config.
 - **GPU:** `test_slowrot_gpu.py` / `test_slowrot_freqresponse_gpu.py` — GPU↔CPU likelihood parity
   (skip without a GPU). End-to-end ILE CPU-vs-GPU consistency: `../slowrot_gpu_validate/` `make e2e`

@@ -91,14 +91,16 @@ Path A + Path B are implemented, validated, and wired into the ILE.  Next work i
    `test_slowrot_freqresponse.py`.  F_k(f;RA,DEC,psi) from arXiv:2412.01693 single-arm sinc
    transfer; f->0 == ComputeDetAMResponse to 6.7e-16; exact FSR null at c/2L=3747 Hz (40 km);
    in-band SHAPE distortion 0.24%@1kHz/0.62%@2kHz (LIGO) vs 11.8%/42% (CE) -> negligible for
-   LIGO, first-order only for 3G.  Key: the complex ratio ~1 for CE is dominated by a benign
-   common e^{-i2pi fL/c} delay (degenerate with tc), NOT sky shape.  LAL has NO closed-form FD
-   response.  ROUTE DECISION (notes/sec_freqdep.tex): CE -> route (b) sky-harmonic expansion
-   (keeps sky extrinsic; fold the common delay into geocenter time; few angular orders);
+   LIGO, first-order only for 3G.  TIME REFERENCE (2026-12-28): LAL's.  The response used
+   to carry an extra e^{-i2pi fL/c}, which on the packed axis (f = -f_standard) made every
+   template arrive L/c early (13 us at 4 km, 133 us at 40 km).  It was not intentional and is
+   gone.  One detector absorbs it in tc; a network with unequal arms does not.  LAL has a
+   closed-form single-arm transfer, lal.ComputeDetArmTransferFunction; the response is tested
+   against it and against SimDetectorStrainREAL8TimeSeries in absolute time.  ROUTE DECISION (notes/sec_freqdep.tex): CE -> route (b) sky-harmonic expansion
+   (keeps sky extrinsic; few angular orders);
    precessing+HM -> route (a) pinned-sky TD fold.
    LIKELIHOOD INTEGRATION DONE + VALIDATED (route b): `factored_likelihood_freqresponse.py`
-   (+ `test_slowrot_freqresponse_likelihood.py`).  Fold the common e^{-i2pi fL/c} delay into the
-   arrival time; power-series the residual transfer -> sky-independent W_p(f) folded into the FD
+   (+ `test_slowrot_freqresponse_likelihood.py`).  Power-series the transfer -> sky-independent W_p(f) folded into the FD
    modes (reuse ComputeModeIP*) x analytic b_p(sky) -> SKY EXTRINSIC.  MAINTAINED-STYLE NoLoop
    entry point DiscreteFactoredLogLikelihoodFreqResponseNoLoop (NOT SingleDetectorLogLikelihood).
    Validated (CE 40km, 16s): V1 finite-size(L->0) == maintained NoLoop baseline to 3.3e-9; V2 on
@@ -171,7 +173,7 @@ VALUE DEMOS (verify-anywhere, no condor/GPU) -- consolidated in the RIFT tree:
     cd demo/rift/slowrot && make demo        # rotation (Path A/B) + finite-size (Path D)
     #   demo_rotation.py    : gain lnL_rot-lnL_static grows with Omega*T (null control at short T)
     #   demo_finite_size.py : gain lnL_finite-lnL_LWL grows with arm length fL/c (null at LIGO 4km,
-    #                         +39.6 nats at CE 40km); writes outputs/*.{txt,png}.  See its README.md.
+    #                         +38.8 nats at CE 40km); writes outputs/*.{txt,png}.  See its README.md.
 
 End-to-end ILE head-to-head (ILE-GPU-Paper demo data), baseline vs rotation vs finite-size:
     D=~/RIFT_develUWM/src/research-projects-RIT/.travis/ILE-GPU-Paper/demos
@@ -222,7 +224,7 @@ pairs at the current `Qmax=4,pmax=0` defaults and 112 / 12544 at `pmax=1`; see
 - Path B: scalar reduce-to-baseline 9e-13; respects 0.5<d|d>; vectorized reduce 6.4e-12.
 - Path D (finite-size, --freqresponse): response Sum_p b_p W_p == antenna_response_fd to 6e-11
   on both +/-f; likelihood L->0 reduces to baseline NoLoop 3e-9; Cauchy-Schwarz respected;
-  V4 positive control asserts finite-size beats LWL by +38.9 nats (15+13 Msun, fmax=2000, CE 40km).
+  V4 positive control asserts finite-size beats LWL by +38.7 nats (15+13 Msun, fmax=2000, CE 40km).
 - Combined Path A/B+D: every finite-response sky coefficient reconstructs under sidereal
   evolution to 2.6e-12; the full compound precompute/NoLoop likelihood reduces to Path D at
   zero sidereal rate to <1e-8 and respects the Cauchy--Schwarz bound at zero and physical

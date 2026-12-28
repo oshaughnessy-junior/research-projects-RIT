@@ -18,7 +18,8 @@ The response becomes F_A -> F_A(f; RA, DEC, psi).  This matters for 3G detectors
 in band; it is completely negligible for the 4-km LIGO instruments.
 
 Formula and convention  (arXiv:2412.01693, "Beyond the Long Wavelength Approximation",
-Eqs. 4-6; equivalent to Rakhmanov-Romano-Whelan 2008, arXiv:0808.3805, and
+Eqs. 4-6, WITHOUT the overall delay phase of Eq. 6 -- see "Time reference" below;
+equivalent to Rakhmanov-Romano-Whelan 2008, arXiv:0808.3805, and
 Essick-Vitale-Evans 2017, PRD 96 084004 / arXiv:1708.06843)
 -------------------------------------------------------------------------------------
 Single-arm round-trip transfer function, for arm unit vector a-hat and source direction
@@ -26,11 +27,33 @@ n-hat (direction TO the source, Sathyaprakash-Schutz convention -- the SAME n-ha
 by lal.ComputeDetAMResponse / TimeDelayFromEarthCenter), with T = L/c the one-way
 photon time of flight and  T_pm^a = T (1 +/- a-hat . n-hat):
 
-    D~(a-hat, n-hat, f) = (e^{-i 2 pi f T} / 2)
+    D~(a-hat, n-hat, f) = (1/2)
                           * [ e^{+i pi f T_-^a} sinc(pi f T_+^a)
-                            + e^{-i pi f T_+^a} sinc(pi f T_-^a) ]        (Eq. 6)
+                            + e^{-i pi f T_+^a} sinc(pi f T_-^a) ]
 
-with sinc(z) = sin(z)/z, so D~ -> 1 as f -> 0.  The frequency-dependent antenna
+with sinc(z) = sin(z)/z, so D~ -> 1 as f -> 0.  Here f is the label of RIFT's packed
+two-sided axis (lalsimutils.evaluate_fvals), which is MINUS the frequency of the
+transform H(f) = int h(t) e^{-2 pi i f t} dt.  The formula holds for n-hat pointing TO
+the source and f = -f_standard.  On a numpy or LAL frequency axis pass -f_standard;
+passing +f_standard returns the complex conjugate, which is wrong.
+
+Time reference
+--------------
+D~ equals LAL's transfer function, lal.ComputeDetArmTransferFunction(beta, mu), with
+beta = -f T (f the packed label) and mu = -a-hat . n-hat (LAL's mu is the arm dotted into
+the PROPAGATION direction).  lalsimulation.SimDetectorStrainREAL8TimeSeries applies the
+same function.  Averaging h over the light path of the returning photon gives
+D~ e^{-2 pi i f_standard T}: read out at the photon's return, the signal is one L/c later.
+LAL removes that L/c, and so does this module, so that a RIFT arrival time means the same
+thing as LAL's and detectors with different arm lengths share one clock.  To first order
+in f what remains is an advance of (T/2) a-hat . n-hat: the arrival at the arm's midpoint
+relative to the vertex.
+
+An earlier version multiplied D~ by e^{-i 2 pi f T} at the packed label f.  On that axis
+the factor is an ADVANCE, so the template arrived L/c early against LAL (133 us for
+40 km).  test_slowrot_freqresponse.py section (F) pins the absolute time against LAL.
+
+The frequency-dependent antenna
 patterns are then (Eqs. 4-5)
 
     F_A(f, n-hat) = (1/2) [ D~(x-hat, n-hat, f) (eps^A : x-hat x-hat)
@@ -114,7 +137,11 @@ def detector_geometry(det, L_arm=None):
     -------
     response : (3,3) float ndarray   Earth-fixed detector response tensor D (from LAL)
     x_arm, y_arm : (3,) float ndarray  Earth-fixed arm unit vectors
-    L : float                        arm length [m] used for the finite-size transfer
+    L : float                        arm length [m] used for the finite-size transfer.
+                                     One length serves both arms (the x arm's by default).
+                                     LAL uses the mean of the two; of the native detectors
+                                     only K1's differ by more than 0.1 m (3026.5 and
+                                     3023.2 m, so 5.5 ns).
     """
     if not _HAVE_LAL:                                 # pragma: no cover
         raise RuntimeError("lalsimulation is required for detector_geometry")
@@ -156,22 +183,24 @@ def _triad(dec, psi, g):
 
 
 # ---------------------------------------------------------------------------
-# Single-arm finite-size transfer function (Eq. 6 of arXiv:2412.01693).
+# Single-arm finite-size transfer function (LAL time reference; module docstring).
 # ---------------------------------------------------------------------------
 def single_arm_transfer(a_dot_n, f, L):
     """Round-trip single-arm transfer function D~(a-hat, n-hat, f).
 
     Parameters
     ----------
-    a_dot_n : float or ndarray   a-hat . n-hat  (arm unit vector dotted with source dir)
-    f       : float or ndarray   frequency [Hz]
+    a_dot_n : float or ndarray   a-hat . n-hat  (arm unit vector dotted with the direction
+                                 TO the source)
+    f       : float or ndarray   frequency [Hz], RIFT packed label = -f_standard
     L       : float              arm length [m]
 
     Returns
     -------
     complex ndarray broadcast over (a_dot_n, f).  D~ -> 1 as f -> 0.
 
-    D~ = (e^{-i 2 pi f T}/2)[ e^{+i pi f T_-} sinc(pi f T_+) + e^{-i pi f T_+} sinc(pi f T_-) ]
+    D~ = (1/2)[ e^{+i pi f T_-} sinc(pi f T_+) + e^{-i pi f T_+} sinc(pi f T_-) ]
+       = lal.ComputeDetArmTransferFunction(-f T, -a_dot_n)
     with T = L/c, T_pm = T(1 +/- a_dot_n), sinc(z)=sin(z)/z.
     (np.sinc(u) = sin(pi u)/(pi u), so sinc(pi f T_pm) = np.sinc(f T_pm).)
     """
@@ -180,10 +209,9 @@ def single_arm_transfer(a_dot_n, f, L):
     T = L / C_SI
     Tp = T * (1.0 + a)          # T_+
     Tm = T * (1.0 - a)          # T_-
-    pref = np.exp(-1j * 2.0 * np.pi * f * T) / 2.0
     term_p = np.exp(1j * np.pi * f * Tm) * np.sinc(f * Tp)
     term_m = np.exp(-1j * np.pi * f * Tp) * np.sinc(f * Tm)
-    return pref * (term_p + term_m)
+    return 0.5 * (term_p + term_m)
 
 
 # ---------------------------------------------------------------------------
@@ -212,7 +240,8 @@ def antenna_response_fd(det, ra, dec, psi, f, gmst=0.0, L_arm=None):
     ----------
     det : str                  detector prefix ('H1','L1','V1','K1',...)
     ra, dec, psi : float       right ascension, declination, polarization angle [rad]
-    f : float or (Nf,) ndarray frequency [Hz] (scalar or 1-D array)
+    f : float or (Nf,) ndarray frequency [Hz] (scalar or 1-D array), RIFT packed label
+                              = -f_standard (module docstring)
     gmst : float               Greenwich mean sidereal time [rad] (default 0).  Enters
                               only through g = gmst - ra, exactly as ComputeDetAMResponse.
     L_arm : float or None      arm-length override [m] (e.g. 40000. for 40-km CE);
@@ -269,14 +298,13 @@ def free_spectral_range(L):
 #
 #     F_A(f;sky) = (1/2)[ D~(x,n,f) (eps^A:xx) - D~(y,n,f) (eps^A:yy) ] .
 #
-# Factor out the common one-way light-crossing delay T = L/c that both arms
-# share (DIRECTION-INDEPENDENT, degenerate with coalescence time):
+# With a = a-hat . n-hat (n-hat TO the source) and f the packed label,
 #
-#     D~(a,n,f) = e^{-i 2 pi f T} g(f; a) ,   a = a-hat . n-hat ,
+#     D~(a,n,f) = g(f; a) ,
 #     g(f; a)   = (1/2)[ e^{+i u(1-a)} sinc(u(1+a)) + e^{-i u(1+a)} sinc(u(1-a)) ] ,
 #     u = pi f T ,   sinc(x) = sin(x)/x ,   g(f;0) = sinc(2u) , g -> 1 as f->0.
 #
-# Taylor-expand the residual g in the arm projection a  (the small in-band
+# Taylor-expand g in the arm projection a  (the small in-band
 # parameter is eps*a with eps = f L/c = f T):
 #
 #     g(f; a) = sum_{q>=0} c_q(f) a^q .                        (c_q sky-INDEPENDENT)
@@ -287,7 +315,7 @@ def free_spectral_range(L):
 #     beta_q(sky) = (1/2)[ zx^2 a_x^q - zy^2 a_y^q ] ,
 #     zx = X.x-hat + i Y.x-hat ,  zy = X.y-hat + i Y.y-hat     (X,Y polarization triad)
 #
-# so that  G_A(f;sky) := F_A e^{+i2 pi f T}  gives the complex response
+# so that the complex response is
 #
 #     G(f) = G_+ + i G_x = sum_q c_q(f) beta_q(sky) ,          (the analogue of A_n)
 #     beta_0 = (1/2)(zx^2 - zy^2) = F_+^LWL + i F_x^LWL   (== ComputeDetAMResponse, up
@@ -295,8 +323,8 @@ def free_spectral_range(L):
 #
 # The full response, EXACTLY reproducing antenna_response_fd, is then
 #
-#     F(f)    = F0_lal  +  e^{-i2 pi f T} G(f)  -  beta_0            (Fp+iFc form)
-#     Fbar(f) = conj(F0_lal) + e^{-i2 pi f T} Gbar(f) - conj(beta_0),  Gbar=sum_q c_q conj(beta_q)
+#     F(f)    = F0_lal  +  G(f)  -  beta_0            (Fp+iFc form)
+#     Fbar(f) = conj(F0_lal) + Gbar(f) - conj(beta_0),  Gbar=sum_q c_q conj(beta_q)
 #     F_+ = (F+Fbar)/2 ,   F_x = (F-Fbar)/(2i)
 #
 # with F0_lal the EXACT lal.ComputeDetAMResponse baseline (so f->0 is machine
@@ -372,7 +400,7 @@ def finite_size_geometry(det, ra, dec, psi, gmst=0.0, L_arm=None):
     """Geometric scalars for the finite-size expansion at (det, ra, dec, psi, gmst).
 
     Returns dict with:
-        T      = L/c common one-way delay [s]
+        T      = L/c one-way light time [s] (informational; no delay by T is applied)
         L      arm length [m]
         ax, ay arm projections x-hat.n, y-hat.n
         zx, zy = X.a-hat + i Y.a-hat (complex pol/arm scalars)
@@ -481,7 +509,7 @@ def F_fd_expanded(det, ra, dec, psi, f, Qmax, gmst=0.0, L_arm=None):
 
     Converges to antenna_response_fd(det,ra,dec,psi,f,...) as Qmax -> infinity.
     Uses the EXACT lal baseline F0 for the constant part and the power-series
-    finite-size correction e^{-i2 pi f T}(sum_q c_q beta_q) - beta_0.
+    finite-size correction (sum_q c_q beta_q) - beta_0.
     """
     f = np.asarray(f, dtype=float)
     geom = finite_size_geometry(det, ra, dec, psi, gmst=gmst, L_arm=L_arm)
@@ -489,9 +517,8 @@ def F_fd_expanded(det, ra, dec, psi, f, Qmax, gmst=0.0, L_arm=None):
     c = finite_size_c_coeffs(f, geom['L'], Qmax)             # (Qmax+1,)+f.shape
     G = np.tensordot(beta, c, axes=(0, 0))                   # sum_q beta_q c_q(f)
     Gbar = np.tensordot(np.conj(beta), c, axes=(0, 0))
-    phase = np.exp(-1j * 2.0 * np.pi * f * geom['T'])
-    F = geom['F0'] + phase * G - beta[0]
-    Fbar = np.conj(geom['F0']) + phase * Gbar - np.conj(beta[0])
+    F = geom['F0'] + G - beta[0]
+    Fbar = np.conj(geom['F0']) + Gbar - np.conj(beta[0])
     Fp = 0.5 * (F + Fbar)
     Fc = (F - Fbar) / (2.0j)
     return Fp, Fc
@@ -531,10 +558,10 @@ def finite_size_response_weights(fvals, geom, Qmax):
 
     Response basis (p = 0..Qmax+1) reproducing F(f) = sum_p b_p W_p(f):
         p=0   ("baseline") : W_0(f) = 1                       b_0 = F0 (exact lal)
-        p=1+q              : W_{1+q}(f) = e^{-i2pi f T} c_q(f) - [q==0]
+        p=1+q              : W_{1+q}(f) = c_q(f) - [q==0]
                                                               b_{1+q} = beta_q  (arm)
-    The common delay e^{-i2 pi f T} (= a T=L/c arrival-time shift of the finite-size
-    correction relative to the LWL baseline) is carried inside the correction weights.
+    ``fvals`` is the packed axis.  No L/c delay is applied: the arrival time is LAL's
+    (module docstring, "Time reference").  Only geom['L'] is used.
     Returns the weights, (Npbasis, Nf) complex.
 
     Each W_p is Hermitian, W_p(-f) = conj(W_p(f)), which is what lets the V cross term
@@ -557,11 +584,10 @@ def finite_size_response_weights(fvals, geom, Qmax):
     """
     fvals = np.asarray(fvals, dtype=float)
     c = finite_size_c_coeffs(fvals, geom['L'], Qmax)
-    phase = np.exp(-1j * 2.0 * np.pi * fvals * geom['T'])
     W = np.empty((Qmax + 2, fvals.shape[0]), dtype=complex)
     W[0] = 1.0
     for q in range(Qmax + 1):
-        W[1 + q] = phase * c[q] - (1.0 if q == 0 else 0.0)
+        W[1 + q] = c[q] - (1.0 if q == 0 else 0.0)
     nyq = unpaired_extreme_bin(fvals)
     if np.any(nyq):
         W[:, nyq] = W[:, nyq].real
