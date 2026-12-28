@@ -133,7 +133,10 @@ Multiple entries enable heterogeneous multi-event inference.</p>
 <dt><code class="docutils literal notranslate"><span class="pre">puff</span></code></dt><dd><p>Configures the puffball / parsimonious-placement stage
 (<code class="docutils literal notranslate"><span class="pre">util_HyperparameterPuffball.py</span></code> or a tracer updater):
 puff factor, force-away distance, and (for tracers) sampler
-hyperparameters.</p>
+hyperparameters.
+<code class="docutils literal notranslate"><span class="pre">force-away</span></code> reaches <code class="docutils literal notranslate"><span class="pre">util_HyperparameterPuffball.py</span></code> only with
+<code class="docutils literal notranslate"><span class="pre">apply-force-away:</span> <span class="pre">true</span></code>.  Any other <code class="docutils literal notranslate"><span class="pre">puff.exe</span></code> is always passed it: for a
+wrapper around the puffball, <code class="docutils literal notranslate"><span class="pre">force-away:</span> <span class="pre">0</span></code> keeps the old grids.</p>
 </dd>
 <dt><code class="docutils literal notranslate"><span class="pre">test</span></code></dt><dd><p>Convergence-test settings (which stage runs
 <code class="docutils literal notranslate"><span class="pre">convergence_test_samples</span></code>).</p>
