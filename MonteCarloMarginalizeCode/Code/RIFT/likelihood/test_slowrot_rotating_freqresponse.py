@@ -133,3 +133,166 @@ def test_compound_likelihood_reduces_to_freqresponse_at_zero_rotation_rate():
         array_output=True, time_interp='cubic')
     assert np.all(np.isfinite(got_w))
     assert np.max(got_w) <= half_dd + 1e-7, "rotating finite-arm likelihood violates bound"
+
+
+
+# ---------------------------------------------------------------------------
+# Absolute arrival time, against LAL's own long-arm injection.  A test that injects with
+# RIFT's response, or that has one detector and maximizes over time, cannot see an offset.
+# ---------------------------------------------------------------------------
+_TREF = 1000000000.0
+_RA, _DEC, _PSI, _PHIREF = 1.2, 0.3, 0.5, 0.0
+
+
+def _source(m1, m2, incl, dist_mpc, fmin, fsample, deltaF):
+    P = lsu.ChooseWaveformParams(
+        fmin=fmin, radec=True, incl=incl, phiref=_PHIREF, theta=_DEC, phi=_RA, psi=_PSI,
+        m1=m1 * lal.MSUN_SI, m2=m2 * lal.MSUN_SI, detector='H1',
+        dist=dist_mpc * 1e6 * lal.PC_SI, deltaT=1.0 / fsample, tref=_TREF, deltaF=deltaF)
+    P.approx = lalsim.GetApproximantFromString("IMRPhenomD")
+    return P
+
+
+def _psd_function(fill):
+    """Scalar S(f) from one of LAL's series-filling 3G noise curves."""
+    s = lal.CreateREAL8FrequencySeries('psd', lal.LIGOTimeGPS(0), 0.0, 0.125,
+                                       lal.SecondUnit, 8 * 4096 + 1)
+    fill(s, 5.0)
+    f = 0.125 * np.arange(s.data.length)
+    S = np.where(s.data.data > 0, s.data.data, np.inf)
+    return lambda x: float(np.interp(x, f, S))
+
+
+def _lal_injection(P, arms):
+    """{det: packed FD data} from SimDetectorStrainREAL8TimeSeries with arm lengths `arms`.
+
+    LAL's detector is placed at the site and orientation of the cached one; the polarizations
+    come from the modes the likelihood uses, and the transforms are numpy's.
+    """
+    hlms, _ = fl.internal_hlm_generator(P.manual_copy(), 2, verbose=False, quiet=True)
+    first = next(iter(hlms.values()))
+    n, dt = first.data.length, P.deltaT
+    epoch = lal.LIGOTimeGPS(_TREF) + float(first.epoch)
+    f_std = np.fft.fftfreq(n, dt)
+    sigma = sum(np.fft.ifft(np.fft.ifftshift(h.data.data)) / dt
+                * lal.SpinWeightedSphericalHarmonic(P.incl, -P.phiref, -2, l, m)
+                for (l, m), h in hlms.items())
+    pols = []
+    for x in (sigma.real, -sigma.imag):
+        s = lal.CreateREAL8TimeSeries('h', epoch, 0.0, dt, lal.StrainUnit, n)
+        s.data.data[:] = x
+        pols.append(s)
+    out = {}
+    for det, L_arm in arms.items():
+        src = lal.cached_detector_by_prefix[det].frDetector
+        fd = lal.FrDetector()
+        for key in ('vertexLongitudeRadians', 'vertexLatitudeRadians', 'vertexElevation',
+                    'xArmAltitudeRadians', 'xArmAzimuthRadians', 'yArmAltitudeRadians',
+                    'yArmAzimuthRadians'):
+            setattr(fd, key, getattr(src, key))
+        fd.name, fd.prefix = 'LONGARM', det
+        fd.xArmMidpoint = fd.yArmMidpoint = 0.5 * L_arm
+        detector = lal.Detector()
+        lal.CreateDetector(detector, fd, lal.LALDETECTORTYPE_IFODIFF)
+        strain = lalsim.SimDetectorStrainREAL8TimeSeries(
+            pols[0], pols[1], _RA, _DEC, _PSI, detector)
+        assert strain.data.length >= n
+        d = lal.CreateCOMPLEX16FrequencySeries('d', epoch, 0.0, 1.0 / (n * dt),
+                                               lsu.lsu_HertzUnit, n)
+        d.data.data[:] = np.fft.fftshift(dt * np.fft.fft(strain.data.data[:n]) * np.exp(
+            -2j * np.pi * f_std * float(strain.epoch - epoch)))
+        out[det] = d
+    return out
+
+
+def _half_dd(P, data, psd, fmax):
+    return sum(0.5 * lsu.ComplexIP(P.fmin, fmax, 0.5 / P.deltaT, d.deltaF, psd[k], True,
+                                   False, 0.0).ip(d, d).real for k, d in data.items())
+
+
+def _at_truth(P):
+    pvec = P.manual_copy()
+    for name in ('phi', 'theta', 'incl', 'phiref', 'psi', 'dist'):
+        setattr(pvec, name, np.full(1, getattr(P, name)))
+    pvec.tref = _TREF
+    return pvec
+
+
+def _peak(tvals, vals):
+    """(time, lnL) of the sub-sample maximum."""
+    from scipy.interpolate import InterpolatedUnivariateSpline
+    sp = InterpolatedUnivariateSpline(tvals, vals, k=4)
+    t = np.append(sp.derivative().roots(), tvals[np.argmax(vals)])
+    i = np.argmax(sp(t))
+    return float(t[i]), float(sp(t[i]))
+
+
+def _lnL_t(kind, tvals, P, data, psd, fmax, arms, Qmax):
+    """lnL(t) at the true sky from one of the maintained NoLoop likelihoods."""
+    args = (_TREF, 0.05, P.manual_copy(), data, psd, 2, fmax)
+    kw = dict(analyticPSD_Q=True, verbose=False, quiet=True, skip_interpolation=True)
+    ev = dict(Lmax=2, time_interp='cubic')
+    if kind == 'long-wavelength':
+        _, ct, ctv, rho, _, _ = fl.PrecomputeLikelihoodTerms(
+            *args, analyticPSD_Q=True, verbose=False, quiet=True, ignore_threshold=None)
+        packed = {d: fl.PackLikelihoodDataStructuresAsArrays(
+            list(rho[d]), None, rho[d], ct[d], ctv[d]) for d in data}
+        lk, U, V, rA, ep = [{d: packed[d][i] for d in data} for i in (0, 3, 4, 5, 7)]
+        return fl.DiscreteFactoredLogLikelihoodViaArrayVectorNoLoop(
+            tvals, _at_truth(P), lk, rA, U, V, ep, xpy=np, return_lnLt=True, **ev)[0]
+    kw.update(Qmax=Qmax, L_arm=arms)
+    if kind == 'finite-size':
+        _, ct, ctv, rho, meta = flfr.PrecomputeLikelihoodTermsFreqResponse(*args, **kw)
+        return flfr.DiscreteFactoredLogLikelihoodFreqResponseNoLoop(
+            tvals, _at_truth(P), meta, *flfr.pack_freqresponse_arrays(meta, rho, ct, ctv),
+            array_output=True, **ev)[0]
+    assert kind == 'rotation+finite-size'
+    _, ct, ctv, rho, meta = combined.PrecomputeLikelihoodTermsRotatingFreqResponse(
+        *args, p_max=0, **kw)
+    return combined.DiscreteFactoredLogLikelihoodRotatingFreqResponseNoLoop(
+        tvals, _at_truth(P), meta,
+        *combined.pack_rotating_freqresponse_arrays(meta, rho, ct, ctv),
+        array_output=True, **ev)[0]
+
+
+def test_lnL_peaks_at_the_true_time_for_a_lal_long_arm_injection():
+    """Both finite-size likelihoods recover LAL's arrival time, not one offset by L/c."""
+    fmax, arms = 1024.0, {'H1': 40000.0}
+    P = _source(15, 13, 0.4, fl.distMpcRef, 60.0, 4096.0, 0.25)
+    data = _lal_injection(P, arms)
+    psd = {'H1': lalsim.SimNoisePSDaLIGOZeroDetHighPower}
+    tvals = np.arange(-20, 21) * P.deltaT
+    for kind in ('finite-size', 'rotation+finite-size'):
+        tpk, _ = _peak(tvals, _lnL_t(kind, tvals, P, data, psd, fmax, arms, 2))
+        print("%-22s lnL peaks %+8.3f us from truth (L/c = %.1f us)"
+              % (kind, tpk * 1e6, arms['H1'] / lal.C_SI * 1e6))
+        assert abs(tpk) < 5e-6, "%s lnL peaks %g s from the true time" % (kind, tpk)
+
+
+def test_unequal_arm_network_recovers_a_lal_injection_at_the_true_sky():
+    """C1 (40 km) + E1 (10 km) + K1 (40 km), BNS at SNR 100, data from LAL.
+
+    One arrival time serves the whole network, so an L/c error differs between detectors
+    (100 us here) and time marginalization cannot absorb it: it costs about 7 nats at the
+    true sky, more than leaving the finite-size response out altogether.
+    """
+    fmax, arms = 1024.0, {'C1': 40000.0, 'E1': 10000.0, 'K1': 40000.0}
+    ce = _psd_function(lalsim.SimNoisePSDCosmicExplorerP1600143)
+    psd = {'C1': ce, 'E1': _psd_function(lalsim.SimNoisePSDEinsteinTelescopeP1600143),
+           'K1': ce}
+    P = _source(1.6, 1.4, 1.05, 100.0, 50.0, 8192.0, 1.0 / 32)
+    # SNR goes as 1/distance: rescale to 100
+    snr = np.sqrt(2.0 * _half_dd(P, _lal_injection(P, arms), psd, fmax))
+    P.dist *= snr / 100.0
+    data = _lal_injection(P, arms)
+    half_dd = _half_dd(P, data, psd, fmax)
+    tvals = np.arange(-40, 41) * P.deltaT
+    loss = {}
+    for kind in ('finite-size', 'long-wavelength'):
+        tpk, val = _peak(tvals, _lnL_t(kind, tvals, P, data, psd, fmax, arms, 4))
+        loss[kind] = half_dd - val
+        print("%-16s 0.5<d|d> - max_t lnL(true sky) = %8.4f of %.1f, peak at %+.2f us"
+              % (kind, loss[kind], half_dd, tpk * 1e6))
+    assert abs(half_dd - 5000.0) < 1.0
+    assert -1e-3 < loss['finite-size'] < 1.0, loss
+    assert loss['long-wavelength'] > loss['finite-size'] + 0.3, loss

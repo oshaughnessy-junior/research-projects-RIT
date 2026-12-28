@@ -64,7 +64,8 @@ SLOWDIR="MonteCarloMarginalizeCode/Code/RIFT/likelihood"
 #                                 this -- at p=1 the correct and the over-zeroing weights
 #                                 are bit-identical, because 1 is odd either way.  (#163)
 #   test_slowrot_freqresponse.py  the unpaired-Nyquist response weight and its Hermitian
-#                                 average.  (#165)
+#                                 average (#165), and the absolute arrival time and
+#                                 frequency sign against LAL (section F).
 FILES=(
   "${SLOWDIR}/test_slowrot_fd_ops.py"
   "${SLOWDIR}/test_slowrot_freqresponse.py"
@@ -170,7 +171,7 @@ fi
 # Re-derive with `pytest --collect-only -q` over FILES; never lower it without saying why
 # in the commit message.  A bare `pytest ${SLOWDIR}` would sweep up files that collect 0,
 # and a partial loss still exits 0, which is what this pins against.
-EXPECTED_TESTS=50
+EXPECTED_TESTS=55
 
 DESELECT_ARGS=()
 for d in "${DESELECT[@]}"; do DESELECT_ARGS+=(--deselect "${d}"); done
