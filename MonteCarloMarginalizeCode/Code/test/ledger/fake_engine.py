@@ -48,7 +48,10 @@ def main():
     lease, keys, shard = sys.argv[1:4]
     meta = json.load(open(keys))
     grid = np.loadtxt(lease, comments="#", ndmin=2)[:, 2:]
-    val = ln_like(Box.from_json(BOX), grid)
+    box_cfg = dict(BOX)
+    if os.environ.get("LEDGER_FAKE_SPIN_PRIOR"):
+        box_cfg["spin_prior"] = os.environ["LEDGER_FAKE_SPIN_PRIOR"]
+    val = ln_like(Box.from_json(box_cfg), grid)
     if os.environ.get("LEDGER_FAKE_LAMBDA_TILDE"):
         centre, sd = (float(x) for x in os.environ["LEDGER_FAKE_LAMBDA_TILDE"].split(","))
         m1, m2, l1, l2 = grid[:, 0], grid[:, 1], grid[:, 8], grid[:, 9]
