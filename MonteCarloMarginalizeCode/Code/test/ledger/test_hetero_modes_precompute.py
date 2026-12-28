@@ -3,6 +3,7 @@ worker contract.  RIFT's worker is the reference.  CPU only, synthetic data in m
 from __future__ import annotations
 
 import json
+import math
 import types
 
 import numpy as np
@@ -180,49 +181,100 @@ def test_reference_is_the_best_row_of_earlier_versions(tmp_path):
     assert list(modes.verify_references(ledger, "version")["versions_wrong"]) == ["3"]
 
 
-def test_median_reference_is_the_likelihood_weighted_median_of_earlier_rows(tmp_path):
-    """Protects: "version-median" makes one reference for every engine, restart and replay, near the
-    middle of the likelihood, and verify sees a row that used another.  Oracle: weights 4:3:2 by ln L, so
-    the median of three values is the middle one; the numbers are worked out by hand from it."""
+def _mchirp(m1, m2):
+    return (m1 * m2) ** 0.6 / (m1 + m2) ** 0.2
+
+
+def test_median_reference_is_the_likelihood_weighted_median(tmp_path):
+    """Protects: the median point's weights, coordinates, labels and order of components, at any size of
+    ln L.  Oracle: the definition, by loops: the smallest value x for which the rows at or below x hold half
+    of the likelihood."""
+    rng = np.random.default_rng(5)
+    for _ in range(20):
+        P = np.column_stack([rng.uniform(20, 40, (30, 2)), rng.normal(0, 0.15, (30, 6))])
+        lnl = 1000.0 + rng.uniform(0, 4, 30)
+        got = modes._median_point(P.tolist(), lnl.tolist())
+        cols = []
+        for m1, m2, *s in P:
+            s1, s2 = s[:3], s[3:]
+            if m1 < m2:
+                m1, m2, s1, s2 = m2, m1, s2, s1
+            cols.append([_mchirp(m1, m2), m2 / m1, *s1, *s2])
+        like = [math.exp(x - 1000.0) for x in lnl]
+        want = [min(x for x in col if sum(w for w, y in zip(like, col) if y <= x) >= 0.5 * sum(like)) for col in zip(*cols)]
+        np.testing.assert_allclose([_mchirp(*got[:2]), got[1] / got[0], *got[2:]], want, rtol=1e-5)
+        assert got == [float("%.6g" % x) for x in got]              # a host's last bits do not reach the rows
+
+
+def test_median_reference_is_made_and_checked_from_the_ledger(tmp_path):
+    """Protects: "version-median" gives one reference to every engine, restart and replay, and verify sees
+    a row that used another.  Oracle: numbers worked out by hand; with weights 4:3 the median of two rows
+    is the first, and with 4:3:2 that of three is the middle one."""
     def row(v, i, like, point, st="OK"):
         return dict(v=v, s=0, i=i, status=st, lnL=None if like is None else 100.0 + float(np.log(like)), point=point, precompute="modes")
-    rows = [row(1, 0, 4.0, [20.0, 10.0, 0.1, 0.0, 0.5, 0.0, 0.3, -0.1]),        # the best row, at the edge in both masses
-            row(1, 1, 3.0, [12.0, 24.0 * 0.75 / 1.125, 0.2, 0.0, 0.4, -0.4, 0.2, 0.3]),    # 12, 16: labels the other way
+    rows = [row(1, 0, 4.0, [20.0, 10.0, 0.1, 0.0, 0.5, 0.0, 0.3, -0.1]),
+            row(1, 1, 3.0, [12.0, 16.0, 0.2, 0.0, 0.4, -0.4, 0.2, 0.3]),                                   # labels the other way
             row(2, 0, 2.0, [40.0, 32.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0]),
             row(2, 1, 9.0, [20.0, 19.9] + [0.9] * 6), row(2, 2, None, [5.0, 1.0] + [0.9] * 6, "FAILED"),   # neither counts
             row(3, 0, 1.0, [30.0, 20.0] + [0.0] * 6)]
     # chirp masses 12.17, 12.04, 31.1: the median is the first row's; mass ratios 0.5, 0.75, 0.8: the second's.
     # The heavier body's spins: (0.1, 0, 0.5), (-0.4, 0.2, 0.3), 0; the lighter's: (0, 0.3, -0.1), (0.2, 0, 0.4), 0.
     m1 = 200.0 ** 0.6 / 30.0 ** 0.2 * 1.75 ** 0.2 / 0.75 ** 0.6
-    want = [m1, 0.75 * m1, 0.0, 0.0, 0.3, 0.0, 0.0, 0.0]
+    want = {2: rows[0]["point"], 3: [m1, 0.75 * m1, 0.0, 0.0, 0.3, 0.0, 0.0, 0.0]}
     (tmp_path / "ledger").mkdir()
     refs = []
     for order in (1, -1):                                       # the order of shards and lines does not matter
         for n, part in enumerate((rows[3:], rows[:3])[::order]):
             (tmp_path / "ledger" / ("shard-v01-n%04d.jsonl" % n)).write_text("".join(json.dumps(r) + "\n" for r in part[::order]))
         assert modes.version_reference(str(tmp_path), 1, "version-median") is None
-        refs.append(modes.version_reference(str(tmp_path), 3, "version-median"))
-    assert refs[0] == refs[1] and refs[0][0] == refs[0][1]
-    np.testing.assert_allclose(refs[0][1], want, rtol=5e-6, atol=1e-12)
-    assert refs[0][1] == [float("%.6g" % x) for x in refs[0][1]]    # so a host's last bits do not reach the rows
-    first = modes.version_reference(str(tmp_path), 2, "version-median")[0]
+        refs.append({v: modes.version_reference(str(tmp_path), v, "version-median") for v in want})
+    assert refs[0] == refs[1]
+    for v, (name, point) in refs[0].items():
+        assert name == point
+        np.testing.assert_allclose(point, want[v], rtol=5e-6, atol=1e-12)
     for r in rows:
-        r["hetero_ref"] = {1: None, 2: first, 3: refs[0][0]}[r["v"]]
+        r["hetero_ref"] = None if r["v"] == 1 else list(refs[0][r["v"]][0])
     ledger = {(r["v"], r["s"], r["i"]): r for r in rows}
     assert modes.verify_references(ledger, "version-median")["ok"]
     assert list(modes.verify_references(ledger, "version")["versions_wrong"]) == ["2", "3"]
-    rows[-1]["hetero_ref"] = [refs[0][0][0] + 1e-4] + refs[0][0][1:]
+    rows[-1]["hetero_ref"][0] += 1e-4
     assert list(modes.verify_references(ledger, "version-median")["versions_wrong"]) == ["3"]
     with pytest.raises(ValueError, match="unknown rule"):
         modes.version_reference(str(tmp_path), 3, "median")
+    with pytest.raises(ValueError, match="fail-closed"):        # not a run that checks nothing
+        modes.verify_references(ledger, False)
 
 
 def test_median_reference_is_a_physical_spin():
-    """Protects: LAL refuses a spin above 1, which a median by components can reach (here 1.21).  Oracle:
-    the longest spin among the rows, 0.99."""
-    a = 0.99 / 2 ** 0.5
-    got = modes._median_point([[20.0, 10.0, *s, *s] for s in ((a, a, 0.0), (a, 0.0, a), (0.0, a, a))], [0.0] * 3)
-    np.testing.assert_allclose(got[2:], [0.99 / 3 ** 0.5] * 6, rtol=1e-5)
+    """Protects: LAL refuses a spin above 1, which a median by components can reach (1.21 here for the
+    heavier body), and so can rounding.  Oracle: each body's longest spin among the rows."""
+    a, b = 0.95 / 2 ** 0.5, 0.5 / 2 ** 0.5
+    rows = [[20.0, 10.0, *(a * x for x in s), *(b * x for x in s)] for s in ((1, 1, 0), (1, 0, 1), (0, 1, 1))]
+    got = modes._median_point(rows, [0.0] * 3)
+    np.testing.assert_allclose(got[2:], [0.95 / 3 ** 0.5] * 3 + [0.5 / 3 ** 0.5] * 3, rtol=1e-5)
+    one = modes._median_point([[37.0, 33.0, 0.5 ** 0.5, 0.0, 0.5 ** 0.5, 0.0, 0.0, 1.0]], [0.0])     # 1.0000003 if rounded only
+    assert math.hypot(*one[2:5]) <= 1.0 and one[7] <= 1.0
+
+
+@pytest.mark.parametrize("ref, per_version", [("version", True), ("version-median", True), (list(REF_ROW), False)])
+def test_engine_start_turns_per_version_references_on(monkeypatch, ref, per_version):
+    """Protects: without them every row of the run fails.  The start-up runs up to the process pool, which
+    comes before the GPU.  Oracle: which settings name a rule."""
+    from RIFT.ledger.backends import cupy_noloop
+
+    class Stop(Exception):
+        pass
+
+    def pool(cfg, **_):
+        assert cfg["hetero_ref_row"] == ref
+        raise Stop
+    monkeypatch.setattr(cupy_noloop, "parse_ile_event_config", lambda *_, **__: dict(CFG, srate=SRATE, channel_map={"H1": "X"}))
+    monkeypatch.setattr(cupy_noloop, "validate_cupy_event_config", lambda *_: {"phase_marginalization": False})
+    monkeypatch.setattr(cupy_noloop, "SpawnPrecomputePool", pool)
+    be = cupy_noloop.CupyNoLoop2DSkyBackend()
+    with pytest.raises(Stop):
+        be.initialize([], {"precompute": "heterodyne-modes", "hetero_ref_row": ref})
+    assert (be._hetero_refs is not None) == per_version
 
 
 def test_reference_reads_a_keys_first_line_as_the_ledger_does(tmp_path):

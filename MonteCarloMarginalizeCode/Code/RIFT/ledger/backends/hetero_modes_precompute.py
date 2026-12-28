@@ -468,15 +468,20 @@ def _median_point(points, lnl):
     mc, q = med[:2]
     m1 = mc * (1.0 + q) ** 0.2 / q ** 0.6
     out = [m1, m1 * q]
-    for k in (2, 5):                                # a median by components can be longer than every spin in it
+    # A median by components can be longer than every spin in it; the margin covers the rounding below,
+    # which must not carry a spin of length 1 above it, where LAL refuses the reference.
+    for k in (2, 5):
         size, most = math.hypot(*med[k:k + 3]), float(np.sqrt((X[:, k:k + 3] ** 2).sum(axis=1)).max())
-        out += [x * min(1.0, most / size) if size else 0.0 for x in med[k:k + 3]]
+        out += [x * min(1.0, (1.0 - 1e-6) * most / size) if size else 0.0 for x in med[k:k + 3]]
     return [float("%.6g" % x) for x in out]
 
 
 def verify_references(rows, rule):
     """Check the reference each row names (``hetero_ref``) against the ledger, and count the rows of
-    each version by the route their precompute took.  ``rule`` is the engine's hetero_ref_row."""
+    each version by the route their precompute took.  ``rule`` is the engine's hetero_ref_row: a name, or
+    the eight numbers of a run with one reference, whose rows name none."""
+    if not isinstance(rule, (str, list, tuple)):
+        raise ValueError(f"verify_references needs the engine's hetero_ref_row, got {rule!r} (fail-closed)")
     want, bad, routes = {}, {}, {}
     for (v, _s, _i), r in rows.items():
         if r.get("status") != "OK":
