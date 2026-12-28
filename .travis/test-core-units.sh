@@ -230,6 +230,8 @@ CORE_UNITS=(
   # -- coordinate-plugin API adapter: rift vs inplace (PR #434 shape) classification, the
   # inplace wrapper, and the rotation demo through CEP and PUFF.  66 tests, about thirty subprocesses.
   "$C/test/test_coordinate_plugin_api_adapter.py 66 0"
+  # -- representative CuPy/CUDA probe distinguishing absent cupy from NVRTC/cuBLAS failures (#229).
+  "$C/test/test_cupy_probe_229.py 12 0"
   # -- DAG postprocessing must resolve its sibling helpers without relying on the
   # submit host's PATH, and must fail closed on helper or empty-output failures.
   # 13 tests, subprocesses only.

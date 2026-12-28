@@ -13,22 +13,27 @@ from optparse import OptionParser, OptionGroup
 
 import numpy
 import numpy as np
-try:
-  import cupy
-  xpy_default=cupy
-  identity_convert = cupy.asnumpy
-  identity_convert_togpu = cupy.asarray
-  junk_to_check_installed = cupy.array(5)  # this will fail if GPU not installed correctly
+from RIFT.misc.cupy_probe import probe_cupy as _probe_cupy
 
-  print(cupy.show_config())  # print provenance/debugging information
-  cupy_success=True
-except:
-  print(' no cupy')
-#  import numpy as cupy  # will automatically replace cupy calls with numpy!
-  xpy_default=numpy  # just in case, to make replacement clear and to enable override
-  identity_convert = lambda x: x  # trivial return itself
-  identity_convert_togpu = lambda x:x
-  cupy_success=False
+_cupy_probe = _probe_cupy("")
+cupy_probe_status = _cupy_probe.status
+cupy_probe_error = _cupy_probe.error
+xpy_default = _cupy_probe.xpy
+identity_convert = _cupy_probe.identity_convert
+identity_convert_togpu = _cupy_probe.identity_convert_togpu
+cupy_success = _cupy_probe.ok
+if cupy_success:
+  cupy = _cupy_probe.cupy
+  try:
+    print(cupy.show_config())  # print provenance/debugging information
+  except Exception as _exc:
+    print(f" cupy unavailable (show_config): {_exc!r} (falling back to numpy)")
+    cupy_probe_status = "error"
+    cupy_probe_error = repr(_exc)
+    xpy_default = numpy
+    identity_convert = lambda x: x
+    identity_convert_togpu = lambda x: x
+    cupy_success = False
 
 
 

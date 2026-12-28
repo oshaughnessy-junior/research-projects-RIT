@@ -1,11 +1,13 @@
 import sys
 import numpy
-try:
-    import cupy
-    xpy_default=cupy
-    junk_to_check_installed = cupy.array(5)  # this will fail if GPU not installed correctly
-except:
-    xpy_default=numpy
+from RIFT.misc.cupy_probe import probe_cupy as _probe_cupy
+
+_cupy_probe = _probe_cupy("vectorized_lal_tools", quiet=True)
+cupy_probe_status = _cupy_probe.status
+cupy_probe_error = _cupy_probe.error
+xpy_default = _cupy_probe.xpy
+if _cupy_probe.ok:
+    cupy = _cupy_probe.cupy
 
 
 def _infer_xpy(arr, xpy=None):

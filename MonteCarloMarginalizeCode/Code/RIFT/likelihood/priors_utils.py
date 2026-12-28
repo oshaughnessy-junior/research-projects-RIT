@@ -2,15 +2,15 @@
 import numpy as np
 import scipy.integrate
 
-xpy_default=np
-has_cupy = False
-try:
-    import cupy   # can proceed even if cupy doesn't actually work
-    junk_to_check_installed = cupy.array(5)
-    xpy_default=cupy
-    has_cupy=True
-except:
-    has_cupy=False  # just to be sure
+from RIFT.misc.cupy_probe import probe_cupy as _probe_cupy
+
+_cupy_probe = _probe_cupy("priors_utils", quiet=True)
+cupy_probe_status = _cupy_probe.status
+cupy_probe_error = _cupy_probe.error
+xpy_default = _cupy_probe.xpy
+has_cupy = _cupy_probe.ok
+if has_cupy:
+    cupy = _cupy_probe.cupy
 # try:
 #     import numba
 #     from numba import vectorize, complex128, float64, int64

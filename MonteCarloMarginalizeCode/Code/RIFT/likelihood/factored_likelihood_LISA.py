@@ -8,18 +8,30 @@ import numpy as np
 
 __author__ = "A. Jan"
 
-try:
-  import cupy
-  from . import optimized_gpu_tools
-  from . import Q_inner_product
-  xpy_default=cupy
-  junk_to_check_installed = cupy.array(5)  # this will fail if GPU not installed correctly
-except:
-  print(' no cupy (factored)')
-  cupy=np #import numpy as cupy  # make sure pointer is identical
-  optimized_gpu_tools=None
-  Q_inner_product=None
-  xpy_default=np
+from RIFT.misc.cupy_probe import probe_cupy as _probe_cupy
+
+_cupy_probe = _probe_cupy("factored")
+cupy_probe_status = _cupy_probe.status
+cupy_probe_error = _cupy_probe.error
+if _cupy_probe.ok:
+  cupy = _cupy_probe.cupy
+  try:
+    from . import optimized_gpu_tools
+    from . import Q_inner_product
+    xpy_default = cupy
+  except Exception as _exc:
+    print(f" cupy unavailable (factored LISA gpu tools): {_exc!r} (falling back to numpy)")
+    cupy_probe_status = "error"
+    cupy_probe_error = repr(_exc)
+    cupy = np
+    optimized_gpu_tools = None
+    Q_inner_product = None
+    xpy_default = np
+else:
+  cupy = np  # make sure pointer is identical
+  optimized_gpu_tools = None
+  Q_inner_product = None
+  xpy_default = np
 
 from .SphericalHarmonics_gpu import SphericalHarmonicsVectorized
 

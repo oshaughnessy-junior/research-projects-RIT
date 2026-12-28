@@ -49,48 +49,32 @@ def _prior_pdf_accepts_xpy(fn):
 
 import os
 
-try:
-  import cupy
-  import cupyx.scipy.special   # needed for logsumexp
-  xpy_default=cupy
+from RIFT.misc.cupy_probe import probe_cupy as _probe_cupy
+
+_cupy_probe = _probe_cupy("mcsamplerAV", need_special=True, special_fallback=special)
+cupy_probe_status = _cupy_probe.status
+cupy_probe_error = _cupy_probe.error
+xpy_default = _cupy_probe.xpy
+xpy_special_default = _cupy_probe.xpy_special
+identity_convert = _cupy_probe.identity_convert
+identity_convert_togpu = _cupy_probe.identity_convert_togpu
+cupy_ok = _cupy_probe.ok
+cupy_pi = np.pi
+if cupy_ok:
+  cupy = _cupy_probe.cupy
   try:
-    xpy_special_default = cupyx.scipy.special
-    if not(hasattr(xpy_special_default,'logsumexp')):
-          print(" mcsamplerAV: no cupyx.scipy.special.logsumexp, fallback mode ...")
-          xpy_special_default= special
-  except:
-    print(" mcsamplerAV: no cupyx.scipy.special, fallback mode ...")
-    xpy_special_default= special
-  identity_convert = cupy.asnumpy
-  identity_convert_togpu = cupy.asarray
-  junk_to_check_installed = cupy.array(5)  # this will fail if GPU not installed correctly
-  cupy_ok = True
-  cupy_pi = cupy.array(np.pi)
-
-  from RIFT.interpolators.interp_gpu import interp
-
-#  from logging import info as log
-#  import inspect
-#  def verbose_cupy_asarray(*args, **kwargs):
-#     print("Transferring data to VRAM", *args, **kwargs)
-#     return cupy.asarray(*args, **kwargs)
-#  def verbose_cupy_asnumpy(*args, **kwargs):
-#     curframe = inspect.currentframe()
-#     calframe = inspect.getouterframes(curframe, 2)
-#     log("Transferring data to RAM",calframe[1][3]) #,args[0].__name__) #, *args, **kwargs)
-#     return cupy.ndarray.asnumpy(*args, **kwargs)
-#  cupy.asarray = verbose_cupy_asarray  
-#  cupy.ndarray.asnumpy = verbose_cupy_asnumpy
-
-except:
-  print(' no cupy (mcsamplerAV)')
-#  import numpy as cupy  # will automatically replace cupy calls with numpy!
-  xpy_default=numpy  # just in case, to make replacement clear and to enable override
-  xpy_special_default = special
-  identity_convert = lambda x: x  # trivial return itself
-  identity_convert_togpu = lambda x: x
-  cupy_ok = False
-  cupy_pi = np.pi
+    cupy_pi = cupy.array(np.pi)
+    from RIFT.interpolators.interp_gpu import interp
+  except Exception as _exc:
+    print(f" cupy unavailable (mcsamplerAV interp_gpu): {_exc!r} (falling back to numpy)")
+    cupy_probe_status = "error"
+    cupy_probe_error = repr(_exc)
+    xpy_default = numpy
+    xpy_special_default = special
+    identity_convert = lambda x: x
+    identity_convert_togpu = lambda x: x
+    cupy_ok = False
+    cupy_pi = np.pi
 
 def set_xpy_to_numpy():
    xpy_default=numpy
