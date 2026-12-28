@@ -160,5 +160,5 @@ def test_prior_mode_is_independent_and_reweighted_evidence_restores_shift():
     assert "supplemental_ln_likelihood and not opts.integrate_prior" in source
     assert 'indx_ok = samples["joint_s_prior"] > 0' in source
     assert "sigma_reweighted /= np.sqrt(len(weights))" in source
-    assert ("log_res_reweighted = lnLmax + np.log(np.mean(weights)) + "
+    assert ("log_res_reweighted = ln_integrand_value + np.log(np.sum(weights)/sum_weights_sampled_prior) + "
             "supplemental_ln_likelihood_offset + lnL_shift") in source

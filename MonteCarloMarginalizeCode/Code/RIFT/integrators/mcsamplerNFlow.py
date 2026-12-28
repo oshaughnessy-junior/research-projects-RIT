@@ -902,7 +902,7 @@ class MCSampler(SamplerOutputMixin, MCSamplerGeneric):
         scale = np.diag(np.atleast_2d(np.cov(samples_train)))
         return mean, scale
 
-    def update_sampling_prior(self, lnw, *args, xpy=xpy_default,no_protect_names=True,external_rvs=None,tempering_exp=1,max_epochs_requested=300,n_history=1000,**kwargs):
+    def update_sampling_prior(self, lnw, *args, xpy=None,no_protect_names=True,external_rvs=None,tempering_exp=1,max_epochs_requested=300,n_history=1000,**kwargs):
       """
       update_sampling_prior
 
@@ -910,7 +910,7 @@ class MCSampler(SamplerOutputMixin, MCSamplerGeneric):
       verbose = kwargs["verbose"] if "verbose" in kwargs else False  # default
       super_verbose = kwargs["super_verbose"] if "super_verbose" in kwargs else False  # default
 
-      xpy_here = self.xpy
+      xpy_here = self.xpy if xpy is None else xpy
       enforce_bounds=True
 
       # Allow updates provided from outside sources,
@@ -1037,7 +1037,7 @@ class MCSampler(SamplerOutputMixin, MCSamplerGeneric):
         return payload
 
     @profile
-    def integrate_log(self, lnF, *args, xpy=xpy_default,**kwargs):
+    def integrate_log(self, lnF, *args, xpy=None,**kwargs):
         """
         Integrate exp(lnF) returning lnI, by using n sample points, assuming integrand is lnF
         Does NOT allow for tuples of arguments, an unused feature in mcsampler

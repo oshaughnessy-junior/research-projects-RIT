@@ -1,6 +1,7 @@
-"""Bounded accounting tests; these are separate from the 105-file core census."""
+"""Bounded accounting tests; these are separate from the core manifest."""
 import os
 from pathlib import Path
+import re
 import subprocess
 import sys
 
@@ -89,10 +90,24 @@ def test_import_skipped_file_remains_zero_for_shell_floor(tmp_path):
     assert output.read_text()=='test_ok.py\t1\ntest_skip.py\t0\n'
 
 
+SCRIPT = Path(__file__).with_name("test-core-units.sh").resolve()
+ENTRY = re.compile(r'^  "\$C/(\S+) (\d+) (\d+)"$', re.MULTILINE)
+
+
+@pytest.mark.parametrize("name", [
+    "test/test_eos_posterior_tempering_kwarg.py",    # named by the gate's skip rule and by this file
+    "test/test_noloop_accumulator_shapes.py",        # named by test-q-window-stencil.sh, as an exclusion
+])
+def test_lines_the_census_would_not_miss_are_present(name):
+    """test-ci-roster.py counts these as covered even without a manifest line."""
+    assert name in [f for f, _, _ in ENTRY.findall(SCRIPT.read_text())]
+
+
 @pytest.mark.parametrize("known_skip,new_skip,invalid_metadata,expected_rc", [
     (False, False, None, 0), (True, False, None, 0),
     (False, True, None, 1), (True, True, None, 1),
     (True, False, "reason", 1), (True, False, "classname", 1),
+    (False, False, "moved skip", 1),
 ])
 def test_outcome_allowance_requires_named_actual_skip(
         tmp_path, known_skip, new_skip, invalid_metadata, expected_rc):
@@ -101,27 +116,36 @@ def test_outcome_allowance_requires_named_actual_skip(
     The scientific suites are not executed. The real shell gate consumes synthetic
     collection counts and JUnit, while its own XML parser and every guard run.
     """
-    import re
     import xml.etree.ElementTree as ET
 
-    script = Path(__file__).with_name("test-core-units.sh").resolve()
-    source = script.read_text()
-    value = lambda name: int(re.search(r"^"+name+r"=(\d+)", source, re.MULTILINE)[1])
-    tests, base_skips = value("EXPECTED_TESTS"), value("MAX_SKIPPED")
-    total = max(tests, value("EXPECTED_PASSED") + base_skips + int(known_skip)) + 3
+    script = SCRIPT
+    # The real manifest, with every file reporting exactly the counts it promises.
+    entries = [(f, int(t), int(n)) for f, t, n in ENTRY.findall(script.read_text())]
+    tests, base_skips = sum(e[1] for e in entries), sum(e[2] for e in entries)
+    seed_file = "test/test_eos_posterior_tempering_kwarg.py"
+    other = next(f for f, _, n in entries if n == 0)
     xml = tmp_path/"synthetic-outcomes.xml"
     root = ET.Element("testsuites")
-    suite = ET.SubElement(root, "testsuite", tests=str(total), failures="0", errors="0",
+    suite = ET.SubElement(root, "testsuite", tests=str(tests+3), failures="0", errors="0",
                           skipped=str(base_skips+int(known_skip)+int(new_skip)))
-    if known_skip:
-        case = ET.SubElement(suite, "testcase",
-            classname="MonteCarloMarginalizeCode.Code.test.test_eos_posterior_tempering_kwarg",
-            name="test_the_argparse_spelling_is_inert_at_the_sampler")
-        if invalid_metadata == "classname":
-            case.set("classname", "synthetic.not_test_eos_posterior_tempering_kwarg")
-        reason = "synthetic wrong reason" if invalid_metadata == "reason" else (
-            "cupy importable: run is not bit-reproducible under numpy seeding")
-        ET.SubElement(case, "skipped", type="pytest.skip", message=reason)
+    moved = invalid_metadata == "moved skip"      # the total is unchanged, the file is not
+    for name, count, skips in entries:
+        classname = "MonteCarloMarginalizeCode.Code."+name[:-3].replace("/", ".")
+        if name == other:
+            skips += int(new_skip) + int(moved)
+        if moved and name == seed_file:
+            skips -= 1
+        for k in range(count):
+            case = ET.SubElement(suite, "testcase", classname=classname, name="test_%d" % k)
+            if k < skips:
+                ET.SubElement(case, "skipped", type="pytest.skip", message="synthetic")
+        if known_skip and name == seed_file:
+            case.set("name", "test_the_argparse_spelling_is_inert_at_the_sampler")
+            if invalid_metadata == "classname":
+                case.set("classname", "synthetic.not_test_eos_posterior_tempering_kwarg")
+            reason = "synthetic wrong reason" if invalid_metadata == "reason" else (
+                "cupy importable: run is not bit-reproducible under numpy seeding")
+            ET.SubElement(case, "skipped", type="pytest.skip", message=reason)
     ET.ElementTree(root).write(xml)
     stub = tmp_path/"accounting-python"
     stub.write_text("#!"+sys.executable+"\n"+r'''
@@ -132,13 +156,8 @@ if args[0]=='-c':sys.exit(0)
 if args[0]=='-':os.execv(sys.executable,[sys.executable,'-I','-S',*args])
 if args[0].endswith('core_unit_collection.py'):
     files=args[2:]
-    floors={'test_lalsim_eos_compat.py':49,'test_waveform_sample_rejection.py':19,
-            'test_posterior_compression.py':41,'test_raw_distance_contract.py':44,
-            'test_auxiliary_grid_transfers.py':18,'test_gmm_sample_matches_score.py':17,
-            'test_eos_affine_central.py':49,'test_nmb_sequence_branches.py':16}
-    counts=[floors.get(Path(name).name,1) for name in files]
-    counts[-1]+=int(os.environ['SYNTHETIC_TEST_COUNT'])-sum(counts)
-    Path(args[1]).write_text(''.join(name+'\t'+str(n)+'\n' for name,n in zip(files,counts)))
+    counts=os.environ['SYNTHETIC_COUNTS'].split()
+    Path(args[1]).write_text(''.join(name+'\t'+n+'\n' for name,n in zip(files,counts)))
     sys.exit(0)
 if args[:2]==['-m','pytest']:
     path=next(a.split('=',1)[1] for a in args if a.startswith('--junit-xml='))
@@ -148,12 +167,87 @@ raise RuntimeError('unexpected accounting invocation')
 ''')
     stub.chmod(0o755)
     env = dict(os.environ, RIFT_COREUNIT_PYTHON=str(stub), RIFT_COREUNIT_WORKERS="1",
-               SYNTHETIC_JUNIT=str(xml), SYNTHETIC_TEST_COUNT=str(tests),
+               SYNTHETIC_JUNIT=str(xml), SYNTHETIC_COUNTS=" ".join(str(e[1]) for e in entries),
                PYTHONNOUSERSITE="1", PYTHONDONTWRITEBYTECODE="1")
     result = subprocess.run(["bash", str(script)], env=env, capture_output=True,
                             text=True, timeout=120)
     assert result.returncode == expected_rc, result.stdout+result.stderr
-    if expected_rc:
+    if invalid_metadata == "classname":
+        assert "belongs to no manifest file" in result.stderr
+    elif expected_rc:
         assert "SKIPPED, at most" in result.stderr
     else:
         assert "core unit gate: PASS" in result.stdout
+
+
+PASSING = "def test_one(): pass\ndef test_two(): pass\n"
+SKIPS_ONE = "import pytest\ndef test_one(): pass\ndef test_two(): pytest.skip('lost')\n"
+FILES = {"test_a.py": PASSING, "test_b.py": PASSING, "test_c.py": SKIPS_ONE}
+MANIFEST = ["test_a.py 2 0", "test_b.py 2 0", "test_c.py 2 1"]
+
+
+def run_gate(tmp_path, files, manifest, backstop=(6, 5)):
+    """Run the real gate, on its real collector and pytest, over a small tree."""
+    code = tmp_path/"MonteCarloMarginalizeCode"/"Code"
+    (tmp_path/".travis").mkdir()
+    code.mkdir(parents=True)
+    source = SCRIPT.read_text()
+    start = source.index("CORE_UNITS=(\n")
+    end = source.index("\n)\n", start)
+    source = (source[:start]+"CORE_UNITS=(\n"
+              + "\n".join('  "$C/%s"' % line for line in manifest)+source[end:])
+    for name, value in zip(("BACKSTOP_TESTS", "BACKSTOP_PASSED"), backstop):
+        source, n = re.subn("^"+name+r"=\d+$", "%s=%d" % (name, value), source, flags=re.MULTILINE)
+        assert n == 1
+    script = tmp_path/".travis"/"test-core-units.sh"
+    script.write_text(source)
+    (tmp_path/".travis"/"core_unit_collection.py").write_bytes(Path(collection.__file__).read_bytes())
+    for name, text in files.items():
+        (code/name).write_text(text)
+    env = dict(os.environ, RIFT_COREUNIT_PYTHON=sys.executable, RIFT_COREUNIT_WORKERS="1",
+               PYTEST_DISABLE_PLUGIN_AUTOLOAD="1", PYTHONDONTWRITEBYTECODE="1")
+    return subprocess.run(["bash", str(script)], env=env, capture_output=True, text=True, timeout=120)
+
+
+def test_gate_passes_on_an_intact_tree(tmp_path):
+    result = run_gate(tmp_path, FILES, MANIFEST)
+    assert result.returncode == 0, result.stdout+result.stderr
+    assert "== manifest: 3 files, 6 tests, at most 1 skipped ==" in result.stdout
+    assert "NOTE" not in result.stdout
+
+
+def test_gate_reports_a_count_left_behind(tmp_path):
+    result = run_gate(tmp_path, dict(FILES, **{"test_b.py": PASSING+"def test_three(): pass\n"}), MANIFEST)
+    assert result.returncode == 0, result.stdout+result.stderr
+    assert "test_b.py collects 3, manifest says 2" in result.stdout
+
+
+# Another file always gains a test, so a check on the totals alone would miss the loss.
+GAIN = PASSING+"def test_three(): pass\n"
+
+
+@pytest.mark.parametrize("files,manifest,message", [
+    pytest.param({"test_a.py": GAIN, "test_b.py": "def test_one(): pass\n"}, MANIFEST,
+                 "test_b.py collects 1 tests; requires at least 2", id="deleted test"),
+    pytest.param({"test_a.py": GAIN, "test_b.py": ""}, MANIFEST,
+                 "test_b.py collects 0 tests", id="emptied file"),
+    pytest.param({"test_a.py": GAIN, "test_b.py": "import pytest\npytest.skip('x', allow_module_level=True)\n"},
+                 MANIFEST, "test_b.py collects 0 tests", id="module skip"),
+    pytest.param({"test_a.py": GAIN, "test_b.py": SKIPS_ONE, "test_c.py": PASSING}, MANIFEST,
+                 "test_b.py: 1 SKIPPED, at most 0 allowed", id="skip moved between files"),
+    pytest.param({"test_b.py": "import no_such_module\n"}, MANIFEST, "joint collection failed", id="collection error"),
+    pytest.param({"test_b.py": "def test_one(): pass\ndef test_two(): assert 0\n"}, MANIFEST,
+                 "pytest exited 1", id="failing test"),
+    pytest.param({}, MANIFEST[:2]+MANIFEST[1:], "not sorted by path, or names a file twice", id="duplicate line"),
+    pytest.param({}, [MANIFEST[1], MANIFEST[0], MANIFEST[2]], "not sorted by path", id="appended out of order"),
+    pytest.param({}, [MANIFEST[0], MANIFEST[2]], "a manifest line is missing", id="dropped line"),
+    pytest.param({}, MANIFEST+["test_d.py 1 0"], "does not exist", id="missing file"),
+    pytest.param({}, [MANIFEST[0], "test_b.py", MANIFEST[2]], "malformed manifest line", id="line without counts"),
+    pytest.param({}, [MANIFEST[0], "test_b.py 2 two", MANIFEST[2]], "malformed manifest line", id="non-integer"),
+    pytest.param({}, [MANIFEST[0], "test_b.py 0 0", MANIFEST[2]], "malformed manifest line", id="zero floor"),
+    pytest.param({}, [MANIFEST[0], "test_b.py 2 2", MANIFEST[2]], "malformed manifest line", id="all may skip"),
+])
+def test_gate_refuses(tmp_path, files, manifest, message):
+    result = run_gate(tmp_path, dict(FILES, **files), manifest)
+    assert result.returncode == 1, result.stdout+result.stderr
+    assert message in result.stderr, result.stdout+result.stderr

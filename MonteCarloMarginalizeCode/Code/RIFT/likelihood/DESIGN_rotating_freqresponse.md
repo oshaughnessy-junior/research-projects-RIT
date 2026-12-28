@@ -19,6 +19,8 @@ The finite-arm response already has the form
 F(f,t) = sum_b beta_b(t) W_b(f).
 ```
 
+`f` is the packed-axis label, minus the standard frequency, and arrival times follow LAL's
+convention (`slowrot_freqresponse.py`, "Time reference").
 `beta_0` is the exact LAL long-wavelength response and `beta_(1+q)` contains an
 arm-projection polynomial of order `q`. Under Earth rotation these coefficients have
 finite sidereal half-widths 2 and `q+2`, respectively. A small exact DFT recovers their
@@ -84,6 +86,6 @@ model. The first science runs should use `pmax=0` and establish Qmax convergence
 `test_slowrot_rotating_freqresponse.py` checks the exact compound basis roster, sidereal
 reconstruction of every finite-response coefficient, delay-order band support, and the
 full precompute/NoLoop reduction to the existing finite-response likelihood at zero
-sidereal rate, plus the Cauchy--Schwarz bound at zero and physical sidereal rates. The
+sidereal rate, the arrival time recovered from a LAL time-domain 40-km injection, plus the Cauchy--Schwarz bound at zero and physical sidereal rates. The
 existing `test_slowrot_noloop.py` remains the regression for the shared rotation
 contraction.

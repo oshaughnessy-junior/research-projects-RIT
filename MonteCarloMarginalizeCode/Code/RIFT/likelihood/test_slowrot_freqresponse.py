@@ -10,6 +10,10 @@ Checks:
       at the one bin that stands for both +fNyq and -fNyq means REAL -- pinned both as a
       consistency property (conj(W h) == W conj(h), which crossTermsV_fr relies on) and by
       VALUE (the Hermitian average).  See issue #164.
+  (F) ABSOLUTE TIME AND SIGN: the response on RIFT's packed axis against LAL's transfer
+      function, against a photon-path integral, and against LAL's time-domain injection.
+      The other checks here compare RIFT with itself, at f = 0, or in magnitude, so none
+      of them can see an overall delay or a flipped frequency sign.
   (C) IN-BAND MAGNITUDE: fractional response change |F(f)/F(0) - 1| at 1 kHz and 2 kHz for
       (i) 4-km LIGO and (ii) a 40-km CE arm -- quantifies whether the effect matters in band.
 
@@ -86,19 +90,19 @@ def _first_local_min(a, L, fmax_frac=3.5, N=700000):
 
 
 def test_single_arm_null_at_fsr_for_transverse():
-    """a.n = 0 (source transverse to arm): D~ = e^{-i2pi fT} sinc(2fT), EXACT null at f_FSR."""
+    """a.n = 0 (source transverse to arm): D~ = sinc(2fT), real, EXACT null at f_FSR."""
     L = 40000.0
     T = L / fr.C_SI
     fFSR = fr.free_spectral_range(L)
     fg = np.linspace(1.0, 4.0 * fFSR, 200001)
     D = fr.single_arm_transfer(0.0, fg, L)
-    ref = np.exp(-1j * 2.0 * np.pi * fg * T) * np.sinc(2.0 * fg * T)
+    ref = np.sinc(2.0 * fg * T)
     ident = np.max(np.abs(D - ref))
     assert ident < 1e-13, "a=0 closed form mismatch %g" % ident
     # exact first null at f_FSR
     val_at_fsr = abs(fr.single_arm_transfer(0.0, fFSR, L))
     assert val_at_fsr < 1e-12, "|D~(a=0, f_FSR)| = %g (should vanish)" % val_at_fsr
-    print("(B) a.n=0: D~=e^{-i2pi fT} sinc(2fT) to %.2e; EXACT first null at f_FSR=c/2L=%.5g Hz"
+    print("(B) a.n=0: D~=sinc(2fT) to %.2e; EXACT first null at f_FSR=c/2L=%.5g Hz"
           % (ident, fFSR))
 
 
@@ -141,11 +145,9 @@ _NYQ_GEOM = _geom(4000.0)
 
 # The projection must fire for EVERY geometry and basis size, not just the one that
 # happened to expose the bug.  --freqresponse-arm-length and --freqresponse-qmax are both
-# user-settable (bin/integrate_likelihood_extrinsic_batchmode), and the defect's size at the
-# unpaired bin depends strongly on L: |Im W_p|/|W_p| for p = 1..5 is
-#   L =  4 km   0.9935 0.9853 0.1708 0.9853 0.1708
-#   L = 10 km   0.9596 0.9093 0.4162 0.9093 0.4162
-#   L = 40 km   0.4655 0.1456 0.9893 0.1456 0.9893     (CE; 47% of |W| there)
+# user-settable (bin/integrate_likelihood_extrinsic_batchmode).  c_q is real for even q and
+# imaginary for odd q, so the projection zeroes W_{1+q} at the unpaired bin for odd q and
+# leaves even q alone; with Qmax = 0 it changes nothing.
 # A builder that projects only at (4 km, Qmax=4) passed every check in this file until
 # these loops existed.
 # (arm length, Qmax, npts) -- npts varies for the same reason: a builder that projects
@@ -236,23 +238,21 @@ def _continuum_weights(fvals, geom, Qmax):
     """W_p(f) straight from the documented formula, with NO Nyquist projection.
 
     Independent of the projection logic under test, so it can say what the projection is
-    allowed to touch.  W_0 = 1; W_{1+q} = e^{-i2pi f T} c_q(f) - [q==0].
+    allowed to touch.  W_0 = 1; W_{1+q} = c_q(f) - [q==0].
 
     THIS IS A HAND COPY of finite_size_response_weights' formula, and deliberately so: the
     value guard's reference comes from the production function itself (evaluated on a
     one-sided axis, where the projection declines), so it pins "projected == Re(unprojected)"
     and nothing about the unprojected value.  This copy is the only thing in the file that
-    would notice the FORMULA changing -- e.g. flipping the sign of the delay phase passes
-    every other check here.  If the formula is deliberately revised, revise this too, and
+    pins the weights bin by bin; section (F) pins the formula itself against LAL.  If the formula is deliberately revised, revise this too, and
     read a large "bins changed" count above as formula drift rather than a bad projection.
     """
     fvals = np.asarray(fvals, dtype=float)
     c = fr.finite_size_c_coeffs(fvals, geom['L'], Qmax)
-    phase = np.exp(-1j * 2.0 * np.pi * fvals * geom['T'])
     W = np.empty((Qmax + 2, fvals.shape[0]), dtype=complex)
     W[0] = 1.0
     for q in range(Qmax + 1):
-        W[1 + q] = phase * c[q] - (1.0 if q == 0 else 0.0)
+        W[1 + q] = c[q] - (1.0 if q == 0 else 0.0)
     return W
 
 
@@ -272,7 +272,9 @@ def test_weights_untouched_away_from_the_unpaired_bin():
              ("symmetric axis", np.arange(-64., 65.), 0)]
     for L, Qmax, _npts in _NYQ_CASES:
         for label, f, n_expected in cases:
-            _scope_one_case("%s L=%g Q=%d" % (label, L, Qmax), f, n_expected, L, Qmax)
+            # Qmax = 0 has only real weights, so there is nothing to project
+            _scope_one_case("%s L=%g Q=%d" % (label, L, Qmax), f,
+                            n_expected if Qmax else 0, L, Qmax)
 
 
 def _scope_one_case(label, f, n_expected, L, Qmax):
@@ -340,10 +342,9 @@ def _fractional_change(det, L, freqs, n_sky=4000):
     excluding sky positions near antenna-pattern nulls (|F(0)|<0.3) where the ratio blows
     up for reasons unrelated to the finite-size effect.
 
-    Returns (complex_med, amp_med) arrays over freqs.  The complex ratio is DOMINATED by
-    the overall light-crossing phase e^{-i2 pi f L/c} (a benign direction-independent
-    delay of L/c, degenerate with coalescence time); the amplitude-only change is the
-    physically meaningful measure of antenna-pattern SHAPE distortion.
+    Returns (complex_med, amp_med) arrays over freqs.  The complex ratio includes the
+    direction-dependent arrival at the arm midpoints; the amplitude-only change measures
+    antenna-pattern SHAPE distortion alone.
     """
     rng = np.random.RandomState(1234)
     comp = [[] for _ in freqs]
@@ -371,7 +372,7 @@ def test_in_band_magnitude_ligo_vs_ce():
     ligo_c, ligo_a = _fractional_change("H1", 3994.5, freqs)
     ce_c, ce_a = _fractional_change("H1", 40000.0, freqs)
     print("(C) IN-BAND fractional response change (median over sky, away from nulls):")
-    print("    complex |F(f)/F(0)-1|  (incl. benign overall e^{-i2pi f L/c} delay phase):")
+    print("    complex |F(f)/F(0)-1|  (incl. the direction-dependent arm-midpoint delay):")
     for i, f in enumerate(freqs):
         print("       f=%5.0f Hz :  LIGO(4km) = %.3e    CE(40km) = %.3e" % (f, ligo_c[i], ce_c[i]))
     print("    amplitude-only ||F(f)|-|F(0)||/|F(0)|  (pattern-SHAPE distortion, physical):")
@@ -474,7 +475,149 @@ def test_beta_block_matches_scalar_beta():
     print("(E) beta block-vs-scalar: worst relative difference %.3e" % worst)
 
 
+# ---------------------------------------------------------------------------
+# (F) ABSOLUTE TIME AND SIGN, against LAL and a photon-path integral.
+# On the packed axis f = -f_standard (AGENTS.md, "Phase signs in RIFT's packed FFT
+# arrays"), so the references below are evaluated at -f.
+# ---------------------------------------------------------------------------
+_ARMS = (4000.0, 20000.0, 40000.0)
+_PROJ = (-1.0, -0.83, -0.35, 0.0, 0.2, 0.6, 1.0)
+_SKIES = ((1.1, -0.5, 0.7), (4.0, 0.9, 0.0), (2.6, 0.1, 1.9), (5.5, -1.2, 2.8))
+
+
+def _lal_transfer(a_dot_n, f_std, L):
+    """lal.ComputeDetArmTransferFunction; its mu is the arm dotted into propagation."""
+    return np.array([lal.ComputeDetArmTransferFunction(x * L / lal.C_SI, -a_dot_n)
+                     for x in np.atleast_1d(f_std)])
+
+
+def _photon_path(a_dot_n, f_std, L, n=80):
+    """Average of e^{2 pi i f_std t'} over the light path of a photon that returns at t=0.
+
+    t' = t_field + x . n-hat / c is the phase time of the wave at the photon's position.
+    """
+    T = L / lal.C_SI
+    x, w = np.polynomial.legendre.leggauss(n)
+    tau = 0.5 * T * (x + 1.0)
+    f = np.atleast_1d(f_std)[:, None]
+    out = np.exp(2j * np.pi * f * (-2.0 * T + tau + tau * a_dot_n))
+    back = np.exp(2j * np.pi * f * (-T + tau + (T - tau) * a_dot_n))
+    return np.sum(0.25 * w * (out + back), axis=1)
+
+
+def test_transfer_matches_lal_and_photon_path_on_packed_axis():
+    f = _rift_fvals(256, 32.0)                              # +/- 4 kHz
+    worst_lal = worst_path = 0.0
+    for L in _ARMS:
+        for a in _PROJ:
+            D = fr.single_arm_transfer(a, f, L)
+            worst_lal = max(worst_lal, np.max(np.abs(D - _lal_transfer(a, -f, L))))
+            # LAL's convention: the photon-path average with one L/c taken out
+            path = _photon_path(a, -f, L) * np.exp(2j * np.pi * (-f) * L / lal.C_SI)
+            worst_path = max(worst_path, np.max(np.abs(D - path)))
+    print("(F) transfer vs LAL %.2e, vs photon path less L/c %.2e" % (worst_lal, worst_path))
+    assert worst_lal < 1e-12 and worst_path < 1e-12, (worst_lal, worst_path)
+
+
+def test_response_and_weights_match_lal_transfer_on_packed_axis():
+    """Direct form, expansion and sum_p b_p W_p against F_A built from LAL's transfer."""
+    f = _rift_fvals(256, 16.0)[1:]                          # paired bins, |f| < 2048 Hz
+    gmst, Qmax = 0.9, 14
+    worst = np.zeros(3)
+    for det in ("H1", "V1"):
+        for L in _ARMS:
+            W = fr.finite_size_response_weights(f, _geom(L), Qmax)
+            resp, xa, ya, _ = fr.detector_geometry(det, L_arm=L)
+            for ra, dec, psi in _SKIES:
+                X, Y, n = fr._triad(dec, psi, gmst - ra)
+                ref = [0.0, 0.0]
+                for arm, s in ((xa, 0.5), (ya, -0.5)):
+                    D = _lal_transfer(float(arm @ n), -f, L)
+                    ref[0] = ref[0] + s * D * ((X @ arm) ** 2 - (Y @ arm) ** 2)
+                    ref[1] = ref[1] + s * D * 2.0 * (X @ arm) * (Y @ arm)
+                geom = fr.finite_size_geometry(det, ra, dec, psi, gmst=gmst, L_arm=L)
+                b = np.concatenate(([geom['F0']], fr.finite_size_beta(geom, Qmax)))
+                S, Sbar = np.dot(b, W), np.dot(np.conj(b), W)
+                got = (fr.antenna_response_fd(det, ra, dec, psi, f, gmst=gmst, L_arm=L),
+                       fr.F_fd_expanded(det, ra, dec, psi, f, Qmax, gmst=gmst, L_arm=L),
+                       (0.5 * (S + Sbar), (S - Sbar) / 2j))
+                for i, F in enumerate(got):
+                    worst[i] = max(worst[i], np.max(np.abs(F[0] - ref[0])),
+                                   np.max(np.abs(F[1] - ref[1])))
+    print("(F) F_A vs LAL-built: direct %.2e, expansion %.2e, sum b_p W_p %.2e" % tuple(worst))
+    # LAL stores the response tensor and arm angles in single precision (~1e-7)
+    assert np.all(worst < 1e-6), worst
+
+
+def _long_arm_detector(L, det="H1"):
+    """LAL detector at the site and orientation of `det` with arm length L."""
+    src = lal.cached_detector_by_prefix[det].frDetector
+    f = lal.FrDetector()
+    for k in ("vertexLongitudeRadians", "vertexLatitudeRadians", "vertexElevation",
+              "xArmAltitudeRadians", "xArmAzimuthRadians", "yArmAltitudeRadians",
+              "yArmAzimuthRadians"):
+        setattr(f, k, getattr(src, k))
+    f.name, f.prefix, f.xArmMidpoint, f.yArmMidpoint = "LONGARM", det, 0.5 * L, 0.5 * L
+    d = lal.Detector()
+    lal.CreateDetector(d, f, lal.LALDETECTORTYPE_IFODIFF)
+    return d
+
+
+def test_absolute_arrival_time_matches_lal_time_domain_injection():
+    """RIFT's response times h(f) against lalsim.SimDetectorStrainREAL8TimeSeries.
+
+    The reference is built in the time domain by LAL and transformed with numpy's FFT, so
+    it shares neither the packing nor the formula.  The residual is taken at zero shift; a
+    fitted delay is reported so a failure says how far off the arrival is.
+    """
+    fs, tpk = 16384.0, 1.0
+    N, dt = int(2 * fs), 1.0 / fs
+    t0 = lal.LIGOTimeGPS(1126259462)
+    t = np.arange(N) * dt - tpk
+    fr1 = np.fft.rfftfreq(N, dt)
+    f_std = np.fft.fftfreq(N, dt)
+
+    def burst(seed):
+        r = np.random.default_rng(seed)
+        X = (r.normal(size=fr1.size) + 1j * r.normal(size=fr1.size))
+        X = X * np.exp(-((fr1 - 700.0) / 250.0) ** 2) * ((fr1 > 100) & (fr1 < 1500))
+        x = np.fft.irfft(X, N) * np.exp(-(t / 0.1) ** 2)
+        return x / np.max(np.abs(x))
+
+    def series(x):
+        s = lal.CreateREAL8TimeSeries("h", t0, 0.0, dt, lal.StrainUnit, x.size)
+        s.data.data[:] = x
+        return s
+
+    h1, h2 = burst(1), burst(2)
+    pols = ((h1, 0 * h1), (0 * h1, h1), (h1, h2))
+    gmst = float(lal.GreenwichMeanSiderealTime(t0 + tpk))
+    for L in _ARMS:
+        detector = _long_arm_detector(L)
+        for i, (ra, dec, psi) in enumerate(_SKIES):
+            hp, hc = pols[i % 3]
+            s = lalsim.SimDetectorStrainREAL8TimeSeries(series(hp), series(hc),
+                                                        ra, dec, psi, detector)
+            assert s.data.length >= N and abs(s.deltaT - dt) < 1e-15
+            geo = lal.TimeDelayFromEarthCenter(detector.location, ra, dec, t0 + tpk)
+            ref = np.fft.fft(s.data.data[:N]) * np.exp(-2j * np.pi * f_std * float(s.epoch - t0))
+            Fp, Fc = fr.antenna_response_fd("H1", ra, dec, psi, -f_std, gmst=gmst, L_arm=L)
+            got = (Fp * np.fft.fft(hp) + Fc * np.fft.fft(hc)) * np.exp(-2j * np.pi * f_std * geo)
+            resid = np.linalg.norm(got - ref) / np.linalg.norm(ref)
+            # delay of LAL's arrival against RIFT's, from the linear phase
+            c = ref * np.conj(got)
+            w = np.abs(c)
+            lag = -np.sum(w * f_std * np.angle(c)) / (2 * np.pi * np.sum(w * f_std ** 2))
+            print("(F) L=%2.0f km sky %d: residual at zero shift %.2e, LAL later by %+7.3f us"
+                  " (L/c = %.1f us)" % (L / 1e3, i, resid, lag * 1e6, L / lal.C_SI * 1e6))
+            assert abs(lag) < 1e-6, "arrival differs from LAL by %g s at L=%g" % (lag, L)
+            assert resid < 5e-3, "residual %g against LAL's injection at L=%g" % (resid, L)
+
+
 if __name__ == "__main__":
+    test_transfer_matches_lal_and_photon_path_on_packed_axis()
+    test_response_and_weights_match_lal_transfer_on_packed_axis()
+    test_absolute_arrival_time_matches_lal_time_domain_injection()
     test_unpaired_extreme_bin_predicate()
     test_weights_hermitian_on_the_grid()
     test_weight_commutes_with_conjugation_at_nyquist()

@@ -84,6 +84,18 @@ if [ "$_CIP_MULTIROW_FOUND" -ne "$_CIP_MULTIROW_EXPECTED" ]; then
 fi
 python -m pytest -q "$_CIP_MULTIROW_TESTS"
 
+# CIP _withpriorchange evidence (what util_CIPDirSummarizeEvidence.py, so the DAG, reports) against a
+# closed form, for each sampler, and adaptive_cartesian on precessing coordinates (~45 s).
+_CIP_REWEIGHT_TESTS=MonteCarloMarginalizeCode/Code/test/test_cip_reweighted_evidence.py
+# Raise EXPECTED by RUNNING collection, never by arithmetic.
+_CIP_REWEIGHT_EXPECTED=13
+_CIP_REWEIGHT_FOUND=$(python -m pytest -q --collect-only "$_CIP_REWEIGHT_TESTS" 2>/dev/null | grep -c '::' || true)
+if [ "$_CIP_REWEIGHT_FOUND" -ne "$_CIP_REWEIGHT_EXPECTED" ]; then
+    echo "cip-reweighted-evidence gate: collected $_CIP_REWEIGHT_FOUND tests, expected $_CIP_REWEIGHT_EXPECTED" >&2
+    exit 1
+fi
+python -m pytest -q "$_CIP_REWEIGHT_TESTS"
+
 # CIP startup must not import torch/cupy/jax/sklearn unless the options select them (PR #382).
 _CIP_IMPORT_TESTS=MonteCarloMarginalizeCode/Code/test/test_cip_startup_imports.py
 _CIP_IMPORT_FOUND=$(python -m pytest -q --collect-only "$_CIP_IMPORT_TESTS" 2>/dev/null | grep -c '::' || true)
@@ -154,6 +166,16 @@ if [ "$_GPUBACKEND_FOUND" -ne "$_GPUBACKEND_EXPECTED" ]; then
     exit 1
 fi
 python -m pytest -q "$_GPUBACKEND_TESTS"
+
+# Remaining samplers and likelihood helpers must also avoid import-bound xpy=xpy_default (#413).
+_BACKEND413_TESTS=MonteCarloMarginalizeCode/Code/test/integrators/test_sampler_instance_backend_413.py
+_BACKEND413_EXPECTED=15
+_BACKEND413_FOUND=$(python -m pytest -q --collect-only "$_BACKEND413_TESTS" 2>/dev/null | grep -c '::' || true)
+if [ "$_BACKEND413_FOUND" -ne "$_BACKEND413_EXPECTED" ]; then
+    echo "sampler instance-backend (#413) gate: collected $_BACKEND413_FOUND tests, expected $_BACKEND413_EXPECTED" >&2
+    exit 1
+fi
+python -m pytest -q "$_BACKEND413_TESTS"
 
 # The --zero-likelihood stand-in, checked as WIRING rather than as an answer: its argument order
 # against the driver's own supplemental_ln_likelihood call sites, its generated signature against
