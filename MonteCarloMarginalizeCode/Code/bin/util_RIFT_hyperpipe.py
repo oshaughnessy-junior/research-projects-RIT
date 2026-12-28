@@ -237,7 +237,7 @@ def _build_puff_args(cfg, coord_spec) -> str:
     puff = _cfg_get(cfg, "puff") or {}
     coord_basis = _cfg_get(puff, "coord-basis") or "auto"
     args = coord_spec.to_puff_args(
-        force_away=_cfg_get(puff, "force-away", 0.03),
+        force_away=hyper_config.puff_force_away(puff),
         puff_factor=_cfg_get(puff, "puff-factor", 0.5),
         coord_basis=coord_basis,
     )

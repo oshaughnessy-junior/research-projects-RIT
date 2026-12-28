@@ -118,7 +118,6 @@ integrate_likelihood_extrinsic_batchmode_lisa dump_lnL_time_series INERT impleme
 integrate_likelihood_extrinsic_batchmode_lisa output_format INERT implemented only in the old integrate_likelihood_extrinsic
 util_ParameterPuffball.py approx_output INERT output keeps the approximant of the input file
 util_ParameterPuffball.py regularize INERT its only use is a check that refuses it in mu mode
-util_HyperparameterPuffball.py force_away INERT always emitted by util_RIFT_hyperpipe.py; no point is dropped
 util_HyperparameterPuffball.py regularize INERT emitted by util_RIFT_hyperpipe.py for puff.settings.regularize
 util_HyperparameterPuffball.py random_parameter_range INERT no effect
 util_ParameterTracerUpdate.py force_away INERT ignored

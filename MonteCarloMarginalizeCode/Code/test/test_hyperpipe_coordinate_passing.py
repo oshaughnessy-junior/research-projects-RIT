@@ -281,3 +281,149 @@ def test_cep_get_bounds_failure_stops_the_run(work):
     proc = _cep(tmp, plugin, ["--external-range-args", "fail=True"])
     assert proc.returncode != 0
     assert "get_bounds asked to fail" in proc.stdout
+
+
+# -------------------------------------------------------------- --force-away
+
+def _seeded_puff(tmp, grid, extra, name, parameters=("x", "y")):
+    """Run the real driver with a fixed numpy seed (it has no seed option)."""
+    boot = ("import sys, runpy, numpy; numpy.random.seed(7); "
+            "sys.argv = sys.argv[1:]; runpy.run_path(sys.argv[0], run_name='__main__')")
+    args = ["--inj-file", grid, "--inj-file-out", name, "--puff-factor", "0.5"]
+    for p in parameters:
+        args += ["--parameter", p]
+    return subprocess.run([sys.executable, "-c", boot, PUFF] + args + list(extra), cwd=tmp, env=_env(tmp),
+                          stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+                          universal_newlines=True, timeout=900)
+
+
+def _rows(tmp, name):
+    with open(os.path.join(tmp, name)) as f:
+        return f.read().splitlines()
+
+
+def _brute_force_kept(X, Y, radius):
+    from scipy.spatial.distance import cdist
+    vi = np.linalg.inv(np.cov(X.T) * 0.25)
+    return np.min(cdist(X, Y, metric="mahalanobis", VI=vi), axis=0) > radius
+
+
+@pytest.mark.parametrize("units", [(1.0, 1.0), (1.0, 1e-6), (1e-9, 1e-9)])
+def test_force_away_matches_brute_force(work, units):
+    """Same rule as util_ParameterPuffball.py; also when column units differ by decades."""
+    tmp, _, grid = work
+    dat = np.loadtxt(grid)
+    dat[:, 2:] *= units
+    # small units also reach the regularized (eigenvalue < 1e-10) branch, whose added terms are
+    # negligible here: 1e-6 against an inverse variance of order 1/units^2.
+    # (1e-9, 1e-9) needs the unit scaling: every raw eigenvalue is below machine epsilon.
+    np.savetxt(grid, dat, header="lnL sigma_lnL x y")
+    cuts = ["--parameter-range", "x:[{},{}]".format(2.5 * units[0], 3.5 * units[0])]
+    assert _seeded_puff(tmp, grid, cuts, "all.dat").returncode == 0
+    proc = _seeded_puff(tmp, grid, cuts + ["--force-away", "0.05"], "far.dat")
+    assert proc.returncode == 0, proc.stdout[-3000:]
+    everything, kept = _rows(tmp, "all.dat"), _rows(tmp, "far.dat")
+    Y = np.loadtxt(os.path.join(tmp, "all.dat"))[:, 2:]
+    ok = _brute_force_kept(dat[:, 2:] / units, Y / units, 0.05)
+    assert 100 < ok.sum() < len(ok) - 100
+    assert kept == everything[:1] + [r for r, k in zip(everything[1:], ok) if k]
+
+
+def test_force_away_metric_ignores_no_correlation(work):
+    """--no-correlation changes the draw, not the metric (as util_ParameterPuffball.py)."""
+    tmp, _, grid = work
+    extra = ["--no-correlation", "['x','y']"]
+    assert _seeded_puff(tmp, grid, extra, "all.dat").returncode == 0
+    proc = _seeded_puff(tmp, grid, extra + ["--force-away", "0.05"], "far.dat")
+    assert proc.returncode == 0, proc.stdout[-3000:]
+    everything = _rows(tmp, "all.dat")
+    ok = _brute_force_kept(np.loadtxt(grid)[:, 2:], np.loadtxt(os.path.join(tmp, "all.dat"))[:, 2:], 0.05)
+    assert 100 < ok.sum() < len(ok) - 100
+    assert _rows(tmp, "far.dat") == everything[:1] + [r for r, k in zip(everything[1:], ok) if k]
+
+
+def test_force_away_zero_and_absent_are_identical(work):
+    tmp, _, grid = work
+    for name, extra in (("none.dat", []), ("zero.dat", ["--force-away", "0"])):
+        assert _seeded_puff(tmp, grid, extra, name).returncode == 0
+    assert _rows(tmp, "none.dat") == _rows(tmp, "zero.dat")
+
+
+def test_force_away_uses_the_plugin_basis_after_reflection(work):
+    """Distances are measured in (u, v), on the reflected point that is written."""
+    tmp, plugin, grid = work
+    args = ["--supplementary-coordinate-code", plugin, "--parameter-range", "v:[-0.3,0.3]",
+            "--reflect-parameter", "v"]
+    uv = ("u", "v")
+    assert _seeded_puff(tmp, grid, args, "all.dat", uv).returncode == 0
+    proc = _seeded_puff(tmp, grid, args + ["--force-away", "0.05"], "far.dat", uv)
+    assert proc.returncode == 0, proc.stdout[-3000:]
+    X, Y = _out(tmp, "grid.dat"), _out(tmp, "all.dat")
+    ok = _brute_force_kept(np.column_stack(_uv(X["x"], X["y"])), np.column_stack(_uv(Y["x"], Y["y"])), 0.05)
+    assert 100 < ok.sum() < len(ok) - 100
+    assert len(_out(tmp, "far.dat")) == ok.sum()
+
+
+@pytest.mark.parametrize("parameters,column,radius", [
+    (("x", "y"), None, "1000"),    # radius larger than the grid
+    (("x",), 2, "0.03"),           # one constant parameter: no spread, no metric
+])
+def test_force_away_never_writes_an_empty_grid(work, parameters, column, radius):
+    tmp, _, grid = work
+    if column is not None:
+        dat = np.loadtxt(grid)
+        dat[:, column] = 3.0
+        np.savetxt(grid, dat, header="lnL sigma_lnL x y")
+    proc = _seeded_puff(tmp, grid, ["--force-away", radius], "far.dat", parameters)
+    assert proc.returncode != 0
+    assert "no puffed point left" in proc.stdout
+    assert not os.path.exists(os.path.join(tmp, "far.dat"))
+
+
+def _hyperpipe_puff_args(puff):
+    """util_RIFT_hyperpipe._build_puff_args on a plain dict (hydra stubbed: it only parses)."""
+    import importlib.util
+    import types
+    hydra, omegaconf = types.ModuleType("hydra"), types.ModuleType("omegaconf")
+    hydra.main = lambda **kw: (lambda f: f)
+    omegaconf.DictConfig = omegaconf.OmegaConf = object
+    with pytest.MonkeyPatch.context() as mp:
+        mp.setitem(sys.modules, "hydra", hydra)
+        mp.setitem(sys.modules, "omegaconf", omegaconf)
+        ms = importlib.util.spec_from_file_location(
+            "_hyperpipe_driver", os.path.join(CODE, "bin", "util_RIFT_hyperpipe.py"))
+        driver = importlib.util.module_from_spec(ms)
+        ms.loader.exec_module(driver)
+    spec = HyperCoordSpec.from_strings(coords_fit="x y", coords_sample="x:[0,6] y:[0,6]")
+    return shlex.split(driver._build_puff_args({"puff": puff}, spec))
+
+
+@pytest.mark.parametrize("puff,passed", [
+    ({}, None),
+    ({"force-away": 0.03}, None),                              # every shipped config
+    ({"exe": "/a/util_HyperparameterPuffball.py", "force-away": 0.1}, None),
+    ({"exe": "util_HyperparameterPuffball.py "}, None),
+    ({"force-away": 0.1, "apply-force-away": True}, "0.1"),
+    ({"force-away": None, "apply-force-away": True}, None),
+    ({"extra-args": "--force-away 0.2"}, "0.2"),
+    # Any other exe was always passed the option: its args must not change.
+    ({"exe": "util_HyperparameterTracerUpdate.py"}, "0.03"),
+    ({"exe": "util_HyperparameterTracerUpdate.py", "force-away": 0.1}, "0.1"),
+])
+def test_hyperpipe_passes_force_away_to_the_puffball_only_on_request(puff, passed):
+    args = _hyperpipe_puff_args(puff)
+    assert args.count("--force-away") == (passed is not None)
+    if passed is not None:
+        assert args[args.index("--force-away") + 1] == passed
+
+
+def test_hyperpipe_recognizes_a_symlinked_puffball(tmp_path, monkeypatch):
+    """By path and by bare name on PATH.  A wrapper script is still passed the option."""
+    link, wrapper = tmp_path / "mypuff.py", tmp_path / "wrapper.sh"
+    link.symlink_to(PUFF)
+    wrapper.write_text('#!/bin/sh\nexec %s "$@"\n' % PUFF)
+    wrapper.chmod(0o755)
+    monkeypatch.setenv("PATH", str(tmp_path), prepend=os.pathsep)
+    for exe in (str(link), "mypuff.py"):
+        assert "--force-away" not in _hyperpipe_puff_args({"exe": exe})
+    assert "--force-away" in _hyperpipe_puff_args({"exe": str(wrapper)})
