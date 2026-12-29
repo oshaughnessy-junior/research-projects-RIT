@@ -213,8 +213,8 @@ interpolator. This path keeps the original self term, time spacing and Simpson
 rule for resolved draws. By default it does not prune angular draws or prescribe a fixed
 upsampling factor; the opt-in `--resident-bandlimited-prune-nats` (>= 20) pre-screens
 under-resolved draws on a 2x reflected grid via Bernstein's inequality and skips dense
-FFT/LUT refinement only when the rigorous integrated upper bound (plus worst-case defensive
-sky weight) sits more than that many nats below the earlier versions' reference `ln L`
+FFT/LUT refinement only when the rigorous integrated upper bound (plus the largest weight
+the sky and orientation proposals can give) sits more than that many nats below the earlier versions' reference `ln L`
 (recorded in `target_ref` and checked by `rift-run verify`; the first version is unpruned).
 The FFT batches stay within one intrinsic row so that replay
 does not depend on its neighbours. The initial pass processes up to four rows
