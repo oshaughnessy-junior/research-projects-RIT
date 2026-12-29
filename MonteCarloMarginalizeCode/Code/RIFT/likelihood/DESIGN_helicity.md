@@ -105,3 +105,40 @@ the chart. The returned correction evaluates all four neighboring kernels
 and the uniform part. This proposal stays valid for an approximate table
 when the final draws use direct coherent scores. A dense table per time
 and distance is expensive. Measure end-to-end cost before deployment.
+
+## Measure inclination contributions before thinning
+
+Use one coherent likelihood. At every intrinsic point, divide the physical
+draws into inclination below π/2 and the rest. Each contribution includes
+its prior mass. Adding them in linear units recovers the row likelihood.
+A hemisphere is a viewing direction. A projected waveform is a frequency
+component. Their correspondence depends on the source and the frame.
+
+On first start, use `rift-run --resident-inclination-branches` with the
+tiled CuPy backend and network-2d sky proposal. The engine record stores
+the request. Each successful resident shard line carries
+`inclination_branches` alongside its key and scalar estimate. The two
+entries `positive` and `negative` each carry `count`, `lnL` and `ess`.
+The reducer uses sky-corrected weights, independent maxima, the same
+executed draw count on both sides and the row's offset. The ordinary
+scalar determines stopping. Fused and AV fallback paths reject this option.
+
+For classic AV, call the adapter immediately after one successful
+`integrate_log` with `igrand_fairdraw_samples=False`, before changing any
+coordinates or densities. Use the full physical range.
+
+    from RIFT.likelihood.av_inclination import av_inclination
+    sides, coverage = av_inclination(sampler, result,
+        cosine_sampler=True, log_offset=-manual_logarithm_offset)
+
+Set cosine_sampler to False for radians. Supply the additive correction
+once. This API checks the retained weights against the returned scalar
+and Kish count. The counts describe retained rows. Keep the coverage
+diagnostic with the result. Truncation can discard an entire hemisphere.
+
+A null log contribution denotes no measured mass. Treat it as unresolved
+when learning proposals. Kish ESS measures weight concentration among
+observed draws. Neither a large ESS nor an exact sum proves that a sampler
+found both modes. Compare independent seeds on the same parent before
+using a branch for learning. Keep the original scalar and apply the
+intrinsic importance ratio once to both contributions.

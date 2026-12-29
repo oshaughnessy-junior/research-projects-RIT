@@ -243,6 +243,9 @@ def parse():
                     help="with --resident-precompute heterodyne-modes: number of reference points per version in "
                          "the medoid bank, 1 to 16 (default 1; >1 cannot be combined with "
                          "--resident-hetero-ref-row)")
+    ap.add_argument("--resident-inclination-branches", action="store_true", default=None,
+                    help="record both inclination contributions before thinning in each resident shard "
+                         "(first start, tiled CuPy network-2d only)")
     ap.add_argument("--resident-integrator", choices=["fused"],
                     help="CuPy backend, first start: 'fused' uses GPU kernels for draws, modes and the time stencil "
                          "(RIFT/ledger/backends/fused_row.py) instead of tile by tile through CuPy: the same "
@@ -267,6 +270,7 @@ _SETTING_OPTION = {
     "pilot_draws": "--resident-pilot-draws", "pilot_points": "--resident-pilot-points",
     "pilot_stages": "--resident-pilot-stages", "pilot_resample": "--resident-pilot-resample",
     "sky_components": "--resident-sky-components", "cupy_tile": "--resident-cupy-tile",
+    "inclination_branches": "--resident-inclination-branches",
     "sky_refit": "--resident-sky-refit", "target_sigma": "--resident-target-sigma",
     "target_min_draws": "--resident-target-min-draws", "target_depth": "--resident-target-depth",
     "target_unreferenced": "--resident-target-unreferenced", "extrinsic_draws": "--resident-extrinsic-draws",
@@ -358,6 +362,8 @@ def first_start(opts, fence=None):
         engine["protocol_version"] = 1
         engine["ile_args"] = tokens
         given = resident_setting_opts(opts)
+        if given.get("inclination_branches") and opts.resident_sky_proposal != "network-2d":
+            raise SystemExit("rift-run: --resident-inclination-branches requires network-2d")
         if opts.resident_backend == "fake":
             if given:
                 raise SystemExit("rift-run: %s apply to the GPU backends only" % sorted(_SETTING_OPTION[k] for k in given))
