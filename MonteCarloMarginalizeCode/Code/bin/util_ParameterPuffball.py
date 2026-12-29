@@ -434,17 +434,6 @@ else:
     if coord_names == ['delta_mc']:
         X_out = np.abs(X_out)   # the export loop skips delta_mc<0, which would write the parent unchanged
 
-# Reflection
-for indx in indx_reflect:
-    param = coord_names[indx]
-    # put in range [0,2 L]
-    tmp = reflect_dict[param][0] + np.mod(X_out[:,indx] - reflect_dict[param][0], 2*(reflect_dict[param][1] - reflect_dict[param][0]) )
-    # final reflection
-    tmp = np.where( tmp > reflect_dict[param][1], 2*reflect_dict[param][1] - tmp, tmp)
-    X_out[:,indx] = tmp
-    # DELETE parameter from downselet_dict : no longer needed
-    del downselect_dict[param]
-
 # perform manual requirement
 if 'eta' in coord_names:
     indx_eta = coord_names.index('eta')
@@ -457,6 +446,16 @@ for indx, name  in enumerate(coord_names):
         print(" undoing log transform for ", name)
         X_out[:,indx] = np.exp(X_out[:,indx])
 
+# Reflection, in physical units: the ranges are physical, so this follows the log transform above
+for indx in indx_reflect:
+    param = coord_names[indx]
+    # put in range [0,2 L]
+    tmp = reflect_dict[param][0] + np.mod(X_out[:,indx] - reflect_dict[param][0], 2*(reflect_dict[param][1] - reflect_dict[param][0]) )
+    # final reflection
+    tmp = np.where( tmp > reflect_dict[param][1], 2*reflect_dict[param][1] - tmp, tmp)
+    X_out[:,indx] = tmp
+    # DELETE parameter from downselet_dict : no longer needed
+    del downselect_dict[param]
 
 # Sanity check parameters
 #for indx in np.arange(len(coord_names)):

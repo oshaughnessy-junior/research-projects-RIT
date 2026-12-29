@@ -27,7 +27,7 @@ def _pipeline_puff_args():
 TRANSVERSE = _pipeline_puff_args()
 
 
-def _grid(path, n=400, seed=3):
+def _grid(path, n=400, seed=3, tides=False):
     """Points crowded against |chi|=1 and the poles, so a large puff crosses every box edge."""
     rng = np.random.default_rng(seed)
     P_list = []
@@ -39,13 +39,15 @@ def _grid(path, n=400, seed=3):
             sp = a * np.sqrt(1 - cz ** 2)
             setattr(P, 's%dx' % k, sp * np.cos(ph)); setattr(P, 's%dy' % k, sp * np.sin(ph)); setattr(P, 's%dz' % k, a * cz)
         P.fmin = P.fref = 20.
+        if tides:
+            P.lambda1, P.lambda2 = rng.uniform(150, 900, 2)
         P_list.append(P)
     lalsimutils.ChooseWaveformParams_array_to_xml(P_list, fname=str(path))
     return P_list
 
 
-def _puff(tmp_path, params=TRANSVERSE):
-    _grid(tmp_path / 'in')
+def _puff(tmp_path, params=TRANSVERSE, tides=False):
+    _grid(tmp_path / 'in', tides=tides)
     env = dict(os.environ, PYTHONPATH=str(CODE) + os.pathsep + os.environ.get('PYTHONPATH', ''), OMP_NUM_THREADS='1')
     cmd = [sys.executable, str(CODE / 'bin/util_ParameterPuffball.py'), '--inj-file', str(tmp_path / 'in.xml.gz'),
            '--inj-file-out', str(tmp_path / 'out'), '--puff-factor', '3', '--fref', '20', '--fmin', '20',
@@ -113,3 +115,17 @@ def test_one_parameter_puff_reflects(tmp_path):
     assert len(after) == 400, log[-2000:]
     assert after.min() >= 27 - 1e-6 and after.max() <= 31 + 1e-6
     assert np.std(after) > 0.8
+
+
+@pytest.mark.parametrize('names, masses', [(['lambda1'], []), (['lambda1', 'lambda2'], ['--parameter', 'mc', '--parameter', 'delta_mc'])])
+def test_tidal_reflection_uses_physical_units(tmp_path, names, masses):
+    """The puff is drawn in log(lambda); the range is not a log.  lambda=200 came out near 1e84."""
+    args = ['--random-seed', '11'] + masses
+    for name in names:
+        args += ['--parameter', name, '--downselect-parameter', name, '--downselect-parameter-range', '[100,1000]',
+                 '--reflect-parameter', name]
+    log, out = _puff(tmp_path, args, tides=True)
+    assert len(out) > 300, log[-2000:]
+    for name in names:
+        x = np.array([P.extract_param(name) for P in out])
+        assert x.min() >= 100 - 1e-6 and x.max() <= 1000 + 1e-6 and np.std(x) > 100
