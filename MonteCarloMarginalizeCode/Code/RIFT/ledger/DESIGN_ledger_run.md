@@ -250,6 +250,13 @@ costs effective samples and does not bias the row, which is why the proposal wor
 precision. It uses only the draw's own numbers, so a row keeps the same bits whatever rows
 share the call.
 
+The kernel costs about 0.19 s for 65536 draws on an RTX PRO 4000 Blackwell card, where the rest of
+a Simpson row takes 0.04 to 0.05 s and a band-limited one 1.5 s or more. With Simpson weights it therefore pays once
+it raises the effective samples per draw about fivefold. On synthetic signals with a fitted sky
+proposal it raised them 21-fold at SNR 8 and by 360 or more at SNR 24 and 80. It needs more
+shared memory than a GPU block has at `l_max` 8, and refuses that. The sky pilot still draws
+its orientations from the prior.
+
 `RIFT/likelihood/DESIGN_helicity.md` describes the same angular structure for a CPU table in
 two angles. The option is an engine setting and changes the rows.
 

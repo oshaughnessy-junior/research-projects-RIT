@@ -3,6 +3,8 @@
    draw_setup  one thread per draw.  Makes the draw from its row's key and its own number
                (Philox counters), or takes given angles; evaluates the sky proposal's density,
                the harmonics, antenna factors, arrival times and the self term.
+   draw_angles (opt-in) one block of threads per draw.  Replaces a draw's orientation, given its sky,
+               by one near the likelihood's peak, and corrects its weight; draw_setup then runs again.
    draw_mix    one block of threads per detector and GROUP draws of a row.  Contracts Q over the
                modes, c(t) = Re sum_lm A_lm Q_lm(t), at the samples each draw's window needs.  The
                draws of a group share the reads of Q, which are most of the memory traffic.
@@ -375,11 +377,13 @@ FN double lnL_one(const Run *P, int tid, int nt, double *sh, const double *wt, c
    a Gaussian in y.  So b, with the distance integrated out, follows the angle of a normal vector of mean
    M^-1 s and covariance M^-1, up to the distance prior.  The proposal is, with c = cos(inclination),
      q(c, phi, b) = eps p(c, phi, b) + (1 - eps) f(c) g(phi | c) h(b | c, phi):
-   f is piecewise linear over NINCL_ nodes, each weighted by the Gaussians' integrals at the peak time, summed over a
-   few phases; g is piecewise linear over nphi nodes, each weighted by those integrals summed over nf times around
-   the peak; h is the mixture of the nf angle distributions at the drawn c and phi themselves, so the
-   narrow direction has no grid.  Everything here only places the draw, in single precision.  Its ln L comes from the kernels above, and lw
-   gains ln p/q, with q the density the draw was made from. */
+   f is piecewise linear over NINCL_ nodes, each weighted by the Gaussians' integrals summed over nf / 2 times around
+   the peak and NPHC_ phases; g is piecewise linear over nphi nodes, each weighted by those integrals summed over
+   the nf times; each of the two is 0.05 uniform.  h is the mixture of the nf angle distributions at the drawn c and
+   phi themselves, so the narrow direction has no grid: each is PWIDE_ of its covariance widened by WIDE_^2 and the rest
+   as it is.  A flat part, in f, g and h, stands for the far end of the distance range, where the likelihood is 1.
+   The nodes' weights are in single precision, the densities in double.  This only places the draw: its ln L comes from
+   the other kernels, and lw gains ln p/q, with q the density the draw was made from. */
 #define NBLOCK_ 4                                    /* uniforms: blocks 4 to 7 of the draw's counter */
 #define WIDE_ 3.0
 #define PWIDE_ 0.15
@@ -549,7 +553,7 @@ FN float peak_power(cplxf S, float a, cplxf b) {
 /* Floats of shared scratch angles_one needs. */
 #define ANGLE_SHARED(nlm, ndet, mmax, nphi, nf, nt) \
   (2 * ((nlm) * ((nlm) + 1) + 2 * (4 * (mmax) + 1) + (nf) * (nlm) + (nf) * (2 * (mmax) + 1)) \
-   + NINCL_ + (nphi) + 6 * (nf) + NVIEW_ * (nlm) + 3 * NVIEW_ * NSCAN_ + 2 * (ndet) + 2 * (nt))
+   + 2 * NPHC_ * (2 * (mmax) + 1) + NINCL_ + (nphi) + 6 * (nf) + NVIEW_ * (nlm) + 3 * NVIEW_ * NSCAN_ + 2 * (ndet) + 2 * (nt))
 
 FN void angles_one(const Run *P, int tid, int nt, double *pos, float *sh, u64 key, u32 i, const double *det, const double *dt_row,
                    const int *ylm_n, const int *ylm_m, const double *ylm_t, const cplx *U, const cplx *V, const cplx *Q,
@@ -557,8 +561,8 @@ FN void angles_one(const Run *P, int tid, int nt, double *pos, float *sh, u64 ke
   const int n = P->nlm, nm = 2 * mmax + 1, nk = 4 * mmax + 1, npk = n * (n + 1) / 2;
   const float xmin = (float)P->xmin, xmax = (float)P->xmax;
   const float lnflat = logf((float)P->npts / 3.0f) - 3.0f * logf(xmin);      /* of the window's times together */
-  cplxf *Un = (cplxf *)sh, *Vn = Un + npk, *rA = Vn + npk, *rB = rA + nk, *Df = rB + nk, *Cf = Df + nf * n;
-  float *Wc = (float *)(Cf + nf * nm), *W = Wc + NINCL_, *rk = W + nphi, *dl = rk + 6 * nf;
+  cplxf *Un = (cplxf *)sh, *Vn = Un + npk, *rA = Vn + npk, *rB = rA + nk, *Df = rB + nk, *Cf = Df + nf * n, *pc = Cf + nf * nm;
+  float *Wc = (float *)(pc + NPHC_ * nm), *W = Wc + NINCL_, *rk = W + nphi, *dl = rk + 6 * nf;
   float *sv = dl + NVIEW_ * n, *F = sv + 3 * NVIEW_ * NSCAN_, *red = F + 2 * P->ndet;
   /* antenna factors at psi = 0, and the window's first sample in each detector's Q */
   double cd, sd, cg, sg;
@@ -624,21 +628,21 @@ FN void angles_one(const Run *P, int tid, int nt, double *pos, float *sh, u64 ke
   }
   at = reduce_argmax(tid, nt, red, &best, at);
   for (int k = tid; k < nf; k += nt) network_modes(P, F, pos, Q, nq, at - nf / 2 + k, 1, Df + k * n);
+  for (int s = tid; s < NPHC_; s += nt) phases(2 * mmax, TWOPIF_ * s / NPHC_, pc + s * nm);
   BARRIER;
   /* weight of each inclination node: the Gaussians' integrals over every second of the nf times and NPHC_ phases */
   for (int j = tid; j < NINCL_; j += nt) {
     float dc[MAXLM], m = NINF_, z = 0.0f, G[5];
-    cplxf a[MAXH_], b[MAXH_], C[2 * MAXM_ + 1], ph[NPHC_][2 * MAXM_ + 1], fa[NPHC_], fb[NPHC_];
+    cplxf a[MAXH_], b[MAXH_], C[2 * MAXM_ + 1], fa[NPHC_], fb[NPHC_];
     half_angle(P, ylm_n, ylm_t, -1.0f + 2.0f * j / (NINCL_ - 1), dc);
     self_harmonics(n, mmax, ylm_m, dc, Un, Vn, a, b);
     for (int s = 0; s < NPHC_; ++s) {
-      phases(2 * mmax, TWOPIF_ * s / NPHC_, ph[s]);
-      fa[s] = fourier(a, 2 * mmax, ph[s]); fb[s] = fourier(b, 2 * mmax, ph[s]);
+      fa[s] = fourier(a, 2 * mmax, pc + s * nm); fb[s] = fourier(b, 2 * mmax, pc + s * nm);
     }
     for (int k = 0; k < nf; k += 2) {
       sum_l(n, mmax, ylm_m, dc, Df + k * n, C);
       for (int s = 0; s < NPHC_; ++s) {
-        const float v = ridge(xmin, xmax, fourier(C, mmax, ph[s]), fa[s].x, fb[s], G);
+        const float v = ridge(xmin, xmax, fourier(C, mmax, pc + s * nm), fa[s].x, fb[s], G);
         if (v > m) { z = z * expf(m - v) + 1.0f; m = v; } else if (v > NINF_) z += expf(v - m);
       }
     }
@@ -750,7 +754,8 @@ FN void angles_one(const Run *P, int tid, int nt, double *pos, float *sh, u64 ke
     if (ok) {
       float hs = 0.0f;
       for (int k = tid; k < nf; k += nt)
-        if (lv[k] > 0.0f) hs += (float)(lv[k] / tot * ((1.0 - PWIDE_) * angle_density(Gk + 5 * k, bb, 1.0) + PWIDE_ * angle_density(Gk + 5 * k, bb, WIDE_)));
+        if (lv[k] > 0.0f) hs += (float)(lv[k] / tot * ((1.0 - PWIDE_) * angle_density(Gk + 5 * k, bb, 1.0)
+                                                      + PWIDE_ * angle_density(Gk + 5 * k, bb, WIDE_)));
       h = reduce_sum(tid, nt, red, hs) + flat / tot / TWOPI_;
     }
   }
@@ -789,6 +794,7 @@ void draw_setup(const Run *P, int nrow, int n, int i0, int given, const double *
               ang + 5 * e, lw + e, rho + e, ifirst + e * P->ndet, frac + e * P->ndet, A + (size_t)e * P->ndet * P->nlm);
   }
 }
+int angle_shared(int nlm, int ndet, int mmax, int nphi, int nf) { return ANGLE_SHARED(nlm, ndet, mmax, nphi, nf, 0); }
 void draw_angles(const Run *P, int nrow, int n, int i0, const u64 *key, const double *det, const double *dt, const int *ylm_n,
                  const int *ylm_m, const double *ylm_t, const cplx *U, const cplx *V, const cplx *Q, int nq, int mmax,
                  int nphi, int nf, int scan, const double *opt, double *ang, double *lw) {
@@ -836,8 +842,9 @@ __global__ void draw_angles(const Run *P, int nrow, int n, int i0, const u64 *ke
   const int e = blockIdx.x;
   if (e >= nrow * n) return;
   const int r = e / n; const size_t nn = (size_t)r * P->ndet * P->nlm;
-  angles_one(P, threadIdx.x, blockDim.x, sh, (float *)(sh + MAXDET), key[r], (u32)(i0 + e % n), det, dt + r * P->ndet, ylm_n, ylm_m, ylm_t,
-             U + nn * P->nlm, V + nn * P->nlm, Q + nn * nq, nq, mmax, nphi, nf, scan, opt[0], opt[1], ang + 5 * (size_t)e, lw + e);
+  angles_one(P, threadIdx.x, blockDim.x, sh, (float *)(sh + MAXDET), key[r], (u32)(i0 + e % n), det, dt + r * P->ndet,
+             ylm_n, ylm_m, ylm_t, U + nn * P->nlm, V + nn * P->nlm, Q + nn * nq, nq, mmax, nphi, nf, scan, opt[0], opt[1],
+             ang + 5 * (size_t)e, lw + e);
 }
 __global__ void draw_mix(const Run *P, int g0, int e0, int n, int nq, const cplx *Q, const cplx *A, const int *ifirst,
                          double *c) {

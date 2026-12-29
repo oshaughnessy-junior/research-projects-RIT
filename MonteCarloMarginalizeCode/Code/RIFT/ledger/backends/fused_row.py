@@ -41,6 +41,7 @@ ANGLE_PROPOSALS = ("ridge",)
 ANGLE_NODES, ANGLE_TIMES, ANGLE_UNIFORM = 64, 16, 0.1      # of the "ridge" proposal; they change the rows
 ANGLE_SCAN_S = 1e-3                # spacing of its search for the peak time
 _ANGLE_THREADS = 64
+SHARED_BYTES = 48 * 1024           # shared memory a block can have, on any card
 FUSED_ROWS_DEFAULT = 1
 KERNEL_FILE = os.path.join("likelihood", "cuda_ledger_row.cu")
 # Draws in one kernel call; more are done in several.  No effect on a row.  It bounds the memory:
@@ -57,6 +58,13 @@ _INTS = ("ndet", "nlm", "npts", "ntaps", "tap_first", "stride", "interp", "nseg"
 _DBLS = ("tval0", "q_dt", "gmst_like", "gmst_sky", "phi_shift", "w_prior", "w_ring", "w_gmm",
          "lut_s0", "lut_smax", "lut_ids", "lut_t0", "lut_tmax", "lut_idt", "bref", "sqrt_bmax", "xmin", "xmax")
 RUN_DTYPE = np.dtype([(k, "<i4") for k in _INTS] + [(k, "<f8") for k in _DBLS])
+
+
+def angle_shared(nlm: int, ndet: int, mmax: int) -> int:
+    """Floats of shared memory of the "ridge" kernel without its threads' own: ANGLE_SHARED of the kernel file."""
+    nm = 2 * mmax + 1
+    return (2 * (nlm * (nlm + 1) + 2 * (4 * mmax + 1) + ANGLE_TIMES * (nlm + nm) + 32 * nm)
+            + 64 + ANGLE_NODES + 6 * ANGLE_TIMES + 6 * nlm + 3 * 6 * 8 + 2 * ndet)
 
 
 def ylm_table(modes: Sequence[tuple[int, int]]) -> tuple[np.ndarray, np.ndarray, np.ndarray, int]:
@@ -110,7 +118,11 @@ class CudaKernels:
         self._setup(((n_draws + 127) // 128,), (128,), args)
 
     def angles(self, n_draws, *args, shared_floats):
-        self._angles((int(n_draws),), (_ANGLE_THREADS,), args, shared_mem=48 + 4 * int(shared_floats + 2 * _ANGLE_THREADS))
+        size = 48 + 4 * int(shared_floats + 2 * _ANGLE_THREADS)
+        if size > SHARED_BYTES:
+            raise ValueError("angle_proposal needs %d bytes of shared memory for these modes, and a GPU block has %d: "
+                             "lower l_max or leave the option off" % (size, SHARED_BYTES))
+        self._angles((int(n_draws),), (_ANGLE_THREADS,), args, shared_mem=size)
 
     def mix(self, P, g0, n_groups, *args, ndet, nlm):
         self._mix((n_groups * ndet,), (_THREADS,), (P, g0) + args, shared_mem=8 * 2 * _GROUP * nlm)
@@ -223,7 +235,7 @@ class FusedRows:
                     V=self._stack(packs, 2), dt=self.xp.asarray(dt))
 
     def evaluate(self, up, seeds, i0, n, angles=None, want_kappa=False):
-        """(ln L, log p/q of the sky, angles) of draws i0 .. i0 + n - 1 of each row, or of the given
+        """(ln L, log p/q of the angles, angles) of draws i0 .. i0 + n - 1 of each row, or of the given
         ``angles`` (row * n + draw, 5: ra, dec, phiref, incl, psi).  ln L and log p/q come back as NumPy
         arrays (row, draw); the angles stay on the device, (row * n + draw, 5).  With ``want_kappa``
         returns (kappa(t), rho) of the draws at the reference distance instead, on the device."""
@@ -273,11 +285,10 @@ class FusedRows:
         mmax = max(abs(m) for _, m in up["modes"])
         nd = len(self.detectors)
         scan = max(1, int(round(ANGLE_SCAN_S / self._deltaT)))
-        floats = (2 * (nlm * (nlm + 1) + 2 * (4 * mmax + 1) + ANGLE_TIMES * (nlm + 2 * mmax + 1)) + 64 + ANGLE_NODES
-                  + 6 * ANGLE_TIMES + 6 * nlm + 3 * 6 * 8 + 2 * nd)     # ANGLE_SHARED of the kernel file, without the threads
+        opt = self.xp.asarray(np.array([ANGLE_UNIFORM, 0.5 if self._bandlimited else 0.1]))
         self.k.angles(tot, P, np.int32(up["nrow"]), np.int32(n), np.int32(i0), keys, self._det, up["dt"], *ylm, up["U"],
                       up["V"], up["Q"], np.int32(up["nq"]), np.int32(mmax), np.int32(ANGLE_NODES), np.int32(ANGLE_TIMES),
-                      np.int32(scan), self.xp.asarray(np.array([ANGLE_UNIFORM, 0.5 if self._bandlimited else 0.1])), ang, lpq, shared_floats=floats)
+                      np.int32(scan), opt, ang, lpq, shared_floats=angle_shared(nlm, nd, mmax))
 
     def _integrate_time(self, P, kappa, buf, n):
         from RIFT.likelihood import factored_likelihood as fl

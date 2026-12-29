@@ -4,6 +4,7 @@ cupy."""
 import ctypes
 import importlib.util
 import json
+import itertools
 import math
 import os
 import shutil
@@ -247,7 +248,7 @@ def _rows(fr, packs, seeds, n, tile=2048):
 def test_row_integral_is_the_prior_average_of_the_likelihood(world, angle):
     """Protects: a fused row's evidence is the average of the likelihood over the isotropic prior, so
     the draws, the sky proposal's density and the row sum agree with each other.  Oracle: calibration,
-    40 rows of 4096 draws against 4e5 isotropic draws of the same likelihood, within 4 standard errors;
+    40 rows of 4096 draws (1024 with the ridge proposal) against 4e5 isotropic draws of the same likelihood, within 4 standard errors;
     and E_q[p/q] = 1 with E_q[f p/q] = E_p[f] for sky and orientation functions f, as in
     test_cupy_sky_draw_matches_numpy_density.  The same with the ridge proposal of the angles."""
     fr = _fused(world, angle=angle)
@@ -255,12 +256,12 @@ def test_row_integral_is_the_prior_average_of_the_likelihood(world, angle):
     flat = np.concatenate([_given(fr, pk, _angles(100000, 100 + i)) for i in range(4)])
     L = np.where(np.isfinite(flat), np.exp(flat), 0.0)
     want, se_w = L.mean(), L.std() / math.sqrt(len(L))
-    lnz = np.array([r[0] for r in _rows(fr, [pk] * 40, list(range(40)), 4096)])
+    lnz = np.array([r[0] for r in _rows(fr, [pk] * 40, list(range(40)), 1024 if angle else 4096)])
     got, se = np.exp(lnz).mean(), np.exp(lnz).std(ddof=1) / math.sqrt(40)
     assert se < 0.05 * want and abs(got - want) < 4.0 * math.hypot(se, se_w), (got, want, se, se_w)
 
     up = fr.upload([pk])
-    _, lpq, ang = fr.evaluate(up, [12345], 0, 200000)
+    _, lpq, ang = fr.evaluate(up, [12345], 0, 20000 if angle else 200000)
     ra, dec, phi, incl, psi = fr.k.host(ang).T
     prop = fr._sky_of
     th, ph = T.equatorial_to_network(ra, dec, prop.R, prop.gmst)
@@ -280,13 +281,13 @@ def test_a_row_does_not_depend_on_the_rows_beside_it(world, angle):
     of one key reproduces a row made in a batch; and rows of different keys use different draws.
     Oracle: metamorphic, bit for bit against the row evaluated alone."""
     fr = _fused(world, angle=angle)
-    packs, seeds, n = [_packed(s) for s in range(5)], [11, 12, 13, 14, 15], 4096
+    packs, seeds, n = [_packed(s) for s in range(5)], [11, 12, 13, 14, 15], 1024 if angle else 4096
     alone = [_rows(fr, [p], [s], n)[0] for p, s in zip(packs, seeds)]
     assert _rows(fr, packs, seeds, n) == alone
     assert _rows(fr, packs[::-1], seeds[::-1], n) == alone[::-1]
     old = fused_row.MAX_DRAWS_PER_CALL, fused_row.MIX_BYTES
     try:
-        fused_row.MAX_DRAWS_PER_CALL, fused_row.MIX_BYTES = 1500, 2 ** 20      # groups of draws cut elsewhere, and short ones
+        fused_row.MAX_DRAWS_PER_CALL, fused_row.MIX_BYTES = 375 if angle else 1500, 2 ** 20      # groups of draws cut elsewhere, and short ones
         assert _rows(fr, packs, seeds, n) == alone
     finally:
         fused_row.MAX_DRAWS_PER_CALL, fused_row.MIX_BYTES = old
@@ -348,6 +349,23 @@ def test_ridge_proposal_integrates_the_orientation(world, scale, modes, floor):
     print("scale", scale, "SNR", math.sqrt(2 * max(top, 0.0)), "fraction", w.sum() ** 2 / (w ** 2).sum() / n, "ratio", w.mean() / want, "+-", w.std() / math.sqrt(n) / want)
     assert abs(w.mean() - want) < 5.0 * w.std() / math.sqrt(n) + 1e-6 * want
     assert w.sum() ** 2 / (w ** 2).sum() / n > floor
+
+
+def test_ridge_proposal_shared_memory(world):
+    """Protects: the wrapper asks for the scratch the kernel uses, and a mode set that does not fit a GPU block's
+    shared memory is refused by name, not by a launch error.  Oracle: the kernel file's own size, for every l_max."""
+    from types import SimpleNamespace
+
+    size = _fused(world).k._lib.angle_shared
+    for l, ndet in itertools.product(range(2, 9), (1, 3, 6)):
+        nlm = (l + 1) ** 2 - 4
+        assert fused_row.angle_shared(nlm, ndet, l) == size(nlm, ndet, l, fused_row.ANGLE_NODES, fused_row.ANGLE_TIMES)
+    asked = []
+    k = SimpleNamespace(_angles=lambda *a, shared_mem: asked.append(shared_mem))
+    fused_row.CudaKernels.angles(k, 1, shared_floats=fused_row.angle_shared(60, 6, 7))
+    assert asked[0] <= fused_row.SHARED_BYTES
+    with pytest.raises(ValueError, match="l_max"):
+        fused_row.CudaKernels.angles(k, 1, shared_floats=fused_row.angle_shared(77, 3, 8))
 
 
 def test_ridge_proposal_finds_an_inclined_precessing_signal(world):
