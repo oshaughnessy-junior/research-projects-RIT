@@ -29,6 +29,10 @@ of lambda_tilde above its smallest value,
 or uniform when one width is zero.  Block B then holds the position on the segment of constant
 lambda_tilde inside the prior rectangle, on which the prior is uniform.
 
+With `eccentric_block` "adaptive", eccentricity stays in block B (with `meanPerAno` still on its
+uniform prior) and fitted proposals replace the eccentricity prior with a bounded 1-D defensive
+mixture on `[e_min, e_max]` (in `e` for uniform, in `ln e` for log_uniform).
+
 Grid rows are `m1 m2 a1x a1y a1z a2x a2y a2z`,
 masses in solar masses, as in a hyperpipeline grid.
 """
@@ -39,6 +43,7 @@ GRID_COLUMNS = ("m1", "m2", "a1x", "a1y", "a1z", "a2x", "a2y", "a2z")
 ECC_COLUMNS = ("eccentricity",)
 ECC_MPA_COLUMNS = ("eccentricity", "meanPerAno")
 ECC_PRIORS = ("uniform", "log_uniform")
+ECCENTRIC_BLOCKS = ("prior", "adaptive")      # whether eccentricity is drawn from the prior or adapted
 TIDAL_COLUMNS = ("lambda1", "lambda2")
 TIDAL_GRID_COLUMNS = GRID_COLUMNS + TIDAL_COLUMNS
 PARAMS = ("mc", "q", "chi_eff", "chi_p")
@@ -84,7 +89,8 @@ class Box:
 
     def __init__(self, mc_range, eta_range, chi_max, lambda1_range=None, lambda2_range=None,
                  tidal_block="prior", spin_prior="precessing",
-                 ecc_range=None, ecc_prior="uniform", use_mean_per_ano=False):
+                 ecc_range=None, ecc_prior="uniform", use_mean_per_ano=False,
+                 eccentric_block="prior"):
         self.mc_range = (float(mc_range[0]), float(mc_range[1]))
         self.eta_range = (float(eta_range[0]), float(eta_range[1]))
         self.chi_max = float(chi_max)
@@ -114,6 +120,12 @@ class Box:
             self.ecc_prior = "uniform"
             self.ecc_range = None
             self.has_mean_per_ano = False
+        if eccentric_block not in ECCENTRIC_BLOCKS:
+            raise ValueError("eccentric_block must be one of %s, got %r" % (ECCENTRIC_BLOCKS, eccentric_block))
+        if eccentric_block == "adaptive":
+            if not self.has_eccentricity or self.ecc_range[0] == self.ecc_range[1]:
+                raise ValueError("eccentric_block 'adaptive' needs an eccentric prior in which eccentricity varies")
+        self.eccentric_block = eccentric_block
         self.has_tides = lambda1_range is not None or lambda2_range is not None
         if self.has_tides:
             self.lambda1_range = _validate_tidal_range("lambda1", (0.0, 0.0) if lambda1_range is None else lambda1_range)
@@ -131,6 +143,7 @@ class Box:
         ecc_cols = (ECC_MPA_COLUMNS if self.has_mean_per_ano else ECC_COLUMNS) if self.has_eccentricity else ()
         tidal_cols = TIDAL_COLUMNS if self.has_tides else ()
         self.grid_columns = GRID_COLUMNS + ecc_cols + tidal_cols
+        self.ecc_grid_col = self.grid_columns.index("eccentricity") if self.has_eccentricity else None
         if tidal_block == "lambda_tilde":
             if not self.has_tides or (self.lambda1_range[0] == self.lambda1_range[1]
                                       and self.lambda2_range[0] == self.lambda2_range[1]):
@@ -153,7 +166,7 @@ class Box:
         self._delta_grid, self._delta_cdf = grid, cdf / cdf[-1]
 
     def to_json(self):
-        """The prior.  tidal_block is not part of it: a run records it beside block_a_coords."""
+        """The prior.  tidal_block and eccentric_block are not part of it: a run records them beside block_a_coords."""
         out = dict(mc_range=list(self.mc_range), eta_range=list(self.eta_range), chi_max=self.chi_max)
         if self.has_eccentricity:
             out["ecc_range"] = list(self.ecc_range)
@@ -167,12 +180,13 @@ class Box:
         return out
 
     @classmethod
-    def from_json(cls, d, tidal_block="prior"):
+    def from_json(cls, d, tidal_block="prior", eccentric_block="prior"):
         return cls(d["mc_range"], d["eta_range"], d["chi_max"], lambda1_range=d.get("lambda1_range"),
                    lambda2_range=d.get("lambda2_range"), tidal_block=tidal_block,
                    spin_prior=d.get("spin_prior", "precessing"),
                    ecc_range=d.get("ecc_range"), ecc_prior=d.get("ecc_prior", "uniform"),
-                   use_mean_per_ano=bool(d.get("use_mean_per_ano", False)))
+                   use_mean_per_ano=bool(d.get("use_mean_per_ano", False)),
+                   eccentric_block=eccentric_block)
 
     def _tidal_widths(self, d):
         """At mass difference d: the weights w1, w2, the smallest lambda_tilde, and the widths a1, a2."""
@@ -188,6 +202,26 @@ class Box:
         with np.errstate(divide="ignore", invalid="ignore"):
             ramp = np.where(end < narrow, end / narrow, 1.0)
             return np.where(end > 0, np.log(ramp / wide), -np.inf)
+
+    def ln_prior_ecc(self, e):
+        """ln p(eccentricity) for the configured eccentric prior; -inf outside [e_min, e_max]."""
+        if not self.has_eccentricity:
+            raise ValueError("box has no eccentricity prior")
+        lo, hi = self.ecc_range
+        if not hi > lo:
+            raise ValueError("ln_prior_ecc requires ecc_min < ecc_max, got %r" % (self.ecc_range,))
+        arr = np.asarray(e, dtype=float)
+        scalar = arr.ndim == 0
+        e1 = np.atleast_1d(arr)
+        ok = np.isfinite(e1) & (e1 >= lo) & (e1 <= hi)
+        out = np.full(len(e1), -np.inf)
+        with np.errstate(divide="ignore", invalid="ignore"):
+            if self.ecc_prior == "log_uniform":
+                val = -np.log(e1) - np.log(np.log(hi / lo))
+            else:
+                val = np.full(len(e1), -np.log(hi - lo))
+        out[ok] = val[ok]
+        return float(out[0]) if scalar else out
 
     def ln_prior_A(self, a):
         """ln p of block-A rows, columns `a_columns`; -inf outside the support."""
@@ -239,9 +273,11 @@ class Box:
             out.append(low + a1 * u[next_u] + a2 * u[next_u + 1])
         return np.array(out)
 
-    def draw_B(self, a, u):
+    def draw_B(self, a, u, ecc=None):
         """Block B, followed by optional eccentricity[, meanPerAno] and lambda1, lambda2 in
-        `grid_columns` order, from the prior conditional on block A.  u: (n, `b_uniforms`) uniforms."""
+        `grid_columns` order, from the prior conditional on block A.  u: (n, `b_uniforms`) uniforms.
+        When `ecc` is supplied (eccentric_block 'adaptive'), it populates the eccentricity column
+        while `meanPerAno`, spins and tides still draw from the conditional prior."""
         a, u = np.atleast_2d(a), np.atleast_2d(u)
         n_extra = len(self.grid_columns) - len(GRID_COLUMNS)
         out = np.zeros((len(a), 4 + n_extra))
@@ -261,11 +297,14 @@ class Box:
             ui = 0
         col = 4
         if self.has_eccentricity:
-            lo, hi = self.ecc_range
-            if self.ecc_prior == "log_uniform":
-                out[:, col] = lo * (hi / lo) ** u[:, ui]
+            if ecc is not None:
+                out[:, col] = np.asarray(ecc, dtype=float)
             else:
-                out[:, col] = lo + u[:, ui] * (hi - lo)
+                lo, hi = self.ecc_range
+                if self.ecc_prior == "log_uniform":
+                    out[:, col] = lo * (hi / lo) ** u[:, ui]
+                else:
+                    out[:, col] = lo + u[:, ui] * (hi - lo)
             col += 1
             ui += 1
             if self.has_mean_per_ano:

@@ -42,11 +42,12 @@ from . import adapt, estimator, extrinsic
 from .proposal import PriorProposal, draw_plan, proposal_from_json
 from .space import A_COLUMNS, GRID_COLUMNS, PARAMS, Box, from_grid
 
-DEFAULTS = dict(seed=20261119, n_streams=4, learn_per_stream=375, frozen_per_stream=375, max_learn_versions=12,
-                target_n_eff=1000.0, lnz_tol=0.05, k_max=0.7, chi2_max=11.3, max_frozen_per_stream=2000,
-                min_extension=64, extension_margin=1.1, extension_factor=1.5, lnl_offset=0.0,
-                n_max_samples=400000, max_failed_fraction=0.002, max_failed_fraction_learn=0.2,
-                freeze_check="psi", block_a_coords="mc", tidal_block="prior", min_bin_n_eff=10.0, extrinsic_required=False)
+DEFAULTS = dict(seed=20261119, n_streams=4, learn_per_stream=375, learn_min_per_stream=0, frozen_per_stream=375,
+                max_learn_versions=12, target_n_eff=1000.0, lnz_tol=0.05, k_max=0.7, chi2_max=11.3,
+                max_frozen_per_stream=2000, min_extension=64, extension_margin=1.1, extension_factor=1.5,
+                lnl_offset=0.0, n_max_samples=400000, max_failed_fraction=0.002, max_failed_fraction_learn=0.2,
+                freeze_check="psi", block_a_coords="mc", tidal_block="prior", eccentric_block="prior",
+                min_bin_n_eff=10.0, extrinsic_required=False)
 # freeze_check: "psi" freezes on the tail index of p Lhat / psi over every learning row (adapt.frozen).
 # "own" also requires the newest learning version's own rows to pass against that version's density,
 # an out-of-sample test of the proposal the fits have converged to.  A run made before the setting
@@ -59,8 +60,29 @@ BLOCK_A_COORDS = ("mc", "mu")
 # tidal_block: "prior" draws lambda1 and lambda2 from the prior; "lambda_tilde" adds lambda_tilde to block A,
 # learned as its square root, with either block_a_coords (space.py).  It needs a tidal prior.  A run
 # made before the setting existed reads as "prior".
+# eccentric_block: "prior" draws eccentricity from the prior; "adaptive" fits a bounded 1-D defensive
+# proposal on [e_min, e_max] (in e for uniform, ln e for log_uniform) alongside block A.  It needs an
+# eccentric prior in which eccentricity varies.  A run made before the setting existed reads as "prior".
+# learn_min_per_stream: 0 disables early-wave ramping (every learning version draws learn_per_stream);
+# when > 0 (must be >= 16, < learn_per_stream, and learn_min_per_stream * n_streams >= n_fit), 1-indexed
+# learning version v draws min(learn_per_stream, learn_min_per_stream * 2**(v - 1)) rows per stream.
+LEARN_MIN_PER_STREAM_FLOOR = 16
 # min_bin_n_eff: the stop needs every marginal's every equal-probability bin to hold this many
 # effective rows (estimator.bin_n_eff).  A run made before the setting existed reads 0, no check.
+
+
+def learn_size(cfg, version):
+    """Draws per stream for 1-indexed learning version `version` (0-indexed wave v = version - 1).
+    When `learn_min_per_stream` is 0 (default), returns constant `learn_per_stream`.
+    When > 0, ramps geometrically: min(learn_per_stream, learn_min_per_stream * 2**(version - 1))."""
+    full = int(cfg["learn_per_stream"])
+    floor = int(cfg.get("learn_min_per_stream", 0))
+    if floor <= 0:
+        return full
+    shift = max(0, int(version) - 1)
+    if shift >= 30:
+        return full
+    return int(min(full, floor * (1 << shift)))
 GRID_HEADER = ["# RIFT_HYPERPIPELINE_V1", "# lnL sigma_lnL " + " ".join(GRID_COLUMNS)]
 PLAN_LEAD = ("stream", "index", "ok", "ln_pq")           # then block A's columns, then the grid's
 PLAN_COLUMNS = PLAN_LEAD + A_COLUMNS + GRID_COLUMNS
@@ -143,6 +165,8 @@ def _coerce_cfg(default, val):
         if s in ("0", "false", "no", "off"):
             return False
         raise ValueError("expected boolean, got %r" % (val,))
+    if isinstance(default, int) and isinstance(val, bool):
+        raise ValueError("expected integer, got boolean %r" % (val,))
     return type(default)(val)
 
 
@@ -159,7 +183,22 @@ def configure(box, grid_header=None, **overrides):
         raise ValueError("block_a_coords must be one of %s, got %r" % (BLOCK_A_COORDS, cfg["block_a_coords"]))
     if cfg["min_extension"] < 1:
         raise ValueError("min_extension must be at least 1, or a frozen round may never grow")
-    Box.from_json(box.to_json(), tidal_block=cfg["tidal_block"])          # raises where the setting does not fit the prior
+    full_box = Box.from_json(box.to_json(), tidal_block=cfg["tidal_block"],
+                             eccentric_block=cfg["eccentric_block"])  # raises where the setting does not fit the prior
+    learn_min = cfg["learn_min_per_stream"]
+    if learn_min < 0:
+        raise ValueError("learn_min_per_stream must be >= 0, got %r" % (learn_min,))
+    if learn_min > 0:
+        if learn_min < LEARN_MIN_PER_STREAM_FLOOR:
+            raise ValueError("learn_min_per_stream must be 0 (disabled) or at least %d, got %r"
+                             % (LEARN_MIN_PER_STREAM_FLOOR, learn_min))
+        if learn_min >= cfg["learn_per_stream"]:
+            raise ValueError("learn_min_per_stream (%d) must be less than learn_per_stream (%d)"
+                             % (learn_min, cfg["learn_per_stream"]))
+        need = adapt.n_fit(full_box.a_dim)
+        if learn_min * cfg["n_streams"] < need:
+            raise ValueError("learn_min_per_stream * n_streams (%d) must be at least %d (n_fit for block A)"
+                             % (learn_min * cfg["n_streams"], need))
     cfg["box"] = box.to_json()
     default_header = ["# RIFT_HYPERPIPELINE_V1", "# lnL sigma_lnL " + " ".join(box.grid_columns)]
     cfg["grid_header"] = list(grid_header or default_header)
@@ -211,7 +250,8 @@ class Run:
         if os.path.exists(fixed) and open(fixed).read().strip() != sha256_file(os.path.join(path, "config.json")):
             raise SystemExit("%s was edited after the run began; a run's configuration is fixed at its first "
                              "start, because its leases and its certificate both read it" % os.path.join(path, "config.json"))
-        self.box = Box.from_json(self.cfg["box"], tidal_block=self.cfg.get("tidal_block", "prior"))
+        self.box = Box.from_json(self.cfg["box"], tidal_block=self.cfg.get("tidal_block", "prior"),
+                                 eccentric_block=self.cfg.get("eccentric_block", "prior"))
 
     def p(self, *parts):
         return os.path.join(self.path, *parts)
@@ -419,28 +459,38 @@ def load_history(run, arts, rows, head=None):
 
 def fit_next(run, hist):
     """hist: closed versions, oldest first: learning versions, and in a refit (make_final,
-    `refit_from`) the frozen version last.  With a frozen version the versions made unequal draws,
-    and psi weighs each by the draws it has in hand: those with a row, failed ones included, and
-    those outside the support.  A draw whose row is missing is left out of both the rows and the
-    count.  Rows a killed lease leaves missing follow lease order, which is by position except for
-    keys deferred after an engine death; and draws outside the support in a range no lease reached
-    are still counted.  Both shift the counts slightly when the source has missing rows."""
-    a, ln_pl, seen = [], [], []
+    `refit_from`) the frozen version last.  With a frozen version or `learn_min_per_stream > 0`
+    the versions made unequal draws, and psi weighs each by the draws it has in hand: those with
+    a row, failed ones included, and those outside the support.  A draw whose row is missing is
+    left out of both the rows and the count.  Rows a killed lease leaves missing follow lease
+    order, which is by position except for keys deferred after an engine death; and draws outside
+    the support in a range no lease reached are still counted.  Both shift the counts slightly
+    when the source has missing rows."""
+    adapt_ecc = run.box.eccentric_block == "adaptive"
+    a, ln_pl, seen, ecc = [], [], [], []
     for h in hist:
         sel = h["plan"]["ok"] & np.isfinite(h["lnl"])
         a.append(h["plan"]["a"][sel])
-        ln_pl.append(run.box.ln_prior_A(h["plan"]["a"][sel]) + h["lnl"][sel])
+        lp = run.box.ln_prior_A(h["plan"]["a"][sel]) + h["lnl"][sel]
+        if adapt_ecc:
+            e_sel = h["plan"]["grid"][sel, run.box.ecc_grid_col]
+            ecc.append(e_sel)
+            lp = lp + run.box.ln_prior_ecc(e_sel)
+        ln_pl.append(lp)
         seen.append(int((~h["plan"]["ok"]).sum() + (h["plan"]["ok"] & ~np.isnan(h["lnl"])).sum()))
     props = [h["prop"] for h in hist]
-    # Learning versions all made the same draws, and their fits keep the formula they were made with,
-    # so that `verify` refits a run made before counts existed to the same bytes.
-    counts = seen if any(h.get("kind") == "frozen" for h in hist) else None
+    # When all learning versions use the fixed learn_per_stream, keep counts=None so `verify` refits
+    # runs made before counts existed to the same bytes.
+    counts = seen if (any(h.get("kind") == "frozen" for h in hist)
+                      or int(run.cfg.get("learn_min_per_stream", 0)) > 0) else None
+    ecc_kw = (dict(ecc=np.concatenate(ecc), ecc_range=run.box.ecc_range, ecc_prior=run.box.ecc_prior)
+              if adapt_ecc else {})
     prop, info = adapt.next_version(np.vstack(a), np.concatenate(ln_pl), props, run.cfg["seed"] + 1000 * len(props),
                                     coords=run.cfg.get("block_a_coords", "mc"),
-                                    tidal_block=run.cfg.get("tidal_block", "prior"), counts=counts)
+                                    tidal_block=run.cfg.get("tidal_block", "prior"), counts=counts, **ecc_kw)
     if run.cfg.get("freeze_check", "psi") == "own":
         # The newest version's rows were drawn from its own proposal: weigh them against it alone.
-        info.update(adapt.own_tail(a[-1], ln_pl[-1], hist[-1]["prop"]))
+        info.update(adapt.own_tail(a[-1], ln_pl[-1], hist[-1]["prop"], ecc=ecc[-1] if adapt_ecc else None))
     return prop, info
 
 
@@ -457,14 +507,14 @@ def tick(run, engines=1, defer=(), busy=(), min_lease_rows=1, hold=False):
     arts = run.artifacts()
     if not arts:
         sha = run.publish(1, "learn", PriorProposal(run.box, cfg["seed"]), None)
-        run.set_head(state="LEARN", version=1, per_stream=cfg["learn_per_stream"], proposal_sha=sha)
+        run.set_head(state="LEARN", version=1, per_stream=learn_size(cfg, 1), proposal_sha=sha)
         return dict(action="again", note="published version 1")
     head = run.head()
     v = len(arts)
     if head is None or head["version"] != v:        # the tick died between the artifact and HEAD
         kind = arts[-1]["kind"]
         head = run.set_head(state="LEARN" if kind == "learn" else "FROZEN", version=v, proposal_sha=None,
-                            per_stream=cfg["learn_per_stream"] if kind == "learn" else cfg["frozen_per_stream"])
+                            per_stream=learn_size(cfg, v) if kind == "learn" else cfg["frozen_per_stream"])
     if head["state"] in STATES_OVER:
         return dict(action=head["state"].lower())
     rows, stat = run.ledger()
@@ -504,7 +554,7 @@ def tick(run, engines=1, defer=(), busy=(), min_lease_rows=1, hold=False):
         info["fitted_on"] = cpu_model()
         sha = run.publish(v + 1, "frozen" if is_frozen else "learn", prop, info)
         run.set_head(state="FROZEN" if is_frozen else "LEARN", version=v + 1, proposal_sha=sha,
-                     per_stream=cfg["frozen_per_stream"] if is_frozen else cfg["learn_per_stream"])
+                     per_stream=cfg["frozen_per_stream"] if is_frozen else learn_size(cfg, v + 1))
         return dict(action="again", note="published version %d (%s)" % (v + 1, "frozen" if is_frozen else "learn"), fit=info)
     res = estimator.frozen_estimate(cfg, cur["plan"], cur["lnl"])
     allowed = cfg["max_failed_fraction"] * len(cur["plan"]["ok"])
@@ -1120,5 +1170,5 @@ def replay_check(run):
     return out
 
 
-__all__ = ["DEFAULTS", "PARAMS", "Run", "init", "tick", "status", "verify", "verify_fits", "verify_certificate",
+__all__ = ["DEFAULTS", "PARAMS", "Run", "init", "learn_size", "tick", "status", "verify", "verify_fits", "verify_certificate",
            "verify_status", "replay_lease", "replay_check", "from_grid"]

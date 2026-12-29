@@ -54,7 +54,7 @@ def main():
     val = ln_like(Box.from_json(box_cfg), grid)
     if os.environ.get("LEDGER_FAKE_LAMBDA_TILDE"):
         centre, sd = (float(x) for x in os.environ["LEDGER_FAKE_LAMBDA_TILDE"].split(","))
-        m1, m2, l1, l2 = grid[:, 0], grid[:, 1], grid[:, 8], grid[:, 9]
+        m1, m2, l1, l2 = grid[:, 0], grid[:, 1], grid[:, -2], grid[:, -1]
         lt = 16 / 13 * ((m1 + 12 * m2) * m1 ** 4 * l1 + (m2 + 12 * m1) * m2 ** 4 * l2) / (m1 + m2) ** 5
         val = val - 0.5 * ((lt - centre) / sd) ** 2
     if os.environ.get("LEDGER_FAKE_ECC"):

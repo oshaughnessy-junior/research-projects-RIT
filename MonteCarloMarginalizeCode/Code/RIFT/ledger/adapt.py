@@ -23,7 +23,7 @@ import numpy as np
 from scipy import linalg, special, stats
 
 from .estimator import pareto_k
-from .proposal import FITTED, _reflect
+from .proposal import FITTED, EccentricProposal, _reflect
 from .space import A_DIM
 
 K_FREEZE = 0.7
@@ -75,23 +75,108 @@ def weighted_gmm(x, w, k, seed, floor):
     return pi, mu, cov, ll
 
 
-def ln_psi(props, a, counts=None):
+def ln_psi(props, a, counts=None, ecc=None):
     """ln of the density the pooled rows were drawn from.  Without `counts` every version is taken
     to have made the same number of draws (learning versions do).  With `counts`, the draws each
     version made, the versions are weighted by them: a final stage's frozen round outnumbers the
-    learning versions by a hundred times or more."""
+    learning versions by a hundred times or more, and `learn_min_per_stream` ramps early versions.
+    With `ecc` (eccentric_block 'adaptive'), each version's density includes its eccentricity factor."""
+    ln_qs = [p.ln_q(a) + p.ln_q_ecc(ecc) for p in props] if ecc is not None else [p.ln_q(a) for p in props]
     if counts is None:
-        return special.logsumexp([p.ln_q(a) for p in props], axis=0) - np.log(len(props))
+        return special.logsumexp(ln_qs, axis=0) - np.log(len(props))
     counts = np.asarray(counts, dtype=float)
     if counts.shape != (len(props),) or np.any(counts <= 0):
         raise ValueError("counts must give a positive draw count for each of the %d versions, got %r"
                          % (len(props), counts.tolist()))
     ln_c = np.log(counts / counts.sum())
-    return special.logsumexp([p.ln_q(a) + c for p, c in zip(props, ln_c)], axis=0)
+    return special.logsumexp([lq + c for lq, c in zip(ln_qs, ln_c)], axis=0)
 
 
-def next_version(a, ln_pl, props, seed, coords="mc", tidal_block="prior", counts=None):
-    """a: block-A rows of every version fitted on, inside the support.  ln_pl: ln p(A) + ln Lhat.
+def _weighted_gmm_1d(y, w, k, seed, var_floor):
+    """1-D weighted Gaussian EM with variance floor; avoids 1x1 multivariate_normal overhead."""
+    y = np.asarray(y, dtype=float)
+    w = np.asarray(w, dtype=float)
+    ln_2pi = float(np.log(2.0 * np.pi))
+    if k == 1:
+        mu = np.array([float(np.sum(w * y))])
+        var = np.array([float(np.sum(w * (y - mu[0]) ** 2) + var_floor)])
+        lp = -0.5 * ((y - mu[0]) ** 2) / var[0] - 0.5 * (ln_2pi + np.log(var[0]))
+        return np.array([1.0]), mu, var, float(np.sum(w * lp))
+    from sklearn.mixture import GaussianMixture
+    rng = np.random.default_rng([seed, k])
+    start = GaussianMixture(k, covariance_type="full", n_init=2, reg_covar=1e-4, random_state=seed).fit(
+        y[rng.choice(len(y), size=4000, p=w), None])
+    pi = start.weights_.copy()
+    mu = start.means_[:, 0].copy()
+    var = start.covariances_[:, 0, 0] + var_floor
+    prev = -np.inf
+    for _ in range(300):
+        diff = y[:, None] - mu[None, :]
+        lp = np.log(pi)[None, :] - 0.5 * (diff * diff) / var[None, :] - 0.5 * (ln_2pi + np.log(var))[None, :]
+        tot = special.logsumexp(lp, axis=1)
+        ll = float(np.sum(w * tot))
+        if ll - prev < 1e-8:
+            break
+        prev = ll
+        r = np.exp(lp - tot[:, None]) * w[:, None]
+        nk = np.maximum(r.sum(axis=0), 1e-12)
+        pi = nk / nk.sum()
+        mu = (r.T @ y) / nk
+        diff = y[:, None] - mu[None, :]
+        var = np.sum(r * diff * diff, axis=0) / nk + var_floor
+    return pi, mu, var, ll
+
+
+def fit_eccentric(ecc, w, ecc_range, ecc_prior, seed, prev=None):
+    """Fit a bounded 1-D defensive EccentricProposal on [e_min, e_max] using tempered weights `w`."""
+    ecc = np.asarray(ecc, dtype=float)
+    w = np.asarray(w, dtype=float)
+    ww = w / w.sum()
+    n_rows = float(w.sum() ** 2 / np.sum(w ** 2))
+    if ecc_prior == "log_uniform":
+        x = np.log(ecc)
+        x_lo, x_hi = float(np.log(ecc_range[0])), float(np.log(ecc_range[1]))
+    else:
+        x = ecc
+        x_lo, x_hi = float(ecc_range[0]), float(ecc_range[1])
+    width = x_hi - x_lo
+    centre = float(np.clip(np.sum(ww * x), x_lo, x_hi))
+    var = float(np.sum(ww * (x - centre) ** 2))
+    sd_min = 1e-4 * width
+    scale = max(float(np.sqrt(max(var, 0.0))), sd_min)
+    y = (x - centre) / scale
+    best = None
+    for k in range(1, MAX_COMPONENTS + 1):
+        pi, mu_y, var_y, ll = _weighted_gmm_1d(y, ww, k, seed + 17, 0.01)
+        bic = -2.0 * n_rows * ll + (3 * k - 1) * np.log(max(n_rows, 2.0))
+        if best is None or bic < best[0]:
+            best = (bic, pi, mu_y, var_y)
+    _, pi, mu_y, var_y = best
+    means = np.clip(centre + scale * mu_y, x_lo, x_hi)
+    stds = np.clip(scale * np.sqrt(var_y), sd_min, width)
+    t_scale = float(np.clip(1.5 * scale, sd_min, width))
+    init_a = prev.a if prev is not None else 0.1
+    init_wp = prev.w_prior if prev is not None else 0.1
+    prop = EccentricProposal(ecc_range, ecc_prior, pi, means, stds, centre, t_scale,
+                             t_df=4.0, a=init_a, w_prior=init_wp, seed=seed)
+    ln_p_x = prop.ln_prior_x(x)
+    ln_t_x = prop.ln_t_x(x)
+    ln_g_x = prop.ln_gmm_x(x)
+    ln_tot = prop.ln_q_x(x)
+    resp_p = np.exp(np.log(prop.w_prior) + ln_p_x - ln_tot)
+    resp_t = np.exp(np.log1p(-prop.w_prior) + np.log(prop.a) + ln_t_x - ln_tot)
+    resp_g = np.exp(np.log1p(-prop.w_prior) + np.log1p(-prop.a) + ln_g_x - ln_tot)
+    prop.w_prior = float(np.clip(np.sum(ww * resp_p), 0.05, 0.5))
+    non_p = float(np.sum(ww * (resp_t + resp_g)))
+    if non_p > 0.0:
+        prop.a = float(np.clip(np.sum(ww * resp_t) / non_p, 0.1, 0.5))
+    return prop
+
+
+def next_version(a, ln_pl, props, seed, coords="mc", tidal_block="prior", counts=None,
+                 ecc=None, ecc_range=None, ecc_prior="uniform"):
+    """a: block-A rows of every version fitted on, inside the support.  ln_pl: ln p(A) + ln Lhat
+    (plus ln p(e) when `ecc` is supplied for eccentric_block 'adaptive').
     coords "mc" fits the mixture on block A; "mu" on u = (mu1, delta, mu2, s2z) (mu_coords), where
     the same weighted rows represent the same target.  tidal_block "lambda_tilde" adds sqrt(lambda_tilde)
     to either set, and that fit runs on whitened rows: the variances of mc and of a tidal
@@ -102,7 +187,7 @@ def next_version(a, ln_pl, props, seed, coords="mc", tidal_block="prior", counts
         raise ValueError("no block-A proposal for block_a_coords %r and tidal_block %r" % (coords, tidal_block))
     family = FITTED[coords, tidal_block]
     dim, reflect, white = family.dim, _reflect(family.dim), tidal_block != "prior"
-    ln_w = ln_pl - ln_psi(props, a, counts)
+    ln_w = ln_pl - ln_psi(props, a, counts, ecc=ecc)
     beta = temper(ln_w, n_fit(dim))
     w = np.exp(beta * (ln_w - ln_w.max()))
     n_rows = w.sum() ** 2 / np.sum(w ** 2)
@@ -130,15 +215,22 @@ def next_version(a, ln_pl, props, seed, coords="mc", tidal_block="prior", counts
     prop.a = float(np.clip(np.sum(ww * resp), 0.1, 0.5))
     info = dict(beta=float(beta), n_eff_all=kish(ln_w), n_fit=float(n_rows), rows=int(len(a)),
                 k_hat_all=pareto_k(np.exp(ln_w - ln_w.max())), components=int(len(pi)), a=prop.a)
+    if ecc is not None:
+        if ecc_range is None:
+            raise ValueError("ecc_range is required when fitting an adaptive eccentricity proposal")
+        ecc_prop = fit_eccentric(ecc, w, ecc_range, ecc_prior, seed, prev=props[-1].ecc_prop)
+        prop.ecc_prop = ecc_prop
+        info.update(ecc_components=int(len(ecc_prop.weights)), ecc_a=ecc_prop.a, ecc_w_prior=ecc_prop.w_prior)
     return prop, info
 
 
-def own_tail(a, ln_pl, prop):
+def own_tail(a, ln_pl, prop, ecc=None):
     """Tail index and Kish n_eff of p Lhat / q over rows ``a`` drawn from ``prop`` (density q):
     the out-of-sample check of that proposal.  No rows give a nan k-hat, which does not freeze."""
     if len(a) == 0:                                    # a round with no usable row: nothing to judge
         return dict(k_hat_own=float("nan"), n_eff_own=0.0)
-    ln_w = ln_pl - prop.ln_q(a)
+    ln_q = prop.ln_q(a) + prop.ln_q_ecc(ecc) if ecc is not None else prop.ln_q(a)
+    ln_w = ln_pl - ln_q
     return dict(k_hat_own=pareto_k(np.exp(ln_w - ln_w.max())), n_eff_own=kish(ln_w))
 
 
