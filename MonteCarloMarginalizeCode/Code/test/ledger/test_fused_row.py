@@ -351,12 +351,12 @@ def test_ridge_proposal_integrates_the_orientation(world, scale, modes, floor):
     assert w.sum() ** 2 / (w ** 2).sum() / n > floor
 
 
-def test_ridge_proposal_shared_memory(world):
+def test_ridge_proposal_shared_memory():
     """Protects: the wrapper asks for the scratch the kernel uses, and a mode set that does not fit a GPU block's
     shared memory is refused by name, not by a launch error.  Oracle: the kernel file's own size, for every l_max."""
     from types import SimpleNamespace
 
-    size = _fused(world).k._lib.angle_shared
+    size = HostKernels()._lib.angle_shared
     for l, ndet in itertools.product(range(2, 9), (1, 3, 6)):
         nlm = (l + 1) ** 2 - 4
         assert fused_row.angle_shared(nlm, ndet, l) == size(nlm, ndet, l, fused_row.ANGLE_NODES, fused_row.ANGLE_TIMES)

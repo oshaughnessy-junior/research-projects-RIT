@@ -246,8 +246,8 @@ closed form. The kernel `draw_angles`
 One draw in ten comes from the prior, so the proposal covers all orientations and no weight
 exceeds ten times the prior's. The other kernels score every draw as before, and its weight
 carries the full mixture's prior-to-proposal ratio. An approximation in steps 1 to 3 therefore
-costs effective samples and does not bias the row, which is why the proposal works in single
-precision. It uses only the draw's own numbers, so a row keeps the same bits whatever rows
+costs effective samples and does not bias the row, which is why the nodes' weights can be in
+single precision; the densities are in double. It uses only the draw's own numbers, so a row keeps the same bits whatever rows
 share the call.
 
 The kernel costs about 0.19 s for 65536 draws on an RTX PRO 4000 Blackwell card, where the rest of
