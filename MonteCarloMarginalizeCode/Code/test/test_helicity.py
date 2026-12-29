@@ -3,6 +3,7 @@ import lal
 import lalsimulation as ls
 import numpy as np
 import pytest
+from types import SimpleNamespace
 
 from RIFT import lalsimutils as lsu
 from RIFT.likelihood import factored_likelihood as fl
