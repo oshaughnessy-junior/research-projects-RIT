@@ -749,6 +749,30 @@ def check_flowmc_angle_marg_budget(like, n_chains):
     return cap
 
 
+def flowmc_global_step_kwargs(like, n_chains, n_global_steps):
+    """Extra ``RQSpline_MALA_Bundle`` arguments that keep the flow step under the cap (#253).
+
+    The normalizing-flow step evaluates ``n_global_steps`` proposals per chain
+    inside the vmap over chains, so its batch is ``n_chains * n_global_steps``.
+    ``n_NFproposal_batch_size`` splits the per-chain axis only: the batch is then
+    ``n_chains * n_NFproposal_batch_size``.  Run
+    :func:`check_flowmc_angle_marg_budget` first; it guarantees one per chain fits.
+
+    Returns ``{}`` when the whole step fits, so those runs are untouched.
+    flowMC >= 0.5.0 draws every proposal before splitting; 0.4.3-0.4.5 split the
+    flow's random key as well, so a split run there draws different proposals.
+    """
+    batch = int(n_chains) * int(n_global_steps)
+    cap = angle_marg_eval_chunk(like, batch)
+    if cap >= batch:
+        return {}
+    per_chain = max(1, cap // int(n_chains))
+    print("  [flowMC] global step split: %d of %d proposals per chain at a time "
+          "(%d chains, angle-marginalization cap %d)"
+          % (per_chain, n_global_steps, n_chains, cap), flush=True)
+    return {"n_NFproposal_batch_size": per_chain}
+
+
 def eval_lnL(like, theta, chunk=None):
     """Evaluate the distance-marginalized lnL on an ``(N, 5)`` array in chunks.
 
@@ -1363,6 +1387,7 @@ def flowmc_sample(like, d_min, d_max, n_chains=20, n_local_steps=20,
     to pass as ``reuse_state`` to the next evaluation point.
     """
     check_flowmc_angle_marg_budget(like, n_chains)
+    global_step_kwargs = flowmc_global_step_kwargs(like, n_chains, n_global_steps)
     from flowMC.Sampler import Sampler
     from flowMC.resource_strategy_bundle.RQSpline_MALA import RQSpline_MALA_Bundle
 
@@ -1387,7 +1412,8 @@ def flowmc_sample(like, d_min, d_max, n_chains=20, n_local_steps=20,
         rng_key=bkey, n_chains=n_chains, n_dims=n_dim, logpdf=logpdf,
         n_local_steps=n_local_steps, n_global_steps=n_global_steps,
         n_training_loops=n_training_loops, n_production_loops=n_production_loops,
-        n_epochs=n_epochs, mala_step_size=mala_step_size, verbose=verbose)
+        n_epochs=n_epochs, mala_step_size=mala_step_size, verbose=verbose,
+        **global_step_kwargs)
 
     # --- flow re-use: warm-start the flow weights from a previous run ---
     if reuse_state is not None and reuse_state.get("model") is not None:
@@ -1787,6 +1813,7 @@ def flowmc_sample_phimarg(like, d_min, d_max, n_chains=20, n_local_steps=20,
     Returns the same dict as :func:`flowmc_sample` (``theta`` is (N,4)).
     """
     check_flowmc_angle_marg_budget(like, n_chains)
+    global_step_kwargs = flowmc_global_step_kwargs(like, n_chains, n_global_steps)
     from flowMC.Sampler import Sampler
     from flowMC.resource_strategy_bundle.RQSpline_MALA import RQSpline_MALA_Bundle
 
@@ -1833,7 +1860,8 @@ def flowmc_sample_phimarg(like, d_min, d_max, n_chains=20, n_local_steps=20,
             rng_key=bkey, n_chains=n_chains, n_dims=n_dim, logpdf=logpdf,
             n_local_steps=n_local_steps, n_global_steps=n_global_steps,
             n_training_loops=n_training_loops, n_production_loops=n_production_loops,
-            n_epochs=n_epochs, mala_step_size=mala_step_size, verbose=verbose)
+            n_epochs=n_epochs, mala_step_size=mala_step_size, verbose=verbose,
+            **global_step_kwargs)
         if init_model is not None:
             try:
                 bundle.resources["model"] = init_model

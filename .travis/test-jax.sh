@@ -695,6 +695,8 @@ DESELECTED_TESTS=(
   # laplace-is driver tests in the same file are the executable coverage that
   # runs here; run the flowMC one by hand where flowMC is installed.
   "${JAXDIR}/test_jax_bandlimited_distmarg.py::test_driver_runs_flowmc_distance_marginalized_bandlimited"
+  # Same reason.  Run it by hand when touching the flowMC global-step split (#253).
+  "${JAXDIR}/test_flowmc_anglemarg_cap.py::test_flowmc_split_global_step_gives_identical_samples"
   "${JAXDIR}/test_jax_stencil_parity.py::test_gpu_gather_parity_against_numpy_window"
   "${JAXDIR}/test_multipeak_planner.py::test_hm_second_mode_survives_unsafe_proxy_gap"
   "${JAXDIR}/test_multipeak_planner.py::test_hm_two_tier_integral_matches_overcomplete_oracle"
@@ -1264,7 +1266,8 @@ fi
 # util_HyperCombine consolidates, stays legacy without the flag).  962 + 5 = 967.
 # PR #181 catch-up merge: 1086 + 5 = 1091 (provisional; re-measure).
 # test_flowmc_anglemarg_cap.py (#253): +7 tests -> PROVISIONAL 1098.
-EXPECTED_TESTS=1098
+# Same file, global-step split: +6 gated cases (1 more is deselected) -> PROVISIONAL 1104.
+EXPECTED_TESTS=1104
 
 echo "== collection floor check (expect >= ${EXPECTED_TESTS} tests) =="
 collect_out="$("${PYTHON_BIN}" -m pytest --collect-only -q -p no:cacheprovider "${DESELECT[@]}" "${FILES[@]}" 2>&1)"
