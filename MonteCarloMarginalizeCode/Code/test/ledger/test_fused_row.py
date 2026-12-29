@@ -51,7 +51,7 @@ class HostKernels:
     def setup(self, _n, *args):
         self._call(self._lib.draw_setup, args)
 
-    def angles(self, _n, *args, shared_doubles):
+    def angles(self, _n, *args, shared_floats):
         self._call(self._lib.draw_angles, args)
 
     def mix(self, *args, ndet, nlm):
@@ -298,41 +298,54 @@ def test_a_row_does_not_depend_on_the_rows_beside_it(world, angle):
 
 
 def _angle_draws(fr, pk, point, n, seed=3):
-    """n draws of the ridge proposal at one (ra, dec, incl): their angles (n, 5) and ln p/q."""
+    """n draws of the ridge proposal at one (ra, dec): their angles (n, 5) and ln p/q."""
     xp, up = fr.xp, fr.upload([pk])
     fr.evaluate(up, [1], 0, 1)                      # sets the run's mode count
-    ang, lw = xp.asarray(np.tile([point[0], point[1], 0.0, point[2], 0.0], (n, 1))), xp.zeros(n)
+    ang, lw = xp.asarray(np.tile([point[0], point[1], 0.0, 0.0, 0.0], (n, 1))), xp.zeros(n)
     fr._draw_angles(xp.asarray(fr.run.view(np.uint8)), up, xp.asarray(np.array([seed], dtype=np.uint64)), n, n, 0, ang, lw)
     return fr.k.host(ang), fr.k.host(lw)
 
 
-@pytest.mark.parametrize("scale,modes,incl,floor", [(1.0, None, 0.6, 0.4), (3.0, None, 2.5, 0.3), (1.0, None, math.pi / 2, 0.3),
-                                                    (3.0, [(2, -2), (2, 2)], math.pi / 2, 0.12),     # limited by ANGLE_NODES: 0.42 with 128
-                                                    (0.0, None, 0.6, 0.5)])
-def test_ridge_proposal_integrates_the_angles(world, scale, modes, incl, floor):
-    """Protects: at one sky position and inclination the ridge proposal's draws and densities give the
-    integral of the likelihood over phase and polarization, whatever the SNR, the mode content and the
-    viewing angle (at pi/2 the self term swings with psi), and place most draws where it is large.
-    Oracle: reference (a 256 x 256 periodic grid of the same likelihood, which its band limit
-    resolves) within 5 standard errors, and an effective-sample fraction above ``floor``; without
-    data (scale 0) the likelihood is flat.  A proposal with the wrong sign of either angle has a fraction near zero."""
+@pytest.mark.parametrize("scale,modes,floor", [(1.0, None, 0.2), (3.0, None, 0.2), (3.0, [(2, -2), (2, 2)], 0.03), (0.0, None, 0.9)])
+def test_ridge_proposal_integrates_the_orientation(world, scale, modes, floor):
+    """Protects: at one sky position the ridge proposal's draws and densities give the integral of the
+    likelihood over inclination, phase and polarization, whatever the SNR and the mode content, and
+    place many draws where it is large.  Oracle: reference (Gauss-Legendre in cos(inclination) times
+    a periodic grid in both angles, of the same likelihood) within 5 standard errors, and an
+    effective-sample fraction above ``floor``, where prior draws have 0.0001 to 0.05; without data
+    (scale 0) the likelihood is flat.  A proposal with the wrong sign of an angle has a fraction near zero."""
     fr, pk = _fused(world, interp="cubic", angle="ridge"), _weaker(_packed(3), scale)
     if modes:
         at = [MODES.index(lm) for lm in modes]
         pk = {d: (np.ascontiguousarray(v[0][:, at]), np.ascontiguousarray(v[1][np.ix_(at, at)]),
                   np.ascontiguousarray(v[2][np.ix_(at, at)]), v[3], modes) for d, v in pk.items()}
-    n, m = 20000, 256
-    ang, lw = _angle_draws(fr, pk, (1.1, 0.4, incl), n)
+    n = 40000
+    ang, lw = _angle_draws(fr, pk, (1.1, 0.4), n)
     assert np.all((ang[:, 2] >= 0) & (ang[:, 2] < 2 * np.pi) & (ang[:, 4] >= 0) & (ang[:, 4] < np.pi))
-    assert np.isfinite(lw).all() and lw.max() < math.log(10.0) + 1e-9       # a tenth of the draws is uniform
-    assert abs(np.mean(np.exp(lw)) - 1.0) < 5.0 * np.std(np.exp(lw)) / math.sqrt(n) + 1e-12
-    phi, psi = (x.ravel() for x in np.meshgrid(2 * np.pi * np.arange(m) / m, np.pi * np.arange(m) / m))
-    grid = _given(fr, pk, np.stack([np.full(m * m, 1.1), np.full(m * m, 0.4), phi, np.full(m * m, incl), psi], axis=1))
+    assert np.isfinite(ang).all() and np.isfinite(lw).all() and lw.max() < math.log(10.0) + 1e-6    # a tenth is from the prior
+    assert abs(np.mean(np.exp(lw)) - 1.0) < 5.0 * np.std(np.exp(lw)) / math.sqrt(n) + 1e-6
+    for f in (np.cos(ang[:, 3]), np.sin(ang[:, 2]), np.sin(2 * ang[:, 4]), np.cos(2 * ang[:, 4]) * np.cos(ang[:, 2])):
+        x = np.exp(lw) * f                          # E_q[f p / q] = E_p[f] = 0
+        assert abs(x.mean()) < 5.0 * x.std() / math.sqrt(n)
+
+    def grid_of(lo, hi, nc, m):
+        """(ln L, weights) on nc Gauss-Legendre nodes in cos(inclination) over [lo, hi] and m x m angles."""
+        xg, wg = np.polynomial.legendre.leggauss(nc)
+        c, phi, psi = (x.ravel() for x in np.meshgrid(0.5 * (hi - lo) * xg + 0.5 * (hi + lo), 2 * np.pi * np.arange(m) / m,
+                                                      np.pi * np.arange(m) / m, indexing="ij"))
+        v = _given(fr, pk, np.stack([np.full(len(c), 1.1), np.full(len(c), 0.4), phi, np.arccos(c), psi], axis=1))
+        return np.where(np.isfinite(v), v, -np.inf), 0.5 * (hi - lo) * xg + 0.5 * (hi + lo), 0.25 * (hi - lo) * wg
+
+    coarse, c, _ = grid_of(-1.0, 1.0, 40, 40)       # then a grid that resolves the peak, over the views that matter
+    near = c[coarse.reshape(40, -1).max(axis=1) > coarse.max() - 12.0]
+    lo, hi = max(-1.0, near.min() - 0.06), min(1.0, near.max() + 0.06)
+    grid, _, wc = grid_of(lo, hi, 24, 180 if scale > 1.0 else 48)
     lnL = _given(fr, pk, ang)
     top = grid[np.isfinite(grid)].max()
-    want = np.where(np.isfinite(grid), np.exp(grid - top), 0.0).mean()
+    want = np.dot(wc, np.exp(grid - top).reshape(24, -1).mean(axis=1))
     w = np.where(np.isfinite(lnL), np.exp(lnL + lw - top), 0.0)
-    assert abs(w.mean() - want) < 5.0 * w.std() / math.sqrt(n) + 1e-12 * want
+    print("scale", scale, "SNR", math.sqrt(2 * max(top, 0.0)), "fraction", w.sum() ** 2 / (w ** 2).sum() / n, "ratio", w.mean() / want, "+-", w.std() / math.sqrt(n) / want)
+    assert abs(w.mean() - want) < 5.0 * w.std() / math.sqrt(n) + 1e-6 * want
     assert w.sum() ** 2 / (w ** 2).sum() / n > floor
 
 
@@ -341,7 +354,7 @@ def test_ridge_proposal_outside_the_data(world):
     Oracle: the prior, which is what the proposal must fall back to without any sample."""
     fr = _fused(world, interp="cubic", angle="ridge")
     pk = {d: (*v[:3], v[3] + 10.0, v[4]) for d, v in _packed(3).items()}
-    ang, lw = _angle_draws(fr, pk, (1.1, 0.4, 0.6), 4000)
+    ang, lw = _angle_draws(fr, pk, (1.1, 0.4), 4000)
     assert np.isfinite(ang).all() and np.isfinite(lw).all()
     assert abs(np.mean(np.exp(lw)) - 1.0) < 0.1
 

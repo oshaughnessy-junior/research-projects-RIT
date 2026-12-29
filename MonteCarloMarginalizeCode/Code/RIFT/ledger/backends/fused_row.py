@@ -109,8 +109,8 @@ class CudaKernels:
     def setup(self, n_draws, *args):
         self._setup(((n_draws + 127) // 128,), (128,), args)
 
-    def angles(self, n_draws, *args, shared_doubles):
-        self._angles((int(n_draws),), (_ANGLE_THREADS,), args, shared_mem=8 * int(shared_doubles + 2 * _ANGLE_THREADS))
+    def angles(self, n_draws, *args, shared_floats):
+        self._angles((int(n_draws),), (_ANGLE_THREADS,), args, shared_mem=48 + 4 * int(shared_floats + 2 * _ANGLE_THREADS))
 
     def mix(self, P, g0, n_groups, *args, ndet, nlm):
         self._mix((n_groups * ndet,), (_THREADS,), (P, g0) + args, shared_mem=8 * 2 * _GROUP * nlm)
@@ -274,10 +274,11 @@ class FusedRows:
         mmax = max(abs(m) for _, m in up["modes"])
         nd = len(self.detectors)
         scan = max(1, int(round(ANGLE_SCAN_S / self._deltaT)))
-        shared = (nlm + 3 * nd + 4 * (4 * mmax + 1) + 2 * ANGLE_TIMES * (2 * mmax + 1) + ANGLE_NODES + 6 * ANGLE_TIMES)
+        floats = (2 * (nlm * (nlm + 1) + 2 * (4 * mmax + 1) + ANGLE_TIMES * (nlm + 2 * mmax + 1)) + 64 + ANGLE_NODES
+                  + 6 * ANGLE_TIMES + 3 * nlm + 5 * 8 + 6 + 2 * nd)     # ANGLE_SHARED of the kernel file, without the threads
         self.k.angles(tot, P, np.int32(up["nrow"]), np.int32(n), np.int32(i0), keys, self._det, up["dt"], *ylm, up["U"],
                       up["V"], up["Q"], np.int32(up["nq"]), np.int32(mmax), np.int32(ANGLE_NODES), np.int32(ANGLE_TIMES),
-                      np.int32(scan), self.xp.asarray(np.array([ANGLE_UNIFORM, 0.5 if self._bandlimited else 0.1])), ang, lpq, shared_doubles=shared)
+                      np.int32(scan), self.xp.asarray(np.array([ANGLE_UNIFORM, 0.5 if self._bandlimited else 0.1])), ang, lpq, shared_floats=floats)
 
     def _integrate_time(self, P, kappa, buf, n):
         from RIFT.likelihood import factored_likelihood as fl
