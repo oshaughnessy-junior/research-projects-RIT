@@ -275,7 +275,7 @@ class FusedRows:
         nd = len(self.detectors)
         scan = max(1, int(round(ANGLE_SCAN_S / self._deltaT)))
         floats = (2 * (nlm * (nlm + 1) + 2 * (4 * mmax + 1) + ANGLE_TIMES * (nlm + 2 * mmax + 1)) + 64 + ANGLE_NODES
-                  + 6 * ANGLE_TIMES + 3 * nlm + 5 * 8 + 6 + 2 * nd)     # ANGLE_SHARED of the kernel file, without the threads
+                  + 6 * ANGLE_TIMES + 6 * nlm + 3 * 6 * 8 + 2 * nd)     # ANGLE_SHARED of the kernel file, without the threads
         self.k.angles(tot, P, np.int32(up["nrow"]), np.int32(n), np.int32(i0), keys, self._det, up["dt"], *ylm, up["U"],
                       up["V"], up["Q"], np.int32(up["nq"]), np.int32(mmax), np.int32(ANGLE_NODES), np.int32(ANGLE_TIMES),
                       np.int32(scan), self.xp.asarray(np.array([ANGLE_UNIFORM, 0.5 if self._bandlimited else 0.1])), ang, lpq, shared_floats=floats)

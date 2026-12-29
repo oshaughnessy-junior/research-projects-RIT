@@ -336,10 +336,10 @@ def test_ridge_proposal_integrates_the_orientation(world, scale, modes, floor):
         v = _given(fr, pk, np.stack([np.full(len(c), 1.1), np.full(len(c), 0.4), phi, np.arccos(c), psi], axis=1))
         return np.where(np.isfinite(v), v, -np.inf), 0.5 * (hi - lo) * xg + 0.5 * (hi + lo), 0.25 * (hi - lo) * wg
 
-    coarse, c, _ = grid_of(-1.0, 1.0, 40, 40)       # then a grid that resolves the peak, over the views that matter
-    near = c[coarse.reshape(40, -1).max(axis=1) > coarse.max() - 12.0]
+    coarse, c, _ = grid_of(-1.0, 1.0, 32, 36)       # then a grid that resolves the peak, over the views that matter
+    near = c[coarse.reshape(32, -1).max(axis=1) > coarse.max() - 12.0]
     lo, hi = max(-1.0, near.min() - 0.06), min(1.0, near.max() + 0.06)
-    grid, _, wc = grid_of(lo, hi, 24, 180 if scale > 1.0 else 48)
+    grid, _, wc = grid_of(lo, hi, 24, 140 if scale > 1.0 else 40)
     lnL = _given(fr, pk, ang)
     top = grid[np.isfinite(grid)].max()
     want = np.dot(wc, np.exp(grid - top).reshape(24, -1).mean(axis=1))

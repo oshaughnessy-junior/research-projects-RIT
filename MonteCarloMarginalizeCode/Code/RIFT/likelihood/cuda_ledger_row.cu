@@ -384,8 +384,9 @@ FN double lnL_one(const Run *P, int tid, int nt, double *sh, const double *wt, c
 #define WIDE_ 3.0
 #define PWIDE_ 0.15
 #define NINCL_ 64
-#define NSCAN_ 8                                     /* phases of the time search at the edge-on view */
-#define NPHC_ 16                                     /* phases of an inclination node */
+#define NVIEW_ 6                                     /* inclinations of the time search, evenly in the cosine */
+#define NSCAN_ 8                                     /* and phases at each */
+#define NPHC_ 32                                     /* phases of an inclination node: fewer miss a narrow ridge */
 #define MAXM_ 8
 #define MAXH_ (4 * MAXM_ + 1)
 #define PIF_ 3.14159265358979f
@@ -545,10 +546,10 @@ FN float peak_power(cplxf S, float a, cplxf b) {
   return (a * (S.x * S.x + S.y * S.y) - b.x * (S.x * S.x - S.y * S.y) + 2.0f * b.y * S.x * S.y) / det;
 }
 
-/* Floats of shared scratch angles_one needs.  One time sample's modes at three views: C at c = 1, -1 (m = 2, -2) and 0. */
+/* Floats of shared scratch angles_one needs. */
 #define ANGLE_SHARED(nlm, ndet, mmax, nphi, nf, nt) \
   (2 * ((nlm) * ((nlm) + 1) + 2 * (4 * (mmax) + 1) + (nf) * (nlm) + (nf) * (2 * (mmax) + 1)) \
-   + NINCL_ + (nphi) + 6 * (nf) + 3 * (nlm) + 2 * NSCAN_ + 3 * NSCAN_ + 6 + 2 * (ndet) + 2 * (nt))
+   + NINCL_ + (nphi) + 6 * (nf) + NVIEW_ * (nlm) + 3 * NVIEW_ * NSCAN_ + 2 * (ndet) + 2 * (nt))
 
 FN void angles_one(const Run *P, int tid, int nt, double *pos, float *sh, u64 key, u32 i, const double *det, const double *dt_row,
                    const int *ylm_n, const int *ylm_m, const double *ylm_t, const cplx *U, const cplx *V, const cplx *Q,
@@ -558,7 +559,7 @@ FN void angles_one(const Run *P, int tid, int nt, double *pos, float *sh, u64 ke
   const float lnflat = logf((float)P->npts / 3.0f) - 3.0f * logf(xmin);      /* of the window's times together */
   cplxf *Un = (cplxf *)sh, *Vn = Un + npk, *rA = Vn + npk, *rB = rA + nk, *Df = rB + nk, *Cf = Df + nf * n;
   float *Wc = (float *)(Cf + nf * nm), *W = Wc + NINCL_, *rk = W + nphi, *dl = rk + 6 * nf;
-  float *sv = dl + 3 * n, *F = sv + 5 * NSCAN_ + 6, *red = F + 2 * P->ndet;
+  float *sv = dl + NVIEW_ * n, *F = sv + 3 * NVIEW_ * NSCAN_, *red = F + 2 * P->ndet;
   /* antenna factors at psi = 0, and the window's first sample in each detector's Q */
   double cd, sd, cg, sg;
   sincos_(ang[1], &sd, &cd);
@@ -590,59 +591,60 @@ FN void angles_one(const Run *P, int tid, int nt, double *pos, float *sh, u64 ke
     Un[a * (a + 1) / 2 + b] = su; Vn[a * (a + 1) / 2 + b] = sv_;
   }
   BARRIER;
-  /* the peak time on every scan-th sample: the largest exponent over the two face-on views and, edge-on, NSCAN_ phases */
-  for (int j = tid; j < 3; j += nt) {
+  /* the peak time on every scan-th sample: the largest exponent over NVIEW_ inclinations and NSCAN_ phases.
+     A precessing source can peak at different times in different views, so the extremes alone are not enough. */
+  for (int j = tid; j < NVIEW_; j += nt) {
     cplxf a[MAXH_], b[MAXH_];
-    half_angle(P, ylm_n, ylm_t, 1.0f - (float)j, dl + j * n);
+    half_angle(P, ylm_n, ylm_t, 1.0f - 2.0f * j / (NVIEW_ - 1), dl + j * n);
     self_harmonics(n, mmax, ylm_m, dl + j * n, Un, Vn, a, b);
-    for (int s = 0; s < ((j == 1) ? NSCAN_ : 1); ++s) {
+    for (int s = 0; s < NSCAN_; ++s) {
       cplxf ph[2 * MAXM_ + 1];
       phases(2 * mmax, TWOPIF_ * s / NSCAN_, ph);
       const cplxf fa = fourier(a, 2 * mmax, ph), fb = fourier(b, 2 * mmax, ph);
-      float *o = sv + 3 * ((j == 1) ? s : NSCAN_ + j / 2);
+      float *o = sv + 3 * (j * NSCAN_ + s);
       o[0] = fa.x; o[1] = fb.x; o[2] = fb.y;
     }
   }
   BARRIER;
   float best = NINF_;
   int at = 0;
-  for (int pass = 0; pass < 2; ++pass) {            /* the second pass is over the nf fine samples, whose modes are kept */
-    best = NINF_;
-    int here = 0;
-    for (int it = tid; pass ? it < nf : it * scan < P->npts; it += nt) {
-      cplxf Dt[MAXLM], *D = pass ? Df + it * n : Dt, C[2 * MAXM_ + 1], ph[MAXM_ + 1];
-      network_modes(P, F, pos, Q, nq, pass ? at - nf / 2 + it : it * scan, pass, D);
-      for (int j = 0; j < 3; ++j) {
-        sum_l(n, mmax, ylm_m, dl + j * n, D, C);
-        for (int s = 0; s < ((j == 1) ? NSCAN_ : 1); ++s) {
-          const float *o = sv + 3 * ((j == 1) ? s : NSCAN_ + j / 2);
-          const cplxf fb = {o[1], o[2]};
-          phases(mmax, TWOPIF_ * s / NSCAN_, ph);
-          const float v = peak_power(fourier(C, mmax, ph), o[0], fb);
-          if (v > best) { best = v; here = pass ? it : it * scan; }
-        }
+  for (int it = tid; it * scan < P->npts; it += nt) {
+    cplxf D[MAXLM], C[2 * MAXM_ + 1], ph[MAXM_ + 1];
+    network_modes(P, F, pos, Q, nq, it * scan, 0, D);
+    for (int j = 0; j < NVIEW_; ++j) {
+      sum_l(n, mmax, ylm_m, dl + j * n, D, C);
+      for (int s = 0; s < NSCAN_; ++s) {
+        const float *o = sv + 3 * (j * NSCAN_ + s);
+        const cplxf fb = {o[1], o[2]};
+        phases(mmax, TWOPIF_ * s / NSCAN_, ph);
+        const float v = peak_power(fourier(C, mmax, ph), o[0], fb);
+        if (v > best) { best = v; at = it * scan; }
       }
-    }
-    here = reduce_argmax(tid, nt, red, &best, here);
-    if (pass == 0) at = here;
-    else {
-      /* weight of each inclination node, at the peak sample alone */
-      for (int j = tid; j < NINCL_; j += nt) {
-        float dc[MAXLM], m = NINF_, z = 0.0f, G[5];
-        cplxf a[MAXH_], b[MAXH_], C[2 * MAXM_ + 1], ph[2 * MAXM_ + 1];
-        half_angle(P, ylm_n, ylm_t, -1.0f + 2.0f * j / (NINCL_ - 1), dc);
-        self_harmonics(n, mmax, ylm_m, dc, Un, Vn, a, b);
-        sum_l(n, mmax, ylm_m, dc, Df + here * n, C);
-        for (int s = 0; s < NPHC_; ++s) {
-          phases(2 * mmax, TWOPIF_ * s / NPHC_, ph);
-          const float v = ridge(xmin, xmax, fourier(C, mmax, ph), fourier(a, 2 * mmax, ph).x, fourier(b, 2 * mmax, ph), G);
-          if (v > m) { z = z * expf(m - v) + 1.0f; m = v; } else if (v > NINF_) z += expf(v - m);
-        }
-        Wc[j] = with_flat((z > 0.0f) ? m + logf(z / NPHC_) : NINF_, lnflat);
-      }
-      BARRIER;
     }
   }
+  at = reduce_argmax(tid, nt, red, &best, at);
+  for (int k = tid; k < nf; k += nt) network_modes(P, F, pos, Q, nq, at - nf / 2 + k, 1, Df + k * n);
+  BARRIER;
+  /* weight of each inclination node: the Gaussians' integrals over every second of the nf times and NPHC_ phases */
+  for (int j = tid; j < NINCL_; j += nt) {
+    float dc[MAXLM], m = NINF_, z = 0.0f, G[5];
+    cplxf a[MAXH_], b[MAXH_], C[2 * MAXM_ + 1], ph[NPHC_][2 * MAXM_ + 1], fa[NPHC_], fb[NPHC_];
+    half_angle(P, ylm_n, ylm_t, -1.0f + 2.0f * j / (NINCL_ - 1), dc);
+    self_harmonics(n, mmax, ylm_m, dc, Un, Vn, a, b);
+    for (int s = 0; s < NPHC_; ++s) {
+      phases(2 * mmax, TWOPIF_ * s / NPHC_, ph[s]);
+      fa[s] = fourier(a, 2 * mmax, ph[s]); fb[s] = fourier(b, 2 * mmax, ph[s]);
+    }
+    for (int k = 0; k < nf; k += 2) {
+      sum_l(n, mmax, ylm_m, dc, Df + k * n, C);
+      for (int s = 0; s < NPHC_; ++s) {
+        const float v = ridge(xmin, xmax, fourier(C, mmax, ph[s]), fa[s].x, fb[s], G);
+        if (v > m) { z = z * expf(m - v) + 1.0f; m = v; } else if (v > NINF_) z += expf(v - m);
+      }
+    }
+    Wc[j] = with_flat((z > 0.0f) ? m + logf(z / NPHC_) : NINF_, lnflat);
+  }
+  BARRIER;
   const float totc = normalize(tid, nt, red, Wc, NINCL_);
   double u[2 * NBLOCK_];
   for (int b = 0; b < NBLOCK_; ++b)
