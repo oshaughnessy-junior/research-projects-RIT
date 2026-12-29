@@ -2,15 +2,16 @@
 import numpy as np
 import pytest
 
-from RIFT.integrators.mcsamplerAdaptiveVolume import MCSampler
+from RIFT.integrators.mcsamplerAdaptiveVolume import MCSampler, xpy_default, identity_convert
 from RIFT.integrators.rvs_record import RvsRecord
 from RIFT.likelihood.av_inclination import av_inclination
 
 
 def run_av(cosine, thin=False):
     s = MCSampler(n_chunk=4096)
-    s.xpy = np
-    s.identity_convert = lambda x: x
+    # AV draws use its module backend even on a device host. Match fair draw to it.
+    xp = s.xpy = xpy_default
+    s.identity_convert = identity_convert
     lo, hi = (-1., 1.) if cosine else (0., np.pi)
     s.add_parameter("inclination", pdf=None, left_limit=lo, right_limit=hi,
                     prior_pdf=lambda x: np.full_like(x, .5) if cosine else .5*np.sin(x),
@@ -19,8 +20,8 @@ def run_av(cosine, thin=False):
                     prior_pdf=np.ones_like, adaptive_sampling=True)
 
     def logl(x, y):
-        z = x if cosine else np.cos(x)
-        return np.log(1. + .8*z) + .1*y
+        z = x if cosine else xp.cos(x)
+        return xp.log(1. + .8*z) + .1*y
 
     state = np.random.get_state()
     try:
