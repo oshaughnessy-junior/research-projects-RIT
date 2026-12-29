@@ -1544,8 +1544,10 @@ class CupyNoLoop2DSkyBackend(ResidentBackend):
         return self._target_sigma is not None and self._target_depth is not None and bool(self._run_dir)
 
     def _uses_version_ref(self) -> bool:
+        # Record the same reference used by fused_row._row_prune_floor, even
+        # when the independent target-depth rule is disabled.
         return self._depth_rule_on() or (
-            getattr(self, "_bandlimited_prune_nats", None) is not None and bool(self._run_dir)
+            getattr(self._fused, "_prune_nats", None) is not None and bool(self._run_dir)
         )
 
     def _version_reference(self, version: int) -> float | None:

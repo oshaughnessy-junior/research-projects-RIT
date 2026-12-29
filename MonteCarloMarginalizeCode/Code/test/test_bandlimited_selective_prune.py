@@ -281,11 +281,14 @@ def test_fused_row_prune_floor_headroom_and_first_version_unpruned(tmp_path):
         + json.dumps({"v": 1, "s": 0, "i": 1, "status": "OK", "lnL": 212.5}) + "\n",
         encoding="utf-8",
     )
-    be = CupyNoLoop2DSkyBackend.__new__(CupyNoLoop2DSkyBackend)
+    be = CupyNoLoop2DSkyBackend()
     be._run_dir = str(tmp_path)
     be._target_sigma = None
     be._target_depth = None
-    be._bandlimited_prune_nats = 30.0
+    assert not be._uses_version_ref()
+    be._fused = SimpleNamespace(_prune_nats=None)
+    assert not be._uses_version_ref()
+    be._fused._prune_nats = 30.0
     be._target_refs = {}
     be._event_cfg = {"manual_logarithm_offset": 50.0}
     be._sky_prop = SimpleNamespace(w_prior=0.05)
@@ -297,7 +300,7 @@ def test_fused_row_prune_floor_headroom_and_first_version_unpruned(tmp_path):
     assert be._version_reference(2) == pytest.approx(212.5)
 
     fr_off = SimpleNamespace(_prune_nats=None)
-    fr_on = SimpleNamespace(_prune_nats=30.0)
+    fr_on = be._fused
     assert fused_row._row_prune_floor(be, fr_off, (2, 0, 0)) is None
     assert fused_row._row_prune_floor(be, fr_on, (1, 0, 0)) is None
     expected_floor = 212.5 + 50.0 - 30.0 - (-math.log(0.05))
