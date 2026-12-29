@@ -484,9 +484,8 @@ FN void angles_one(const Run *P, int tid, int nt, double *sh, u64 key, u32 i, co
                    const int *ylm_n, const int *ylm_m, const double *ylm_t, const cplx *U, const cplx *V, const cplx *Q,
                    int nq, int mmax, int nphi, int nf, int scan, double eps, double fill, double *ang, double *lw) {
   const int n = P->nlm, nm = 2 * mmax + 1, nk = 4 * mmax + 1;
-  double *dl = sh, *F = dl + n, *pos = F + 2 * P->ndet;
-  cplx *rA = (cplx *)(pos + P->ndet), *rB = rA + nk, *Cf = rB + nk;
-  double *W = (double *)(Cf + nf * nm), *rk = W + nphi, *red = rk + 6 * nf;
+  cplx *rA = (cplx *)sh, *rB = rA + nk, *Cf = rB + nk;         /* first: a GPU reads them on 16-byte boundaries only */
+  double *W = (double *)(Cf + nf * nm), *rk = W + nphi, *red = rk + 6 * nf, *dl = red + 2 * nt, *F = dl + n, *pos = F + 2 * P->ndet;
   /* the draw's harmonics without their phase, antenna factors at psi = 0 and arrival samples */
   double cpw[MAXPOW], spw[MAXPOW], chalf, shalf, cd, sd, cg, sg;
   sincos_(0.5 * ang[3], &shalf, &chalf);
@@ -718,7 +717,8 @@ __global__ void draw_angles(const Run *P, int nrow, int n, int i0, const u64 *ke
                             const int *ylm_n, const int *ylm_m, const double *ylm_t, const cplx *U, const cplx *V,
                             const cplx *Q, int nq, int mmax, int nphi, int nf, int scan, const double *opt, double *ang,
                             double *lw) {
-  extern __shared__ double sh[];
+  extern __shared__ cplx sc[];
+  double *sh = (double *)sc;
   const int e = blockIdx.x;
   if (e >= nrow * n) return;
   const int r = e / n; const size_t nn = (size_t)r * P->ndet * P->nlm;
