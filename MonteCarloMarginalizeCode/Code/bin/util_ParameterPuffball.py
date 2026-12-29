@@ -434,12 +434,6 @@ else:
     if coord_names == ['delta_mc']:
         X_out = np.abs(X_out)   # the export loop skips delta_mc<0, which would write the parent unchanged
 
-# perform manual requirement
-if 'eta' in coord_names:
-    indx_eta = coord_names.index('eta')
-    X_out[:,indx_eta] = np.where(X_out[:,indx_eta] > 1/4, 1/2- X_out[:,indx_eta], X_out[:,indx_eta]) # reflection boundary condition, preserve points
-    X_out[:,indx_eta] = np.where(X_out[:,indx_eta] < 0, -X_out[:,indx_eta], X_out[:,indx_eta]) # reflection on other side
-
 # Undo natural logarithm
 for indx, name  in enumerate(coord_names):
     if name in log_coord_names:
@@ -456,6 +450,12 @@ for indx in indx_reflect:
     X_out[:,indx] = tmp
     # DELETE parameter from downselet_dict : no longer needed
     del downselect_dict[param]
+
+# perform manual requirement
+if 'eta' in coord_names:
+    indx_eta = coord_names.index('eta')
+    X_out[:,indx_eta] = np.where(X_out[:,indx_eta] > 1/4, 1/2- X_out[:,indx_eta], X_out[:,indx_eta]) # reflection boundary condition, preserve points
+    X_out[:,indx_eta] = np.where(X_out[:,indx_eta] < 0, -X_out[:,indx_eta], X_out[:,indx_eta]) # reflection on other side
 
 # Sanity check parameters
 #for indx in np.arange(len(coord_names)):
@@ -539,7 +539,7 @@ else:
             x_out_down[(X_wrapped[:, 0] < limits[0]) | (X_wrapped[:, 0] > limits[1])] = np.nan
     else:
         x_out_down = lalsimutils.convert_waveform_coordinates(X_wrapped, coord_names=names_downselect, low_level_coord_names=coord_names)
-indx_ok = np.ones(len(x_out_down),dtype=bool)
+indx_ok = np.all(np.isfinite(X_out),axis=1)   # a wide log puff can overflow, and a reflected range is no longer cut on below
 for name in names_downselect_extra:
     _v = X_out[:, coord_names.index(name)]
     indx_ok &= (_v >= downselect_dict[name][0]) & (_v <= downselect_dict[name][1])
