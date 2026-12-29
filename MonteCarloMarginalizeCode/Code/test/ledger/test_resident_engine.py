@@ -852,8 +852,9 @@ def test_resident_settings_recorded_at_first_start_and_read_from_the_record(tmp_
     want = {"pilot_draws": 65536, "pilot_points": 8, "pilot_stages": 2, "pilot_resample": 25000,
             "sky_components": 8, "cupy_tile": 4096, "sky_refit": "once", "target_sigma": None,
             "target_min_draws": None, "target_depth": None, "target_unreferenced": None,
-            "extrinsic_draws": None, "time_quadrature": None, "precompute": None, "hetero_ref_row": None,
-            "hetero_n_bins": None, "hetero_n_refs": None, "extrinsic_method": None, "integrator": None, "fused_rows": None}
+            "extrinsic_draws": None, "time_quadrature": None, "bandlimited_prune_nats": None,
+            "precompute": None, "hetero_ref_row": None, "hetero_n_bins": None,
+            "hetero_n_refs": None, "extrinsic_method": None, "integrator": None, "fused_rows": None}
     assert {k: eng.get(k) for k in want} == want
     assert sorted(want) == engine_setting_keys("cupy-noloop-2dsky")
     assert not any(k.startswith("dist_") or k.startswith("xla") for k in eng)

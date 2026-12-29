@@ -196,6 +196,8 @@ CORE_UNITS=(
   "$C/test/test_av_host_backend.py 6 0"
   "$C/test/test_av_kish_loop.py 2 0"
   "$C/test/test_av_retained_density.py 28 0"
+  # -- opt-in conservative selective pruning in band-limited time marginalization and fused_row.
+  "$C/test/test_bandlimited_selective_prune.py 19 0"
   "$C/test/test_calmarg_calibration.py 28 0"
   "$C/test/test_calmarg_rift_source.py 2 0"
   "$C/test/test_cip_evidence_consolidation.py 8 0"
