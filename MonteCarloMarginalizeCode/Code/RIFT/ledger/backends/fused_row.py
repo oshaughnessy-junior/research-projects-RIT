@@ -160,11 +160,19 @@ class FusedRows:
 
     def __init__(self, kernels, detectors, geometry, event_cfg, lut, tref, gmst_like, tvals, deltaT, q_dt, time_weights,
                  dist_mpc_ref, sinc_halfwidth, rows_per_call=FUSED_ROWS_DEFAULT, bandlimited=False,
-                 angle_proposal=None):
+                 bandlimited_prune_nats=None, angle_proposal=None):
         if angle_proposal not in (None,) + ANGLE_PROPOSALS:
             raise ValueError(f"unknown angle_proposal {angle_proposal!r} (fail-closed)")
         self._angle_proposal = angle_proposal
-        self._bandlimited, self._deltaT = bandlimited, float(deltaT)
+        self._bandlimited, self._deltaT = bool(bandlimited), float(deltaT)
+        if bandlimited_prune_nats is not None:
+            if not self._bandlimited:
+                raise ValueError("bandlimited_prune_nats requires bandlimited=True (fail-closed)")
+            if isinstance(bandlimited_prune_nats, bool) or not math.isfinite(float(bandlimited_prune_nats)) or float(bandlimited_prune_nats) < 20.0:
+                raise ValueError(f"bandlimited_prune_nats must be a finite number >= 20.0, got {bandlimited_prune_nats!r} (fail-closed)")
+            self._prune_nats = float(bandlimited_prune_nats)
+        else:
+            self._prune_nats = None
         self.k, self.xp = kernels, kernels.xp
         xp = self.xp
         self.detectors, self.tref = tuple(detectors), float(tref)
@@ -234,7 +242,7 @@ class FusedRows:
         return dict(nrow=len(packs), nq=nq.pop(), modes=modes[0], Q=self._stack(packs, 0), U=self._stack(packs, 1),
                     V=self._stack(packs, 2), dt=self.xp.asarray(dt))
 
-    def evaluate(self, up, seeds, i0, n, angles=None, want_kappa=False):
+    def evaluate(self, up, seeds, i0, n, angles=None, want_kappa=False, min_refine_lnLs=None):
         """(ln L, log p/q of the angles, angles) of draws i0 .. i0 + n - 1 of each row, or of the given
         ``angles`` (row * n + draw, 5: ra, dec, phiref, incl, psi).  ln L and log p/q come back as NumPy
         arrays (row, draw); the angles stay on the device, (row * n + draw, 5).  With ``want_kappa``
@@ -274,7 +282,11 @@ class FusedRows:
         if want_kappa:
             return out, buf[1]
         if self._bandlimited:
-            self._integrate_time(P, out, buf, n)
+            if min_refine_lnLs is not None and len(min_refine_lnLs) != nrow:
+                raise ValueError(
+                    f"min_refine_lnLs length ({len(min_refine_lnLs)}) must match nrow ({nrow})"
+                )
+            self._integrate_time(P, out, buf, n, min_refine_lnLs=min_refine_lnLs)
         got = self.k.host(buf)
         return got[2].reshape(nrow, n), got[0].reshape(nrow, n), ang
 
@@ -290,7 +302,7 @@ class FusedRows:
                       up["V"], up["Q"], np.int32(up["nq"]), np.int32(mmax), np.int32(ANGLE_NODES), np.int32(ANGLE_TIMES),
                       np.int32(scan), opt, ang, lpq, shared_floats=angle_shared(nlm, nd, mmax))
 
-    def _integrate_time(self, P, kappa, buf, n):
+    def _integrate_time(self, P, kappa, buf, n, min_refine_lnLs=None):
         from RIFT.likelihood import factored_likelihood as fl
         from RIFT.likelihood.time_marginalization_quadrature import time_marginalize_bandlimited
 
@@ -305,11 +317,13 @@ class FusedRows:
 
         # Keep FFT groups independent of the other lease rows, even on single-key replay.
         simps = fl.time_quadrature_rule("bandlimited", xp)
-        for start in range(0, len(kappa), n):
+        for row_idx, start in enumerate(range(0, len(kappa), n)):
             sl = slice(start, start + n)
+            floor = None if min_refine_lnLs is None else min_refine_lnLs[row_idx]
             buf[2, sl] = time_marginalize_bandlimited(
                 kappa[sl], buf[1, sl, None], self._deltaT, distance,
-                phase_marginalization=False, simps=simps, xpy=xp)
+                phase_marginalization=False, simps=simps, xpy=xp,
+                min_refine_lnL=floor)
 
     def eval_given(self, pk, ra, dec, phi, incl, psi):
         """ln L of given extrinsic points (device arrays) of one row, as a device array."""
@@ -327,24 +341,35 @@ class FusedRows:
         return self.evaluate(up, [0] * len(slots), 0, len(ang) // len(slots), angles=ang, want_kappa=True)
 
     # -- rows ---------------------------------------------------------------------------------
-    def begin(self, packs, seeds, n):
+    def begin(self, packs, seeds, n, min_refine_lnLs=None):
         """Start rows: the first ``n`` draws of each.  Returns one state per row for ``finish``."""
+        if min_refine_lnLs is None:
+            floors = [None] * len(packs)
+        else:
+            floors = list(min_refine_lnLs)
+            if len(floors) != len(packs):
+                raise ValueError(
+                    f"min_refine_lnLs length ({len(floors)}) must match len(packs) ({len(packs)})"
+                )
         shape = {(pk[d][0].shape, tuple(map(tuple, pk[d][4]))) for pk in packs for d in self.detectors}
         if len(shape) > 1 and len(packs) > 1:       # points with different modes do not stack
-            return [st for pk, seed in zip(packs, seeds) for st in self.begin([pk], [seed], n)]
+            return [st for pk, seed, flr in zip(packs, seeds, floors)
+                    for st in self.begin([pk], [seed], n, min_refine_lnLs=[flr])]
         if self._bandlimited and len(packs) > 4:
             return [st for i in range(0, len(packs), 4)
-                    for st in self.begin(packs[i:i + 4], seeds[i:i + 4], n)]
+                    for st in self.begin(packs[i:i + 4], seeds[i:i + 4], n, min_refine_lnLs=floors[i:i + 4])]
         up, states = self.upload(packs), []
         per = max(1, MAX_DRAWS_PER_CALL // len(packs))
         if self._bandlimited:
             per = BANDLIMITED_DRAWS
-        parts = [self.evaluate(up, seeds, s0, min(per, n - s0)) for s0 in range(0, n, per)]
+        parts = [self.evaluate(up, seeds, s0, min(per, n - s0), min_refine_lnLs=floors)
+                 for s0 in range(0, n, per)]
         nd = len(self.detectors)
         for r, seed in enumerate(seeds):
             one = dict(up, nrow=1, dt=up["dt"][r:r + 1])
             one.update({k: up[k][r * nd:(r + 1) * nd] for k in ("Q", "U", "V")})
-            states.append(dict(up=one, batch=up, seed=seed, parts=[(ln[r], lw[r], ang, r * ln.shape[1]) for ln, lw, ang in parts]))
+            states.append(dict(up=one, batch=up, seed=seed, min_refine_lnL=floors[r],
+                               parts=[(ln[r], lw[r], ang, r * ln.shape[1]) for ln, lw, ang in parts]))
         return states
 
     def finish(self, state, n_tot, tile, stop=None, min_draws=0, keep=None):
@@ -353,13 +378,16 @@ class FusedRows:
         where ``stop(sw, sw2, m, n)`` is true.  ``keep(s_old, wc, angles_of, lnL)`` sees each tile."""
         m_fin, sw, sw2 = -np.inf, 0.0, 0.0
         have = sum(len(p[0]) for p in state["parts"])
+        row_floor = state.get("min_refine_lnL")
         for s0 in range(0, n_tot, tile):
             s1 = min(n_tot, s0 + tile)
             # The stopping tile can be arbitrarily large. Bound the correlation
             # matrix without moving the tile boundary for reduction or reservoir draws.
             while s1 > have:
                 count = min(s1 - have, BANDLIMITED_DRAWS) if self._bandlimited else s1 - have
-                ln, lw, ang = self.evaluate(state["up"], [state["seed"]], have, count)
+                ln, lw, ang = self.evaluate(
+                    state["up"], [state["seed"]], have, count,
+                    min_refine_lnLs=[row_floor] if row_floor is not None else None)
                 state["parts"].append((ln[0], lw[0], ang, 0))
                 have += count
             lnL, lpq, where = self._slice(state["parts"], s0, s1)
@@ -436,7 +464,7 @@ class FusedRows:
         return out
 
 
-def for_backend(be, lut, rows_per_call, angle_proposal=None):
+def for_backend(be, lut, rows_per_call, bandlimited_prune_nats=None, angle_proposal=None):
     """The FusedRows of an initialized CupyNoLoop2DSkyBackend."""
     import lal
 
@@ -450,7 +478,8 @@ def for_backend(be, lut, rows_per_call, angle_proposal=None):
     return FusedRows(CudaKernels(cp), be._detectors, {d: fl._detector_geometry(d, np) for d in be._detectors}, be._event_cfg,
                      lut, be._tref, lal.GreenwichMeanSiderealTime(be._tref), tvals, be._deltaT, be._q_delta_t,
                      fl._simps_weights(rule, len(tvals), be._deltaT, np), fl.distMpcRef, fl.SINC_HALFWIDTH_DEFAULT,
-                     rows_per_call=rows_per_call, bandlimited=be._time_quadrature == "bandlimited", angle_proposal=angle_proposal)
+                     rows_per_call=rows_per_call, bandlimited=be._time_quadrature == "bandlimited",
+                     bandlimited_prune_nats=bandlimited_prune_nats, angle_proposal=angle_proposal)
 
 
 def integrate_row(be, key, point_row, seed, n_max, stop_rule):
@@ -488,6 +517,27 @@ def integrate_row(be, key, point_row, seed, n_max, stop_rule):
     return res["row"]
 
 
+def _row_prune_floor(be, fr, key):
+    if fr._prune_nats is None:
+        return None
+    ref_fn = getattr(be, "_version_reference", None) or be._target_reference
+    ref = ref_fn(int(key[0]))
+    if ref is None:
+        return None
+    # Account for worst-case defensive sky importance weight log(p/q) <= -log(w_prior)
+    # so any pruned draw satisfies max(lnI_true, lnI_simpson) + lpq < ref_raw - prune_nats.
+    sky_prop = getattr(be, "_sky_prop", None)
+    w_prior = getattr(sky_prop, "w_prior", None) if sky_prop is not None else None
+    if w_prior is not None:
+        w_prior = float(w_prior)
+        if not math.isfinite(w_prior) or w_prior <= 0.0:
+            return None
+        max_lpq = max(0.0, -math.log(w_prior))
+    else:
+        max_lpq = 0.0
+    return float(ref) + float(be._event_cfg["manual_logarithm_offset"]) - float(fr._prune_nats) - max_lpq
+
+
 def _run_batch(be, items, n_max, stop_rule):
     """Evaluate the rows ``items`` in one call, sum each, and put the results in ``_ahead``."""
     fr, tile, target, keeps = be._fused, be._b_tile, be._target_sigma, be._extr_rng is not None
@@ -503,8 +553,17 @@ def _run_batch(be, items, n_max, stop_rule):
             fr._fetched[item[0]] = be._fetch_packed(item[1])
         ready.append((item, *fr._fetched[item[0]]))
     good = [(item, pk, t) for item, pk, t in ready if "_error" not in pk]
+    floors = [_row_prune_floor(be, fr, item[0]) for item, _, _ in good]
     t0 = time.monotonic()
-    states = fr.begin([pk for _, pk, _ in good], [item[2] for item, _, _ in good], n_first) if good else []
+    if good:
+        if any(f is not None for f in floors):
+            states = fr.begin(
+                [pk for _, pk, _ in good], [item[2] for item, _, _ in good], n_first,
+                min_refine_lnLs=floors)
+        else:
+            states = fr.begin([pk for _, pk, _ in good], [item[2] for item, _, _ in good], n_first)
+    else:
+        states = []
     t_call = (time.monotonic() - t0) / max(1, len(good))
 
     def stop(sw, sw2, m_fin, n):

@@ -587,7 +587,8 @@ def last_report():
     Keys: ``upsample_factor`` (the largest used), ``factor_histogram``
     (factor -> row count, over the rows that were refined), ``n_refinements``,
     ``sigma_t_min``, ``n_rows``, ``n_wrap_exposed_rows``, ``n_unmeasurable_rows``,
-    ``n_flat_rows``, ``n_refined_rows``, and retained-transform provenance.
+    ``n_flat_rows``, ``n_refined_rows``, ``n_pruned_rows``, and retained-transform
+    provenance.
 
     ``bandlimited_fft_strategy`` says whether the production-only optimization
     used the retained-grid ZoomFFT, intentionally selected the established full
@@ -613,10 +614,16 @@ def last_report():
     ``n_flat_rows`` -- finite ``lnL(t)`` with no resolvable curvature: an
     extrinsic sample with no signal in it.  Nothing is wrong and nothing is paid.
 
+    ``n_pruned_rows`` -- rows with ``min_refine_lnL`` enabled whose rigorous
+    Bernstein band-limited integral upper bound fell strictly below
+    ``min_refine_lnL`` and therefore skipped dense FFT refinement.  Zero when
+    ``min_refine_lnL is None`` (the default).
+
     ``n_refined_rows`` is the count that matters for auditing a change: the
     QUADRATURE RULE changes for these rows and for no others.  Every other row --
-    unmeasurable, flat, or already resolved -- is integrated by the caller's own
-    Simpson rule over the same domain.
+    unmeasurable, flat, already resolved, or explicitly pruned via
+    ``min_refine_lnL`` -- is integrated by the caller's own Simpson rule over
+    the same domain.
 
     Read that precisely: it is a statement about the RULE, not about the returned
     VALUE.  The log-sum-exp offset also changes, from the historical single
@@ -1232,10 +1239,97 @@ def draw_piecewise_linear_log_posterior(lnL_t, dx, t0=0.0,
     return times, lnL_draw
 
 
+_PRUNE_PRESCREEN_FACTOR_REAL = 2
+_PRUNE_PRESCREEN_FACTOR_ABS = 4
+
+
+def _rfft_rows(x, xpy=np):
+    if xpy is np:
+        from scipy import fft as sp_fft
+        return sp_fft.rfft(x, axis=-1, workers=_cpu_fft_workers())
+    return xpy.fft.rfft(x, axis=-1)
+
+
+def _irfft_rows(X, n, xpy=np):
+    if xpy is np:
+        from scipy import fft as sp_fft
+        return sp_fft.irfft(X, n=n, axis=-1, workers=_cpu_fft_workers())
+    return xpy.fft.irfft(X, n=n, axis=-1)
+
+
+def _bernstein_lnI_upper(kappa_rows, rho_col_rows, npts, deltaT, loglikelihood,
+                         phase_marginalization=False, xpy=np):
+    """Rigorous continuous-integral upper bound ``(lnI_upper, lnL_upper)`` via
+    Bernstein's inequality on the ``2*npts`` reflected trigonometric polynomial.
+
+    For ``phase_marginalization=False``, ``u(t) = Re(kappa(t))`` is a real
+    trigonometric polynomial of max angular frequency ``Omega = pi / deltaT`` on
+    the reflected circle, evaluated on an ``M = 2`` oversampled grid via real
+    ``rfft``/``irfft``.  Any interior extremum satisfies ``u'(t*) = 0`` within
+    ``deltaT / (2*M)`` of an ``M``x sample, so Bernstein's inequality
+    ``||u''||_inf <= Omega^2 ||u||_inf`` gives:
+
+        max_t u(t) <= max_win u_m + (eps / (1 - eps)) * max_full |u_m|,
+        eps = pi^2 / (8 * M^2)   (M = 2 => eps / (1 - eps) = 0.44598...).
+
+    For ``phase_marginalization=True``, ``|kappa(t)|^2`` has max angular
+    frequency ``2 * Omega``, so ``M = 4`` gives:
+
+        max_t |kappa(t)| <= (1 / sqrt(1 - pi^2 / (2 * M^2))) * max_full |kappa_m|
+                         = 1.20250 * max_full |kappa_m|.
+
+    For any callback monotone non-decreasing in ``Re(kappa)`` (or ``|kappa|``),
+    evaluating ``loglikelihood`` once on the 1-column upper bound gives
+    ``lnL_upper >= max_t lnL(t)``, and both the exact integral and coarse
+    Simpson satisfy ``lnI <= lnL_upper + log((npts - 1) * deltaT)``.
+    """
+    n_rows = kappa_rows.shape[0]
+    m = _PRUNE_PRESCREEN_FACTOR_ABS if phase_marginalization else _PRUNE_PRESCREEN_FACTOR_REAL
+    per_row = npts * m * (16 if phase_marginalization else 8) * 8
+    chunk = max(1, min(n_rows, int(_DENSE_CHUNK_BYTES // max(per_row, 1))))
+    ln_t_win = float(np.log(max((npts - 1) * float(deltaT), 1e-300)))
+    if phase_marginalization:
+        c_abs = 1.0 / float(np.sqrt(1.0 - (np.pi ** 2) / (2.0 * m * m)))
+    else:
+        eps = (np.pi ** 2) / (8.0 * m * m)
+        c_margin = eps / (1.0 - eps)
+
+    lnI_pieces = []
+    lnL_pieces = []
+    win_len = (npts - 1) * m + 1
+    n2 = 2 * npts
+    n_up = n2 * m
+    for start in range(0, n_rows, chunk):
+        sl = slice(start, min(n_rows, start + chunk))
+        k_c = kappa_rows[sl]
+        if phase_marginalization:
+            reflected = xpy.concatenate((k_c, xpy.flip(k_c, axis=-1)), axis=-1)
+            k_full = bandlimited_upsample(reflected, m, xpy=xpy)
+            k_upper = c_abs * xpy.max(xpy.abs(k_full), axis=-1)
+        else:
+            u_c = xpy.asarray(k_c.real, dtype=np.float64)
+            u_ref = xpy.concatenate((u_c, xpy.flip(u_c, axis=-1)), axis=-1)
+            U = _rfft_rows(u_ref, xpy=xpy)
+            U_up = xpy.zeros((u_ref.shape[0], n_up // 2 + 1), dtype=U.dtype)
+            U_up[:, :npts] = U[:, :npts]
+            U_up[:, npts] = 0.5 * U[:, npts]
+            u_full = _irfft_rows(U_up, n=n_up, xpy=xpy) * m
+            u_max = xpy.max(u_full[..., :win_len], axis=-1)
+            u_abs = xpy.max(xpy.abs(u_full), axis=-1)
+            k_upper = u_max + c_margin * u_abs
+        lnL_up = loglikelihood(k_upper[:, None], rho_col_rows[sl])[:, 0]
+        lnL_pieces.append(lnL_up)
+        lnI_pieces.append(lnL_up + ln_t_win)
+    if len(lnI_pieces) == 1:
+        return lnI_pieces[0], lnL_pieces[0]
+    return xpy.concatenate(lnI_pieces), xpy.concatenate(lnL_pieces)
+
+
 def time_marginalize_bandlimited(kappa, rho_sq, deltaT, loglikelihood,
                                  phase_marginalization=False, simps=None,
                                  lnL_coarse=None, return_time_draw=False,
-                                 draw_uniforms=None, t0=0.0, xpy=np):
+                                 draw_uniforms=None, t0=0.0, xpy=np,
+                                 min_refine_lnL=None):
     """``log \\int dt exp(lnL(t))`` with the time grid refined to the integrand.
 
     Parameters
@@ -1252,8 +1346,9 @@ def time_marginalize_bandlimited(kappa, rho_sq, deltaT, loglikelihood,
         the coarse path (default helper, phase- or distance-marginalized).
     simps : callable, optional
         The caller's Simpson rule, ``simps(y, dx=..., axis=-1)``, used for rows
-        that fall back to the historical path.  Defaults to scipy's -- which
-        RAISES on a cupy array, so the GPU caller must supply its own.
+        that fall back to the historical path (and explicitly pruned rows).
+        Defaults to scipy's -- which RAISES on a cupy array, so the GPU caller
+        must supply its own.
     lnL_coarse : array, optional
         ``loglikelihood`` already evaluated on the coarse grid.  The caller
         normally has it; passing it avoids re-evaluating the callback over
@@ -1264,13 +1359,27 @@ def time_marginalize_bandlimited(kappa, rho_sq, deltaT, loglikelihood,
     return_time_draw : bool, optional
         Also return one continuous conditional-posterior draw per row and its
         instantaneous log likelihood.  Refined rows use the exact same validated
-        dense representation as the trapezoid integral.  Unrefined rows are
-        already resolved and are drawn continuously between their coarse knots.
+        dense representation as the trapezoid integral.  Unrefined and pruned
+        rows are drawn continuously between their coarse knots.
     draw_uniforms : array, optional
         Shape ``(n_extrinsic, 2)`` uniforms for deterministic draws.  Omit to use
         numpy's global RNG, matching the batch driver's ``--seed`` behavior.
     t0 : float, optional
         Time of the first coarse knot; returned draws are in this coordinate.
+    min_refine_lnL : float, optional
+        Opt-in selective pruning threshold in **time-marginalized** ``ln I``
+        units (``log \\int dt exp(lnL(t))``; batch-size- and replay-invariant).
+        Requires ``loglikelihood`` to be monotone non-decreasing in
+        ``Re(kappa)`` (or ``|kappa|`` under ``phase_marginalization=True``),
+        which holds for all shipped RIFT callbacks.  Candidate rows needing
+        upsampling factor ``M < factor <= UPSAMPLE_FACTOR_MAX`` (``M = 2`` for
+        ``Re(kappa)``, ``M = 4`` for ``|kappa|``) are pre-screened on an ``M``x
+        reflected grid using Bernstein's inequality to form a rigorous upper
+        bound ``lnI_upper >= max(lnI_true, lnI_simpson)``.  Rows with
+        ``lnI_upper < min_refine_lnL`` (and ``lnL_upper >= max_t(lnL_coarse)``)
+        skip dense FFT/LUT evaluation and keep their coarse Simpson integral.
+        Rows above ``UPSAMPLE_FACTOR_MAX`` are never pruned and still raise.
+        Default ``None`` disables pruning (bit-identical to ``rift_O4d``).
 
     Returns
     -------
@@ -1278,6 +1387,17 @@ def time_marginalize_bandlimited(kappa, rho_sq, deltaT, loglikelihood,
         With ``return_time_draw=True``, returns
         ``(lnL, time_draw, lnL_at_draw)``.
     """
+    if min_refine_lnL is not None:
+        if isinstance(min_refine_lnL, bool):
+            raise ValueError(
+                f"min_refine_lnL must be a finite float, got {min_refine_lnL!r}"
+            )
+        min_refine_lnL = float(min_refine_lnL)
+        if not np.isfinite(min_refine_lnL):
+            raise ValueError(
+                f"min_refine_lnL must be finite, got {min_refine_lnL!r}"
+            )
+
     simps = _default_simps(simps, xpy)
 
     kappa = xpy.asarray(kappa)
@@ -1301,18 +1421,38 @@ def time_marginalize_bandlimited(kappa, rho_sq, deltaT, loglikelihood,
     # actually asks for a finer grid.  Reflection removes the endpoint value
     # jump, so neither boundary proximity nor a tail threshold selects a Simpson
     # fallback.  ``exposed`` reports possible physical truncation only.
-    # Everything else -- unmeasurable, flat, or already resolved -- gets the
-    # historical Simpson value.  (The log-sum-exp offset changes for every row --
-    # see last_report() -- so this is a statement about the rule, not a promise
-    # that unrefined rows come back bit-identical.)
-    # The alternative, letting an unrefined row fall through to
-    # a coarse TRAPEZOID, is numerically a non-event but silently changes the
-    # rule for rows this option was never meant to touch, and costs the property
-    # a reviewer can actually check.  (Trapezoid is in fact slightly the better
-    # rule on a resolved integrand -- 5e-6 nats against an analytic truth, versus
-    # Simpson's 5e-6 the other way -- so this trades nothing measurable for an
-    # auditable claim.)
+    # Everything else -- unmeasurable, flat, already resolved, or explicitly
+    # pruned below ``min_refine_lnL`` -- gets the historical Simpson value.
     refined = has_peak & (factors > 1)
+
+    pruned = xpy.zeros((n_rows,), dtype=bool)
+    if min_refine_lnL is not None and npts > 1:
+        m_pre = _PRUNE_PRESCREEN_FACTOR_ABS if phase_marginalization else _PRUNE_PRESCREEN_FACTOR_REAL
+        # Only pre-screen rows whose factor exceeds the Mx Bernstein pre-screen
+        # and does not exceed UPSAMPLE_FACTOR_MAX (pathological rows must still
+        # reach _integrate_group and fail closed).
+        cand = refined & (factors > m_pre) & (factors <= UPSAMPLE_FACTOR_MAX)
+        if bool(xpy.any(cand)):
+            cand_idx = xpy.where(cand)[0]
+            lnI_up, lnL_up = _bernstein_lnI_upper(
+                kappa[cand_idx], rho_col[cand_idx], npts, deltaT,
+                loglikelihood, phase_marginalization=phase_marginalization, xpy=xpy,
+            )
+            lnL_c_sub = lnL_coarse[cand_idx]
+            fin_c = xpy.isfinite(lnL_c_sub)
+            has_fin_c = xpy.any(fin_c, axis=-1)
+            row_max_c = xpy.max(xpy.where(fin_c, lnL_c_sub, -np.inf), axis=-1)
+            # Monotonicity sanity guard: never prune if lnL_upper is non-finite
+            # or falls below the observed coarse peak.
+            cand_pruned = (
+                has_fin_c
+                & xpy.isfinite(lnL_up)
+                & xpy.isfinite(lnI_up)
+                & (lnL_up >= row_max_c - 1e-9)
+                & (lnI_up < min_refine_lnL)
+            )
+            pruned[cand_idx] = cand_pruned
+            refined = refined & (~pruned)
 
     # Do not pay for the historical coarse-grid integral on rows that we already
     # know will be overwritten by the dense reconstruction below.  In ordinary
@@ -1399,6 +1539,7 @@ def time_marginalize_bandlimited(kappa, rho_sq, deltaT, loglikelihood,
         n_unmeasurable_rows=int(xpy.sum(unmeasurable)),
         n_flat_rows=int(xpy.sum(flat)),
         n_refined_rows=int(xpy.sum(refined)),
+        n_pruned_rows=int(xpy.sum(pruned)),
         cpu_fft_workers=(_cpu_fft_workers() if xpy is np else None),
         **transform_report
     )

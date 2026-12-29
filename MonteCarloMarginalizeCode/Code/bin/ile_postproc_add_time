@@ -13,15 +13,15 @@ from optparse import OptionParser, OptionGroup
 
 import numpy
 import numpy as np
-try:
-  import cupy
-  xpy_default=cupy
-  identity_convert = cupy.asnumpy
-except:
-  print(' no cupy')
-#  import numpy as cupy  # will automatically replace cupy calls with numpy!
-  xpy_default=numpy  # just in case, to make replacement clear and to enable override
-  identity_convert = lambda x: x  # trivial return itself
+from RIFT.misc.cupy_probe import probe_cupy as _probe_cupy
+
+_cupy_probe = _probe_cupy("")
+cupy_probe_status = _cupy_probe.status
+cupy_probe_error = _cupy_probe.error
+xpy_default = _cupy_probe.xpy
+identity_convert = _cupy_probe.identity_convert
+if _cupy_probe.ok:
+  cupy = _cupy_probe.cupy
 
 
 

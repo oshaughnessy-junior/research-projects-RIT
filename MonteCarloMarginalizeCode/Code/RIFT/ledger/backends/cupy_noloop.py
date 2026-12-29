@@ -51,9 +51,11 @@ _LOG_4PI = float(math.log(4.0 * math.pi))
 # so the tile size changes the rows.  An engine.json key (bin/rift-run --resident-cupy-tile).
 CUPY_DEFAULTS = {"cupy_tile": 4096, "sky_refit": "once", "target_sigma": None, "target_min_draws": None,
                  "target_depth": None, "target_unreferenced": None, "extrinsic_draws": None,
-                 "time_quadrature": None, "precompute": None, "hetero_ref_row": None, "hetero_n_bins": None,
-                 "hetero_n_refs": None, "extrinsic_method": None, "integrator": None, "fused_rows": None,
+                 "time_quadrature": None, "bandlimited_prune_nats": None, "precompute": None,
+                 "hetero_ref_row": None, "hetero_n_bins": None, "hetero_n_refs": None,
+                 "extrinsic_method": None, "integrator": None, "fused_rows": None,
                  "angle_proposal": None}
+BANDLIMITED_PRUNE_NATS_MIN = 20.0
 # Replacements for RIFT's row precompute (None: RIFT's own, PrecomputeLikelihoodTerms).
 PRECOMPUTE_CHOICES = ("heterodyne", "lean", "heterodyne-modes")
 HETERO_N_BINS_DEFAULT = 5000
@@ -132,6 +134,13 @@ def cupy_settings(meta: dict[str, Any] | None, first_start: bool = False) -> dic
     weights a draw by where its arrival time falls on the grid, so kept extrinsic draws cluster
     on the grid; "bandlimited" and "peak-local" refine the grid to the peak and remove that.  It
     changes the rows.
+
+    bandlimited_prune_nats: None (default, off) or a finite float >= 20.0 (requires integrator
+    "fused" and time_quadrature "bandlimited").  Passes each row's deterministic floor
+    ``target_reference(v) + manual_logarithm_offset - bandlimited_prune_nats - max_lpq`` as
+    ``min_refine_lnL`` to ``time_marginalize_bandlimited`` (first version unpruned), where
+    ``max_lpq = -log(w_prior)`` bounds the defensive sky weight.  Every OK row records
+    ``target_ref`` for ``rift-run verify``.  It changes the rows.
 
     precompute: None is RIFT's own row precompute.  "heterodyne" is backends/hetero_precompute.py:
     Q, U and V from summary data built once around the point hetero_ref_row (m1 m2 s1x s1y s1z
@@ -240,13 +249,16 @@ def cupy_settings(meta: dict[str, Any] | None, first_start: bool = False) -> dic
         raise ValueError(f"angle_proposal must be one of {fused_row.ANGLE_PROPOSALS} or None, got {angle!r} (fail-closed)")
     if angle is not None and integ is None:
         raise ValueError("angle_proposal needs integrator 'fused' (fail-closed)")
-    return {"integrator": integ, "fused_rows": n_rows, "angle_proposal": angle, "precompute": pre, "hetero_ref_row": ref, "hetero_n_bins": nb,
+    tq = _validate_time_quadrature(meta.get("time_quadrature"))
+    prune_nats = _validate_bandlimited_prune_nats(meta.get("bandlimited_prune_nats"), integ, tq)
+    return {"integrator": integ, "fused_rows": n_rows, "angle_proposal": angle, "precompute": pre,
+            "hetero_ref_row": ref, "hetero_n_bins": nb,
             "hetero_n_refs": n_refs, "cupy_tile": int(float(val)), "sky_refit": str(refit),
             "target_sigma": None if tgt is None else float(tgt), "target_min_draws": mind,
             "target_depth": None if depth is None else float(depth), "target_unreferenced": unref,
             "extrinsic_draws": validate_draws(meta.get("extrinsic_draws")),
             "extrinsic_method": _validate_extrinsic_method(meta.get("extrinsic_method"), meta.get("extrinsic_draws")),
-            "time_quadrature": _validate_time_quadrature(meta.get("time_quadrature"))}
+            "time_quadrature": tq, "bandlimited_prune_nats": prune_nats}
 
 
 def _validate_extrinsic_method(val, draws):
@@ -265,6 +277,22 @@ def _validate_time_quadrature(val):
     if val not in TIME_QUADRATURE_CHOICES:
         raise ValueError(f"time_quadrature must be one of {TIME_QUADRATURE_CHOICES} or None, got {val!r} (fail-closed)")
     return str(val)
+
+
+def _validate_bandlimited_prune_nats(val, integrator, time_quadrature):
+    if val is None:
+        return None
+    if isinstance(val, bool):
+        raise ValueError(f"bandlimited_prune_nats must be a finite number >= {BANDLIMITED_PRUNE_NATS_MIN:g}, got {val!r} (fail-closed)")
+    try:
+        out = float(val)
+    except (TypeError, ValueError):
+        raise ValueError(f"bandlimited_prune_nats must be a finite number >= {BANDLIMITED_PRUNE_NATS_MIN:g}, got {val!r} (fail-closed)") from None
+    if not math.isfinite(out) or out < BANDLIMITED_PRUNE_NATS_MIN:
+        raise ValueError(f"bandlimited_prune_nats must be finite and at least {BANDLIMITED_PRUNE_NATS_MIN:g}, got {val!r} (fail-closed)")
+    if integrator != "fused" or time_quadrature != "bandlimited":
+        raise ValueError("bandlimited_prune_nats requires integrator 'fused' and time_quadrature 'bandlimited' (fail-closed)")
+    return out
 
 
 
@@ -633,8 +661,11 @@ class CupyNoLoop2DSkyBackend(ResidentBackend):
         if cupy_settings(self._meta)["integrator"] == "fused":
             if self._sky_proposal_mode != "network-2d":
                 raise ValueError("integrator 'fused' needs the 2D sky proposal (fail-closed)")
-            self._fused = fused_row.for_backend(self, lut, cupy_settings(self._meta)["fused_rows"],
-                                                 cupy_settings(self._meta)["angle_proposal"])
+            _cs = cupy_settings(self._meta)
+            self._fused = fused_row.for_backend(
+                self, lut, _cs["fused_rows"],
+                bandlimited_prune_nats=_cs["bandlimited_prune_nats"],
+                angle_proposal=_cs["angle_proposal"])
 
         if self._sky_proposal_mode == "none":
             import RIFT.integrators.mcsamplerAdaptiveVolume as mcsamplerAV
@@ -1496,7 +1527,11 @@ class CupyNoLoop2DSkyBackend(ResidentBackend):
             "ntotal": n_tot,
             "point": [float(x) for x in point_row],
             "sky": getattr(self._sky_prop, "source_sha16", None) if self._sky_proposal_mode == "network-2d" else None,
-            "target_ref": self._target_reference(int(key[0])) if self._sky_proposal_mode == "network-2d" else None,
+            "target_ref": (
+                self._version_reference(int(key[0]))
+                if (self._sky_proposal_mode == "network-2d" and self._uses_version_ref())
+                else None
+            ),
             "t_pre": float(t_pre),
             "t_int": t_int,
             "t_like": float(t_like),
@@ -1521,14 +1556,28 @@ class CupyNoLoop2DSkyBackend(ResidentBackend):
     def _depth_rule_on(self) -> bool:
         return self._target_sigma is not None and self._target_depth is not None and bool(self._run_dir)
 
+    def _uses_version_ref(self) -> bool:
+        # Record the same reference used by fused_row._row_prune_floor, even
+        # when the independent target-depth rule is disabled.
+        return self._depth_rule_on() or (
+            getattr(self._fused, "_prune_nats", None) is not None and bool(self._run_dir)
+        )
+
+    def _version_reference(self, version: int) -> float | None:
+        """Largest OK ln L of earlier versions in ``_run_dir`` (None if no run_dir or no earlier
+        OK rows), cached once per version from the run's shards (target_reference)."""
+        if not self._run_dir:
+            return None
+        if version not in self._target_refs:
+            self._target_refs[version] = target_reference(str(self._run_dir), version)
+        return self._target_refs[version]
+
     def _target_reference(self, version: int) -> float | None:
         """The depth rule's reference for rows of ``version`` (None: no depth rule, or no OK rows
         before ``version``), read once per version from the run's shards (target_reference)."""
         if not self._depth_rule_on():
             return None
-        if version not in self._target_refs:
-            self._target_refs[version] = target_reference(str(self._run_dir), version)
-        return self._target_refs[version]
+        return self._version_reference(version)
 
     def notify_cancel(self) -> None:
         self._cancel_requested = True

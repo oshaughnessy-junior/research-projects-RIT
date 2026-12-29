@@ -6,25 +6,25 @@ from collections import defaultdict
 import numpy as np
 from RIFT.precision import RiftFloat  # platform-portable replacement for np.float128
 
-try:
-    import cupy
-    import cupyx.scipy.special
-    # Probe for an actual device: cupy imports cleanly on GPU-less nodes but
-    # every kernel launch then dies with cudaErrorNoDevice.  getDeviceCount
-    # raises CUDARuntimeError (not ImportError), hence the broad except.
-    if cupy.cuda.runtime.getDeviceCount() == 0:
-        raise ImportError("cupy installed but no CUDA device available")
-    xpy_default = cupy
-    xpy_special_default = cupyx.scipy.special
-    identity_convert = cupy.asnumpy
-    identity_convert_togpu = cupy.asarray
-    cupy_ok = True
-except Exception:
-    xpy_default = np
-    xpy_special_default = None
-    identity_convert = lambda x: x
-    identity_convert_togpu = lambda x: x
-    cupy_ok = False
+from RIFT.misc.cupy_probe import probe_cupy as _probe_cupy
+
+_cupy_probe = _probe_cupy(
+    "mcsamplerEnsemble",
+    need_special=True,
+    special_fallback=None,
+    require_special_import=True,
+    require_special_logsumexp=False,
+    quiet=True,
+)
+cupy_probe_status = _cupy_probe.status
+cupy_probe_error = _cupy_probe.error
+xpy_default = _cupy_probe.xpy
+xpy_special_default = _cupy_probe.xpy_special
+identity_convert = _cupy_probe.identity_convert
+identity_convert_togpu = _cupy_probe.identity_convert_togpu
+cupy_ok = _cupy_probe.ok
+if cupy_ok:
+    cupy = _cupy_probe.cupy
 
 import itertools
 import functools

@@ -172,8 +172,8 @@ include that term.
 that persists across leases and evaluates each point through a backend (`backends/`).
 `cupy-noloop-2dsky` is the NoLoop likelihood in CuPy. Its settings are the
 `--resident-pilot-*`, `--resident-sky-*`, `--resident-cupy-tile`, `--resident-target-*`,
-`--resident-extrinsic-draws`, `--resident-time-quadrature`, `--resident-integrator` and
-`--resident-fused-rows` options of `rift-run`. They
+`--resident-extrinsic-draws`, `--resident-time-quadrature`, `--resident-bandlimited-prune-nats`,
+`--resident-integrator` and `--resident-fused-rows` options of `rift-run`. They
 are written to `engine.json`, defaults included, at the first start. `cupy_settings` in
 `backends/cupy_noloop.py` documents the CuPy ones; `rift-run --help` documents the pilot
 ones. One of them, `--resident-time-quadrature`, sets
@@ -210,8 +210,13 @@ kernel returns the real correlation on the original grid. The NoLoop bandlimited
 rule classifies each draw and uses reflected FFT refinement on the same closed
 window. The GPU distance kernel evaluates both grids with the fixed-grid
 interpolator. This path keeps the original self term, time spacing and Simpson
-rule for resolved draws. It does not prune angular draws or prescribe a fixed
-upsampling factor. The FFT batches stay within one intrinsic row so that replay
+rule for resolved draws. By default it does not prune angular draws or prescribe a fixed
+upsampling factor; the opt-in `--resident-bandlimited-prune-nats` (>= 20) pre-screens
+under-resolved draws on a 2x reflected grid via Bernstein's inequality and skips dense
+FFT/LUT refinement only when the rigorous integrated upper bound (plus worst-case defensive
+sky weight) sits more than that many nats below the earlier versions' reference `ln L`
+(recorded in `target_ref` and checked by `rift-run verify`; the first version is unpruned).
+The FFT batches stay within one intrinsic row so that replay
 does not depend on its neighbours. The initial pass processes up to four rows
 at a time with up to 16384 draws per row. Target-sigma extensions use the same
 per-row bound and still test for convergence at the requested tile boundaries.
