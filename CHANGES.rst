@@ -133,6 +133,9 @@ development tree is rift_O4d; PRs refer to oshaughn/research-projects-RIT.
      is not that of the posterior.  Its --integrate-prior run no longer fails.
    - adaptive_cartesian (the CIP default sampler) runs precessing coordinates; it stopped with a
      TypeError.
+   - util_HyperparameterPuffball.py with one --parameter gives each row its own shift and applies
+     --puff-factor and --reflect-parameter.  Every row got the same shift, so the grid moved as a
+     block and did not spread.  This changes one-parameter hyperpipe runs that puff.
 
 0.0.17.12
 ---------

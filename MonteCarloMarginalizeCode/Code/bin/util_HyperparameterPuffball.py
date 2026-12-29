@@ -293,23 +293,24 @@ if len(coord_names) >1:
     delta_X = rv.rvs(size=len(X))
     X_out = X+delta_X
 
-    # Reflection
-    for indx in indx_reflect:
-        param = coord_names[indx]
-        # put in range [0,2 L]
-        tmp = reflect_dict[param][0] + np.mod(X_out[:,indx] - reflect_dict[param][0], 2*(reflect_dict[param][1] - reflect_dict[param][0]) )
-        # final reflection
-        tmp = np.where( tmp > reflect_dict[param][1], 2*reflect_dict[param][1] - tmp, tmp)
-        X_out[:,indx] = tmp
-        # DELETE parameter from downselet_dict : no longer needed
-        del downselect_dict[param]
-
 else:
-    sigma = np.std(X)
+    # np.cov of one column is 0-d, so the 1-d case is separate.  One draw PER ROW, scaled by the puff factor.
+    sigma = np.std(X)*opts.puff_factor
     cov = sigma*sigma
     cov_orig = np.array([[cov]])
-    delta_X =np.random.normal(size=len(coord_names), scale=sigma)
+    delta_X = np.random.normal(size=X.shape, scale=sigma)
     X_out = X+delta_X
+
+# Reflection
+for indx in indx_reflect:
+    param = coord_names[indx]
+    # put in range [0,2 L]
+    tmp = reflect_dict[param][0] + np.mod(X_out[:,indx] - reflect_dict[param][0], 2*(reflect_dict[param][1] - reflect_dict[param][0]) )
+    # final reflection
+    tmp = np.where( tmp > reflect_dict[param][1], 2*reflect_dict[param][1] - tmp, tmp)
+    X_out[:,indx] = tmp
+    # DELETE parameter from downselet_dict : no longer needed
+    del downselect_dict[param]
 
 
 # Downselect

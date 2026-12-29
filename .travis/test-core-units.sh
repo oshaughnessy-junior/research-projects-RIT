@@ -309,7 +309,7 @@ CORE_UNITS=(
   "$C/test/test_hypercombine_formats.py 18 0"
   # -- coordinate plugin through the hyperpipe post and puff stages; puffball ranges; CEP
   # get_bounds.  ~13 tests, about ten driver subprocesses.
-  "$C/test/test_hyperpipe_coordinate_passing.py 34 0"
+  "$C/test/test_hyperpipe_coordinate_passing.py 37 0"
   "$C/test/test_hyperpipeline_grid_metadata.py 16 0"
   "$C/test/test_hyperpipeline_io.py 23 0"
   # -- ILE --distance-marginalization startup prerequisite guard and nonzero exit (#231).

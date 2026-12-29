@@ -252,7 +252,7 @@ def get_polarizations_from_modes(P, hlms):
     
     wfmTS = lal.CreateCOMPLEX16TimeSeries("wfmTS", lal.LIGOTimeGPS(0.), 0., hlms[2,2].deltaT, lal.DimensionlessUnit, hlms[2,2].data.length)
     wfmTS.epoch = hlms[(2,2)].epoch
-    wfmTS.data.data *= 0
+    wfmTS.data.data = np.zeros(wfmTS.data.length, dtype=complex)  # NOT *=0: the new buffer can hold NaN (#488)
     for mode in list(hlms.keys()):
         wfmTS.data.data +=  hlms[mode].data.data*lal.SpinWeightedSphericalHarmonic(P.incl, -P.phiref, -2, int(mode[0]), int(mode[1]))
     
