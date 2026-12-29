@@ -260,6 +260,21 @@ taper. The reference point keeps its eight numbers. Rows with power above the re
 last frequency use RIFT's own precompute.
 `rift-run` refuses a tidal prior with any other approximant.
 
+With `--resident-hetero-ref-row version` or `--resident-hetero-n-refs K` (opt-in, 1 to 16;
+omitting `--resident-hetero-ref-row` when `--resident-hetero-n-refs` is given implies
+`hetero_ref_row = "version"`, and `K > 1` is refused with a fixed `--resident-hetero-ref-row`),
+each version selects a deterministic zero-tide aligned medoid
+bank of up to K references from earlier versions' top-likelihood rows (starting with the
+best row as medoid 0 and adding farther distinct aligned points by greedy farthest-first
+traversal in standardized chirp mass, symmetric mass ratio, effective aligned spin and
+exchange-symmetric antisymmetric spin `(m1 - m2)(s1z - s2z) / (2 M)`). Version 1 has no
+earlier reference and runs on RIFT's own aligned precompute (`stock`). Each trial row in
+later versions ranks the bank in those coordinates, evaluates its node-frequency waveform
+sequence once, and accepts the first reference passing both frequency support and
+`MAX_NODE_ERROR` (PSD-weighted half-density linear interpolation residual); rows failing
+every bank member fall back to `stock`. Each row records `precompute` (`heterodyne` or
+`stock`) and `hetero_ref`; `rift-run verify` checks the references.
+
 `--resident-precompute heterodyne-modes` (`backends/hetero_modes_precompute.py`) does the same
 for precessing IMRPhenomXPHM with l_max up to 4. An inertial mode has no smooth ratio to a
 reference, because precession mixes the coprecessing modes. Each inertial mode is written as
