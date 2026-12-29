@@ -239,6 +239,10 @@ def parse():
     ap.add_argument("--resident-hetero-n-bins", type=int,
                     help="with --resident-precompute heterodyne: frequency bins of the summary data (default 5000; "
                          "heterodyne-modes: spline intervals, default 256, at most 1024)")
+    ap.add_argument("--resident-hetero-n-refs", type=int,
+                    help="with --resident-precompute heterodyne-modes: number of reference points per version in "
+                         "the medoid bank, 1 to 16 (default 1; >1 cannot be combined with "
+                         "--resident-hetero-ref-row)")
     ap.add_argument("--resident-integrator", choices=["fused"],
                     help="CuPy backend, first start: 'fused' uses GPU kernels for draws, modes and the time stencil "
                          "(RIFT/ledger/backends/fused_row.py) instead of tile by tile through CuPy: the same "
@@ -268,7 +272,7 @@ _SETTING_OPTION = {
     "target_unreferenced": "--resident-target-unreferenced", "extrinsic_draws": "--resident-extrinsic-draws",
     "time_quadrature": "--resident-time-quadrature", "precompute": "--resident-precompute",
     "hetero_ref_row": "--resident-hetero-ref-row", "hetero_n_bins": "--resident-hetero-n-bins",
-    "extrinsic_method": "--resident-extrinsic-method",
+    "hetero_n_refs": "--resident-hetero-n-refs", "extrinsic_method": "--resident-extrinsic-method",
     "integrator": "--resident-integrator", "fused_rows": "--resident-fused-rows",
 }
 
@@ -688,7 +692,9 @@ def main():
             status = status if out["sky_proposals"]["ok"] and out["target_refs"]["ok"] else 1
             if engine.get("precompute") == "heterodyne-modes":
                 from RIFT.ledger.backends.hetero_modes_precompute import verify_references
-                out["precompute"] = verify_references(led_rows, engine.get("hetero_ref_row") == "version")
+                out["precompute"] = verify_references(
+                    led_rows, engine.get("hetero_ref_row") == "version",
+                    n_refs=int(engine.get("hetero_n_refs") or 1))
                 status = status if out["precompute"]["ok"] else 1
         print(json.dumps(out, indent=1))
         return status

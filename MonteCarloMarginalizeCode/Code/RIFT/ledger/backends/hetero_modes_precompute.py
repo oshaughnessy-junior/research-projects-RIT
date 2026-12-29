@@ -24,9 +24,13 @@ A reference near the posterior keeps most rows off that route: 91% to 97% of the
 version's rows in six events, but 69% and 72% in two of 12 events of a blind test.
 
 Use with the resident ledger engine: ``rift-run --resident-precompute heterodyne-modes`` (engine
-settings precompute, hetero_ref_row, hetero_n_bins).  The reference is the best row of the earlier
-versions (``version_reference``), and the first version runs on lean; --resident-hetero-ref-row fixes
-one reference for the whole run instead.
+settings precompute, hetero_ref_row, hetero_n_bins, hetero_n_refs).  The reference is the best row
+of the earlier versions (``version_reference``), and the first version runs on lean;
+--resident-hetero-ref-row fixes one reference for the whole run instead.  With
+``--resident-hetero-n-refs K`` (K > 1), each version builds a deterministic medoid bank of up to K
+references via farthest-first traversal in standardized (mc, eta, chi_eff, chi_p) coordinates
+(``version_references``, ``SummaryBank``), falling back to lean only when no bank member passes
+MAX_NODE_ERROR and MAX_TAPER_ERROR.
 Measurements: RIFT_roboto_paper analyses/ledger_speed_20261221/prechet.
 """
 import json
@@ -39,6 +43,9 @@ import numpy as np
 from RIFT.ledger.backends.lean_precompute import _XPHM_MIN_INPLANE, _XPHM_MODES as COPREC, _wigner_terms
 
 N_BINS_DEFAULT = 256
+N_REFS_DEFAULT = 1
+N_REFS_MAX = 16
+DEFAULT_DELTA_LNL = 15.0
 # Rows above either limit take the lean route.  They hold ln L within 0.05 nat, but for a few rows in 1000;
 # an error e in the modes moves ln L by about e times the SNR, or more far from the peak.
 MAX_NODE_ERROR = 0.003
@@ -309,6 +316,29 @@ class ModesEvent(object):
         return np.fft.fft(np.fft.ifft(H, axis=1) * self._window(P), axis=1)[:, k]
 
     # ---- one row ---------------------------------------------------------------------------------
+    def _error_from_ratios(self, h, win):
+        """(e_nodes, e_taper) of mode ratios h against the reference's nodes and time window."""
+        miss = taper = norm = 0.0
+        for x, w, t, w_ref in zip(h, self.power, self.t_ref, self.w_ref):
+            miss += 2 * np.sum(np.abs(x[:, 1::2] - x[:, ::2] @ self.B_half.T) ** 2 * w[1::2])
+            power = np.sum(np.abs(x) ** 2, axis=0) * w
+            norm += np.sum(power)
+            y = x[np.argmax(np.sum(np.abs(x) ** 2 * w, axis=1))]
+            slope = np.angle(y[1:] * np.conj(y[:-1])) / (2 * np.pi * np.diff(self.f_nodes))
+            t = t - np.concatenate([slope[:1], 0.5 * (slope[1:] + slope[:-1]), slope[-1:]])
+            taper += np.sum(power * (win[self._time_index(t)] - w_ref) ** 2)
+        return float(np.sqrt(miss / norm)), float(np.sqrt(taper / norm))
+
+    def _pack_coefficients(self, h, rot):
+        Cp, Cn = {}, {}
+        for l in range(2, self.Lmax + 1):
+            m = np.arange(-l, l + 1)
+            p = np.stack([x for x, c in zip(h, self.co) if c[0] == l], axis=1)
+            sign = np.stack([(-1.0) ** (l + m + c[1]) for c in self.co if c[0] == l], axis=1)[..., None]
+            n = sign * np.conj(p[::-1])
+            Cp[l], Cn[l] = [(rot[l] @ y.reshape(2 * l + 1, -1)).reshape(y.shape) for y in (p, n)]
+        return Cp, Cn
+
     def coefficients(self, P):
         """(Cp, Cn, (e_nodes, e_taper)).  Cp and Cn are {l: [2l+1, coprecessing modes of l, nodes]}.
 
@@ -318,24 +348,9 @@ class ModesEvent(object):
         P = self._prepare(P)
         rot = static_rotations(P, self.Lmax, bool(self.kw.get("fd_L_frame")))
         h = [x / r for x, r in zip(jframe_modes(P, self.f_nodes, self.co), self.ref_nodes)]
-        miss = taper = norm = 0.0
-        win = self._window(P)
-        for x, w, t, w_ref in zip(h, self.power, self.t_ref, self.w_ref):
-            miss += 2 * np.sum(np.abs(x[:, 1::2] - x[:, ::2] @ self.B_half.T) ** 2 * w[1::2])
-            power = np.sum(np.abs(x) ** 2, axis=0) * w
-            norm += np.sum(power)
-            y = x[np.argmax(np.sum(np.abs(x) ** 2 * w, axis=1))]
-            slope = np.angle(y[1:] * np.conj(y[:-1])) / (2 * np.pi * np.diff(self.f_nodes))
-            t = t - np.concatenate([slope[:1], 0.5 * (slope[1:] + slope[:-1]), slope[-1:]])
-            taper += np.sum(power * (win[self._time_index(t)] - w_ref) ** 2)
-        Cp, Cn = {}, {}
-        for l in range(2, self.Lmax + 1):
-            m = np.arange(-l, l + 1)
-            p = np.stack([x for x, c in zip(h, self.co) if c[0] == l], axis=1)
-            sign = np.stack([(-1.0) ** (l + m + c[1]) for c in self.co if c[0] == l], axis=1)[..., None]
-            n = sign * np.conj(p[::-1])
-            Cp[l], Cn[l] = [(rot[l] @ y.reshape(2 * l + 1, -1)).reshape(y.shape) for y in (p, n)]
-        return Cp, Cn, (float(np.sqrt(miss / norm)), float(np.sqrt(taper / norm)))
+        err = self._error_from_ratios(h, self._window(P))
+        Cp, Cn = self._pack_coefficients(h, rot)
+        return Cp, Cn, err
 
     def evaluate(self, Cp, Cn):
         """{det: (Q [mode, t], U, V)} in the order self.modes."""
@@ -364,13 +379,178 @@ class ModesEvent(object):
         return out
 
 
+# ---- multi-reference medoid bank --------------------------------------------------------------
+
+def _intrinsic_coords(point):
+    """(mc, eta, chi_eff, chi_p) from an 8-column intrinsic row [m1, m2, s1x, s1y, s1z, s2x, s2y, s2z]."""
+    m1, m2, s1x, s1y, s1z, s2x, s2y, s2z = (float(x) for x in point[:8])
+    if m1 < m2:
+        m1, m2 = m2, m1
+        s1x, s1y, s1z, s2x, s2y, s2z = s2x, s2y, s2z, s1x, s1y, s1z
+    mtot = m1 + m2
+    if mtot <= 0.0 or m1 <= 0.0 or m2 <= 0.0:
+        raise ValueError(f"non-positive masses in intrinsic point {point[:2]!r}")
+    eta = (m1 * m2) / (mtot * mtot)
+    mc = mtot * (eta ** 0.6)
+    chi_eff = (m1 * s1z + m2 * s2z) / mtot
+    q = m2 / m1
+    s1p = math.hypot(s1x, s1y)
+    s2p = math.hypot(s2x, s2y)
+    chi_p = max(s1p, ((4.0 * q + 3.0) / (4.0 + 3.0 * q)) * q * s2p)
+    return (mc, eta, chi_eff, chi_p)
+
+
+def _coord_scales(coords):
+    """Robust per-coordinate scales for (mc, eta, chi_eff, chi_p) with safe positive floors."""
+    arr = np.asarray(coords, dtype=np.float64)
+    if arr.ndim != 2 or arr.shape[1] != 4 or len(arr) == 0:
+        raise ValueError(f"expected non-empty (N, 4) coordinate array, got shape {arr.shape}")
+    med_mc = float(np.median(arr[:, 0]))
+    floors = np.array([max(1e-4 * abs(med_mc), 1e-6), 1e-3, 1e-2, 1e-2], dtype=np.float64)
+    if len(arr) < 2:
+        return floors
+    q75, q25 = np.percentile(arr, [75.0, 25.0], axis=0)
+    iqr_sigma = (q75 - q25) / 1.3489795003921634
+    std = np.std(arr, axis=0)
+    raw = np.where(iqr_sigma > 0.0, iqr_sigma, std)
+    return np.maximum(raw, floors)
+
+
+class SummaryBank(object):
+    """Multi-reference bank of ModesEvent summaries for heterodyne-modes precompute.
+
+    Each reference has standardized intrinsic coordinates (mc, eta, chi_eff, chi_p).  For a trial
+    row, references are ranked by Euclidean distance in those coordinates (deterministic tie-break
+    by reference index) and tried in order until one passes both MAX_NODE_ERROR and MAX_TAPER_ERROR.
+    Node-frequency modes for the trial point are computed once and reused across bank members.
+    """
+
+    def __init__(self, ref_rows, make_params, data_dict, psd_dict, Lmax, fMax, event_time, t_window,
+                 n_bins=N_BINS_DEFAULT, waveform_kwargs=None, n_fine=2000, scales=None,
+                 max_tries=None, eager=False):
+        if not ref_rows:
+            raise ValueError("SummaryBank requires at least one reference row")
+        self.ref_rows = [[float(x) for x in r[:8]] for r in ref_rows]
+        self._make_params = make_params
+        self._data_dict = data_dict
+        self._psd_dict = psd_dict
+        self.Lmax = int(Lmax)
+        self.fMax = float(fMax)
+        self.event_time = float(event_time)
+        self.t_window = float(t_window)
+        self.n_bins = int(n_bins)
+        self.kw = dict(waveform_kwargs or {})
+        self.n_fine = int(n_fine)
+        self.ref_coords = np.array([_intrinsic_coords(r) for r in self.ref_rows], dtype=np.float64)
+        if scales is not None:
+            sc = np.asarray(scales, dtype=np.float64)
+            if sc.shape != (4,) or not np.all(np.isfinite(sc)) or np.any(sc <= 0.0):
+                raise ValueError(f"scales must be 4 positive finite numbers, got {scales!r}")
+            self.scales = sc
+        else:
+            self.scales = _coord_scales(self.ref_coords)
+        self.max_tries = None if max_tries is None else int(max_tries)
+        if self.max_tries is not None and self.max_tries < 1:
+            raise ValueError(f"max_tries must be >= 1 or None, got {max_tries!r}")
+        self._events = [None] * len(self.ref_rows)
+        self.hits = [0] * len(self.ref_rows)
+        self.fallbacks = 0
+        self.checks = 0
+        if eager:
+            self.build_all()
+
+    def event(self, idx):
+        ev = self._events[idx]
+        if ev is None:
+            P_ref = self._make_params(self.ref_rows[idx])
+            ev = ModesEvent(P_ref, self._data_dict, self._psd_dict, self.Lmax, self.fMax,
+                            self.event_time, self.t_window, n_bins=self.n_bins,
+                            waveform_kwargs=self.kw, n_fine=self.n_fine)
+            self._events[idx] = ev
+        return ev
+
+    def build_all(self):
+        for idx in range(len(self.ref_rows)):
+            self.event(idx)
+        return self
+
+    def rank_references(self, row):
+        """Reference indices ordered by ascending distance in standardized (mc, eta, chi_eff, chi_p),
+        with deterministic tie-breaking by reference index."""
+        c = np.array(_intrinsic_coords(row), dtype=np.float64)
+        d2 = np.sum(((self.ref_coords - c) / self.scales) ** 2, axis=1)
+        remaining = list(range(len(self.ref_rows)))
+        order = []
+        while remaining:
+            best_d2 = min(float(d2[j]) for j in remaining)
+            tol = 1e-12 * max(1.0, best_d2) + 1e-15
+            pick = next(j for j in remaining if float(d2[j]) <= best_d2 + tol)
+            order.append(pick)
+            remaining.remove(pick)
+        return order
+
+    def evaluate_row(self, row, P):
+        """Try ranked references against MAX_NODE_ERROR and MAX_TAPER_ERROR.
+
+        Returns (arrays, ev, ref_idx, err) on success, or (None, None, None, best_err) if no
+        reference in the bank passes both gates.
+        """
+        order = self.rank_references(row)
+        if self.max_tries is not None:
+            order = order[:self.max_tries]
+        shared = None
+        best_err = None
+        for idx in order:
+            ev = self.event(idx)
+            self.checks += 1
+            if type(ev).coefficients is ModesEvent.coefficients:
+                if shared is None or not np.array_equal(ev.f_nodes, shared[4]):
+                    P_prep = ev._prepare(P)
+                    rot = static_rotations(P_prep, ev.Lmax, bool(ev.kw.get("fd_L_frame")))
+                    raw_modes = jframe_modes(P_prep, ev.f_nodes, ev.co)
+                    win = ev._window(P_prep)
+                    shared = (P_prep, rot, raw_modes, win, ev.f_nodes)
+                _, rot, raw_modes, win, _ = shared
+                h = [x / r for x, r in zip(raw_modes, ev.ref_nodes)]
+                err = ev._error_from_ratios(h, win)
+                if all(math.isfinite(v) for v in err) and (best_err is None or max(err) < max(best_err)):
+                    best_err = err
+                if err[0] <= MAX_NODE_ERROR and err[1] <= MAX_TAPER_ERROR:
+                    Cp, Cn = ev._pack_coefficients(h, rot)
+                    arrays = ev.evaluate(Cp, Cn)
+                    self.hits[idx] += 1
+                    return arrays, ev, idx, err
+            else:
+                Cp, Cn, err = ev.coefficients(P)
+                if all(math.isfinite(v) for v in err) and (best_err is None or max(err) < max(best_err)):
+                    best_err = err
+                if err[0] <= MAX_NODE_ERROR and err[1] <= MAX_TAPER_ERROR:
+                    arrays = ev.evaluate(Cp, Cn)
+                    self.hits[idx] += 1
+                    return arrays, ev, idx, err
+        self.fallbacks += 1
+        return None, None, None, best_err
+
+    def stats(self):
+        return {
+            "n_refs": len(self.ref_rows),
+            "built": sum(ev is not None for ev in self._events),
+            "hits": list(self.hits),
+            "fallbacks": int(self.fallbacks),
+            "checks": int(self.checks),
+        }
+
+
 # ---- worker for the resident ledger engine ----------------------------------------------------
 # Contract of _cpu_precompute._worker_precompute_row: (packed, t_pre) with
 # packed[det] = (q_t, u, v, epoch, lms), or ({"_error": str}, t_pre).  packed["_route"] names the
 # route the row took, "modes" or "lean".  cfg["hetero_ref_row"] is the row's reference: the run's fixed
-# one, or that of the row's version, which the backend passes with the row (None: lean).
+# one, or that of the row's version, which the backend passes with the row (None: lean).  With
+# hetero_n_refs > 1, cfg["hetero_ref_rows"] holds the version's medoid bank and packed["_hetero_ref_idx"]
+# names the bank member that evaluated the row on the "modes" route.
 
 _EVENTS = {}
+_BANKS = {}
 
 
 def check_config(cfg):
@@ -386,6 +566,10 @@ def check_config(cfg):
         raise ValueError("heterodyne-modes precompute does not apply inverse-spectrum truncation (fail-closed)")
     if not 2 <= int(cfg["l_max"]) <= 4:
         raise ValueError("heterodyne-modes precompute needs l_max 2, 3 or 4 (fail-closed)")
+    n_refs = cfg.get("hetero_n_refs")
+    if n_refs is not None:
+        if isinstance(n_refs, bool) or float(n_refs) != int(float(n_refs)) or not 1 <= int(float(n_refs)) <= N_REFS_MAX:
+            raise ValueError(f"heterodyne-modes precompute needs hetero_n_refs in 1..{N_REFS_MAX}, got {n_refs!r} (fail-closed)")
 
 
 def _event_for(cp_, cfg):
@@ -402,12 +586,29 @@ def _event_for(cp_, cfg):
     return _EVENTS[key]
 
 
-def version_reference(run_dir, version):
-    """(key, point) of the reference for rows of ``version``: the OK row of earlier versions with the
-    largest ln L and mass ratio up to MAX_MASS_RATIO, the lowest key on a tie.  None if there is none, as for the first version.  Those
-    versions are complete before ``version`` has a lease, so every engine, restart, replay and final
-    stage reads the same row (as _sky_proposal.target_reference).  A key's row is its first line in
-    shard-name order, as Run.ledger reads it, so verify_references expects the same row."""
+def _bank_for(cp_, cfg):
+    ref_rows = [[float(x) for x in r[:8]] for r in cfg["hetero_ref_rows"]]
+    scales = cfg.get("hetero_ref_scales")
+    if scales is not None:
+        scales = [float(x) for x in scales]
+    base_cfg = dict(cfg, grid_columns=None)
+    P0 = cp_._make_waveform_params(ref_rows[0], base_cfg, cp_._W_DT, cp_._W_DF)
+    args = (int(cfg["l_max"]), float(cp_._W_FMAX), float(cfg["event_time"]),
+            float(cfg["internal_data_storage_window_half"]), int(cfg["hetero_n_bins"]))
+    kw = dict(cfg.get("extra_waveform_kwargs") or {})
+    key = json.dumps([id(cp_._W_DATA), id(cp_._W_PSD), ref_rows, scales, P0.fmin, P0.fref,
+                      P0.deltaT, P0.deltaF, args, {k: repr(v) for k, v in sorted(kw.items())}])
+    if key not in _BANKS:
+        while len(_BANKS) > 1:                      # one bank per version: keep the last two (mixed/replay lease)
+            del _BANKS[next(iter(_BANKS))]
+        make_params = lambda r: cp_._make_waveform_params(r, base_cfg, cp_._W_DT, cp_._W_DF)
+        _BANKS[key] = SummaryBank(ref_rows, make_params, cp_._W_DATA, cp_._W_PSD, *args,
+                                  waveform_kwargs=kw, scales=scales)
+    return _BANKS[key]
+
+
+def _earlier_version_rows(run_dir, version):
+    """First-line-per-key rows of versions strictly earlier than ``version``, in shard-name order."""
     from RIFT.ledger.backends._sky_proposal import _shard_rows
 
     first = {}
@@ -420,7 +621,16 @@ def version_reference(run_dir, version):
             continue
         if key[0] < int(version):
             first.setdefault(key, r)
-    return _best_row(first.values())
+    return first.values()
+
+
+def version_reference(run_dir, version):
+    """(key, point) of the reference for rows of ``version``: the OK row of earlier versions with the
+    largest ln L and mass ratio up to MAX_MASS_RATIO, the lowest key on a tie.  None if there is none, as for the first version.  Those
+    versions are complete before ``version`` has a lease, so every engine, restart, replay and final
+    stage reads the same row (as _sky_proposal.target_reference).  A key's row is its first line in
+    shard-name order, as Run.ledger reads it, so verify_references expects the same row."""
+    return _best_row(_earlier_version_rows(run_dir, version))
 
 
 def _near_equal_mass(point):
@@ -439,9 +649,86 @@ def _best_row(rows):
     return None if best is None else (best[0][1], best[1])
 
 
-def verify_references(rows, per_version):
+def select_references(rows, n_refs=N_REFS_DEFAULT, delta_lnL=DEFAULT_DELTA_LNL, return_scales=False):
+    """Deterministically select up to ``n_refs`` well-separated reference rows from ``rows``.
+
+    Medoid 0 is the exact ``_best_row`` (largest ln L, lowest (v, s, i) key on a tie, mass ratio
+    up to MAX_MASS_RATIO).  Remaining medoids are picked by greedy farthest-first traversal in
+    standardized (mc, eta, chi_eff, chi_p) coordinates over top-likelihood candidates (within
+    ``delta_lnL`` of max ln L, falling back to top rows if fewer than ``n_refs`` qualify), with
+    deterministic tie-breaking by (-lnL, key).  Returns ``[(key, point), ...]`` (or ``(refs, scales)``
+    when ``return_scales=True``).
+    """
+    if isinstance(n_refs, bool) or float(n_refs) != int(float(n_refs)) or int(float(n_refs)) < 1:
+        raise ValueError(f"n_refs must be a positive integer, got {n_refs!r}")
+    n_refs = int(float(n_refs))
+    valid = []
+    for r in rows:
+        lnl = r.get("lnL")
+        if r.get("status") != "OK" or lnl is None or not math.isfinite(float(lnl)) or _near_equal_mass(r["point"]):
+            continue
+        key = tuple(int(r[k]) for k in "vsi")
+        pt = [float(x) for x in r["point"]]
+        valid.append(((-float(lnl), key), pt))
+    if not valid:
+        return ([], None) if return_scales else []
+    valid.sort(key=lambda item: item[0])
+    # Deduplicate identical 8-column points, keeping the highest-lnL / lowest-key representative.
+    dedup = []
+    seen_pts = set()
+    for item in valid:
+        sig = tuple(item[1][:8])
+        if sig not in seen_pts:
+            seen_pts.add(sig)
+            dedup.append(item)
+    valid = dedup
+    if n_refs == 1 or len(valid) == 1:
+        refs = [(valid[0][0][1], valid[0][1])]
+        if return_scales:
+            scales = _coord_scales(np.array([_intrinsic_coords(valid[0][1])], dtype=np.float64)).tolist()
+            return refs, scales
+        return refs
+    max_lnl = -valid[0][0][0]
+    pool = [item for item in valid if (-item[0][0]) >= max_lnl - float(delta_lnL)]
+    if len(pool) < n_refs:
+        pool = valid[:min(len(valid), n_refs)]
+    coords = np.array([_intrinsic_coords(pt) for _, pt in pool], dtype=np.float64)
+    scales = _coord_scales(coords)
+    Z = coords / scales
+    target = min(n_refs, len(pool))
+    selected = [0]
+    min_d2 = np.sum((Z - Z[0]) ** 2, axis=1)
+    min_d2[0] = -1.0
+    for _ in range(1, target):
+        max_d2 = float(np.max(min_d2))
+        tol = 1e-12 * max(1.0, max_d2) + 1e-15
+        # pool is sorted by (-lnL, key), so the first index within tolerance of max_d2 is deterministic.
+        pick = next(j for j in range(len(pool)) if min_d2[j] >= max_d2 - tol)
+        selected.append(pick)
+        d2_new = np.sum((Z - Z[pick]) ** 2, axis=1)
+        min_d2 = np.minimum(min_d2, d2_new)
+        min_d2[pick] = -1.0
+    refs = [(pool[j][0][1], pool[j][1]) for j in selected]
+    if return_scales:
+        return refs, scales.tolist()
+    return refs
+
+
+def version_references(run_dir, version, n_refs=N_REFS_DEFAULT, delta_lnL=DEFAULT_DELTA_LNL, return_scales=False):
+    """Multi-reference counterpart of ``version_reference`` for rows of ``version``.
+
+    Reads completed rows of earlier versions (same first-line-per-key rule as ``version_reference``)
+    and returns up to ``n_refs`` deterministic medoid references ``[(key, point), ...]`` (empty list
+    when no earlier version has a valid row, as for version 1).
+    """
+    return select_references(_earlier_version_rows(run_dir, version), n_refs=n_refs,
+                             delta_lnL=delta_lnL, return_scales=return_scales)
+
+
+def verify_references(rows, per_version, n_refs=N_REFS_DEFAULT):
     """Check the reference each row names (``hetero_ref``) against the ledger, and count the rows of
     each version by the route their precompute took."""
+    n_refs = int(n_refs or 1)
     want, bad, routes = {}, {}, {}
     for (v, _s, _i), r in rows.items():
         if r.get("status") != "OK":
@@ -450,10 +737,20 @@ def verify_references(rows, per_version):
         count[str(r.get("precompute"))] = count.get(str(r.get("precompute")), 0) + 1
         if per_version:
             if v not in want:
-                got = _best_row(x for k, x in rows.items() if k[0] < v)
-                want[v] = None if got is None else list(got[0])
-            if r.get("hetero_ref") != want[v]:
-                bad.setdefault(str(v), dict(recorded=r.get("hetero_ref"), want=want[v]))
+                earlier = (x for k, x in rows.items() if k[0] < v)
+                if n_refs > 1:
+                    got = select_references(earlier, n_refs=n_refs)
+                    want[v] = None if not got else [list(k) for k, _ in got]
+                else:
+                    got = _best_row(earlier)
+                    want[v] = None if got is None else list(got[0])
+            rec = r.get("hetero_ref")
+            if n_refs > 1:
+                ok_ref = (rec is None) if want[v] is None else (rec in want[v])
+            else:
+                ok_ref = rec == want[v]
+            if not ok_ref:
+                bad.setdefault(str(v), dict(recorded=rec, want=want[v]))
     return dict(routes=routes, versions_wrong=bad, ok=not bad)
 
 
@@ -469,8 +766,11 @@ def worker(args):
     t0 = time.monotonic()
     try:
         check_config(cfg)
-        ref = cfg["hetero_ref_row"]
-        if ref == "version":
+        ref = cfg.get("hetero_ref_row")
+        ref_rows = cfg.get("hetero_ref_rows")
+        n_refs = int(cfg.get("hetero_n_refs") or 1)
+        use_bank = ref_rows is not None or n_refs > 1
+        if ref == "version" and not ref_rows:
             raise ValueError("a heterodyne-modes row came without its version's reference (fail-closed)")
         P = cp_._make_waveform_params(row, cfg, cp_._W_DT, cp_._W_DF)
         if P.lambda1 or P.lambda2:
@@ -481,7 +781,16 @@ def worker(args):
         if N & (N - 1):                             # as lean, or a run would mix refused rows with others
             raise ValueError(f"heterodyne-modes precompute needs a power of two samples, got {N} (fail-closed)")
         arrays = None
-        if ref is not None and not _near_equal_mass(row):
+        ev = None
+        ref_idx = None
+        if use_bank:
+            if ref_rows and not _near_equal_mass(row):
+                try:
+                    bank = _bank_for(cp_, cfg)
+                    arrays, ev, ref_idx, _ = bank.evaluate_row(row, P)
+                except (ArithmeticError, LookupError, RuntimeError, ValueError) as exc:
+                    print("[heterodyne-modes] %s: %s; this row takes lean" % (type(exc).__name__, str(exc)[:200]), flush=True)
+        elif ref is not None and not _near_equal_mass(row):
             try:
                 ev = _event_for(cp_, cfg)
                 Cp, Cn, miss = ev.coefficients(P)
@@ -502,7 +811,10 @@ def worker(args):
             if not (np.all(np.isfinite(q_t)) and np.all(np.isfinite(u)) and np.all(np.isfinite(v))):
                 return {"_error": f"Non-finite Q/U/V arrays for detector {det}"}, float(time.monotonic() - t0)
             packed[det] = (q_t, u, v, ev.epochs[det], [ev.modes[i] for i in order])
-        return dict(packed, _route="modes"), float(time.monotonic() - t0)
+        out = dict(packed, _route="modes")
+        if ref_idx is not None:
+            out["_hetero_ref_idx"] = int(ref_idx)
+        return out, float(time.monotonic() - t0)
     except Exception as exc:
         return {"_error": f"{type(exc).__name__}: {str(exc)[:200]}"}, float(time.monotonic() - t0)
 
@@ -512,3 +824,4 @@ def worker_init(event_cfg):
 
     cp_._worker_init(event_cfg)
     _EVENTS.clear()
+    _BANKS.clear()
