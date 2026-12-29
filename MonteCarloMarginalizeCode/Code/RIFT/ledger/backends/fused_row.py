@@ -18,6 +18,10 @@ engine.json.  Supported: n_cal = 1, sampled phase, time-independent U and V, the
 (with a whole-number Q pregrid) and 'sinc' stencils, and Simpson, trapezoid or bandlimited time integration.
 Bandlimited uses the same fused draw, mode and stencil kernels, then the NoLoop adaptive
 quadrature with a fused lookup kernel on both coarse and refined grids.
+
+With ``angle_proposal`` "ridge" (opt-in) a fourth kernel draws orbital phase and polarization given each
+draw's sky and inclination, from the peak of its own mode sums, instead of from the prior.  The other
+kernels then score the draw as before, and the weight carries the prior-to-proposal ratio.
 """
 from __future__ import annotations
 
@@ -421,7 +425,7 @@ class FusedRows:
         return out
 
 
-def for_backend(be, lut, rows_per_call):
+def for_backend(be, lut, rows_per_call, angle_proposal=None):
     """The FusedRows of an initialized CupyNoLoop2DSkyBackend."""
     import lal
 
@@ -435,7 +439,7 @@ def for_backend(be, lut, rows_per_call):
     return FusedRows(CudaKernels(cp), be._detectors, {d: fl._detector_geometry(d, np) for d in be._detectors}, be._event_cfg,
                      lut, be._tref, lal.GreenwichMeanSiderealTime(be._tref), tvals, be._deltaT, be._q_delta_t,
                      fl._simps_weights(rule, len(tvals), be._deltaT, np), fl.distMpcRef, fl.SINC_HALFWIDTH_DEFAULT,
-                     rows_per_call=rows_per_call, bandlimited=be._time_quadrature == "bandlimited")
+                     rows_per_call=rows_per_call, bandlimited=be._time_quadrature == "bandlimited", angle_proposal=angle_proposal)
 
 
 def integrate_row(be, key, point_row, seed, n_max, stop_rule):

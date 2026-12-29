@@ -121,13 +121,14 @@ def world():
     shutil.rmtree(d, ignore_errors=True)
 
 
-def _fused(world, interp="sinc", pregrid=1, half=0.05, rows_per_call=1, prop=None, bandlimited=False):
+def _fused(world, interp="sinc", pregrid=1, half=0.05, rows_per_call=1, prop=None, bandlimited=False, angle=None):
     cfg, lut = dict(world[0], time_interp=interp), world[1]
     tv = fl.marginalization_time_grid(half, 1.0 / SRATE, xpy=np)
     w = fl._simps_weights(fl.time_quadrature_rule("simpson", np), len(tv), 1.0 / SRATE, np)
     fr = fused_row.FusedRows(_kernels(), DETS, {d: fl._detector_geometry(d, np) for d in DETS}, cfg, lut, TREF,
                              lal.GreenwichMeanSiderealTime(TREF), tv, 1.0 / SRATE, 1.0 / SRATE / pregrid, w, fl.distMpcRef,
-                             fl.SINC_HALFWIDTH_DEFAULT, rows_per_call=rows_per_call, bandlimited=bandlimited)
+                             fl.SINC_HALFWIDTH_DEFAULT, rows_per_call=rows_per_call, bandlimited=bandlimited,
+                             angle_proposal=angle)
     prop = prop or _prop()
     fr.set_sky(prop, prop.R, prop.gmst)
     return fr
@@ -241,13 +242,14 @@ def _rows(fr, packs, seeds, n, tile=2048):
     return [fr.finish(st, n, tile) for st in fr.begin(packs, seeds, n)]
 
 
-def test_row_integral_is_the_prior_average_of_the_likelihood(world):
+@pytest.mark.parametrize("angle", [None, "ridge"])
+def test_row_integral_is_the_prior_average_of_the_likelihood(world, angle):
     """Protects: a fused row's evidence is the average of the likelihood over the isotropic prior, so
     the draws, the sky proposal's density and the row sum agree with each other.  Oracle: calibration,
     40 rows of 4096 draws against 4e5 isotropic draws of the same likelihood, within 4 standard errors;
     and E_q[p/q] = 1 with E_q[f p/q] = E_p[f] for sky and orientation functions f, as in
-    test_cupy_sky_draw_matches_numpy_density."""
-    fr = _fused(world)
+    test_cupy_sky_draw_matches_numpy_density.  The same with the ridge proposal of the angles."""
+    fr = _fused(world, angle=angle)
     pk = _weaker(_packed(3), 0.35)                  # weak enough for prior draws to integrate
     flat = np.concatenate([_given(fr, pk, _angles(100000, 100 + i)) for i in range(4)])
     L = np.where(np.isfinite(flat), np.exp(flat), 0.0)
@@ -261,7 +263,8 @@ def test_row_integral_is_the_prior_average_of_the_likelihood(world):
     ra, dec, phi, incl, psi = fr.k.host(ang).T
     prop = fr._sky_of
     th, ph = T.equatorial_to_network(ra, dec, prop.R, prop.gmst)
-    assert np.max(np.abs(-math.log(4 * math.pi) - prop.log_q(np.cos(th), ph) - lpq[0])) < 1e-9
+    if angle is None:
+        assert np.max(np.abs(-math.log(4 * math.pi) - prop.log_q(np.cos(th), ph) - lpq[0])) < 1e-9
     w = np.exp(lpq[0])
     for f, mean in ((1.0, 1.0), (np.sin(ph), 0.0), (np.cos(ph), 0.0), (np.cos(th), 0.0), ((ph < np.pi) * 1.0, 0.5),
                     (np.cos(incl), 0.0), (np.sin(phi), 0.0), (np.sin(2 * psi), 0.0), (np.cos(2 * psi) * np.cos(ph), 0.0)):
@@ -269,12 +272,13 @@ def test_row_integral_is_the_prior_average_of_the_likelihood(world):
         assert abs(x.mean() - mean) < 4.0 * x.std() / math.sqrt(len(x)), mean
 
 
-def test_a_row_does_not_depend_on_the_rows_beside_it(world):
+@pytest.mark.parametrize("angle", [None, "ridge"])
+def test_a_row_does_not_depend_on_the_rows_beside_it(world, angle):
     """Protects: a row is fixed by its seed, its point and its draw count: the rows of a call, their
     number and order, the pieces it was evaluated in, and rows evaluated ahead change no bit, so replay
     of one key reproduces a row made in a batch; and rows of different keys use different draws.
     Oracle: metamorphic, bit for bit against the row evaluated alone."""
-    fr = _fused(world)
+    fr = _fused(world, angle=angle)
     packs, seeds, n = [_packed(s) for s in range(5)], [11, 12, 13, 14, 15], 4096
     alone = [_rows(fr, [p], [s], n)[0] for p, s in zip(packs, seeds)]
     assert _rows(fr, packs, seeds, n) == alone
@@ -286,9 +290,60 @@ def test_a_row_does_not_depend_on_the_rows_beside_it(world):
     finally:
         fused_row.MAX_DRAWS_PER_CALL, fused_row.MIX_BYTES = old
     # draws: the same key repeats them, another key shares none
-    a = [fr.k.host(fr.evaluate(fr.upload(packs[:2]), sd, 0, 512)[2]).reshape(2, 512, 5) for sd in ([11, 12], [12, 11])]
+    # (the ridge proposal of the angles reads the point too, so there the points change places with the keys)
+    a = [fr.k.host(fr.evaluate(fr.upload(packs[:2][::s if angle else 1]), sd, 0, 512)[2]).reshape(2, 512, 5)
+         for s, sd in ((1, [11, 12]), (-1, [12, 11]))]
     assert np.array_equal(a[0][0], a[1][1]) and np.array_equal(a[0][1], a[1][0])
     assert not np.isin(a[0][0], a[0][1]).any()
+
+
+def _angle_draws(fr, pk, point, n, seed=3):
+    """n draws of the ridge proposal at one (ra, dec, incl): their angles (n, 5) and ln p/q."""
+    xp, up = fr.xp, fr.upload([pk])
+    fr.evaluate(up, [1], 0, 1)                      # sets the run's mode count
+    ang, lw = xp.asarray(np.tile([point[0], point[1], 0.0, point[2], 0.0], (n, 1))), xp.zeros(n)
+    fr._draw_angles(xp.asarray(fr.run.view(np.uint8)), up, xp.asarray(np.array([seed], dtype=np.uint64)), n, n, 0, ang, lw)
+    return fr.k.host(ang), fr.k.host(lw)
+
+
+@pytest.mark.parametrize("scale,modes,incl,floor", [(1.0, None, 0.6, 0.4), (3.0, None, 2.5, 0.3), (1.0, None, math.pi / 2, 0.3),
+                                                    (3.0, [(2, -2), (2, 2)], math.pi / 2, 0.12),     # limited by ANGLE_NODES: 0.42 with 128
+                                                    (0.0, None, 0.6, 0.5)])
+def test_ridge_proposal_integrates_the_angles(world, scale, modes, incl, floor):
+    """Protects: at one sky position and inclination the ridge proposal's draws and densities give the
+    integral of the likelihood over phase and polarization, whatever the SNR, the mode content and the
+    viewing angle (at pi/2 the self term swings with psi), and place most draws where it is large.
+    Oracle: reference (a 256 x 256 periodic grid of the same likelihood, which its band limit
+    resolves) within 5 standard errors, and an effective-sample fraction above ``floor``; without
+    data (scale 0) the likelihood is flat.  A proposal with the wrong sign of either angle has a fraction near zero."""
+    fr, pk = _fused(world, interp="cubic", angle="ridge"), _weaker(_packed(3), scale)
+    if modes:
+        at = [MODES.index(lm) for lm in modes]
+        pk = {d: (np.ascontiguousarray(v[0][:, at]), np.ascontiguousarray(v[1][np.ix_(at, at)]),
+                  np.ascontiguousarray(v[2][np.ix_(at, at)]), v[3], modes) for d, v in pk.items()}
+    n, m = 20000, 256
+    ang, lw = _angle_draws(fr, pk, (1.1, 0.4, incl), n)
+    assert np.all((ang[:, 2] >= 0) & (ang[:, 2] < 2 * np.pi) & (ang[:, 4] >= 0) & (ang[:, 4] < np.pi))
+    assert np.isfinite(lw).all() and lw.max() < math.log(10.0) + 1e-9       # a tenth of the draws is uniform
+    assert abs(np.mean(np.exp(lw)) - 1.0) < 5.0 * np.std(np.exp(lw)) / math.sqrt(n) + 1e-12
+    phi, psi = (x.ravel() for x in np.meshgrid(2 * np.pi * np.arange(m) / m, np.pi * np.arange(m) / m))
+    grid = _given(fr, pk, np.stack([np.full(m * m, 1.1), np.full(m * m, 0.4), phi, np.full(m * m, incl), psi], axis=1))
+    lnL = _given(fr, pk, ang)
+    top = grid[np.isfinite(grid)].max()
+    want = np.where(np.isfinite(grid), np.exp(grid - top), 0.0).mean()
+    w = np.where(np.isfinite(lnL), np.exp(lnL + lw - top), 0.0)
+    assert abs(w.mean() - want) < 5.0 * w.std() / math.sqrt(n) + 1e-12 * want
+    assert w.sum() ** 2 / (w ** 2).sum() / n > floor
+
+
+def test_ridge_proposal_outside_the_data(world):
+    """Protects: a draw whose arrival times leave the Q buffer still gets angles and a finite weight.
+    Oracle: the prior, which is what the proposal must fall back to without any sample."""
+    fr = _fused(world, interp="cubic", angle="ridge")
+    pk = {d: (*v[:3], v[3] + 10.0, v[4]) for d, v in _packed(3).items()}
+    ang, lw = _angle_draws(fr, pk, (1.1, 0.4, 0.6), 4000)
+    assert np.isfinite(ang).all() and np.isfinite(lw).all()
+    assert abs(np.mean(np.exp(lw)) - 1.0) < 0.1
 
 
 class _Pool:

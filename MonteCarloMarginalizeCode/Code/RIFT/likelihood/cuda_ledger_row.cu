@@ -382,6 +382,7 @@ FN double lnL_one(const Run *P, int tid, int nt, double *sh, const double *wt, c
 #define NBLOCK_ 3                                    /* uniforms: blocks 4 to 6 of the draw's counter */
 #define WIDE_ 3.0
 #define PWIDE_ 0.15
+#define NSCAN_ 16                                    /* phases of the time search: at most nf */
 
 FN double reduce_sum(int tid, int nt, double *red, double v) {
   red[tid] = v;
@@ -531,20 +532,27 @@ FN void angles_one(const Run *P, int tid, int nt, double *sh, u64 key, u32 i, co
     }
     rA[h] = sa; rB[h] = sb;
   }
-  /* the time with the largest s.M^-1 s, averaged over phi with the mean self term, on every scan-th sample */
-  const double a0 = rA[2 * mmax].x;
-  const cplx b0 = rB[2 * mmax];
+  /* the time where s.M^-1 s, at the best of NSCAN_ phases, peaks, on every scan-th sample of the window.  Cf and
+     rk hold the phases' e^{i m phi} and M^-1 meanwhile. */
+  for (int j = tid; j < NSCAN_; j += nt) {
+    cplx ph[2 * 8 + 1];
+    phases(2 * mmax, TWOPI_ * j / NSCAN_, ph);
+    const cplx a = fourier(rA, 2 * mmax, ph), b = fourier(rB, 2 * mmax, ph);
+    const double det = a.x * a.x * (1.0 + 2e-9) - b.x * b.x - b.y * b.y, id = (det > 0.0 && a.x > 0.0) ? 1.0 / det : 0.0;
+    rk[3 * j] = a.x * id; rk[3 * j + 1] = b.x * id; rk[3 * j + 2] = b.y * id;
+    for (int m = 0; m <= mmax; ++m) Cf[j * nm + m] = ph[m];
+  }
+  BARRIER;
   double best = -INFINITY;
   int at = 0;
   for (int it = tid; it * scan < P->npts; it += nt) {
     cplx C[2 * 8 + 1];
-    double p = 0.0;
     mode_sum(P, dl, F, pos, ylm_m, Q, nq, it * scan, 0, mmax, C);
-    for (int m = 0; m < nm; ++m) {
-      const cplx c = C[m], g = C[nm - 1 - m];
-      p += a0 * (c.x * c.x + c.y * c.y) - b0.x * (c.x * g.x - c.y * g.y) + b0.y * (c.x * g.y + c.y * g.x);
+    for (int j = 0; j < NSCAN_; ++j) {
+      const cplx S = fourier(C, mmax, Cf + j * nm);
+      const double v = rk[3 * j] * (S.x * S.x + S.y * S.y) - rk[3 * j + 1] * (S.x * S.x - S.y * S.y) + 2.0 * rk[3 * j + 2] * S.x * S.y;
+      if (v > best) { best = v; at = it * scan; }
     }
-    if (p > best) { best = p; at = it * scan; }
   }
   at = reduce_argmax(tid, nt, red, &best, at);
   for (int k = tid; k < nf; k += nt) mode_sum(P, dl, F, pos, ylm_m, Q, nq, at - nf / 2 + k, 1, mmax, Cf + k * nm);
