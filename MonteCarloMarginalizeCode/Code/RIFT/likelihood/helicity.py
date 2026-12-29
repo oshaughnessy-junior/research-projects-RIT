@@ -129,7 +129,7 @@ def precompute(event_time_geo, t_window, P, data_dict, psd_dict, Lmax, fMax,
             key = next(iter(modes))
             data = data_dict[det]
             shift = _window_shift(event_time_geo, t_window, params, data, det,
-                                  modes[key])
+                                  selected[key])
             band = (psd_dict[det], params.fmin, fMax, .5 / params.deltaT)
             u[det] = fl.ComputeModeCrossTermIP(
                 selected, selected, *band, params.deltaF, verbose=False,
