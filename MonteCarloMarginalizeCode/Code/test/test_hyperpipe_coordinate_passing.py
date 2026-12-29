@@ -200,6 +200,29 @@ def test_reflection_keeps_all_points_in_range(work, extra):
     assert out["x"].min() >= 2.5 and out["x"].max() <= 3.5
 
 
+@pytest.mark.parametrize("factor", [1, 3])
+def test_one_parameter_puff_is_per_row_and_scaled(work, factor):
+    """One --parameter: every row got the same shift, and --puff-factor was ignored."""
+    tmp, _, grid = work
+    proc = _run(tmp, PUFF, ["--inj-file", grid, "--inj-file-out", "out.dat", "--parameter", "x",
+                            "--puff-factor", str(factor)])
+    assert proc.returncode == 0, proc.stdout[-2000:]
+    before = np.genfromtxt(grid, names=True)
+    shift = _out(tmp)["x"] - before["x"]
+    assert abs(np.std(shift) / (factor * np.std(before["x"])) - 1) < 0.06   # 4000 rows: 1.1% scatter
+    assert abs(np.mean(shift)) < 0.1 * np.std(shift)
+
+
+def test_one_parameter_puff_reflects(work):
+    tmp, _, grid = work
+    proc = _run(tmp, PUFF, ["--inj-file", grid, "--inj-file-out", "out.dat", "--parameter", "x",
+                            "--puff-factor", "3", "--parameter-range", "x:[2.5,3.5]",
+                            "--reflect-parameter", "x"])
+    assert proc.returncode == 0, proc.stdout[-2000:]
+    x = _out(tmp)["x"]
+    assert len(x) == 4000 and x.min() >= 2.5 and x.max() <= 3.5
+
+
 def test_named_range_overrides_hyperpipe_positional_range(work):
     """hyperpipe emits a positional downselect; a user's named range for the same name wins."""
     tmp, _, grid = work

@@ -902,7 +902,7 @@ class WaveformModeCatalog:
           if mode[0] <= Lmax:
             # Copy into a new LIGO time series object
             wfmTS = lal.CreateCOMPLEX16TimeSeries("h", lal.LIGOTimeGPS(0.), 0., deltaT, lalsimutils.lsu_DimensionlessUnit, npts)
-            wfmTS.data.data *=0;  # init - a sanity check
+            wfmTS.data.data = np.zeros(npts, dtype=complex)  # NOT *=0: the new buffer can hold NaN (#488)
 
 
             # Option 1: Use the surrogate functions themselves
