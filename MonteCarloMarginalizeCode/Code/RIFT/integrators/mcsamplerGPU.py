@@ -20,7 +20,7 @@ import os
 
 from RIFT.misc.cupy_probe import probe_cupy as _probe_cupy
 
-_cupy_probe = _probe_cupy("mcsamplerGPU", need_special=True, special_fallback=special)
+_cupy_probe = _probe_cupy("mcsamplerGPU", need_special=True, special_fallback=special, require_special_import=True)
 cupy_probe_status = _cupy_probe.status
 cupy_probe_error = _cupy_probe.error
 xpy_default = _cupy_probe.xpy

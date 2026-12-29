@@ -8,7 +8,14 @@ from RIFT.precision import RiftFloat  # platform-portable replacement for np.flo
 
 from RIFT.misc.cupy_probe import probe_cupy as _probe_cupy
 
-_cupy_probe = _probe_cupy("mcsamplerEnsemble", need_special=True, special_fallback=None, quiet=True)
+_cupy_probe = _probe_cupy(
+    "mcsamplerEnsemble",
+    need_special=True,
+    special_fallback=None,
+    require_special_import=True,
+    require_special_logsumexp=False,
+    quiet=True,
+)
 cupy_probe_status = _cupy_probe.status
 cupy_probe_error = _cupy_probe.error
 xpy_default = _cupy_probe.xpy

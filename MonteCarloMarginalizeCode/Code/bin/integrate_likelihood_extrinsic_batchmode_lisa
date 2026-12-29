@@ -26,6 +26,7 @@ import os
 print("###########################################################################################")
 print("# Loading packages and samplers")
 print("###########################################################################################")
+from RIFT.misc.cupy_probe import mark_probe_failed as _mark_cupy_probe_failed
 from RIFT.misc.cupy_probe import probe_cupy as _probe_cupy
 
 _cupy_probe = _probe_cupy("")
@@ -52,6 +53,7 @@ if cupy_success:
         print( "  - low cupy memory - ")
   except Exception as _exc:
     print(f" cupy unavailable (device query): {_exc!r} (falling back to numpy)")
+    _mark_cupy_probe_failed(cupy, repr(_exc))
     del cupy
     cupy_probe_status = "error"
     cupy_probe_error = repr(_exc)
@@ -477,7 +479,9 @@ if opts.gpu and xpy_default is numpy:
     if opts.force_xpy:
         opts.gpu=True
 
-print(" ILE array backend: {}".format("cupy" if (opts.gpu and xpy_default is not numpy) else "numpy"))
+print(" ILE array backend: {}".format(
+    "cupy" if (opts.time_marginalization and opts.vectorized and opts.gpu and xpy_default is not numpy) else "numpy"
+))
 
 manual_avoid_overflow_logarithm=opts.manual_logarithm_offset
 manual_avoid_overflow_logarithm_default =  manual_avoid_overflow_logarithm

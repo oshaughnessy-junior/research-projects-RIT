@@ -79,6 +79,7 @@ def _run_data_free_early_exit():
 
 
 _run_data_free_early_exit()
+from RIFT.misc.cupy_probe import mark_probe_failed as _mark_cupy_probe_failed
 from RIFT.misc.cupy_probe import probe_cupy as _probe_cupy
 
 _cupy_probe = _probe_cupy("")
@@ -105,6 +106,7 @@ if cupy_success:
         print( "  - low cupy memory - ")
   except Exception as _exc:
     print(f" cupy unavailable (device query): {_exc!r} (falling back to numpy)")
+    _mark_cupy_probe_failed(cupy, repr(_exc))
     del cupy
     cupy_probe_status = "error"
     cupy_probe_error = repr(_exc)
@@ -1130,7 +1132,17 @@ if opts.internal_ile_inner_product == "td-gs" and not opts.gpu:
     opts.gpu = True
     opts.force_xpy = True
 
-_ile_array_backend = "cupy" if (opts.gpu and xpy_default is not numpy) else "numpy"
+_ile_array_backend = (
+    "cupy"
+    if (
+        not opts.zero_likelihood
+        and opts.time_marginalization
+        and opts.vectorized
+        and (opts.gpu or opts.rotation_slow or opts.freqresponse)
+        and xpy_default is not numpy
+    )
+    else "numpy"
+)
 print(" ILE array backend: {}".format(_ile_array_backend))
 
 # ---------------------------------------------------------------------------------------
@@ -6702,6 +6714,7 @@ def analyze_event(P_list, indx_event, data_dict, psd_dict, fmax, opts,inv_spec_t
                        "indx_event": int(indx_event),
                        "sampler_method": opts.sampler_method,
                        "backend": _ile_array_backend,
+                       "sampler_backend": "cupy" if getattr(sampler, "xpy", numpy) is not numpy else "numpy",
                        "collapsed": bool(dict_return.get('live_volume_collapsed', False)),
                        "collapse_reason": dict_return.get('collapse_reason', ''),
                        "lnL": float(log_res + manual_avoid_overflow_logarithm),
