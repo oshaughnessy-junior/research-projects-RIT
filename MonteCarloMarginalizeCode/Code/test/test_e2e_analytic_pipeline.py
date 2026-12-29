@@ -689,12 +689,11 @@ def test_the_gpu_flags_do_not_decide_the_backend(event, gpu_slot):
 #                 read from the driver's own output (`_assert_ran`)
 #   DEFECT        the driver accepts the pair and mishandles it
 #   limit         documented in --help: the option has no effect there
-#   undecided     what the pair should do is a definition nobody has made; only the present
-#                 behaviour is recorded
+#   unmaintained  the option is kept for debugging only; the present behaviour is recorded
 #   refused       nonzero exit naming the options.  Every refused pair is already tested
 #                 elsewhere, so none is repeated here; the table says where
 #
-# DEFECT, limit and undecided rows assert the present behaviour, and go red when it changes.
+# DEFECT, limit and unmaintained rows assert the present behaviour, and go red when it changes.
 #
 #   pair                                               outcome      where
 #   zero-likelihood  x factor                          honoured     sections 2 and 3

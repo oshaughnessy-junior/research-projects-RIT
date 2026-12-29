@@ -163,7 +163,7 @@ optp.add_option("--nr-perturbative-extraction",default=False,action='store_true'
 optp.add_option("--nr-use-provided-strain",default=False,action='store_true')
 optp.add_option("--no-memory",default=False,action='store_true', help="At present, turns off m=0 modes. Use with EXTREME caution only if requested by model developer")
 optp.add_option("--use-external-EOB",default=False,action='store_true')
-optp.add_option("--maximize-only",default=False, action='store_true',help="NOT ACTIVELY MAINTAINED: debugging only.  After integrating, look for the single best fitting point with the scalar likelihood (one event, without --vectorized or --distance-marginalization)")
+optp.add_option("--maximize-only",default=False, action='store_true',help="NOT ACTIVELY MAINTAINED: debugging only.  After integrating, look for the single best fitting point with the scalar likelihood (one event; not with --vectorized, distance or psi marginalization, or the cosine samplers)")
 optp.add_option("--dump-lnL-time-series",default=False, action='store_true',help="(requires --sim-xml) Dump lnL(t) at the injected parameters")
 optp.add_option("-a", "--approximant", default="TaylorT4", help="Waveform family to use for templates. Any approximant implemented in LALSimulation is valid.")
 optp.add_option("-A", "--amp-order", type=int, default=0, help="Include amplitude corrections in template waveforms up to this e.g. (e.g. 5 <==> 2.5PN), default is Newtonian order.")
