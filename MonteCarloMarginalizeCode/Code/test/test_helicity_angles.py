@@ -84,3 +84,37 @@ def test_invalid_parameters(args):
         draw_angles(np.random.default_rng(0), 2, *args)
     with pytest.raises(ValueError):
         log_angle_density(0., 0., *args)
+
+
+@pytest.mark.parametrize("sign", [-1, 1])
+def test_joint_angle_sampler(sign):
+    from RIFT.likelihood.helicity_angles import JointAngles
+    n = 32
+    phi, psi = np.meshgrid(2*np.pi*np.arange(n)/n, np.pi*np.arange(n)/n)
+    field = 5*np.cos(2*(phi+sign*psi)-.01) + 1.7*np.cos(phi+4*psi)
+    model = JointAngles(field,sign)
+    expected = np.exp(field)/np.exp(field).mean()
+    np.testing.assert_allclose(np.exp(-model.log_ratio(phi,psi)),.1+.9*expected,
+                               atol=1.e-12,rtol=0)
+    x,y,w = model.draw(np.random.default_rng(42),100000)
+    assert np.all((0<=x)&(x<2*np.pi)&(0<=y)&(y<np.pi))
+    # The first orbital harmonic of the nodal weights is damped by the
+    # Fourier transform of the triangular kernel.
+    target = .9*np.mean(expected*np.exp(1j*(phi+4*psi)))*np.sinc((1-4*sign)/n)**2*np.sinc(2/n)**2
+    assert abs(np.mean(np.exp(1j*(x+4*y)))-target) < .012
+    assert abs(np.mean(np.exp(w))-1) < .025
+    with pytest.raises(ValueError):
+        JointAngles(field,sign,0)
+
+
+def test_refine_grid():
+    from RIFT.likelihood.helicity_angles import refine_log_grid
+    def table(a,b):
+        u = 2*np.pi*np.arange(a)[:,None]/a
+        p = 2*np.pi*np.arange(b)/b
+        return 700*np.sin(8*p-2*u) - 6*np.cos(3*p+u) + np.sin(2*p) - 600
+    for n in [17,20]:
+        np.testing.assert_allclose(refine_log_grid(table(5,n),4,96),
+                                   table(96,96),rtol=0,atol=2.e-11)
+    with pytest.raises(ValueError):
+        refine_log_grid(table(5,16),4,96)

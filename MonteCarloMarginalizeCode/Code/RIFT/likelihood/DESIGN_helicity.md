@@ -85,3 +85,23 @@ with independent LAL polarizations, and compare the reconstructed NoLoop
 time series and time integral with the usual precompute for precessing
 IMRPhenomXPHM. A negative control drops the mixed norm. The precessing
 tests include pruning and inverse spectrum truncation.
+
+## Joint angular proposal
+
+A single circular peak can miss secondary structure. At fixed time,
+distance, inclination and sky, evaluate the unmarginalized coherent log
+likelihood on a periodic grid in (2 psi, phi). For fixed L-frame modes up
+to L the maximum harmonic indices are 2 and 2L. The quadratic term sets
+both limits. Thus 5 by (4L+1) nodes suffice for Fourier reconstruction
+with refine_log_grid. Validate that identity against direct off-grid
+evaluations for each new model. A log of an integral generally loses
+this property.
+
+JointAngles shears a dense square table into the dominant chart and
+draws from its piecewise bilinear density plus uniform coverage. Each
+nodal basis is a product of triangular kernels. Draw a node according
+to its normalized weight, add independent triangular noise, then invert
+the chart. The returned correction evaluates all four neighboring kernels
+and the uniform part. This proposal stays valid for an approximate table
+when the final draws use direct coherent scores. A dense table per time
+and distance is expensive. Measure end-to-end cost before deployment.
