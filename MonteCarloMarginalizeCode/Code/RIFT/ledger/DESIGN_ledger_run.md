@@ -223,33 +223,35 @@ point then stops the worker at that row and is charged to it. A failure of the d
 memory that is still there at the retry is charged to the first row of the call, whichever row
 met it, and so is a worker killed inside a call.
 
-### Phase and polarization proposal (experimental, opt-in)
+### Orientation proposal (experimental, opt-in)
 
-`--resident-angle-proposal ridge`, with the fused integrator, draws orbital phase $\phi$ and
-polarization $\psi$ given each draw's sky and inclination. By default both come from the
-prior, and few of those draws land on the likelihood's narrow ridge.
+`--resident-angle-proposal ridge`, with the fused integrator, draws inclination $\iota$, orbital
+phase $\phi$ and polarization $\psi$ given each draw's sky position. By default all three come
+from the prior, and few of those draws land where the likelihood is large.
 
-At fixed $\phi$ and time let $y$ be the point of the plane at angle $2\psi$ and radius
+At fixed $\iota$, $\phi$ and time let $y$ be the point of the plane at angle $2\psi$ and radius
 $x = d_{ref}/d$. The likelihood is $\exp(s\cdot y - y\cdot M y/2)$: $s$ comes from the mode sum
 over detectors and $M$ from U and V. With the distance integrated out, $2\psi$ follows the
 angle of a normal vector with mean $M^{-1}s$ and covariance $M^{-1}$, whose density has a
-closed form. The kernel `draw_angles` then
+closed form. The kernel `draw_angles`
 
-1. finds the peak time on a 1 ms grid, and forms the mode sums at 16 time samples around it;
-2. weights 64 nodes in $\phi$ by the integrals of those Gaussians, and draws $\phi$ from the
-   piecewise linear density;
-3. draws $2\psi$ from the mixture of the 16 angle distributions at that $\phi$.
+1. finds the peak time on a 1 ms grid, over 6 inclinations and 8 phases, and forms the mode
+   sums at 16 time samples around it. Intermediate inclinations matter: a precessing source
+   seen nearly edge-on can peak at another time in the edge-on and face-on views;
+2. weights 64 nodes in $\cos\iota$ by the integrals of those Gaussians over phase and time, and
+   draws $\cos\iota$ from the piecewise linear density;
+3. does the same for 64 nodes in $\phi$ at that $\iota$;
+4. draws $2\psi$ from the mixture of the 16 angle distributions at that $\iota$ and $\phi$.
 
-One draw in ten comes from the prior, so the proposal covers all angles. The other kernels
-score every draw as before, and its weight carries the full mixture's prior-to-proposal
-ratio. An approximation in steps 1 to 3 therefore costs effective samples and does not
-bias the row. The proposal uses only the draw's own numbers, so a row keeps the same bits
-whatever rows share the call.
+One draw in ten comes from the prior, so the proposal covers all orientations and no weight
+exceeds ten times the prior's. The other kernels score every draw as before, and its weight
+carries the full mixture's prior-to-proposal ratio. An approximation in steps 1 to 3 therefore
+costs effective samples and does not bias the row, which is why the proposal works in single
+precision. It uses only the draw's own numbers, so a row keeps the same bits whatever rows
+share the call.
 
-The same angular structure is described for a CPU table in
-`RIFT/likelihood/DESIGN_helicity.md`. This kernel needs no two-dimensional table. The sky
-proposal's pilot still draws the angles from the prior. The option is an engine setting and
-changes the rows.
+`RIFT/likelihood/DESIGN_helicity.md` describes the same angular structure for a CPU table in
+two angles. The option is an engine setting and changes the rows.
 
 ### Heterodyned precompute (experimental)
 

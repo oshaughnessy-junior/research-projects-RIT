@@ -121,12 +121,13 @@ def world():
     shutil.rmtree(d, ignore_errors=True)
 
 
-def _fused(world, interp="sinc", pregrid=1, half=0.05, rows_per_call=1, prop=None, bandlimited=False, angle=None):
+def _fused(world, interp="sinc", pregrid=1, half=0.05, rows_per_call=1, prop=None, bandlimited=False, angle=None,
+           dets=DETS, srate=SRATE):
     cfg, lut = dict(world[0], time_interp=interp), world[1]
-    tv = fl.marginalization_time_grid(half, 1.0 / SRATE, xpy=np)
-    w = fl._simps_weights(fl.time_quadrature_rule("simpson", np), len(tv), 1.0 / SRATE, np)
-    fr = fused_row.FusedRows(_kernels(), DETS, {d: fl._detector_geometry(d, np) for d in DETS}, cfg, lut, TREF,
-                             lal.GreenwichMeanSiderealTime(TREF), tv, 1.0 / SRATE, 1.0 / SRATE / pregrid, w, fl.distMpcRef,
+    tv = fl.marginalization_time_grid(half, 1.0 / srate, xpy=np)
+    w = fl._simps_weights(fl.time_quadrature_rule("simpson", np), len(tv), 1.0 / srate, np)
+    fr = fused_row.FusedRows(_kernels(), dets, {d: fl._detector_geometry(d, np) for d in dets}, cfg, lut, TREF,
+                             lal.GreenwichMeanSiderealTime(TREF), tv, 1.0 / srate, 1.0 / srate / pregrid, w, fl.distMpcRef,
                              fl.SINC_HALFWIDTH_DEFAULT, rows_per_call=rows_per_call, bandlimited=bandlimited,
                              angle_proposal=angle)
     prop = prop or _prop()
@@ -347,6 +348,45 @@ def test_ridge_proposal_integrates_the_orientation(world, scale, modes, floor):
     print("scale", scale, "SNR", math.sqrt(2 * max(top, 0.0)), "fraction", w.sum() ** 2 / (w ** 2).sum() / n, "ratio", w.mean() / want, "+-", w.std() / math.sqrt(n) / want)
     assert abs(w.mean() - want) < 5.0 * w.std() / math.sqrt(n) + 1e-6 * want
     assert w.sum() ** 2 / (w ** 2).sum() / n > floor
+
+
+def test_ridge_proposal_finds_an_inclined_precessing_signal(world):
+    """Protects: the search for the peak time looks at intermediate inclinations.  A precessing signal seen
+    at 1.45 rad peaks at another time in the face-on and the edge-on views, and a search over those views alone gave a
+    fraction near zero.  Oracle: calibration, the effective-sample fraction at the signal's own sky."""
+    import lalsimulation as lalsim
+    import RIFT.lalsimutils as lsu
+
+    P = lsu.ChooseWaveformParams(m1=36.0 * lal.MSUN_SI, m2=20.0 * lal.MSUN_SI)
+    P.s1x, P.s1y, P.s1z, P.s2x, P.s2y, P.s2z = 0.5, 0.2, 0.1, 0.0, 0.3, -0.1
+    P.incl, P.phiref, P.psi, P.phi, P.theta = 1.45, 0.7, 1.1, 1.95, -1.27
+    P.approx, P.radec, P.dist = lalsim.IMRPhenomXPHM, True, 1e9 * lal.PC_SI
+    P.fmin = P.fref = 20.0
+    P.tref, P.deltaT, P.deltaF, srate = TREF, 1.0 / 2048, 0.25, 2048.0
+    psd, dets, data = lalsim.SimNoisePSDaLIGOZeroDetHighPower, ("H1", "L1"), {}
+    ip = lsu.ComplexIP(20.0, 900.0, srate / 2, P.deltaF, psd, True, False, 0.0)
+    for scale in (1.0, None):                       # the second pass at the distance of SNR 24
+        if scale is None:
+            P.dist *= math.sqrt(sum(ip.norm(x) ** 2 for x in data.values())) / 24.0
+        for P.detector in dets:
+            data[P.detector] = lsu.non_herm_hoff(P)
+    T0 = P.manual_copy()
+    T0.radec, T0.dist = False, fl.distMpcRef * 1e6 * lal.PC_SI
+    T0.incl = T0.phiref = T0.psi = T0.theta = T0.phi = 0.0
+    interp, U, V, rho, _, _ = fl.PrecomputeLikelihoodTerms(TREF, 0.1, T0, data, {d: psd for d in dets}, 4, 900.0, True, False, 0.0,
+                                                           verbose=False, quiet=True, skip_interpolation=True)
+    pk = {}
+    for d in dets:
+        lms, _, _, u, v, q, _, epoch = fl.PackLikelihoodDataStructuresAsArrays(list(rho[d]), interp[d], rho[d], U[d], V[d])
+        pk[d] = (np.ascontiguousarray(np.asarray(q, complex).T), np.ascontiguousarray(np.asarray(u, complex)),
+                 np.ascontiguousarray(np.asarray(v, complex)), float(epoch), [tuple(int(x) for x in lm) for lm in lms])
+    fr = _fused(world, interp="cubic", angle="ridge", dets=dets, srate=srate)
+    n = 4000
+    ang, lw = _angle_draws(fr, pk, (1.95, -1.27), n)
+    t = _given(fr, pk, ang) + lw
+    w = np.exp(np.where(np.isfinite(t), t, -np.inf) - t[np.isfinite(t)].max())
+    print("inclined precessing: fraction", w.sum() ** 2 / (w ** 2).sum() / n)
+    assert w.sum() ** 2 / (w ** 2).sum() / n > 0.3
 
 
 def test_ridge_proposal_outside_the_data(world):

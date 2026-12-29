@@ -252,9 +252,9 @@ def parse():
                     help="with --resident-integrator fused: lease rows evaluated in one GPU call; a row has the "
                          "same bits for any value (default 1)")
     ap.add_argument("--resident-angle-proposal", choices=["ridge"],
-                    help="EXPERIMENTAL, with --resident-integrator fused: 'ridge' draws orbital phase and polarization "
-                         "near the likelihood's peak at each draw's sky and inclination, not from the prior: the same "
-                         "integral from fewer draws, so it changes the rows (default: from the prior)")
+                    help="EXPERIMENTAL, with --resident-integrator fused: 'ridge' draws inclination, orbital phase and "
+                         "polarization near the likelihood's peak at each draw's sky position, not from the prior: the "
+                         "same integral from fewer draws, so it changes the rows (default: from the prior)")
     ap.add_argument("--replay-keys", type=int, default=64)
     ap.add_argument("--final-dir", help="final: the final stage's run directory (made at the first call)")
     ap.add_argument("--target-n-eff", type=float, help="final: the n_eff the extended frozen round must reach")

@@ -153,8 +153,8 @@ def cupy_settings(meta: dict[str, Any] | None, first_start: bool = False) -> dic
     It changes the rows.  fused_rows (default 1) is how many lease rows one call evaluates; a row
     has the same bits for any value.
 
-    angle_proposal: None draws orbital phase and polarization from their prior.  "ridge" (integrator
-    "fused" only) draws them from the likelihood's own ridge at each draw's sky and inclination, with
+    angle_proposal: None draws inclination, orbital phase and polarization from their prior.  "ridge"
+    (integrator "fused" only) draws them near the likelihood's peak at each draw's sky position, with
     10% prior draws, and corrects by the density.  It changes the rows."""
     meta = meta or {}
     val = meta.get("cupy_tile") if meta.get("cupy_tile") is not None else CUPY_DEFAULTS["cupy_tile"]

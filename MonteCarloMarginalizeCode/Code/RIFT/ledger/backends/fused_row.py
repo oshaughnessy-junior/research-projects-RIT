@@ -19,8 +19,8 @@ engine.json.  Supported: n_cal = 1, sampled phase, time-independent U and V, the
 Bandlimited uses the same fused draw, mode and stencil kernels, then the NoLoop adaptive
 quadrature with a fused lookup kernel on both coarse and refined grids.
 
-With ``angle_proposal`` "ridge" (opt-in) a fourth kernel draws orbital phase and polarization given each
-draw's sky and inclination, from the peak of its own mode sums, instead of from the prior.  The other
+With ``angle_proposal`` "ridge" (opt-in) a fourth kernel draws inclination, orbital phase and polarization
+given each draw's sky, from the peak of its own mode sums, instead of from the prior.  The other
 kernels then score the draw as before, and the weight carries the prior-to-proposal ratio.
 """
 from __future__ import annotations
@@ -241,8 +241,7 @@ class FusedRows:
         self.k.setup(tot, P, np.int32(nrow), np.int32(n), np.int32(i0), np.int32(angles is not None), sky, R,
                      keys, self._det, up["dt"], *ylm, up["U"], up["V"], ang, buf[0], buf[1], first, frac, A)
         if angles is None and self._angle_proposal:
-            # The sky and inclination are drawn; now the phase and polarization given them, and the
-            # setup again at the angles of the finished draws.
+            # The sky is drawn; now the orientation given it, and the setup again for the finished draws.
             self._draw_angles(P, up, keys, tot, n, i0, ang, buf[0])
             self.k.setup(tot, P, np.int32(nrow), np.int32(n), np.int32(i0), np.int32(1), self._det, self._det,
                          keys, self._det, up["dt"], *ylm, up["U"], up["V"], ang, xp.empty(tot), buf[1], first, frac, A)
@@ -268,7 +267,7 @@ class FusedRows:
         return got[2].reshape(nrow, n), got[0].reshape(nrow, n), ang
 
     def _draw_angles(self, P, up, keys, tot, n, i0, ang, lpq):
-        """Replace phase and polarization of the draws ``ang`` by draws of the "ridge" proposal of
+        """Replace the orientation of the draws ``ang`` by draws of the "ridge" proposal of
         cuda_ledger_row.cu, and add its log prior-to-proposal ratio to ``lpq``."""
         ylm, nlm, _ = self._ylm[up["modes"]]
         mmax = max(abs(m) for _, m in up["modes"])
