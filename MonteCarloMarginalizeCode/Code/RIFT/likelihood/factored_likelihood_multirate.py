@@ -400,20 +400,19 @@ def ComputeModeCrossTermsPieces(early, late, plan):
 # lag-interpolation matrix and the U, V gather indices are built once per job and detector.
 # ---------------------------------------------------------------------------------------------
 def _select_xpy(choice=None):
-    """numpy or cupy, chosen as factored_likelihood chooses: cupy when it imports and can allocate
-    on a device.  choice 'numpy' or 'cupy' forces one."""
+    """numpy or cupy, chosen as factored_likelihood chooses: cupy when it passes the
+    representative reduction + cuBLAS probe.  choice 'numpy' or 'cupy' forces one."""
     if choice not in (None, "numpy", "cupy"):
         raise ValueError("multirate backend must be numpy or cupy, got %r" % choice)
     if choice == "numpy":
         return np
-    try:
-        import cupy
-        cupy.zeros(1)
-        return cupy
-    except Exception:
-        if choice == "cupy":
-            raise
-        return np
+    from RIFT.misc.cupy_probe import probe_cupy
+    res = probe_cupy("factored_likelihood_multirate", quiet=True)
+    if res.ok:
+        return res.cupy
+    if choice == "cupy":
+        raise RuntimeError(f"multirate backend 'cupy' unavailable ({res.status}): {res.error}")
+    return np
 
 
 def _to_host(xp, a):

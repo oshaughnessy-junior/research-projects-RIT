@@ -14,27 +14,25 @@ from six.moves import range
 import numpy as np
 from scipy.stats import multivariate_normal,norm
 
-try:
-    import cupy
-    import cupyx.scipy.special
-    # cupy imports cleanly on GPU-less nodes (shared install, or a GPU node
-    # with CUDA_VISIBLE_DEVICES masked); probe for an actual device before
-    # selecting the GPU backend, else every cupy kernel launch dies at call
-    # time with cudaErrorNoDevice.  getDeviceCount raises CUDARuntimeError
-    # (not ImportError) in that case, hence the broad except below.
-    if cupy.cuda.runtime.getDeviceCount() == 0:
-        raise ImportError("cupy installed but no CUDA device available")
-    xpy_default = cupy
-    xpy_special_default = cupyx.scipy.special
-    identity_convert = cupy.asnumpy
-    identity_convert_togpu = cupy.asarray
-    cupy_ok = True
-except Exception:
-    xpy_default = np
-    xpy_special_default = None # scipy.special is used via scipy if needed
-    identity_convert = lambda x: x
-    identity_convert_togpu = lambda x: x
-    cupy_ok = False
+from RIFT.misc.cupy_probe import probe_cupy as _probe_cupy
+
+_cupy_probe = _probe_cupy(
+    "gaussian_mixture_model",
+    need_special=True,
+    special_fallback=None,
+    require_special_import=True,
+    require_special_logsumexp=False,
+    quiet=True,
+)
+cupy_probe_status = _cupy_probe.status
+cupy_probe_error = _cupy_probe.error
+xpy_default = _cupy_probe.xpy
+xpy_special_default = _cupy_probe.xpy_special
+identity_convert = _cupy_probe.identity_convert
+identity_convert_togpu = _cupy_probe.identity_convert_togpu
+cupy_ok = _cupy_probe.ok
+if cupy_ok:
+    cupy = _cupy_probe.cupy
 
 # 1. Try to find the legacy mvnun in known locations
 try:
