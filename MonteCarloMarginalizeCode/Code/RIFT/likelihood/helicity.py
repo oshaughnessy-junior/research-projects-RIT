@@ -10,6 +10,15 @@ import numpy as np
 from . import factored_likelihood as fl
 
 
+def _window_shift(event_time_geo, t_window, params, data, detector, mode):
+    """Return the same rounded Q-window offset used by ordinary precompute."""
+    rho_epoch = data.epoch - mode.epoch
+    t_det = fl.ComputeArrivalTimeAtDetector(
+        detector, params.phi, params.theta, event_time_geo)
+    t_shift = float(t_det) - float(t_window) - float(rho_epoch)
+    return int(t_shift / params.deltaT + 0.5)
+
+
 def _project(bank, sign):
     """Copy one frequency half of each LAL series. Exclude DC and Nyquist."""
     if sign not in (-1, 1):
@@ -120,13 +129,15 @@ def precompute(event_time_geo, t_window, P, data_dict, psd_dict, Lmax, fMax,
             key = next(iter(modes))
             data = data_dict[det]
             start = data.epoch - selected[key].epoch
-            shift = round(float(modes[key].epoch - start) / params.deltaT)
+            shift = _window_shift(event_time_geo, t_window, params, data, det,
+                                  selected[key])
             band = (psd_dict[det], params.fmin, fMax, .5 / params.deltaT)
             u[det] = fl.ComputeModeCrossTermIP(
                 selected, selected, *band, params.deltaF, verbose=False,
                 same_waveform_Q=internal_fast_precompute, **weights)
             q[det] = fl.ComputeModeIPTimeSeries(
-                selected, data, *band, shift, modes[key].data.length, **weights)
+                selected, data, *band, shift, int(2 * t_window / params.deltaT),
+                **weights)
             if any(q[det][k].epoch != modes[k].epoch for k in modes):
                 raise ValueError("projected Q time grid differs from full precompute")
         return Component(q, u)
