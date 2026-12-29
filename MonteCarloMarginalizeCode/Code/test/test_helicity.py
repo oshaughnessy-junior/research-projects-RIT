@@ -3,10 +3,23 @@ import lal
 import lalsimulation as ls
 import numpy as np
 import pytest
+from types import SimpleNamespace
 
 from RIFT import lalsimutils as lsu
 from RIFT.likelihood import factored_likelihood as fl
 from RIFT.likelihood import helicity
+
+
+def test_window_shift_matches_ordinary_precompute(monkeypatch):
+    """The projected Q uses detector arrival time, not an absolute epoch ratio."""
+    monkeypatch.setattr(
+        helicity.fl, "ComputeArrivalTimeAtDetector",
+        lambda det, phi, theta, event_time: event_time + 3.0)
+    params = SimpleNamespace(phi=.2, theta=.4, deltaT=.25)
+    data = SimpleNamespace(epoch=100.0)
+    mode = SimpleNamespace(epoch=90.0)
+    # rho_epoch=10, detector arrival=103, window edge=2 => 91/.25=364.
+    assert helicity._window_shift(100.0, 2.0, params, data, "H1", mode) == 364
 
 
 def test_frequency_sign_and_conjugate():
