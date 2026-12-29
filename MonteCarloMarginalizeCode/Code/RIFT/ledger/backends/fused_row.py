@@ -137,8 +137,15 @@ class FusedRows:
     def __init__(self, kernels, detectors, geometry, event_cfg, lut, tref, gmst_like, tvals, deltaT, q_dt, time_weights,
                  dist_mpc_ref, sinc_halfwidth, rows_per_call=FUSED_ROWS_DEFAULT, bandlimited=False,
                  bandlimited_prune_nats=None):
-        self._bandlimited, self._deltaT = bandlimited, float(deltaT)
-        self._prune_nats = None if bandlimited_prune_nats is None else float(bandlimited_prune_nats)
+        self._bandlimited, self._deltaT = bool(bandlimited), float(deltaT)
+        if bandlimited_prune_nats is not None:
+            if not self._bandlimited:
+                raise ValueError("bandlimited_prune_nats requires bandlimited=True (fail-closed)")
+            if isinstance(bandlimited_prune_nats, bool) or not math.isfinite(float(bandlimited_prune_nats)) or float(bandlimited_prune_nats) < 20.0:
+                raise ValueError(f"bandlimited_prune_nats must be a finite number >= 20.0, got {bandlimited_prune_nats!r} (fail-closed)")
+            self._prune_nats = float(bandlimited_prune_nats)
+        else:
+            self._prune_nats = None
         self.k, self.xp = kernels, kernels.xp
         xp = self.xp
         self.detectors, self.tref = tuple(detectors), float(tref)
@@ -243,6 +250,10 @@ class FusedRows:
         if want_kappa:
             return out, buf[1]
         if self._bandlimited:
+            if min_refine_lnLs is not None and len(min_refine_lnLs) != nrow:
+                raise ValueError(
+                    f"min_refine_lnLs length ({len(min_refine_lnLs)}) must match nrow ({nrow})"
+                )
             self._integrate_time(P, out, buf, n, min_refine_lnLs=min_refine_lnLs)
         got = self.k.host(buf)
         return got[2].reshape(nrow, n), got[0].reshape(nrow, n), ang
@@ -288,7 +299,14 @@ class FusedRows:
     # -- rows ---------------------------------------------------------------------------------
     def begin(self, packs, seeds, n, min_refine_lnLs=None):
         """Start rows: the first ``n`` draws of each.  Returns one state per row for ``finish``."""
-        floors = [None] * len(packs) if min_refine_lnLs is None else list(min_refine_lnLs)
+        if min_refine_lnLs is None:
+            floors = [None] * len(packs)
+        else:
+            floors = list(min_refine_lnLs)
+            if len(floors) != len(packs):
+                raise ValueError(
+                    f"min_refine_lnLs length ({len(floors)}) must match len(packs) ({len(packs)})"
+                )
         shape = {(pk[d][0].shape, tuple(map(tuple, pk[d][4]))) for pk in packs for d in self.detectors}
         if len(shape) > 1 and len(packs) > 1:       # points with different modes do not stack
             return [st for pk, seed, flr in zip(packs, seeds, floors)
@@ -462,7 +480,18 @@ def _row_prune_floor(be, fr, key):
     ref = ref_fn(int(key[0]))
     if ref is None:
         return None
-    return float(ref) + float(be._event_cfg["manual_logarithm_offset"]) - float(fr._prune_nats)
+    # Account for worst-case defensive sky importance weight log(p/q) <= -log(w_prior)
+    # so any pruned draw satisfies max(lnI_true, lnI_simpson) + lpq < ref_raw - prune_nats.
+    sky_prop = getattr(be, "_sky_prop", None)
+    w_prior = getattr(sky_prop, "w_prior", None) if sky_prop is not None else None
+    if w_prior is not None:
+        w_prior = float(w_prior)
+        if not math.isfinite(w_prior) or w_prior <= 0.0:
+            return None
+        max_lpq = max(0.0, -math.log(w_prior))
+    else:
+        max_lpq = 0.0
+    return float(ref) + float(be._event_cfg["manual_logarithm_offset"]) - float(fr._prune_nats) - max_lpq
 
 
 def _run_batch(be, items, n_max, stop_rule):

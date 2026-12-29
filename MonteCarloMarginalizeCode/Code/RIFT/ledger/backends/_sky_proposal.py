@@ -836,13 +836,19 @@ def floor_ntotal(min_draws: int, tile: int) -> int:
     return -(-int(min_draws) // int(tile)) * int(tile)
 
 
-def verify_target_refs(rows: dict, floor_range: tuple[int, int] | None = None) -> dict[str, Any]:
-    """Check the reference each row of a depth rule records (field ``target_ref``) against the
-    ledger: it must be the largest ln L of the OK rows of earlier versions.
+def verify_target_refs(
+    rows: dict, floor_range: tuple[int, int] | None = None, require_all: bool = False
+) -> dict[str, Any]:
+    """Check the reference each row of a depth rule or selective-pruning run records
+    (field ``target_ref``) against the ledger: it must be the largest ln L of the OK rows
+    of earlier versions.
 
     ``floor_range`` (target_unreferenced "floor"): every OK row must record its reference, a
     missing one read as none, and an OK row with none must have drawn within the range, ends
-    included: the floor, and floor_ntotal."""
+    included: the floor, and floor_ntotal.
+
+    ``require_all``: require every OK row to record ``target_ref`` matching the ledger even
+    when ``floor_range`` is None (used by ``bandlimited_prune_nats``)."""
     best: dict[int, float] = {}
     for (v, _s, _i), r in rows.items():
         lnl = r.get("lnL")
@@ -859,6 +865,9 @@ def verify_target_refs(rows: dict, floor_range: tuple[int, int] | None = None) -
                 if nt is None or not floor_range[0] <= int(nt) <= floor_range[1]:
                     floor_wrong.setdefault(str(v), nt)
             if r.get("target_ref") != want:
+                bad.setdefault(str(v), dict(recorded=r.get("target_ref"), want=want))
+        elif require_all and r.get("status") == "OK":
+            if "target_ref" not in r or r.get("target_ref") != want:
                 bad.setdefault(str(v), dict(recorded=r.get("target_ref"), want=want))
         if "target_ref" not in r:
             continue

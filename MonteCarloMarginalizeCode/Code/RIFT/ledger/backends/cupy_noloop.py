@@ -134,6 +134,13 @@ def cupy_settings(meta: dict[str, Any] | None, first_start: bool = False) -> dic
     on the grid; "bandlimited" and "peak-local" refine the grid to the peak and remove that.  It
     changes the rows.
 
+    bandlimited_prune_nats: None (default, off) or a finite float >= 20.0 (requires integrator
+    "fused" and time_quadrature "bandlimited").  Passes each row's deterministic floor
+    ``target_reference(v) + manual_logarithm_offset - bandlimited_prune_nats - max_lpq`` as
+    ``min_refine_lnL`` to ``time_marginalize_bandlimited`` (first version unpruned), where
+    ``max_lpq = -log(w_prior)`` bounds the defensive sky weight.  Every OK row records
+    ``target_ref`` for ``rift-run verify``.  It changes the rows.
+
     precompute: None is RIFT's own row precompute.  "heterodyne" is backends/hetero_precompute.py:
     Q, U and V from summary data built once around the point hetero_ref_row (m1 m2 s1x s1y s1z
     s2x s2y s2z, as a grid row) with hetero_n_bins frequency bins (default 5000).  It is an
@@ -1507,7 +1514,11 @@ class CupyNoLoop2DSkyBackend(ResidentBackend):
             "ntotal": n_tot,
             "point": [float(x) for x in point_row],
             "sky": getattr(self._sky_prop, "source_sha16", None) if self._sky_proposal_mode == "network-2d" else None,
-            "target_ref": self._target_reference(int(key[0])) if self._sky_proposal_mode == "network-2d" else None,
+            "target_ref": (
+                self._version_reference(int(key[0]))
+                if (self._sky_proposal_mode == "network-2d" and self._uses_version_ref())
+                else None
+            ),
             "t_pre": float(t_pre),
             "t_int": t_int,
             "t_like": float(t_like),
@@ -1531,6 +1542,11 @@ class CupyNoLoop2DSkyBackend(ResidentBackend):
 
     def _depth_rule_on(self) -> bool:
         return self._target_sigma is not None and self._target_depth is not None and bool(self._run_dir)
+
+    def _uses_version_ref(self) -> bool:
+        return self._depth_rule_on() or (
+            getattr(self, "_bandlimited_prune_nats", None) is not None and bool(self._run_dir)
+        )
 
     def _version_reference(self, version: int) -> float | None:
         """Largest OK ln L of earlier versions in ``_run_dir`` (None if no run_dir or no earlier
