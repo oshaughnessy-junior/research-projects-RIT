@@ -84,7 +84,7 @@ def engine_settings(backend: str, given: dict | None = None, environ=None) -> di
     if backend.startswith("cupy"):
         from .cupy_noloop import CUPY_DEFAULTS, cupy_settings
 
-        out.update(cupy_settings({k: given.get(k) for k in CUPY_DEFAULTS}, first_start=True))
+        out.update(cupy_settings({k: given.get(k) for k in (*CUPY_DEFAULTS, "inclination_branches")}, first_start=True))
     if backend.startswith("jax"):
         from .jax_distmarg import DIST_GRID_DEFAULTS, distance_grid_settings, xla_autotune_setting
 

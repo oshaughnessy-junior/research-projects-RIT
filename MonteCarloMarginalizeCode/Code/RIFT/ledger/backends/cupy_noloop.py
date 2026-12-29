@@ -95,6 +95,9 @@ def target_sigma_met(sw: float, sw2: float, n: int, target: float | None) -> tup
 def cupy_settings(meta: dict[str, Any] | None, first_start: bool = False) -> dict[str, Any]:
     """The CuPy backend's engine settings from run metadata, defaults filled in, validated.
 
+    inclination_branches: when true, report the two partial integrals and Kish ESS
+    on the tiled network-2d path. Omit the key for existing scalar-only records.
+
     sky_refit: "once" fits one sky proposal, on the pilot of the run's first lease.  "version"
     fits one for each version, on the pilot of that version's first lease, and a row uses the
     proposal of its key's version.  A record without the setting predates it and means "once".
@@ -230,7 +233,13 @@ def cupy_settings(meta: dict[str, Any] | None, first_start: bool = False) -> dic
         if isinstance(n_rows, bool) or float(n_rows) != int(float(n_rows)) or int(float(n_rows)) < 1:
             raise ValueError(f"fused_rows must be a positive integer, got {n_rows!r} (fail-closed)")
         n_rows = int(float(n_rows))
-    return {"integrator": integ, "fused_rows": n_rows, "precompute": pre, "hetero_ref_row": ref, "hetero_n_bins": nb,
+    branches = meta.get("inclination_branches")
+    if branches is not None and not isinstance(branches, bool):
+        raise ValueError("inclination_branches must be a boolean (fail-closed)")
+    if branches and (integ is not None or str(meta.get("sky_proposal") or "network-2d").strip().lower() != "network-2d"):
+        raise ValueError("inclination_branches requires tiled network-2d integration (fail-closed)")
+    return {**({"inclination_branches": True} if branches else {}),
+            "integrator": integ, "fused_rows": n_rows, "precompute": pre, "hetero_ref_row": ref, "hetero_n_bins": nb,
             "hetero_n_refs": n_refs, "cupy_tile": int(float(val)), "sky_refit": str(refit),
             "target_sigma": None if tgt is None else float(tgt), "target_min_draws": mind,
             "target_depth": None if depth is None else float(depth), "target_unreferenced": unref,
@@ -448,6 +457,55 @@ def _build_distmarg_cupy(lut: dict[str, Any], event_cfg: dict[str, Any], dist_mp
     return distmarg_fn
 
 
+class _InclinationBranches:
+    """Keep per-side maxima and moments on the device, independent of scalar stopping.
+
+    A shared maximum can underflow the weaker side even when all its weights
+    are finite. Inclination is the sampled angle in radians, with pi/2 assigned
+    to the nonpositive-cosine side. Zero likelihood contributes to draw count.
+    """
+
+    def __init__(self, cp):
+        self.cp = cp
+        self.peak = cp.full(2, -cp.inf, dtype=cp.float64)
+        self.first = cp.zeros(2, dtype=cp.float64)
+        self.second = cp.zeros(2, dtype=cp.float64)
+        self.count = cp.zeros(2, dtype=cp.int64)
+        self.invalid = cp.asarray(False)
+
+    def add(self, incl, log_weights, sky_correction):
+        cp = self.cp
+        valid = ((incl >= 0.) & (incl <= math.pi) & cp.isfinite(sky_correction)
+                 & (cp.isfinite(log_weights) | (log_weights == -cp.inf)))
+        self.invalid |= cp.any(~valid)
+        positive = incl < math.pi / 2
+        sides = cp.stack((positive, ~positive))
+        self.count += cp.sum(sides, axis=1)
+        logs = cp.where(sides & valid, log_weights, -cp.inf)
+        peak = cp.maximum(self.peak, cp.max(logs, axis=1))
+        base = cp.where(cp.isfinite(peak), peak, 0.)
+        scale = cp.exp(self.peak - base)
+        w = cp.exp(logs - base[:, None])
+        self.first = scale * self.first + cp.sum(w, axis=1)
+        self.second = scale * scale * self.second + cp.sum(w * w, axis=1)
+        self.peak = peak
+
+    def result(self, n, offset):
+        if bool(self.invalid):
+            raise ValueError("invalid inclination, sky correction or log weight in inclination_branches")
+        if int(self.count.sum()) != n:
+            raise ValueError("inclination_branches draw count differs from row")
+        out = {}
+        for i, name in enumerate(("positive", "negative")):
+            sw = float(self.first[i])
+            out[name] = {
+                "count": int(self.count[i]),
+                "lnL": float(self.peak[i]) + math.log(sw/n) - offset if sw else None,
+                "ess": sw * sw / float(self.second[i]) if sw else 0.,
+            }
+        return out
+
+
 class CupyNoLoop2DSkyBackend(ResidentBackend):
     """GPU-resident tiled CuPy NoLoop integrator with 2D network sky IS or tiled AV fallback."""
 
@@ -473,6 +531,7 @@ class CupyNoLoop2DSkyBackend(ResidentBackend):
         self._phase_marginalization: bool = False
         self._R_net: np.ndarray | None = None
         self._R_net_cp = None
+        self._inclination_branches: bool = False
         self._b_tile: int = 4096
         self._sky_proposal_mode: str = "network-2d"
         self._pilot: dict[str, int] = pilot_settings({})
@@ -526,6 +585,7 @@ class CupyNoLoop2DSkyBackend(ResidentBackend):
         self._sky_proposal_mode = str(self._meta.get("sky_proposal") or "network-2d").strip().lower()
         if self._sky_proposal_mode not in ("network-2d", "none"):
             raise ValueError(f"Unsupported sky_proposal mode {self._sky_proposal_mode!r}")
+        self._inclination_branches = cupy_settings(self._meta).get("inclination_branches", False)
         self._b_tile = cupy_settings(self._meta)["cupy_tile"]
         self._sky_refit = cupy_settings(self._meta)["sky_refit"]
         self._target_sigma = cupy_settings(self._meta)["target_sigma"]
@@ -643,6 +703,7 @@ class CupyNoLoop2DSkyBackend(ResidentBackend):
             "sky_proposal": self._sky_proposal_mode,
             "network_frame": self._R_net is not None,
             "b_tile": int(self._b_tile),
+            **({"inclination_branches": True} if self._inclination_branches else {}),
             "target_sigma": self._target_sigma,
             "target_min_draws": self._target_min_draws if self._target_sigma is not None else None,
             "target_depth": self._target_depth,
@@ -934,7 +995,8 @@ class CupyNoLoop2DSkyBackend(ResidentBackend):
         psi_c = rng.uniform(0.0, np.pi, n_cur, dtype=cp.float64)
         return ra_c, dec_c, phi_c, incl_c, psi_c, lw_sky
 
-    def _integrate_2d_sky_tiled(self, pk: dict[str, Any], key_seed: int, n_tot: int) -> tuple[float, float, float, float, int]:
+    def _integrate_2d_sky_tiled(self, pk: dict[str, Any], key_seed: int, n_tot: int,
+                               branches: _InclinationBranches | None = None) -> tuple[float, float, float, float, int]:
         """(ln Z, sigma, n_eff, likelihood seconds, draws made).  Tiles come from one stream, so a
         row stopped at a target sigma is the row of n_max_samples = its draws, bit for bit."""
         cp = self._cp
@@ -968,6 +1030,8 @@ class CupyNoLoop2DSkyBackend(ResidentBackend):
             t_like += time.monotonic() - tl0
 
             lw = lnL_c + lw_sky
+            if branches is not None:
+                branches.add(incl_c, lw, lw_sky)
             fin = cp.isfinite(lw)
             if not bool(cp.any(fin)):
                 continue
@@ -1439,6 +1503,7 @@ class CupyNoLoop2DSkyBackend(ResidentBackend):
 
         t0 = time.monotonic()
         extr = None
+        branches = _InclinationBranches(self._cp) if self._inclination_branches else None
         if self._sky_proposal_mode == "none":
             lnZ_raw, sigma_val, neff_val, t_like = self._integrate_av_tiled(packed, key_seed, n_tot)
         else:
@@ -1459,7 +1524,7 @@ class CupyNoLoop2DSkyBackend(ResidentBackend):
                         if err is not None:
                             return _failed_row(point_row, n_tot, t_pre=t_pre, err=err)
                     else:
-                        lnZ_raw, sigma_val, neff_val, t_like, n_tot = self._integrate_2d_sky_tiled(packed, key_seed, n_tot)
+                        lnZ_raw, sigma_val, neff_val, t_like, n_tot = self._integrate_2d_sky_tiled(packed, key_seed, n_tot, branches)
                 if keep:
                     try:
                         extr = self._row_extr or self._extrinsic_draws(self._row_uploaded)
@@ -1489,6 +1554,12 @@ class CupyNoLoop2DSkyBackend(ResidentBackend):
             "t_int": t_int,
             "t_like": float(t_like),
         }
+        if branches is not None:
+            try:
+                out["inclination_branches"] = branches.result(
+                    n_tot, float(self._event_cfg["manual_logarithm_offset"]))
+            except ValueError as exc:
+                return _failed_row(point_row, n_tot, t_pre=t_pre, t_int=t_int, t_like=t_like, err=str(exc))
         row_key = tuple(float(x) for x in point_row)
         route = self._routes.pop(row_key, None)
         ref_idx = self._route_ref_idx.pop(row_key, None)

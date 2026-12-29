@@ -122,6 +122,7 @@ python -m pytest -q MonteCarloMarginalizeCode/Code/test/test_sample_psi_j_driver
 # lnZ must be ln(total prior mass).
 python -m pytest -q MonteCarloMarginalizeCode/Code/test/test_angle_prior_normalization.py
 python -m pytest -q MonteCarloMarginalizeCode/Code/test/test_helicity.py MonteCarloMarginalizeCode/Code/test/test_helicity_angles.py
+python -m pytest -q MonteCarloMarginalizeCode/Code/test/test_av_inclination.py MonteCarloMarginalizeCode/Code/test/test_inclination_shard.py MonteCarloMarginalizeCode/Code/test/test_resident_inclination.py
 # mcsamplerGPU.draw_simplified() must report the density its draws actually come from.  It
 # returned the RAW pdf while drawing from the NORMALIZED cdf_inv, so integrate() -- which uses
 # draw_simplified() -- reported ln Z low by log(prod(_pdf_norm)) for any caller passing an

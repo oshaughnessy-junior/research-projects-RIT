@@ -246,6 +246,8 @@ def execute_lease(
                 row["lnL"] = float(lnl)
                 row["sigma"] = None if sigma is None else float(sigma)
                 row["effsamp"] = None if effsamp is None else float(effsamp)
+                if "inclination_branches" in res:
+                    row["inclination_branches"] = res["inclination_branches"]
                 if res.get("collapsed"):
                     row["collapsed"] = True
                     row["collapse_reason"] = str(res.get("collapse_reason", ""))[:200]
