@@ -212,7 +212,7 @@ def test_fused_row_prune_floor_replay_and_version0_unpruned():
     fr_on = SimpleNamespace(_prune_nats=35.0)
     be = SimpleNamespace(
         _event_cfg={"manual_logarithm_offset": 100.0},
-        _target_reference=lambda v: None if v == 0 else 250.0 + 10.0 * v,
+        _version_reference=lambda v: None if v == 0 else 250.0 + 10.0 * v,
     )
     # Disabled -> always None
     assert fused_row._row_prune_floor(be, fr_off, (1, 0, 0)) is None
@@ -221,3 +221,32 @@ def test_fused_row_prune_floor_replay_and_version0_unpruned():
     # Version >= 1 -> exact deterministic floor independent of batch/tile
     assert fused_row._row_prune_floor(be, fr_on, (1, 0, 0)) == pytest.approx(260.0 + 100.0 - 35.0)
     assert fused_row._row_prune_floor(be, fr_on, (2, 3, 7)) == pytest.approx(270.0 + 100.0 - 35.0)
+
+
+def test_fused_row_prune_floor_works_without_depth_rule(tmp_path):
+    """Selective pruning must not silently become inert when target_depth is unset."""
+    import json
+    from RIFT.ledger.backends.cupy_noloop import CupyNoLoop2DSkyBackend
+
+    shards = tmp_path / "ledger"
+    shards.mkdir()
+    (shards / "shard-000.jsonl").write_text(
+        json.dumps({"v": 1, "s": 0, "i": 0, "status": "OK", "lnL": 180.0}) + "\n"
+        + json.dumps({"v": 1, "s": 0, "i": 1, "status": "OK", "lnL": 212.5}) + "\n",
+        encoding="utf-8",
+    )
+    be = CupyNoLoop2DSkyBackend.__new__(CupyNoLoop2DSkyBackend)
+    be._run_dir = str(tmp_path)
+    be._target_sigma = None
+    be._target_depth = None
+    be._target_refs = {}
+    be._event_cfg = {"manual_logarithm_offset": 50.0}
+
+    assert not be._depth_rule_on()
+    assert be._target_reference(2) is None
+    assert be._version_reference(1) is None
+    assert be._version_reference(2) == pytest.approx(212.5)
+
+    fr_on = SimpleNamespace(_prune_nats=30.0)
+    assert fused_row._row_prune_floor(be, fr_on, (1, 0, 0)) is None
+    assert fused_row._row_prune_floor(be, fr_on, (2, 0, 0)) == pytest.approx(212.5 + 50.0 - 30.0)

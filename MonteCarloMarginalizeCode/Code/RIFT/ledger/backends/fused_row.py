@@ -458,7 +458,8 @@ def integrate_row(be, key, point_row, seed, n_max, stop_rule):
 def _row_prune_floor(be, fr, key):
     if fr._prune_nats is None:
         return None
-    ref = be._target_reference(int(key[0]))
+    ref_fn = getattr(be, "_version_reference", None) or be._target_reference
+    ref = ref_fn(int(key[0]))
     if ref is None:
         return None
     return float(ref) + float(be._event_cfg["manual_logarithm_offset"]) - float(fr._prune_nats)

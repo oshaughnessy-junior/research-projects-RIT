@@ -1532,14 +1532,21 @@ class CupyNoLoop2DSkyBackend(ResidentBackend):
     def _depth_rule_on(self) -> bool:
         return self._target_sigma is not None and self._target_depth is not None and bool(self._run_dir)
 
+    def _version_reference(self, version: int) -> float | None:
+        """Largest OK ln L of earlier versions in ``_run_dir`` (None if no run_dir or no earlier
+        OK rows), cached once per version from the run's shards (target_reference)."""
+        if not self._run_dir:
+            return None
+        if version not in self._target_refs:
+            self._target_refs[version] = target_reference(str(self._run_dir), version)
+        return self._target_refs[version]
+
     def _target_reference(self, version: int) -> float | None:
         """The depth rule's reference for rows of ``version`` (None: no depth rule, or no OK rows
         before ``version``), read once per version from the run's shards (target_reference)."""
         if not self._depth_rule_on():
             return None
-        if version not in self._target_refs:
-            self._target_refs[version] = target_reference(str(self._run_dir), version)
-        return self._target_refs[version]
+        return self._version_reference(version)
 
     def notify_cancel(self) -> None:
         self._cancel_requested = True
