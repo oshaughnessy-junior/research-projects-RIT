@@ -163,7 +163,7 @@
 <li><p><code class="docutils literal notranslate"><span class="pre">--rom-use-basis</span></code>: Use the ROM basis for inner products.</p></li>
 <li><p><code class="docutils literal notranslate"><span class="pre">--rom-integrate-intrinsic</span></code>: Integrate over intrinsic variables (requires <code class="docutils literal notranslate"><span class="pre">--rom-use-basis</span></code>).</p></li>
 <li><p><code class="docutils literal notranslate"><span class="pre">--use-gwsignal</span></code>: Use the <code class="docutils literal notranslate"><span class="pre">gwsignal</span></code> interface for waveforms.</p></li>
-<li><p><code class="docutils literal notranslate"><span class="pre">--maximize-only</span></code>: Find the single best fitting point after integrating.</p></li>
+<li><p><code class="docutils literal notranslate"><span class="pre">--maximize-only</span></code>: Not actively maintained; for debugging only. Looks for the single best fitting point after integrating one event with the scalar likelihood. Do not combine it with <code class="docutils literal notranslate"><span class="pre">--vectorized</span></code> or <code class="docutils literal notranslate"><span class="pre">--psi-marginalization</span></code> (no point is written), <code class="docutils literal notranslate"><span class="pre">--distance-marginalization</span></code> (it is ignored) or the cosine samplers (the search starts from the wrong angle).</p></li>
 <li><p><code class="docutils literal notranslate"><span class="pre">--check-good-enough</span></code>: Terminate with success if a file <code class="docutils literal notranslate"><span class="pre">ile_good_enough</span></code> exists and is non-empty.</p></li>
 </ul>
 </section>
@@ -189,7 +189,7 @@
 <div class="math notranslate nohighlight">
 \[\mathcal{L}_{marg} = \int \mathcal{L}(\theta_{ext}) d\theta_{ext}\]</div>
 </li>
-<li><p><strong>Maximization (Optional)</strong>: If <code class="docutils literal notranslate"><span class="pre">--maximize-only</span></code> is set, it uses <code class="docutils literal notranslate"><span class="pre">scipy.optimize.fmin</span></code> to find the maximum likelihood point (MLP) in the extrinsic space.</p></li>
+<li><p><strong>Maximization (Optional)</strong>: If <code class="docutils literal notranslate"><span class="pre">--maximize-only</span></code> is set, it uses <code class="docutils literal notranslate"><span class="pre">scipy.optimize.fmin</span></code> to find the maximum likelihood point (MLP) in the extrinsic space. This option is not actively maintained and is meant for debugging one event with the scalar likelihood.</p></li>
 </ol>
 </section>
 <section id="output-details">
