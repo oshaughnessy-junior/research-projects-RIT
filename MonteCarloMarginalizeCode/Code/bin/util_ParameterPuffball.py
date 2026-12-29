@@ -424,35 +424,31 @@ if len(coord_names) >1:
     rv = scipy.stats.multivariate_normal(mean=np.zeros(len(coord_names)), cov=cov,allow_singular=True)  # they are just complaining about dynamic range of parameters, usually
     delta_X = rv.rvs(size=len(X))
     X_out = X+delta_X
-    # Reflection
-    for indx in indx_reflect:
-        param = coord_names[indx]
-        # put in range [0,2 L]
-        tmp = reflect_dict[param][0] + np.mod(X_out[:,indx] - reflect_dict[param][0], 2*(reflect_dict[param][1] - reflect_dict[param][0]) )
-        # final reflection
-        tmp = np.where( tmp > reflect_dict[param][1], 2*reflect_dict[param][1] - tmp, tmp)
-        X_out[:,indx] = tmp
-        # DELETE parameter from downselet_dict : no longer needed
-        del downselect_dict[param]
-
-    # perform manual requirement
-    if 'eta' in coord_names:
-        indx_eta = coord_names.index('eta')
-        X_out[:,indx_eta] = np.where(X_out[:,indx_eta] > 1/4, 1/2- X_out[:,indx_eta], X_out[:,indx_eta]) # reflection boundary condition, preserve points
-        X_out[:,indx_eta] = np.where(X_out[:,indx_eta] < 0, -X_out[:,indx_eta], X_out[:,indx_eta]) # reflection on other side
 else:
-    sigma = np.std(X) * (opts.puff_factor if unwrap_dict else 1.)
+    # np.cov of one column is 0-d, so the 1-d case is separate.  One draw PER ROW, scaled by the puff factor.
+    sigma = np.std(X) * opts.puff_factor
     cov = sigma*sigma
     cov_orig = np.atleast_2d(cov)
-    delta_X = np.random.normal(size=len(X) if unwrap_dict else len(coord_names), scale=sigma)
-    if unwrap_dict:
-        delta_X = delta_X[:, None]
+    delta_X = np.random.normal(size=X.shape, scale=sigma)
     X_out = X+delta_X
-    if 'eta' in coord_names:
-        indx_eta = coord_names.index('eta')
-        X_out[:,indx_eta] = np.where(X_out[:,indx_eta] > 1/4, 1/2- X_out[:,indx_eta], X_out[:,indx_eta]) # reflection boundary condition, preserve points
-        X_out[:,indx_eta] = np.where(X_out[:,indx_eta] < 0, -X_out[:,indx_eta], X_out[:,indx_eta]) # reflection on other side
-        
+
+# Reflection
+for indx in indx_reflect:
+    param = coord_names[indx]
+    # put in range [0,2 L]
+    tmp = reflect_dict[param][0] + np.mod(X_out[:,indx] - reflect_dict[param][0], 2*(reflect_dict[param][1] - reflect_dict[param][0]) )
+    # final reflection
+    tmp = np.where( tmp > reflect_dict[param][1], 2*reflect_dict[param][1] - tmp, tmp)
+    X_out[:,indx] = tmp
+    # DELETE parameter from downselet_dict : no longer needed
+    del downselect_dict[param]
+
+# perform manual requirement
+if 'eta' in coord_names:
+    indx_eta = coord_names.index('eta')
+    X_out[:,indx_eta] = np.where(X_out[:,indx_eta] > 1/4, 1/2- X_out[:,indx_eta], X_out[:,indx_eta]) # reflection boundary condition, preserve points
+    X_out[:,indx_eta] = np.where(X_out[:,indx_eta] < 0, -X_out[:,indx_eta], X_out[:,indx_eta]) # reflection on other side
+
 # Undo natural logarithm
 for indx, name  in enumerate(coord_names):
     if name in log_coord_names:
@@ -524,12 +520,13 @@ else:
     for column, name in enumerate(coord_names):
         if name in lalsimutils.periodic_params:
             X_wrapped[:, column] %= lalsimutils.periodic_params[name]
-    if unwrap_dict and len(coord_names) == 1:
-        # A lone angle does not supply masses to the vector converter. Preserve
-        # each parent's physical masses/spins when testing the default eta cut.
+    if len(coord_names) == 1:
+        # One coordinate does not supply the other masses and spins to the vector converter.
+        # Test the cuts on each parent's own, with the puffed value assigned as in the export below.
         candidates = [p.copy() for p in P_list]
+        fac = lal.MSUN_SI if coord_names[0] in ['mc','m1','m2','mtot'] else 1.
         for p, row in zip(candidates, X_wrapped):
-            p.assign_param(coord_names[0], row[0])
+            p.assign_param(coord_names[0], row[0]*fac)
         x_out_down = np.array([[p.extract_param(name)/(lal.MSUN_SI if name in ['mc','m1','m2','mtot'] else 1.)
                                 for name in names_downselect] for p in candidates])
     else:

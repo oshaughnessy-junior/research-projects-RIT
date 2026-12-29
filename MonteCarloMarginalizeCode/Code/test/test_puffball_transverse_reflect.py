@@ -73,3 +73,36 @@ def test_only_azimuths_are_wrapped(tmp_path):
     _, out = _puff(tmp_path, TRANSVERSE[:i] + TRANSVERSE[i+2:] + TRANSVERSE[i:i+2])
     mc = np.array([P.extract_param('mc') / lal.MSUN_SI for P in out])
     assert np.median(mc) > 20, np.median(mc)
+
+
+def _one_parameter(tmp_path, *args, name='mc'):
+    """Puff one coordinate alone.  Returns (log, parent values, puffed values)."""
+    fac = lal.MSUN_SI if name == 'mc' else 1.
+    log, out = _puff(tmp_path, ['--parameter', name, '--random-seed', '11'] + list(args))
+    before, after = (np.array([P.extract_param(name) / fac for P in x])
+                     for x in (lalsimutils.xml_to_ChooseWaveformParams_array(str(tmp_path / 'in.xml.gz')), out))
+    return log, before, after
+
+
+def test_one_parameter_puff_is_per_row_and_scaled(tmp_path):
+    """One --parameter: every row got the same shift, and --puff-factor (3 here) was ignored."""
+    log, before, after = _one_parameter(tmp_path)
+    assert len(after) == len(before) == 400, log[-2000:]
+    shift = after - before
+    assert abs(np.std(shift) / (3 * np.std(before)) - 1) < 0.15   # 400 rows: 3.5% scatter
+    assert abs(np.mean(shift)) < 0.25 * np.std(shift)
+
+
+def test_one_parameter_cuts_use_each_points_own_masses(tmp_path):
+    """The cuts were tested on a placeholder binary, which dropped every row for eta, q or a spin."""
+    log, before, after = _one_parameter(tmp_path, name='q')
+    assert len(after) == 400 and abs(np.std(after - before) / (3 * np.std(before)) - 1) < 0.15, log[-2000:]
+    log, before, after = _one_parameter(tmp_path, '--mc-range', '[27,31]')
+    assert 100 < len(after) < 390 and after.min() >= 27 - 1e-6 and after.max() <= 31 + 1e-6, log[-2000:]
+
+
+def test_one_parameter_puff_reflects(tmp_path):
+    log, before, after = _one_parameter(tmp_path, '--mc-range', '[27,31]', '--reflect-parameter', 'mc')
+    assert len(after) == 400, log[-2000:]
+    assert after.min() >= 27 - 1e-6 and after.max() <= 31 + 1e-6
+    assert np.std(after) > 0.8
