@@ -54,7 +54,7 @@ Primary Options
 * ``--rom-use-basis``: Use the ROM basis for inner products.
 * ``--rom-integrate-intrinsic``: Integrate over intrinsic variables (requires ``--rom-use-basis``).
 * ``--use-gwsignal``: Use the ``gwsignal`` interface for waveforms.
-* ``--maximize-only``: Find the single best fitting point after integrating.
+* ``--maximize-only``: Not actively maintained; for debugging only. Looks for the single best fitting point after integrating one event with the scalar likelihood. Do not combine it with ``--vectorized`` or ``--psi-marginalization`` (no point is written), ``--distance-marginalization`` (it is ignored) or the cosine samplers (the search starts from the wrong angle).
 * ``--check-good-enough``: Terminate with success if a file ``ile_good_enough`` exists and is non-empty.
 
 Functional Logic

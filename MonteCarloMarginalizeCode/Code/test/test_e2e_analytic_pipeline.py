@@ -689,12 +689,11 @@ def test_the_gpu_flags_do_not_decide_the_backend(event, gpu_slot):
 #                 read from the driver's own output (`_assert_ran`)
 #   DEFECT        the driver accepts the pair and mishandles it
 #   limit         documented in --help: the option has no effect there
-#   undecided     what the pair should do is a definition nobody has made; only the present
-#                 behaviour is recorded
+#   unmaintained  the option is kept for debugging only; the present behaviour is recorded
 #   refused       nonzero exit naming the options.  Every refused pair is already tested
 #                 elsewhere, so none is repeated here; the table says where
 #
-# DEFECT, limit and undecided rows assert the present behaviour, and go red when it changes.
+# DEFECT, limit and unmaintained rows assert the present behaviour, and go red when it changes.
 #
 #   pair                                               outcome      where
 #   zero-likelihood  x factor                          honoured     sections 2 and 3
@@ -715,9 +714,9 @@ def test_the_gpu_flags_do_not_decide_the_backend(event, gpu_slot):
 #   calibration      x waveform transform              refused      test_hlm_transform.py
 #   psi-marg         x factor                          limit        here (needs time-marg OFF)
 #   psi-marg         x {calibration, GMM, portfolio}   refused      test_psi_marginalization.py
-#   maximize-only    x --vectorized (so x NoLoop)      DEFECT       here
-#   maximize-only    x distance-marg                   DEFECT       here (no message)
-#   maximize-only    x factor                          undecided    here
+#   maximize-only    x --vectorized (so x NoLoop)      unmaintained here (warns, then no maxpt)
+#   maximize-only    x distance-marg                   unmaintained here (warns, ignored)
+#   maximize-only    x factor                          unmaintained here (signal lnL only)
 #   maximize-only    x waveform transform              refused      test_hlm_transform.py
 #
 # NOT COVERED: GMM on the real likelihood (its n_eff at this budget is a lottery, 15 to 132 over 17
@@ -1056,39 +1055,40 @@ def _maximized(d, tag):
     return (d / ("maxpt_%s.xml.gz" % tag)).exists()
 
 
-def test_matrix_defect_maximize_only_fails_on_vectorized_paths(event):
+def test_matrix_unmaintained_maximize_only_fails_on_vectorized_paths(event):
     """--maximize-only polishes with the scalar FactoredLogLikelihood, whose interpolants the
-    vectorized paths never build.  The evidence row is written and the maximum is not.  The exit
+    vectorized paths never build.  The option is kept for debugging only, so the driver warns.  The
+    evidence row is written and the maximum is not.  The exit
     status (0 when recorded) is not asserted, so that a driver-wide change to it is not read here
     as a fix."""
     tag = "mx_max_noloop"
     d, rc, out, have_row = _invoke_ile(event, tag, _AV, n_max=4000, extra=_NOLOOP + _BBH + _DIST
                                        + ["--maximize-only"], zero_likelihood=False)
     assert have_row, out[-3000:]
+    assert "--maximize-only does not work with --vectorized" in out, out[-3000:]
     assert "FAILED ANALYSIS" in out and not _maximized(d, tag), (
         "--maximize-only with --vectorized used to die without a maxpt file; now "
         "rc=%d, maxpt written: %s.  If it was fixed, check the maximum; if it is refused, move "
         "this to a refusal." % (rc, _maximized(d, tag)))
 
 
-def test_matrix_defect_maximize_only_is_dropped_silently_by_distance_marginalization(
+def test_matrix_unmaintained_maximize_only_is_ignored_with_distance_marginalization(
         event, dmarg_table):
-    """--distance-marginalization resets opts.maximize_only to False on purpose.  The defect is
-    that it does not say so."""
+    """--distance-marginalization resets opts.maximize_only to False on purpose, and says so."""
     tag = "mx_max_dmarg"
     d, rc, out, have_row = _invoke_ile(event, tag, _AV, n_max=4000, zero_likelihood=False,
                                        extra=_NOLOOP + _BBH + _DIST + _dmarg_args(dmarg_table)
                                        + ["--maximize-only"])
     assert rc == 0 and have_row and "FAILED ANALYSIS" not in out, out[-3000:]
-    assert not _maximized(d, tag) and "maximize" not in out.lower(), (
-        "--maximize-only with --distance-marginalization used to be dropped without a word; now "
-        "it is either honoured or reported.  Update this row.")
+    assert not _maximized(d, tag)
+    assert "--maximize-only is ignored with --distance-marginalization" in out, out[-3000:]
 
 
-def test_matrix_undecided_maximize_only_does_not_see_the_factor(event):
+def test_matrix_unmaintained_maximize_only_does_not_see_the_factor(event):
     """Where the polish does run (scalar likelihood), its objective is the signal lnL alone.  That
     is right for a maximum-LIKELIHOOD point if the factor is a prior, as --help calls it, and not
-    if it is part of the likelihood, as its name says.  Undecided; this records what it does.  The
+    if it is part of the likelihood, as its name says.  The option is for debugging only, so this just
+    records what it does.  The
     signal is 0 here; the maximum of signal plus factor would be A + B."""
     a, b = _MATRIX_A, _MATRIX_B
     tag = "mx_max_factor"

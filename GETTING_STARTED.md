@@ -142,7 +142,7 @@ arguments = " --output-file CME_out-$(macromassid)-$(cluster)-$(process).xml \
     --cache-file SOME_DIR/zero_noise.cache \
      --fmin-template 10 --n-max 2000000 --fmax 1700.0 
       --save-deltalnL inf --l-max 2 --n-eff 50 --approximant SEOBNRv4 
-       --adapt-floor-level 0.1 --maximize-only --d-max 1000 -
+       --adapt-floor-level 0.1 --d-max 1000 -
         -psd-file H1=SOME_DIR/HLV-ILIGO_PSD.xml.gz --psd-file L1=SOME_DIR/HLV-ILIGO_PSD.xml.gz \
          --channel-name H1=FAKE-STRAIN --channel-name L1=FAKE-STRAIN \
  --inclination-cosine-sampler --declination-cosine-sampler \
