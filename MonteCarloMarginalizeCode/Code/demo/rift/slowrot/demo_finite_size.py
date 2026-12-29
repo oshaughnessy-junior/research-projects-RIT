@@ -135,6 +135,8 @@ def run_config(label, L_arm):
     hcf = _fwd_fd(-np.imag(Sig_del), data_epoch, dt, nn).data.data
     gmst = float(lal.GreenwichMeanSiderealTime(lal.LIGOTimeGPS(EVENT_TIME)))
     Fp, Fc = sfr.antenna_response_fd(DET, RA, DEC, PSI, fvals, gmst=gmst, L_arm=L_arm)
+    nyq = sfr.unpaired_extreme_bin(fvals)      # self-paired bin: must be real (#168)
+    Fp[nyq] = Fp[nyq].real; Fc[nyq] = Fc[nyq].real
     data = _wrap_fd(Fp * hpf + Fc * hcf, data_epoch, deltaF)
     data_dict = {DET: data}; psd_dict = {DET: PSD}
     IP = lsu.ComplexIP(fmin, FMAX, fNyq, data.deltaF, PSD, True, False, 0.)
