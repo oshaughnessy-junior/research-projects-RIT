@@ -366,6 +366,284 @@ FN double lnL_one(const Run *P, int tid, int nt, double *sh, const double *wt, c
   return M + log(S);
 }
 
+/* Orbital phase and polarization of one draw, given its sky and inclination (angle_proposal = "ridge").
+
+   With b = 2 psi the data term at the reference distance is kappa = Re e^{ib} S(phi, t), with
+   S = sum_m e^{i m phi} C_m(t), and the self term is rho = A(phi) + Re e^{-2ib} B(phi).  Let y be the point of the
+   plane at angle b and radius x = (reference distance) / distance.  At fixed phi and t,
+     ln L = x kappa - x^2 rho / 2 = s.y - y.M y / 2,   s = (Re S, -Im S),   M = [[A + Re B, Im B], [Im B, A - Re B]],
+   a Gaussian in y.  So b, with the distance integrated out, follows the angle of a normal vector of mean
+   M^-1 s and covariance M^-1, up to the distance prior.  The proposal is
+     q(phi, b) = eps / (4 pi^2) + (1 - eps) g(phi) h(b | phi):
+   g is piecewise linear over nphi nodes, each weighted by its Gaussians' integrals summed over nf times
+   around the peak; h is the mixture of those angle distributions at the drawn phi itself, so the narrow
+   direction has no grid.  Everything here only places the draw.  Its ln L comes from the kernels
+   above, and lw gains ln p/q. */
+#define NBLOCK_ 3                                    /* uniforms: blocks 4 to 6 of the draw's counter */
+#define WIDE_ 3.0
+#define PWIDE_ 0.15
+
+FN double reduce_sum(int tid, int nt, double *red, double v) {
+  red[tid] = v;
+  BARRIER;
+  for (int h = 1; h < nt; h *= 2) {
+    if (tid % (2 * h) == 0 && tid + h < nt) red[tid] += red[tid + h];
+    BARRIER;
+  }
+  v = red[0];
+  BARRIER;
+  return v;
+}
+
+/* Index of the largest of the threads' values (the lowest index on a tie), and the value. */
+FN int reduce_argmax(int tid, int nt, double *red, double *v, int at) {
+  red[2 * tid] = *v; red[2 * tid + 1] = (double)at;
+  BARRIER;
+  for (int h = 1; h < nt; h *= 2) {
+    if (tid % (2 * h) == 0 && tid + h < nt) {
+      const double *o = red + 2 * (tid + h); double *r = red + 2 * tid;
+      if (o[0] > r[0] || (o[0] == r[0] && o[1] < r[1])) { r[0] = o[0]; r[1] = o[1]; }
+    }
+    BARRIER;
+  }
+  *v = red[0]; at = (int)red[1];
+  BARRIER;
+  return at;
+}
+
+/* The Gaussian in y of data term S and self term a, b.  G = mean (2), precision (3: xx, xy, yy).  Returns
+   ln of its integral with the volumetric prior, x^-4 dx, taken at the mean. */
+FN double ridge(const Run *P, cplx S, double a, cplx b, double *G) {
+  const double e = 1.0 + 1e-9, m0 = a * e + b.x, m1 = b.y, m2 = a * e - b.x, det = m0 * m2 - m1 * m1;
+  if (!(det > 0.0) || !(a > 0.0)) return -INFINITY;
+  const double ux = (m2 * S.x + m1 * S.y) / det, uy = (-m1 * S.x - m0 * S.y) / det;
+  const double x = fmin(P->xmax, fmax(P->xmin, hypot(ux, uy)));
+  G[0] = ux; G[1] = uy; G[2] = m0; G[3] = m1; G[4] = m2;
+  return 0.5 * (ux * S.x - uy * S.y) - 0.5 * log(det) - 5.0 * log(x);
+}
+
+/* Density in the angle b of a normal vector with mean and precision G, the covariance widened by w^2. */
+FN double angle_density(const double *G, double b, double w) {
+  double s, c;
+  sincos_(b, &s, &c);
+  const double px = G[2] * G[0] + G[3] * G[1], py = G[3] * G[0] + G[4] * G[1], iw2 = 1.0 / (w * w);
+  const double a = c * c * G[2] + 2.0 * c * s * G[3] + s * s * G[4];
+  const double z = (c * px + s * py) / (sqrt(a) * w), q = (G[0] * px + G[1] * py) * iw2;
+  return sqrt(G[2] * G[4] - G[3] * G[3]) / (TWOPI_ * a)
+         * (exp(-0.5 * q) + z * sqrt(TWOPI_) * exp(0.5 * (z * z - q)) * 0.5 * erfc(-z / sqrt(2.0)));
+}
+
+/* C_m at window sample i: the detectors' Q summed over l, at the nearest sample, or with fine at the
+   arrival time itself by the four-point cubic stencil.  Zero outside the buffer. */
+FN void mode_sum(const Run *P, const double *dl, const double *F, const double *pos, const int *ylm_m, const cplx *Q,
+                 int nq, int i, int fine, int mmax, cplx *C) {
+  for (int m = 0; m < 2 * mmax + 1; ++m) C[m].x = C[m].y = 0.0;
+  for (int d = 0; d < P->ndet; ++d) {
+    const double at = pos[d] + (double)i * P->stride, lo = fine ? floor(at) - 1.0 : rint(at), f = at - floor(at);
+    const double w[4] = {-f * (f - 1.0) * (f - 2.0) / 6.0, (f + 1.0) * (f - 1.0) * (f - 2.0) / 2.0,
+                         -(f + 1.0) * f * (f - 2.0) / 2.0, (f + 1.0) * f * (f - 1.0) / 6.0};
+    for (int k = 0; k < (fine ? 4 : 1); ++k) {
+      if (!(lo + k >= 0.0 && lo + k < (double)nq)) continue;
+      const cplx *q = Q + ((size_t)d * nq + (size_t)(lo + k)) * P->nlm;
+      const double wx = (fine ? w[k] : 1.0) * F[2 * d], wy = (fine ? w[k] : 1.0) * F[2 * d + 1];
+      for (int j = 0; j < P->nlm; ++j) {
+        cplx *c = C + ylm_m[j] + mmax;              /* conj(F0) d Q */
+        c->x += dl[j] * (wx * q[j].x + wy * q[j].y);
+        c->y += dl[j] * (wx * q[j].y - wy * q[j].x);
+      }
+    }
+  }
+}
+
+FN void phases(int n, double ph, cplx *e) {          /* e^{i k ph}, k = 0 .. n */
+  double s, c;
+  sincos_(ph, &s, &c);
+  e[0].x = 1.0; e[0].y = 0.0;
+  for (int k = 1; k <= n; ++k) {
+    e[k].x = e[k - 1].x * c - e[k - 1].y * s;
+    e[k].y = e[k - 1].x * s + e[k - 1].y * c;
+  }
+}
+
+FN cplx fourier(const cplx *a, int n, const cplx *e) {  /* sum_{k = -n .. n} a[k + n] e^{i k ph} */
+  cplx r = a[n];
+  for (int k = 1; k <= n; ++k) {
+    const cplx p = a[n + k], q = a[n - k];
+    r.x += (p.x + q.x) * e[k].x - (p.y - q.y) * e[k].y;
+    r.y += (p.y + q.y) * e[k].x + (p.x - q.x) * e[k].y;
+  }
+  return r;
+}
+
+/* Doubles of shared scratch angles_one needs. */
+#define ANGLE_SHARED(nlm, ndet, mmax, nphi, nf, nt) \
+  ((nlm) + 3 * (ndet) + 4 * (4 * (mmax) + 1) + 2 * (nf) * (2 * (mmax) + 1) + (nphi) + 6 * (nf) + 2 * (nt))
+
+FN void angles_one(const Run *P, int tid, int nt, double *sh, u64 key, u32 i, const double *det, const double *dt_row,
+                   const int *ylm_n, const int *ylm_m, const double *ylm_t, const cplx *U, const cplx *V, const cplx *Q,
+                   int nq, int mmax, int nphi, int nf, int scan, double eps, double fill, double *ang, double *lw) {
+  const int n = P->nlm, nm = 2 * mmax + 1, nk = 4 * mmax + 1;
+  double *dl = sh, *F = dl + n, *pos = F + 2 * P->ndet;
+  cplx *rA = (cplx *)(pos + P->ndet), *rB = rA + nk, *Cf = rB + nk;
+  double *W = (double *)(Cf + nf * nm), *rk = W + nphi, *red = rk + 6 * nf;
+  /* the draw's harmonics without their phase, antenna factors at psi = 0 and arrival samples */
+  double cpw[MAXPOW], spw[MAXPOW], chalf, shalf, cd, sd, cg, sg;
+  sincos_(0.5 * ang[3], &shalf, &chalf);
+  sincos_(ang[1], &sd, &cd);
+  sincos_(P->gmst_like - ang[0], &sg, &cg);
+  cpw[0] = 1.0; spw[0] = 1.0;
+  for (int k = 1; k < MAXPOW; ++k) { cpw[k] = cpw[k - 1] * chalf; spw[k] = spw[k - 1] * shalf; }
+  for (int j = tid; j < n; j += nt) {
+    double d = 0.0;
+    const double *t = ylm_t + 3 * P->nterm * j;
+    for (int k = 0; k < ylm_n[j]; ++k, t += 3) d += t[0] * cpw[(int)t[1]] * spw[(int)t[2]];
+    dl[j] = d;
+  }
+  const double X[3] = {-sg, -cg, 0.0}, Yv[3] = {-cg * sd, sg * sd, cd}, eh[3] = {cd * cg, -cd * sg, sd};
+  for (int d = tid; d < P->ndet; d += nt) {
+    const double *loc = det + 12 * d, *D = loc + 3;
+    double fp = 0.0, fc = 0.0;
+    for (int a = 0; a < 3; ++a) {
+      const double dx = X[0] * D[3 * a] + X[1] * D[3 * a + 1] + X[2] * D[3 * a + 2];
+      const double dy = Yv[0] * D[3 * a] + Yv[1] * D[3 * a + 1] + Yv[2] * D[3 * a + 2];
+      fp += X[a] * dx - Yv[a] * dy;
+      fc += X[a] * dy + Yv[a] * dx;
+    }
+    F[2 * d] = fp; F[2 * d + 1] = fc;
+    pos[d] = ((dt_row[d] + (loc[0] * eh[0] + loc[1] * eh[1] + loc[2] * eh[2]) / -299792458.0) + P->tval0) / P->q_dt;
+  }
+  BARRIER;
+  /* self term by harmonics of phi: 0.5 |F0|^2 d U d e^{i (ma - mb) phi} and 0.5 F0^2 d V d e^{-i (ma + mb) phi} */
+  for (int h = tid; h < nk; h += nt) {
+    cplx sa = {0.0, 0.0}, sb = {0.0, 0.0};
+    const int k = h - 2 * mmax;
+    for (int a = 0; a < n; ++a) for (int b = 0; b < n; ++b) {
+      if (ylm_m[a] - ylm_m[b] == k) for (int d = 0; d < P->ndet; ++d) {
+        const cplx *u = U + ((size_t)d * n + a) * n + b;
+        const double w = 0.5 * dl[a] * dl[b] * (F[2 * d] * F[2 * d] + F[2 * d + 1] * F[2 * d + 1]);
+        sa.x += w * u->x; sa.y += w * u->y;
+      }
+      if (-ylm_m[a] - ylm_m[b] == k) for (int d = 0; d < P->ndet; ++d) {
+        const cplx *v = V + ((size_t)d * n + a) * n + b;
+        const double w = 0.5 * dl[a] * dl[b], f2 = F[2 * d] * F[2 * d] - F[2 * d + 1] * F[2 * d + 1], g2 = 2.0 * F[2 * d] * F[2 * d + 1];
+        sb.x += w * (f2 * v->x - g2 * v->y); sb.y += w * (f2 * v->y + g2 * v->x);
+      }
+    }
+    rA[h] = sa; rB[h] = sb;
+  }
+  /* the time with the largest s.M^-1 s, averaged over phi with the mean self term, on every scan-th sample */
+  const double a0 = rA[2 * mmax].x;
+  const cplx b0 = rB[2 * mmax];
+  double best = -INFINITY;
+  int at = 0;
+  for (int it = tid; it * scan < P->npts; it += nt) {
+    cplx C[2 * 8 + 1];
+    double p = 0.0;
+    mode_sum(P, dl, F, pos, ylm_m, Q, nq, it * scan, 0, mmax, C);
+    for (int m = 0; m < nm; ++m) {
+      const cplx c = C[m], g = C[nm - 1 - m];
+      p += a0 * (c.x * c.x + c.y * c.y) - b0.x * (c.x * g.x - c.y * g.y) + b0.y * (c.x * g.y + c.y * g.x);
+    }
+    if (p > best) { best = p; at = it * scan; }
+  }
+  at = reduce_argmax(tid, nt, red, &best, at);
+  for (int k = tid; k < nf; k += nt) mode_sum(P, dl, F, pos, ylm_m, Q, nq, at - nf / 2 + k, 1, mmax, Cf + k * nm);
+  BARRIER;
+  /* weight of each phi node: its ridges, integrated over b, distance and the nf times */
+  double top = -INFINITY;
+  for (int j = tid; j < nphi; j += nt) {
+    const double phi = TWOPI_ * j / nphi;
+    cplx ph[2 * 8 + 1];
+    phases(2 * mmax, phi, ph);
+    const cplx a = fourier(rA, 2 * mmax, ph), b = fourier(rB, 2 * mmax, ph);
+    double m = -INFINITY, z = 0.0;
+    for (int k = 0; k < nf; ++k) {
+      double G[5];
+      const double v = ridge(P, fourier(Cf + k * nm, mmax, ph), a.x, b, G);
+      if (v > m) { z = z * exp(m - v) + 1.0; m = v; } else if (v > -INFINITY) z += exp(v - m);
+    }
+    W[j] = m + log(z);
+    if (!(z > 0.0)) W[j] = -INFINITY;
+    if (W[j] > top) top = W[j];
+  }
+  reduce_argmax(tid, nt, red, &top, 0);
+  double tot = 0.0;
+  for (int j = tid; j < nphi; j += nt) { W[j] = (top > -INFINITY) ? exp(W[j] - top) : 0.0; tot += W[j]; }
+  tot = reduce_sum(tid, nt, red, tot);
+  double u[2 * NBLOCK_];
+  for (int b = 0; b < NBLOCK_; ++b)
+    philox2((u32)key, (u32)(key >> 32), i, (u32)(4 + b), 0x4C454447u, 0x54494C45u, u + 2 * b);
+  const int ok = tot > 0.0 && tot < INFINITY;
+  const double e = ok ? eps : 1.0, floor_ = 0.05 / nphi;
+  double phi = TWOPI_ * u[1], bb = TWOPI_ * u[2];
+  if (!(u[0] < e)) {
+    double c = 0.0;                                 /* a node by its weight, then triangular noise about it */
+    int j = 0;
+    for (; j < nphi - 1; ++j) { c += 0.95 * W[j] / tot + floor_; if (u[1] < c) break; }
+    phi = TWOPI_ * (j + ((u[2] < 0.5) ? sqrt(2.0 * u[2]) - 1.0 : 1.0 - sqrt(2.0 * (1.0 - u[2])))) / nphi;
+  }
+  phi = pymod(phi, TWOPI_);
+  double ratio = 0.0;                               /* q / p of (phi, b) */
+  if (ok) {
+    /* the ridges at this phi: weight, centre and width of each of the nf times */
+    cplx ph[2 * 8 + 1];
+    phases(2 * mmax, phi, ph);
+    const cplx a = fourier(rA, 2 * mmax, ph), b = fourier(rB, 2 * mmax, ph);
+    double *lv = rk, *Gk = rk + nf;
+    top = -INFINITY;
+    for (int k = tid; k < nf; k += nt) {
+      lv[k] = ridge(P, fourier(Cf + k * nm, mmax, ph), a.x, b, Gk + 5 * k);
+      if (lv[k] > top) top = lv[k];
+    }
+    reduce_argmax(tid, nt, red, &top, 0);
+    tot = 0.0;
+    for (int k = tid; k < nf; k += nt) { lv[k] = (lv[k] > -INFINITY) ? exp(lv[k] - top) : 0.0; tot += lv[k]; }
+    tot = reduce_sum(tid, nt, red, tot);
+    /* neighbouring times differ in phase: widen each along the circle, by the fraction ``fill`` of the gap to the
+       next.  The time grid is the likelihood's own unless its rule refines it, so little is needed otherwise. */
+    for (int k = tid; k < nf; k += nt) {
+      double *G = Gk + 5 * k;
+      const int k0 = (k > 0) ? k - 1 : k, k1 = (k < nf - 1) ? k + 1 : k;
+      const cplx S0 = fourier(Cf + k0 * nm, mmax, ph), S1 = fourier(Cf + k1 * nm, mmax, ph);
+      const double gap = atan2(S1.y * S0.x - S1.x * S0.y, S1.x * S0.x + S1.y * S0.y) / ((k1 > k0) ? k1 - k0 : 1);
+      if (lv[k] > 0.0) {                            /* precision of covariance + (fill gap)^2 t t^T, t = the mean turned by 90 degrees */
+        const double tx = -G[1], ty = G[0], f = fill * fill * gap * gap;
+        const double px = G[2] * tx + G[3] * ty, py = G[3] * tx + G[4] * ty, r = f / (1.0 + f * (tx * px + ty * py));
+        G[2] -= r * px * px; G[3] -= r * px * py; G[4] -= r * py * py;
+      }
+    }
+    BARRIER;
+    if (!(u[0] < e)) {
+      double c = 0.0, sn, cs;
+      int k = 0, last = 0;
+      for (; k < nf; ++k) { if (lv[k] > 0.0) last = k; c += lv[k] / tot; if (u[3] < c) break; }
+      const double *G = Gk + 5 * last;
+      sincos_(TWOPI_ * u[5], &sn, &cs);
+      /* the inverse of the precision's Cholesky factor turns a unit normal into the draw */
+      const double r = (((u[0] - e) / (1.0 - e) < PWIDE_) ? WIDE_ : 1.0) * sqrt(-2.0 * log(u[4]));
+      const double l0 = sqrt(G[2]), l1 = G[3] / l0, l2 = sqrt(G[4] - l1 * l1), y = r * sn / l2;
+      bb = atan2(G[1] + y, G[0] + (r * cs - l1 * y) / l0);
+    }
+    double h = 0.0;
+    for (int k = tid; k < nf; k += nt)
+      if (lv[k] > 0.0) h += lv[k] / tot * ((1.0 - PWIDE_) * angle_density(Gk + 5 * k, bb, 1.0) + PWIDE_ * angle_density(Gk + 5 * k, bb, WIDE_));
+    h = reduce_sum(tid, nt, red, h);
+    double x = phi * nphi / TWOPI_, sum = 0.0;
+    const int j0 = (int)x % nphi, j1 = (j0 + 1) % nphi;
+    x -= floor(x);
+    for (int j = tid; j < nphi; j += nt) sum += W[j];
+    sum = reduce_sum(tid, nt, red, sum);
+    const double g = nphi * (0.95 * ((1.0 - x) * W[j0] + x * W[j1]) / sum + floor_);
+    ratio = (1.0 - e) * g * h * TWOPI_;
+  }
+  if (tid == 0) {
+    ang[2] = phi;
+    ang[4] = pymod(0.5 * bb, PI_);
+    *lw -= log(e + ratio);
+  }
+  BARRIER;
+}
+
 /* Array layouts, with nrow rows of n draws each, e = r n + i:
    key[r], dt[r][ndet], nq samples per detector, Q[r][ndet][nq][nlm], U,V[r][ndet][nlm][nlm];
    ang[e][5], lw[e], rho[e], ifirst[e][ndet], frac[e][ndet], A[e][ndet][nlm]; out[e], or with
@@ -389,6 +667,17 @@ void draw_setup(const Run *P, int nrow, int n, int i0, int given, const double *
     setup_one(P, given, sky, R, key[r], (u32)(i0 + e % n), det, dt + r * P->ndet, ylm_n, ylm_m, ylm_t, U + nn, V + nn,
               ang + 5 * e, lw + e, rho + e, ifirst + e * P->ndet, frac + e * P->ndet, A + (size_t)e * P->ndet * P->nlm);
   }
+}
+void draw_angles(const Run *P, int nrow, int n, int i0, const u64 *key, const double *det, const double *dt, const int *ylm_n,
+                 const int *ylm_m, const double *ylm_t, const cplx *U, const cplx *V, const cplx *Q, int nq, int mmax,
+                 int nphi, int nf, int scan, const double *opt, double *ang, double *lw) {
+  double *sh = (double *)malloc(sizeof(double) * ANGLE_SHARED(P->nlm, P->ndet, mmax, nphi, nf, 1));
+  for (int e = 0; e < nrow * n; ++e) {
+    const int r = e / n; const size_t nn = (size_t)r * P->ndet * P->nlm;
+    angles_one(P, 0, 1, sh, key[r], (u32)(i0 + e % n), det, dt + r * P->ndet, ylm_n, ylm_m, ylm_t, U + nn * P->nlm,
+               V + nn * P->nlm, Q + nn * nq, nq, mmax, nphi, nf, scan, opt[0], opt[1], ang + 5 * (size_t)e, lw + e);
+  }
+  free(sh);
 }
 void draw_mix(const Run *P, int g0, int ng, int e0, int n, int nq, const cplx *Q, const cplx *A, const int *ifirst, double *c) {
   double sh[2 * GROUP * MAXLM];
@@ -416,6 +705,17 @@ __global__ void draw_setup(const Run *P, int nrow, int n, int i0, int given, con
   const int r = e / n; const size_t nn = (size_t)r * P->ndet * P->nlm * P->nlm;
   setup_one(P, given, sky, R, key[r], (u32)(i0 + e % n), det, dt + r * P->ndet, ylm_n, ylm_m, ylm_t, U + nn, V + nn,
             ang + 5 * (size_t)e, lw + e, rho + e, ifirst + e * P->ndet, frac + e * P->ndet, A + (size_t)e * P->ndet * P->nlm);
+}
+__global__ void draw_angles(const Run *P, int nrow, int n, int i0, const u64 *key, const double *det, const double *dt,
+                            const int *ylm_n, const int *ylm_m, const double *ylm_t, const cplx *U, const cplx *V,
+                            const cplx *Q, int nq, int mmax, int nphi, int nf, int scan, const double *opt, double *ang,
+                            double *lw) {
+  extern __shared__ double sh[];
+  const int e = blockIdx.x;
+  if (e >= nrow * n) return;
+  const int r = e / n; const size_t nn = (size_t)r * P->ndet * P->nlm;
+  angles_one(P, threadIdx.x, blockDim.x, sh, key[r], (u32)(i0 + e % n), det, dt + r * P->ndet, ylm_n, ylm_m, ylm_t,
+             U + nn * P->nlm, V + nn * P->nlm, Q + nn * nq, nq, mmax, nphi, nf, scan, opt[0], opt[1], ang + 5 * (size_t)e, lw + e);
 }
 __global__ void draw_mix(const Run *P, int g0, int e0, int n, int nq, const cplx *Q, const cplx *A, const int *ifirst,
                          double *c) {

@@ -51,6 +51,9 @@ class HostKernels:
     def setup(self, _n, *args):
         self._call(self._lib.draw_setup, args)
 
+    def angles(self, _n, *args, shared_doubles):
+        self._call(self._lib.draw_angles, args)
+
     def mix(self, *args, ndet, nlm):
         self._call(self._lib.draw_mix, args)
 

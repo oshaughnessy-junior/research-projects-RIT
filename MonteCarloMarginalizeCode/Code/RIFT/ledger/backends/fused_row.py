@@ -33,6 +33,10 @@ import numpy as np
 from RIFT.ledger.extrinsic import reservoir_step
 
 INTEGRATORS = ("fused",)
+ANGLE_PROPOSALS = ("ridge",)
+ANGLE_NODES, ANGLE_TIMES, ANGLE_UNIFORM = 64, 16, 0.1      # of the "ridge" proposal; they change the rows
+ANGLE_SCAN_S = 1e-3                # spacing of its search for the peak time
+_ANGLE_THREADS = 64
 FUSED_ROWS_DEFAULT = 1
 KERNEL_FILE = os.path.join("likelihood", "cuda_ledger_row.cu")
 # Draws in one kernel call; more are done in several.  No effect on a row.  It bounds the memory:
@@ -93,12 +97,16 @@ class CudaKernels:
         self._setup, self._mix, self._lnL = (mod.get_function(n) for n in ("draw_setup", "draw_mix", "draw_lnL"))
 
         self._distance = mod.get_function("distance_grid")
+        self._angles = mod.get_function("draw_angles")
 
     def distance(self, *args):
         self._distance((int(args[4]),), (_THREADS,), args)
 
     def setup(self, n_draws, *args):
         self._setup(((n_draws + 127) // 128,), (128,), args)
+
+    def angles(self, n_draws, *args, shared_doubles):
+        self._angles((int(n_draws),), (_ANGLE_THREADS,), args, shared_mem=8 * int(shared_doubles + 2 * _ANGLE_THREADS))
 
     def mix(self, P, g0, n_groups, *args, ndet, nlm):
         self._mix((n_groups * ndet,), (_THREADS,), (P, g0) + args, shared_mem=8 * 2 * _GROUP * nlm)
@@ -135,7 +143,11 @@ class FusedRows:
     """Evaluates and integrates ledger rows with the kernels of ``kernels`` (CudaKernels, or a host build)."""
 
     def __init__(self, kernels, detectors, geometry, event_cfg, lut, tref, gmst_like, tvals, deltaT, q_dt, time_weights,
-                 dist_mpc_ref, sinc_halfwidth, rows_per_call=FUSED_ROWS_DEFAULT, bandlimited=False):
+                 dist_mpc_ref, sinc_halfwidth, rows_per_call=FUSED_ROWS_DEFAULT, bandlimited=False,
+                 angle_proposal=None):
+        if angle_proposal not in (None,) + ANGLE_PROPOSALS:
+            raise ValueError(f"unknown angle_proposal {angle_proposal!r} (fail-closed)")
+        self._angle_proposal = angle_proposal
         self._bandlimited, self._deltaT = bandlimited, float(deltaT)
         self.k, self.xp = kernels, kernels.xp
         xp = self.xp
@@ -221,9 +233,15 @@ class FusedRows:
         A = xp.empty((tot, nd, nlm), dtype=np.complex128)
         P = xp.asarray(run.view(np.uint8))
         sky, R = (self._sky, self._R) if angles is None else (self._det, self._det)      # unread for given angles
+        keys = xp.asarray(np.asarray(seeds, dtype=np.uint64))
         self.k.setup(tot, P, np.int32(nrow), np.int32(n), np.int32(i0), np.int32(angles is not None), sky, R,
-                     xp.asarray(np.asarray(seeds, dtype=np.uint64)), self._det, up["dt"], *ylm, up["U"], up["V"],
-                     ang, buf[0], buf[1], first, frac, A)
+                     keys, self._det, up["dt"], *ylm, up["U"], up["V"], ang, buf[0], buf[1], first, frac, A)
+        if angles is None and self._angle_proposal:
+            # The sky and inclination are drawn; now the phase and polarization given them, and the
+            # setup again at the angles of the finished draws.
+            self._draw_angles(P, up, keys, tot, n, i0, ang, buf[0])
+            self.k.setup(tot, P, np.int32(nrow), np.int32(n), np.int32(i0), np.int32(1), self._det, self._det,
+                         keys, self._det, up["dt"], *ylm, up["U"], up["V"], ang, xp.empty(tot), buf[1], first, frac, A)
         emit = want_kappa or self._bandlimited
         out = xp.empty((tot, int(run["npts"][0]))) if emit else buf[2]
         ntaps, npts = int(run["ntaps"][0]), int(run["npts"][0])
@@ -244,6 +262,18 @@ class FusedRows:
             self._integrate_time(P, out, buf, n)
         got = self.k.host(buf)
         return got[2].reshape(nrow, n), got[0].reshape(nrow, n), ang
+
+    def _draw_angles(self, P, up, keys, tot, n, i0, ang, lpq):
+        """Replace phase and polarization of the draws ``ang`` by draws of the "ridge" proposal of
+        cuda_ledger_row.cu, and add its log prior-to-proposal ratio to ``lpq``."""
+        ylm, nlm, _ = self._ylm[up["modes"]]
+        mmax = max(abs(m) for _, m in up["modes"])
+        nd = len(self.detectors)
+        scan = max(1, int(round(ANGLE_SCAN_S / self._deltaT)))
+        shared = (nlm + 3 * nd + 4 * (4 * mmax + 1) + 2 * ANGLE_TIMES * (2 * mmax + 1) + ANGLE_NODES + 6 * ANGLE_TIMES)
+        self.k.angles(tot, P, np.int32(up["nrow"]), np.int32(n), np.int32(i0), keys, self._det, up["dt"], *ylm, up["U"],
+                      up["V"], up["Q"], np.int32(up["nq"]), np.int32(mmax), np.int32(ANGLE_NODES), np.int32(ANGLE_TIMES),
+                      np.int32(scan), self.xp.asarray(np.array([ANGLE_UNIFORM, 0.5 if self._bandlimited else 0.1])), ang, lpq, shared_doubles=shared)
 
     def _integrate_time(self, P, kappa, buf, n):
         from RIFT.likelihood import factored_likelihood as fl
