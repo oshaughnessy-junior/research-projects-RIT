@@ -79,6 +79,7 @@ if cupy_ok:
     from RIFT.interpolators.interp_gpu import interp
   except Exception as _exc:
     print(f" cupy unavailable (mcsamplerNF interp_gpu): {_exc!r} (falling back to numpy)")
+    del cupy
     cupy_probe_status = "error"
     cupy_probe_error = repr(_exc)
     xpy_default = numpy

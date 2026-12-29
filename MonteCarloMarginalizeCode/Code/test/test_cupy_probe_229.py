@@ -30,15 +30,24 @@ from RIFT.misc import cupy_probe
 CODE_ROOT = Path(__file__).resolve().parents[1]
 
 
-def _make_fake_cupy(*, fail_sum=None, fail_dot=None, bad_sum=None, bad_dot=None):
+@pytest.fixture(autouse=True)
+def _reset_cupy_probe_cache():
+    cupy_probe.reset_probe_cache()
+    yield
+    cupy_probe.reset_probe_cache()
+
+
+def _make_fake_cupy(*, fail_sum=None, fail_dot=None, bad_sum=None, bad_dot=None, counts=None):
     mod = types.ModuleType("cupy")
     mod.array = lambda x, dtype=None: np.array(x, dtype=dtype)
     mod.asarray = lambda x, dtype=None: np.asarray(x, dtype=dtype)
     mod.asnumpy = lambda x: np.asarray(x)
     mod.arange = lambda n, dtype=None: np.arange(n, dtype=dtype)
-    mod.ones = lambda n, dtype=None: np.ones(n, dtype=dtype)
+    mod.ones = lambda shape, dtype=None: np.ones(shape, dtype=dtype)
 
     def _sum(arr):
+        if counts is not None:
+            counts["sum"] = counts.get("sum", 0) + 1
         if fail_sum is not None:
             raise fail_sum
         if bad_sum is not None:
@@ -46,6 +55,8 @@ def _make_fake_cupy(*, fail_sum=None, fail_dot=None, bad_sum=None, bad_dot=None)
         return np.sum(arr)
 
     def _dot(a, b):
+        if counts is not None:
+            counts["dot"] = counts.get("dot", 0) + 1
         if fail_dot is not None:
             raise fail_dot
         if bad_dot is not None:
@@ -57,13 +68,15 @@ def _make_fake_cupy(*, fail_sum=None, fail_dot=None, bad_sum=None, bad_dot=None)
     return mod
 
 
-def _block_import(monkeypatch, blocked_names):
+def _block_import(monkeypatch, blocked_names, exc_factory=None):
     real_import = builtins.__import__
 
     def _guarded(name, globals=None, locals=None, fromlist=(), level=0):
         top = name.split(".")[0]
         if name in blocked_names or top in blocked_names:
-            raise ImportError(f"No module named '{name}'")
+            if exc_factory is not None:
+                raise exc_factory(name)
+            raise ModuleNotFoundError(f"No module named '{name}'", name=name)
         return real_import(name, globals, locals, fromlist, level)
 
     monkeypatch.setattr(builtins, "__import__", _guarded)
@@ -83,6 +96,70 @@ def test_probe_absent_cupy_reports_not_installed(monkeypatch, capsys):
     assert res.cupy is None
     assert " no cupy (mcsamplerGPU)" in out
     assert "cupy unavailable" not in out
+
+
+def test_probe_shlib_or_submodule_importerror_reports_error_not_absent(monkeypatch, capsys):
+    """A broken shared library (ImportError) or missing internal submodule
+    (ModuleNotFoundError with name != 'cupy') must be reported as 'error',
+    never mislabeled 'no cupy'."""
+    _block_import(
+        monkeypatch,
+        {"cupy"},
+        exc_factory=lambda _n: ImportError("libnvrtc.so.12: cannot open shared object file"),
+    )
+    res = cupy_probe.probe_cupy("mcsamplerGPU")
+    out = capsys.readouterr().out
+    assert not res.ok
+    assert res.status == "error"
+    assert "libnvrtc.so.12" in (res.error or "")
+    assert "libnvrtc.so.12" in out
+    assert "no cupy" not in out.lower()
+
+    monkeypatch.undo()
+    _block_import(
+        monkeypatch,
+        {"cupy"},
+        exc_factory=lambda _n: ModuleNotFoundError("No module named 'cupy._core'", name="cupy._core"),
+    )
+    res2 = cupy_probe.probe_cupy("mcsamplerGPU")
+    out2 = capsys.readouterr().out
+    assert not res2.ok
+    assert res2.status == "error"
+    assert "cupy._core" in out2
+    assert "no cupy" not in out2.lower()
+
+
+def test_probe_explicit_none_special_fallback_is_preserved(monkeypatch):
+    """Passing special_fallback=None (as mcsamplerEnsemble does) must return None,
+    not overwrite it with scipy.special."""
+    _block_import(monkeypatch, {"cupy", "cupyx"})
+    res_none = cupy_probe.probe_cupy("mcsamplerEnsemble", need_special=True, special_fallback=None, quiet=True)
+    assert res_none.xpy_special is None
+    res_default = cupy_probe.probe_cupy("mcsamplerGPU", need_special=True, quiet=True)
+    assert res_default.xpy_special is scipy_special
+
+
+def test_probe_caches_device_check_per_module_and_cuda_visible_devices(monkeypatch):
+    counts = {}
+    fake_cp = _make_fake_cupy(counts=counts)
+    monkeypatch.setitem(sys.modules, "cupy", fake_cp)
+    monkeypatch.setenv("CUDA_VISIBLE_DEVICES", "0")
+
+    assert cupy_probe.probe_cupy("a").ok
+    assert cupy_probe.probe_cupy("b").ok
+    assert counts == {"sum": 1, "dot": 1}
+
+    # Changing CUDA_VISIBLE_DEVICES invalidates the cache
+    monkeypatch.setenv("CUDA_VISIBLE_DEVICES", "1")
+    assert cupy_probe.probe_cupy("c").ok
+    assert counts == {"sum": 2, "dot": 2}
+
+    # Swapping sys.modules['cupy'] invalidates the cache
+    counts2 = {}
+    fake_cp2 = _make_fake_cupy(counts=counts2)
+    monkeypatch.setitem(sys.modules, "cupy", fake_cp2)
+    assert cupy_probe.probe_cupy("d").ok
+    assert counts2 == {"sum": 1, "dot": 1}
 
 
 def test_probe_quiet_suppresses_only_not_installed(monkeypatch, capsys):
@@ -139,8 +216,8 @@ def test_probe_catches_cublas_abi_mismatch_side2(monkeypatch, capsys):
     [
         ({"bad_sum": float("nan")}, "reduction probe returned"),
         ({"bad_sum": 0.0}, "reduction probe returned"),
-        ({"bad_dot": float("nan")}, "cuBLAS dot probe returned"),
-        ({"bad_dot": 5.0}, "cuBLAS dot probe returned"),
+        ({"bad_dot": np.full((2, 2), float("nan"))}, "cuBLAS dot probe returned"),
+        ({"bad_dot": np.full((2, 2), 5.0)}, "cuBLAS dot probe returned"),
     ],
 )
 def test_probe_rejects_corrupt_numeric_results(monkeypatch, capsys, kwargs, expected_fragment):
@@ -197,8 +274,8 @@ def test_modules_report_broken_cupy_stack_in_subprocess(tmp_path):
             return _np.array(x, dtype=dtype)
         def arange(n, dtype=None):
             return _np.arange(n, dtype=dtype)
-        def ones(n, dtype=None):
-            return _np.ones(n, dtype=dtype)
+        def ones(shape, dtype=None):
+            return _np.ones(shape, dtype=dtype)
         def asarray(x, dtype=None):
             return _np.asarray(x, dtype=dtype)
         def asnumpy(x):
@@ -220,6 +297,7 @@ def test_modules_report_broken_cupy_stack_in_subprocess(tmp_path):
             assert mod.xpy_default is np, mod.__name__
             assert mod.cupy_probe_status == "error", (mod.__name__, mod.cupy_probe_status)
             assert "NVRTC_ERROR_COMPILATION" in (mod.cupy_probe_error or ""), mod.__name__
+        assert mcsamplerEnsemble.xpy_special_default is None
         assert factored_likelihood.xpy_default is np
         assert factored_likelihood.cupy_probe_status == "error"
         assert SphericalHarmonics_gpu.cupy_here is False
@@ -249,8 +327,8 @@ def test_ile_batchmode_force_gpu_only_catches_cublas_mismatch_at_startup(tmp_pat
             return _np.array(x, dtype=dtype)
         def arange(n, dtype=None):
             return _np.arange(n, dtype=dtype)
-        def ones(n, dtype=None):
-            return _np.ones(n, dtype=dtype)
+        def ones(shape, dtype=None):
+            return _np.ones(shape, dtype=dtype)
         def asarray(x, dtype=None):
             return _np.asarray(x, dtype=dtype)
         def asnumpy(x):
@@ -275,6 +353,14 @@ def test_ile_batchmode_force_gpu_only_catches_cublas_mismatch_at_startup(tmp_pat
     assert "CUBLAS_STATUS_NOT_INITIALIZED" in proc.stdout
     assert "GPU requested but no GPU/cupy found: Hard fail by request" in proc.stdout
     assert "no cupy" not in proc.stdout.lower()
+
+
+def test_ile_status_json_records_backend_field():
+    """Issue #229 point 4: integrator_status.json must record the array backend."""
+    drv = CODE_ROOT / "bin" / "integrate_likelihood_extrinsic_batchmode"
+    text = drv.read_text(encoding="utf-8")
+    assert '"backend": _ile_array_backend' in text
+    assert '_ile_array_backend = "cupy" if (opts.gpu and xpy_default is not numpy) else "numpy"' in text
 
 
 def test_no_trivial_junk_cupy_probes_remain():

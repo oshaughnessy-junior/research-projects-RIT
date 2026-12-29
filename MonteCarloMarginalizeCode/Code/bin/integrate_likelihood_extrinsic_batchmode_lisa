@@ -52,6 +52,7 @@ if cupy_success:
         print( "  - low cupy memory - ")
   except Exception as _exc:
     print(f" cupy unavailable (device query): {_exc!r} (falling back to numpy)")
+    del cupy
     cupy_probe_status = "error"
     cupy_probe_error = repr(_exc)
     xpy_default = numpy
@@ -464,13 +465,19 @@ if opts.gpu is None:
 
 if opts.gpu and opts.force_gpu_only and not cupy_success:
   print("GPU requested but no GPU/cupy found: Hard fail by request")
+  if cupy_probe_status == "error" and cupy_probe_error:
+    print(f"  cupy probe failure detail: {cupy_probe_error}")
   sys.exit(35)  # unique code to make resuming due to this error easier to identify
 
 if opts.gpu and xpy_default is numpy:
     print( " Override --gpu  (not available);  use --force-xpy to require the identical code path is used (with xpy =[np|cupy]")
+    if cupy_probe_status == "error" and cupy_probe_error:
+        print(f"  cupy probe failure detail: {cupy_probe_error}")
     opts.gpu=False
     if opts.force_xpy:
         opts.gpu=True
+
+print(" ILE array backend: {}".format("cupy" if (opts.gpu and xpy_default is not numpy) else "numpy"))
 
 manual_avoid_overflow_logarithm=opts.manual_logarithm_offset
 manual_avoid_overflow_logarithm_default =  manual_avoid_overflow_logarithm

@@ -20,9 +20,24 @@ misreporting a broken CUDA stack as ``no cupy``.
 from __future__ import annotations
 
 from dataclasses import dataclass
+import os
 from typing import Any, Callable, Optional
 
 import numpy as np
+
+
+_UNSET: Any = object()
+# Single-slot cache: (cupy_mod_ref, cuda_visible_devices, ok, error_repr).
+# Avoids re-running kernel compilation and cuBLAS init across all ~11 RIFT
+# modules at import time while still re-probing if sys.modules["cupy"] or
+# CUDA_VISIBLE_DEVICES changes.
+_DEVICE_PROBE_CACHE: Optional[tuple[Any, Optional[str], bool, Optional[str]]] = None
+
+
+def reset_probe_cache() -> None:
+    """Clear the cached device-probe outcome (for tests or device changes)."""
+    global _DEVICE_PROBE_CACHE
+    _DEVICE_PROBE_CACHE = None
 
 
 def _identity(x: Any) -> Any:
@@ -44,7 +59,7 @@ class CupyProbeResult:
 
 
 def check_cupy_device(cupy_mod: Any) -> None:
-    """Execute a tiny reduction and cuBLAS dot product on ``cupy_mod``.
+    """Execute a tiny reduction and 2-D cuBLAS matrix product on ``cupy_mod``.
 
     Raises on any CUDA runtime, NVRTC compilation, cuBLAS initialization, or
     wrong-value failure.
@@ -57,21 +72,39 @@ def check_cupy_device(cupy_mod: Any) -> None:
             f"cupy reduction probe returned {red_val!r}, expected 6.0"
         )
 
-    # 2. cuBLAS handle initialization + dot kernel (catches driver/wheel ABI
-    #    mismatches such as CUBLAS_STATUS_NOT_INITIALIZED at startup).
-    vec = cupy_mod.ones(2, dtype=np.float64)
-    dot_val = float(cupy_mod.dot(vec, vec))
-    if not np.isfinite(dot_val) or abs(dot_val - 2.0) > 1e-12:
+    # 2. 2-D cuBLAS GEMM + handle initialization (catches driver/wheel ABI
+    #    mismatches such as CUBLAS_STATUS_NOT_INITIALIZED at startup; 2-D dot
+    #    always dispatches to cuBLAS dgemm rather than a reduction kernel).
+    mat = cupy_mod.ones((2, 2), dtype=np.float64)
+    prod = cupy_mod.asnumpy(cupy_mod.dot(mat, mat))
+    prod_arr = np.asarray(prod, dtype=np.float64)
+    if prod_arr.shape != (2, 2) or not np.all(np.isfinite(prod_arr)) or not np.allclose(prod_arr, 2.0, atol=1e-12, rtol=0.0):
         raise RuntimeError(
-            f"cupy cuBLAS dot probe returned {dot_val!r}, expected 2.0"
+            f"cupy cuBLAS dot probe returned {prod!r}, expected 2x2 matrix of 2.0"
         )
+
+
+def _cached_device_check(cupy_mod: Any) -> tuple[bool, Optional[str]]:
+    global _DEVICE_PROBE_CACHE
+    cuda_vis = os.environ.get("CUDA_VISIBLE_DEVICES")
+    cached = _DEVICE_PROBE_CACHE
+    if cached is not None and cached[0] is cupy_mod and cached[1] == cuda_vis:
+        return cached[2], cached[3]
+    try:
+        check_cupy_device(cupy_mod)
+    except Exception as exc:
+        err = repr(exc)
+        _DEVICE_PROBE_CACHE = (cupy_mod, cuda_vis, False, err)
+        return False, err
+    _DEVICE_PROBE_CACHE = (cupy_mod, cuda_vis, True, None)
+    return True, None
 
 
 def probe_cupy(
     caller: str = "",
     *,
     need_special: bool = False,
-    special_fallback: Any = None,
+    special_fallback: Any = _UNSET,
     quiet: bool = False,
     special_label: Optional[str] = None,
 ) -> CupyProbeResult:
@@ -85,11 +118,12 @@ def probe_cupy(
         ``" cupy unavailable: ..."`` without parentheses.
     need_special : bool, optional
         If True, also attempt to import ``cupyx.scipy.special`` (requiring
-        ``logsumexp``), falling back to ``special_fallback`` (or
-        ``scipy.special``) on failure.
-    special_fallback : module, optional
-        Fallback module for ``xpy_special`` when CuPy or
-        ``cupyx.scipy.special.logsumexp`` is unavailable.
+        ``logsumexp``), falling back to ``special_fallback`` (defaulting to
+        ``scipy.special`` when omitted) on failure.
+    special_fallback : module or None, optional
+        Fallback value for ``xpy_special`` when CuPy or
+        ``cupyx.scipy.special.logsumexp`` is unavailable. Explicitly passing
+        ``None`` preserves ``None`` instead of importing ``scipy.special``.
     quiet : bool, optional
         If True, suppress the ``" no cupy"`` message for absent packages.
         Runtime/CUDA probe failures are still printed so broken stacks are
@@ -98,8 +132,11 @@ def probe_cupy(
         Prefix used in ``cupyx.scipy.special`` fallback diagnostics; defaults
         to ``caller``.
     """
-    if need_special and special_fallback is None:
-        from scipy import special as special_fallback  # pragma: no cover
+    if special_fallback is _UNSET:
+        if need_special:
+            from scipy import special as special_fallback  # pragma: no cover
+        else:
+            special_fallback = None
 
     def _fallback(status: str, err: Optional[str]) -> CupyProbeResult:
         return CupyProbeResult(
@@ -117,19 +154,23 @@ def probe_cupy(
 
     try:
         import cupy  # type: ignore[import-not-found]
-    except ImportError as exc:
-        if not quiet:
-            print(f" no cupy{suffix}")
-        return _fallback("not_installed", repr(exc))
+    except ModuleNotFoundError as exc:
+        if exc.name == "cupy":
+            if not quiet:
+                print(f" no cupy{suffix}")
+            return _fallback("not_installed", repr(exc))
+        print(f" cupy unavailable{suffix}: {exc!r} (falling back to numpy)")
+        return _fallback("error", repr(exc))
     except Exception as exc:
+        # Includes ImportError from broken CUDA shared libraries (e.g. missing
+        # libnvrtc.so / libcudart.so), which must never be mislabeled "no cupy".
         print(f" cupy unavailable{suffix}: {exc!r} (falling back to numpy)")
         return _fallback("error", repr(exc))
 
-    try:
-        check_cupy_device(cupy)
-    except Exception as exc:
-        print(f" cupy unavailable{suffix}: {exc!r} (falling back to numpy)")
-        return _fallback("error", repr(exc))
+    dev_ok, dev_err = _cached_device_check(cupy)
+    if not dev_ok:
+        print(f" cupy unavailable{suffix}: {dev_err} (falling back to numpy)")
+        return _fallback("error", dev_err)
 
     xpy_special = special_fallback
     if need_special:

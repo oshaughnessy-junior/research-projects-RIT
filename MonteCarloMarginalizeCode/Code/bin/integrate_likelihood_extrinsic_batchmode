@@ -105,6 +105,7 @@ if cupy_success:
         print( "  - low cupy memory - ")
   except Exception as _exc:
     print(f" cupy unavailable (device query): {_exc!r} (falling back to numpy)")
+    del cupy
     cupy_probe_status = "error"
     cupy_probe_error = repr(_exc)
     xpy_default = numpy
@@ -1121,8 +1122,6 @@ if opts.gpu and xpy_default is numpy:
     if opts.force_xpy:
         opts.gpu=True
 
-print(" ILE array backend: {}".format("cupy" if (opts.gpu and xpy_default is not numpy) else "numpy"))
-
 if opts.internal_ile_inner_product == "td-gs" and not opts.gpu:
     # td-gs produces time-indexed U(t), V(t), which only the xpy (NoLoop) likelihood consumes.
     # Without --gpu, run that code path on the CPU with numpy.
@@ -1130,6 +1129,9 @@ if opts.internal_ile_inner_product == "td-gs" and not opts.gpu:
     xpy_default = numpy
     opts.gpu = True
     opts.force_xpy = True
+
+_ile_array_backend = "cupy" if (opts.gpu and xpy_default is not numpy) else "numpy"
+print(" ILE array backend: {}".format(_ile_array_backend))
 
 # ---------------------------------------------------------------------------------------
 # Extra-parameter waveform-transform seam (--supplementary-waveform-transform-*).
@@ -6699,6 +6701,7 @@ def analyze_event(P_list, indx_event, data_dict, psd_dict, fmax, opts,inv_spec_t
             _status = {"event_id": int(_event_id),
                        "indx_event": int(indx_event),
                        "sampler_method": opts.sampler_method,
+                       "backend": _ile_array_backend,
                        "collapsed": bool(dict_return.get('live_volume_collapsed', False)),
                        "collapse_reason": dict_return.get('collapse_reason', ''),
                        "lnL": float(log_res + manual_avoid_overflow_logarithm),
