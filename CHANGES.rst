@@ -122,6 +122,13 @@ development tree is rift_O4d; PRs refer to oshaughn/research-projects-RIT.
      Testing the converted coordinates instead was not enough: with a mass-only fit
      basis the EOS's flag rides in lambda, which the conversion discards.  An EOS that
      publishes neither bound is unaffected.
+   - util_ParameterPuffball.py with one --parameter: each row gets its own shift, and --puff-factor and
+     --reflect-parameter apply.  Every row got the same shift.  The mass and spin cuts now use each
+     point's own values; before, most coordinates (eta, delta_mc, q, a spin) exported no points at all.
+     A lone delta_mc pushed below 0 is reflected, as eta is at its limits.
+     --reflect-parameter on a tidal parameter, also with several parameters, compared its logarithm
+     with the physical range and wrote huge values; it now uses physical units.
+     This changes one-parameter event runs that puff.
    - Correct the CIP evidence written to _withpriorchange (the value DAG evidence consolidation
      reports).  It averaged over the samples kept after thinning, not over all draws, so it was too
      high: 2.6 and 3.2 in ln Z for adaptive_cartesian in two test DAGs.  adaptive_cartesian_gpu and
