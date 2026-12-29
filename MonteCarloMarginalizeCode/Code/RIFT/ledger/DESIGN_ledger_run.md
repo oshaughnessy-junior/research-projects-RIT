@@ -259,11 +259,19 @@ The kernel costs about 0.19 s for 65536 draws on an RTX PRO 4000 Blackwell card,
 a Simpson row takes 0.04 to 0.05 s and a band-limited one 1.5 s or more. With Simpson weights it therefore pays once
 it raises the effective samples per draw about fivefold. On synthetic signals with a fitted sky
 proposal it raised them 21-fold at SNR 8 and by 360 or more at SNR 24 and 80. It needs more
-shared memory than a GPU block has at `l_max` 8, and refuses that. The sky pilot still draws
-its orientations from the prior.
+shared memory than a GPU block has at `l_max` 8, and refuses that.
 
 `RIFT/likelihood/DESIGN_helicity.md` describes the same angular structure for a CPU table in
 two angles. The option is an engine setting and changes the rows.
+
+The sky proposal's pilot uses the same proposal. Each pilot draw takes its sky from the prior
+(stage 1) or the stage-1 fit (stage 2), and then its orientation from the ridge at that sky.
+Its weight is the likelihood times both prior-to-proposal ratios, so the fit still targets the
+sky posterior. The orientations come from the kernel's generator, keyed by the pilot point's own
+seed. `fit_settings` in the proposal file names `angle_proposal` when the option is on, and
+a run refuses a file whose setting differs from its own. At the kernel cost above, the default
+pilot (8 points, 2 stages, 262144 draws each) takes about 12 s longer once per proposal; that figure
+is scaled from the row timing, not measured.
 
 ### Heterodyned precompute (experimental)
 
