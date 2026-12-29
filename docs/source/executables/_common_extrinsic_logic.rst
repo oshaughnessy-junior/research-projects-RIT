@@ -13,4 +13,4 @@ Functional Logic
 
       \mathcal{L}_{marg} = \int \mathcal{L}(\theta_{ext}) d\theta_{ext}
 
-5. **Maximization (Optional)**: If ``--maximize-only`` is set, it uses ``scipy.optimize.fmin`` to find the maximum likelihood point (MLP) in the extrinsic space.
+5. **Maximization (Optional)**: If ``--maximize-only`` is set, it uses ``scipy.optimize.fmin`` to find the maximum likelihood point (MLP) in the extrinsic space. This option is not actively maintained and is meant for debugging one event with the scalar likelihood.

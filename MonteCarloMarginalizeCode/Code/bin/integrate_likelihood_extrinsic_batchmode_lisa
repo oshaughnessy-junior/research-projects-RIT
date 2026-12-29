@@ -217,7 +217,7 @@ optp.add_option("--restricted-mode-list-file",default=None,help="A list of ALL m
 optp.add_option("--use-gwsignal",default=False,action='store_true',help='Use gwsignal. In this case the approx name is passed as a string to the lalsimulation.gwsignal interface')
 optp.add_option("--use-gwsignal-lmax-nyquist",default=None,type=int,help='Passes lmax_nyquist integer to the gwsignal waveform interface')
 optp.add_option("--use-external-EOB",default=False,action='store_true')
-optp.add_option("--maximize-only",default=False, action='store_true',help="After integrating, attempts to find the single best fitting point")
+optp.add_option("--maximize-only",default=False, action='store_true',help="NOT ACTIVELY MAINTAINED: debugging only.  After integrating, look for the single best fitting point with the scalar likelihood (one event; not with --vectorized, distance or psi marginalization, or the cosine samplers)")
 optp.add_option("--dump-lnL-time-series",default=False, action='store_true',help="(requires --sim-xml) Dump lnL(t) at the injected parameters")
 optp.add_option("-a", "--approximant", default="TaylorT4", help="Waveform family to use for templates. Any approximant implemented in LALSimulation is valid.")
 optp.add_option("-A", "--amp-order", type=int, default=0, help="Include amplitude corrections in template waveforms up to this e.g. (e.g. 5 <==> 2.5PN), default is Newtonian order.")

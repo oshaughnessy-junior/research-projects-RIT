@@ -136,6 +136,9 @@ development tree is rift_O4d; PRs refer to oshaughn/research-projects-RIT.
    - adaptive_cartesian with --internal-use-lnL integrates lnL, so .dat and +annotation.dat were
      wrong (_withpriorchange was close for loud signals).  CIP now rebuilds ln Z from the samples and warns that n_eff
      is not that of the posterior.  Its --integrate-prior run no longer fails.
+   - ILE --maximize-only is marked as not actively maintained: debugging only, one event, scalar
+     likelihood.  The batchmode driver now warns that it writes no maxpt file with --vectorized or
+     --distance-marginalization.  Its results do not change.
    - adaptive_cartesian (the CIP default sampler) runs precessing coordinates; it stopped with a
      TypeError.
    - util_HyperparameterPuffball.py with one --parameter gives each row its own shift and applies
