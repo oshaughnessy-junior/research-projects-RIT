@@ -535,6 +535,8 @@ def _row_prune_floor(be, fr, key):
         max_lpq = max(0.0, -math.log(w_prior))
     else:
         max_lpq = 0.0
+    if fr._angle_proposal:                          # the orientation's own p/q, at most 1 / its prior share
+        max_lpq -= math.log(ANGLE_UNIFORM)
     return float(ref) + float(be._event_cfg["manual_logarithm_offset"]) - float(fr._prune_nats) - max_lpq
 
 

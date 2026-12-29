@@ -407,6 +407,22 @@ def test_ridge_proposal_finds_an_inclined_precessing_signal(world):
     assert w.sum() ** 2 / (w ** 2).sum() / n > 0.3
 
 
+def test_prune_floor_allows_for_the_orientation_weight(world):
+    """Protects: bandlimited_prune_nats with the ridge proposal skips no draw whose ln L + ln p/q is within
+    the stated nats of the reference: the floor on ln L allows for the largest weight of the sky and of the
+    orientation.  Oracle: the weights of 20000 drawn points, and the exact floor without the option."""
+    pk, floor = _weaker(_packed(3), 0.45), {}
+    for angle in (None, "ridge"):
+        fr = _fused(world, angle=angle)
+        fr._prune_nats = 25.0
+        be = _backend(fr, {}, 2048)
+        be._version_reference = lambda _v: 100.0
+        floor[angle] = fused_row._row_prune_floor(be, fr, (2, 0, 0))
+        assert fr.evaluate(fr.upload([pk]), [5], 0, 20000)[1].max() <= 75.0 - floor[angle] + 1e-6
+    assert abs(floor[None] - 75.0 - math.log(fr._sky_of.w_prior)) < 1e-12
+    assert abs(floor["ridge"] - floor[None] - math.log(fused_row.ANGLE_UNIFORM)) < 1e-12
+
+
 def test_ridge_proposal_outside_the_data(world):
     """Protects: a draw whose arrival times leave the Q buffer still gets angles and a finite weight.
     Oracle: the prior, which is what the proposal must fall back to without any sample."""
