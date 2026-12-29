@@ -431,6 +431,8 @@ else:
     cov_orig = np.atleast_2d(cov)
     delta_X = np.random.normal(size=X.shape, scale=sigma)
     X_out = X+delta_X
+    if coord_names == ['delta_mc']:
+        X_out = np.abs(X_out)   # the export loop skips delta_mc<0, which would write the parent unchanged
 
 # Reflection
 for indx in indx_reflect:
@@ -529,6 +531,13 @@ else:
             p.assign_param(coord_names[0], row[0]*fac)
         x_out_down = np.array([[p.extract_param(name)/(lal.MSUN_SI if name in ['mc','m1','m2','mtot'] else 1.)
                                 for name in names_downselect] for p in candidates])
+        # Cut on the value written out, not on what assign_param made of it, and drop
+        # the rows whose assignment the export loop skips.
+        if coord_names[0] in names_downselect:
+            x_out_down[:, names_downselect.index(coord_names[0])] = X_wrapped[:, 0]
+        limits = {'eta': (1e-5, 0.25), 'delta_mc': (0., 1.)}.get(coord_names[0])
+        if limits:
+            x_out_down[(X_wrapped[:, 0] < limits[0]) | (X_wrapped[:, 0] > limits[1])] = np.nan
     else:
         x_out_down = lalsimutils.convert_waveform_coordinates(X_wrapped, coord_names=names_downselect, low_level_coord_names=coord_names)
 indx_ok = np.ones(len(x_out_down),dtype=bool)

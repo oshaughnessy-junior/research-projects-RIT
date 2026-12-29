@@ -101,6 +101,13 @@ def test_one_parameter_cuts_use_each_points_own_masses(tmp_path):
     assert 100 < len(after) < 390 and after.min() >= 27 - 1e-6 and after.max() <= 31 + 1e-6, log[-2000:]
 
 
+def test_one_parameter_delta_mc_writes_no_parent_copies(tmp_path):
+    """delta_mc pushed below 0 is skipped at export, which would write the parent back."""
+    log, before, after = _one_parameter(tmp_path, name='delta_mc')
+    assert len(after) == 400 and after.min() >= 0, log[-2000:]
+    assert np.sum(np.abs(after - before) < 1e-9) == 0
+
+
 def test_one_parameter_puff_reflects(tmp_path):
     log, before, after = _one_parameter(tmp_path, '--mc-range', '[27,31]', '--reflect-parameter', 'mc')
     assert len(after) == 400, log[-2000:]
