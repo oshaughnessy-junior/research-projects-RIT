@@ -157,3 +157,13 @@ def test_signed_power_against_lal_polarizations():
             # The direct sequence and conditioned FD modes use different tapers.
             np.testing.assert_allclose((y.conj() @ u["H1"] @ y).real,
                                        2*p.deltaF * np.sum(weights*power), rtol=.01, atol=0.)
+
+
+def test_precompute_rejects_unvalidated_engine_routes():
+    """Unsupported resident/TD and custom-IP routes fail before any engine work."""
+    params = SimpleNamespace(fmin=20., deltaF=.25, deltaT=.25)
+    params.copy = lambda: params
+    for name in ("IP_factory", "td_gs_contexts"):
+        with pytest.raises(ValueError, match=name):
+            helicity.precompute(
+                100., 2., params, {}, {}, 2, 800., **{name: object()})
