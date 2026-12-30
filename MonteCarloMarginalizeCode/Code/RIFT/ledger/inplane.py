@@ -464,7 +464,17 @@ def coverage(a, ln_pl, prop, ln_z, n_round):
     return np.exp(np.minimum(ln_pl - prop.ln_q(a) - ln_z - np.log(n_round), 50.0))
 
 
-def shaped_version(a, ln_l, learn, ln_psi, n_draws, props, box, seed, coords, n_round):
+def shaped_version(*args):
+    """_shaped_version on one thread: the networks' sums round differently on another thread count, and
+    `verify` compares bytes."""
+    import sklearn
+    from threadpoolctl import threadpool_limits
+    with threadpool_limits(1):
+        prop, info = _shaped_version(*args)
+    return prop, dict(info, sklearn=sklearn.__version__)
+
+
+def _shaped_version(a, ln_l, learn, ln_psi, n_draws, props, box, seed, coords, n_round):
     """The next proposal from every row: `a`, `ln_l` of all versions, `learn` marking those that are draws,
     `ln_psi` the pooled density of the latter, of which there were `n_draws`, those outside the support
     included.  Returns the proposal and the record of the fit."""
@@ -480,7 +490,8 @@ def shaped_version(a, ln_l, learn, ln_psi, n_draws, props, box, seed, coords, n_
     centres = list(KMeans(4, n_init=5, random_state=int(seed) % 2 ** 31).fit(x[top] / sd).cluster_centers_ * sd)
     fit = LnLFit(a, ln_l, seed)
     means, chols = _local(x, ln_l, centres, sd)
-    wide = InplaneProposal(broad, box, 0.7, np.ones(len(means)), means, chols, np.full(len(means), LOCAL_DF), seed + 1)
+    start = type(broad).from_json(dict(broad.to_json(), seed=int(seed) + 500))      # not the proposal's own draws
+    wide = InplaneProposal(start, box, 0.7, np.ones(len(means)), means, chols, np.full(len(means), LOCAL_DF), seed + 500)
     cold, warm = cloud(fit, wide, box, seed)
     parts = [_whitened_gmm(cold, CLOUD_COMPONENTS, seed), _whitened_gmm(warm, WARM_COMPONENTS, seed + 1)]
     rest = 1.0 - W_BROAD - W_LOCAL - W_WARM

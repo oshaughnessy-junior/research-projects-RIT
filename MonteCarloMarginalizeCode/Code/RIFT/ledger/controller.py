@@ -467,7 +467,7 @@ def load_history(run, arts, rows, head=None):
     for a in arts:
         prop = proposal_from_json(a["proposal"], run.box)
         grow = head is not None and a["version"] == head["version"] and a["kind"] != "climb"
-        if a["kind"] == "climb" and not run.plan_files(a["version"])[0]:
+        if head is not None and a["kind"] == "climb" and not run.plan_files(a["version"])[0]:
             run.write_plan(a["version"], 0, prop.per_stream(run.cfg["n_streams"]), prop.rows(run.cfg["n_streams"], []))
         pl = run.plan(a["version"], prop if grow else None, head["per_stream"] if grow else None)
         hist.append(dict(prop=prop, plan=pl, lnl=run.lnl(rows, a["version"], pl), kind=a["kind"], fit=a["fit"]))
@@ -603,7 +603,9 @@ def tick(run, engines=1, defer=(), busy=(), min_lease_rows=1, hold=False):
     if cur["kind"] in ("learn", "climb"):
         good = int(np.isfinite(cur["lnl"]).sum())
         bad = int((cur["plan"]["ok"] & ~np.isfinite(cur["lnl"])).sum())
-        if bad > cfg["max_failed_fraction_learn"] * (good + bad):
+        # a climb looks for high ln L where waveforms fail most, and a failed row only ends that point's part in it
+        limit = 0.9 if cur["kind"] == "climb" else cfg["max_failed_fraction_learn"]
+        if bad > limit * (good + bad):
             # failed rows cost a learning version only efficiency, but this many say the engine or the box is wrong
             run.set_head(**dict(head, state="FAILED", reason="version %d: %d of %d evaluations failed" % (v, bad, good + bad)))
             return dict(action="failed")
@@ -891,7 +893,7 @@ def make_final(parent, child, target_n_eff, overrides=None, engine_update=None, 
         arts, (rows, _) = run.artifacts(), run.ledger()
         hist = load_history(run, arts, rows)
         prop, info = fit_next(run, hist)
-        info["frozen"] = bool(adapt.frozen([h["fit"] for h in hist if h["fit"]] + [info]))
+        info["frozen"] = bool(is_frozen(run, [h["fit"] for h in hist if h["fit"]] + [info]))
         info["fitted_on"] = cpu_model()
         v = len(arts) + 1
         sha = run.publish(v, "frozen", prop, info)
@@ -1104,6 +1106,14 @@ def _verify_inputs(run):
     return arts, rows, stat, load_history(run, arts, rows), cpu_model()
 
 
+def _sklearn_version():
+    try:
+        import sklearn
+        return sklearn.__version__
+    except ImportError:
+        return None
+
+
 def verify_fits(run, inputs=None):
     """The fits part of `verify`: one entry per fitted proposal."""
     arts, rows, stat, hist, here = inputs or _verify_inputs(run)
@@ -1112,6 +1122,9 @@ def verify_fits(run, inputs=None):
     for n in range(1, len(arts)):
         made = arts[n]["fit"].get("fitted_on")
         named = os.path.basename(files[n])[len("proposal-v00-"):-len(".json")] == sha256_file(files[n])[:16]
+        lib = arts[n]["fit"].get("sklearn")          # a shaped fit (inplane.py) trains scikit-learn networks
+        if lib is not None and lib != _sklearn_version():
+            made = "%s, scikit-learn %s" % (made, lib)
         if made is not None and made != here:
             fits.append(dict(version=n + 1, compared=False, same_bytes=None, fitted_on=made, name_is_hash=named))
             continue

@@ -1,5 +1,6 @@
 """Tests of the adaptive in-plane spin proposal (RIFT/ledger/inplane.py)."""
 import json
+import os
 
 import numpy as np
 import pytest
@@ -52,23 +53,49 @@ def test_vector_inverse_matches_the_scalar_one():
     assert np.isnan(mu_coords.from_u_rows(u, 100.0, 200.0)).all()
 
 
-def test_proposal_density_matches_its_draws():
-    """E_q[p/q] = 1, and the expectation of a test function under the prior, from draws of the proposal."""
-    box = _box()
-    prop = _proposal(box)
-    a = np.array([prop.draw(s, i)[0] for s in range(4) for i in range(5000)])
+@pytest.mark.parametrize("coords", ["mc", "mu"])
+def test_proposal_density_matches_its_draws(coords):
+    """Draws of q reweighted to a narrower copy of each of its components have that copy's mass and moments.
+    One centre lies near delta = 0, where the fold matters, and one component is a Student-t."""
+    box, n = _box(), 24000
+    rng = np.random.default_rng(3)
+    a = _prior_rows(box, 3000, 1)
+    ln_l = -0.5 * ((a[:, 0] - 28.0) / 0.5) ** 2 - 0.5 * (a[:, 4] / 0.3) ** 2
+    broad, _ = inplane.broad_fit(a, box.ln_prior_A(a) + ln_l, box.ln_prior_A(a), 0.1, 5, coords)
+    x = inplane.to_x(np.array([[28.0, 0.02, 0.1, 0.1, 0.3, 0.1, 0.0, 0.2], [28.5, 0.2, 0.0, 0.2, -0.4, 0.2, 0.1, -0.3]]))
+    chol = np.diag([0.02, 0.05, 0.05, 0.12, 0.1, 0.1, 0.12, 0.12]) @ (np.eye(8) + 0.2 * np.tril(rng.normal(size=(8, 8)), -1))
+    prop = inplane.InplaneProposal(broad, box, 0.2, [1.0, 1.0], x, [chol] * 2, [0.0, 5.0], seed=9)
+    a = np.array([prop.draw(s, i)[0] for s in range(4) for i in range(n // 4)])
     ok = np.isfinite(inplane.ln_prior(box, a))
-    lnw = np.full(len(a), -np.inf)
-    lnw[ok] = box.ln_prior_A(a[ok]) - prop.ln_q(a[ok])
-    lnl = np.full(len(a), -np.inf)
-    lnl[ok] = -0.5 * ((a[ok, 0] - 28.0) / 0.3) ** 2 - 0.5 * ((a[ok, 4] - 0.1) / 0.2) ** 2
-    p = _prior_rows(box, 60000, 7)
-    want = np.exp(-0.5 * ((p[:, 0] - 28.0) / 0.3) ** 2 - 0.5 * ((p[:, 4] - 0.1) / 0.2) ** 2)
-    got = np.exp(lnw + lnl)
-    assert abs(got.mean() - want.mean()) < 4 * np.hypot(got.std() / len(got) ** 0.5, want.std() / len(want) ** 0.5)
+    xa, base = inplane.to_x(a[ok]), mu_coords.ln_jacobian(a[ok][:, :4]) - prop.ln_q(a[ok])
+    for c in x:
+        for scale in (0.7, 1.0):                             # 1.0 reaches the tail that tells a t from a Gaussian
+            f = np.zeros(n)
+            f[ok] = np.exp(np.logaddexp(inplane.ln_normal(xa, c, scale * chol), inplane.ln_normal(xa * inplane.FOLD, c, scale * chol)) + base)
+            y = c + scale * rng.standard_normal((200000, 8)) @ chol.T
+            y[:, 1] = np.abs(y[:, 1])
+            inside = np.isfinite(inplane.ln_prior(box, inplane.from_x(y, box)))
+            assert f.sum() ** 2 / np.sum(f ** 2) > 500
+            mid = np.median(y[inside], axis=0)
+            for k in range(-1, 8):
+                g = np.zeros(n)
+                g[ok] = f[ok] * (1.0 if k < 0 else xa[:, k] < mid[k])
+                m = inside * (1.0 if k < 0 else y[:, k] < mid[k])
+                assert abs(g.mean() - m.mean()) < 4.5 * np.hypot(g.std() / n ** 0.5, m.std() / len(m) ** 0.5), (scale, k)
     back = proposal.proposal_from_json(json.loads(json.dumps(prop.to_json())), box)
     np.testing.assert_array_equal(back.ln_q(a[ok]), prop.ln_q(a[ok]))
     np.testing.assert_array_equal(back.draw(2, 17)[0], prop.draw(2, 17)[0])
+
+
+def test_student_draws_have_student_tails():
+    """The radius of the t component's draws: a Gaussian would almost never pass 6."""
+    box = _box()
+    prop = _proposal(box, 1e-9)
+    prop.weights, prop._cum = np.array([1e-12, 1.0]), np.array([1e-12, 1.0])
+    x = np.array([prop.draw(0, i)[0] for i in range(3000)])
+    x = inplane.to_x(x[np.isfinite(x).all(axis=1) & (x[:, 1] > 0)])
+    far = [np.linalg.norm(np.linalg.solve(prop.chols[1], v - prop.means[1])) > 6.0 for v in x]
+    assert 0.02 < np.mean(far) < 0.2
 
 
 def test_weight_is_bounded_by_the_broad_scheme():
@@ -129,6 +156,64 @@ def test_coverage_names_a_missed_region():
     assert np.argmax(share) == 500 and share[500] > inplane.COVER_MAX
 
 
+def _small(monkeypatch):
+    monkeypatch.setattr(inplane, "CLOUD", 2000)
+    monkeypatch.setattr(inplane, "NETS", 1)
+
+
+def _shaped_inputs(box):
+    a = _prior_rows(box, 6000, 21)
+    a = a[_peak(a) > -400.0]
+    learn = np.arange(len(a)) % 4 != 0
+    return a, _peak(a), learn
+
+
+def test_climb_rows_do_not_touch_the_weights(monkeypatch):
+    """Changing ln L of the rows that are not draws leaves every weighted quantity as it was."""
+    _small(monkeypatch)
+    box = _box()
+    a, y, learn = _shaped_inputs(box)
+    prior = proposal.PriorProposal(box, 1)
+    fits = []
+    for shift in (0.0, -3.0):
+        z = np.where(learn, y, y + shift)
+        prop, info = inplane.shaped_version(a, z, learn, box.ln_prior_A(a[learn]), len(a), [prior], box, 5, "mu", 1500)
+        fits.append((info, prop.broad.to_json()))
+    assert fits[0][1] == fits[1][1]
+    for k in ("beta", "n_eff_all", "k_hat_all", "learn_rows"):
+        assert fits[0][0][k] == fits[1][0][k]
+    assert fits[0][0]["learn_rows"] == learn.sum()
+
+
+def test_a_climb_row_in_a_missed_region_gets_a_component(monkeypatch):
+    """One row that is not a draw, far from the rest and with a large ln L: the fit must cover it."""
+    _small(monkeypatch)
+    box = _box()
+    a, y, learn = _shaped_inputs(box)
+    far = np.array([[29.6, 0.35, -0.5, 0.3, -0.7, 0.4, 0.5, 0.5]])
+    a, y, learn = np.vstack([a, far]), np.append(y, y.max() + 1.0), np.append(learn, False)
+    args = (a, y, learn, box.ln_prior_A(a[learn]), len(a), [proposal.PriorProposal(box, 1)], box, 5, "mu", 1500)
+    _, info = inplane.shaped_version(*args)
+    assert info["added"] >= 1 and info["cover"] < inplane.COVER_MAX
+    monkeypatch.setattr(inplane, "MAX_ADDED", 0)
+    monkeypatch.setattr(inplane, "W_LOCAL", 1e-6)
+    _, info = inplane.shaped_version(*args)
+    assert info["cover"] > inplane.COVER_MAX
+
+
+def test_shaped_fit_does_not_depend_on_threads(monkeypatch):
+    from threadpoolctl import threadpool_limits
+    _small(monkeypatch)
+    box = _box()
+    a, y, learn = _shaped_inputs(box)
+    out = []
+    for n in (1, 2):
+        with threadpool_limits(n):
+            out.append(inplane.shaped_version(a, y, learn, box.ln_prior_A(a[learn]), len(a),
+                                              [proposal.PriorProposal(box, 1)], box, 5, "mu", 1500)[0].to_json())
+    assert out[0] == out[1]
+
+
 def test_frozen_needs_a_tested_shape_and_coverage():
     ok = dict(stage="shaped", k_hat_own=0.2, k_hat_all=0.3, beta=1.0, cover=0.02)
     done = [dict(stage="shaped")] * inplane.MIN_SHAPED
@@ -182,6 +267,11 @@ def test_run_certifies_a_known_answer(tmp_path, monkeypatch):
     run = controller.Run(path)
     kinds = [x["kind"] for x in run.artifacts()]
     assert act["action"] == "done" and kinds.count("climb") == 1 and kinds[3] == "climb" and kinds[-1] == "frozen"
+    done = controller.load_history(run, run.artifacts(), run.ledger()[0])
+    for n, h in enumerate(done):                               # each shaped fit weighed the draws only
+        if (h["fit"] or {}).get("stage") == "shaped":
+            got = [int((x["plan"]["ok"] & np.isfinite(x["lnl"])).sum()) for x in done[:n]]
+            assert h["fit"]["learn_rows"] == sum(k for k, x in zip(got, done) if x["kind"] != "climb") < sum(got)
     # ln Z: the Gaussian's volume in x times the prior averaged over it
     rng = np.random.default_rng(8)
     x = inplane.to_x(np.array([[28.4, 0.1, 0.1, 0.1, 0.5, 0.2, -0.2, -0.3]])) + sd * rng.standard_normal((200000, 8))
@@ -197,5 +287,7 @@ def test_run_certifies_a_known_answer(tmp_path, monkeypatch):
     assert abs(cert["lnZ"] - truth) < 4 * cert["lnZ_err"]
     lease = json.load(open(controller.replay_lease(run, 12)["keys"]))
     assert len(lease["versions"]) == 12 and 4 not in lease["versions"]       # the climb's rows are not replayed
+    before = {f: (tmp_path / "run" / "plans" / f).read_bytes() for f in os.listdir(run.p("plans"))}
     out = controller.verify(run)
+    assert before == {f: (tmp_path / "run" / "plans" / f).read_bytes() for f in os.listdir(run.p("plans"))}
     assert controller.verify_status(out) == 0

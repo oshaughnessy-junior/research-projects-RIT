@@ -80,11 +80,19 @@ rows, that no known row would hold 25% of a round of `frozen_per_stream` draws u
 proposal. The climb's rows count in that check. The fit adds a component at up to twelve rows that
 come near the limit.
 
-**Limits.** A narrow peak that no ridge connects to the main mode is not found: in a test
-world of that kind the climbs, and the default scheme, both missed it. For precessing priors
+**Cost.** Use it for signals that fail without it. The climb takes 5760 rows, or up to 21600 if it
+keeps gaining, and three shaped versions follow before a freeze. GW150914 certified with the same
+ln Z either way, in 822 s instead of 296 s (measured before the third shaped version was required).
+
+**Limits.** A narrow peak that no ridge connects to the main mode is not found, and the
+certificate does not flag it: in a test world of that kind the climbs and the default scheme both
+missed it and certified with ln Z low by up to 0.09. A single tail draw can still fail a round;
+`rift-run final --refit-from` then starts a new one that has learned from it. `freeze_check` has no
+effect here: the freeze always tests the newest version's own rows. The mixture weights and
+thresholds were set on one synthetic event. For precessing priors
 without tides or eccentricity only. Each shaped fit takes one to three minutes of one core.
 Use `block_a_coords=mu` with it. `verify` refits the networks, so it needs the same
-scikit-learn version as well as the same CPU model.
+scikit-learn version as well as the same CPU model, and lists a fit made with another as not compared.
 
 | Stage | Rule |
 |---|---|
