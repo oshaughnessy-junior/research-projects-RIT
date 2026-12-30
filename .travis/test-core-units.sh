@@ -174,7 +174,7 @@ CORE_UNITS=(
   # known-answer engine and a stand-in ILE on the real AV sampler; no likelihood.  Three files
   # (test_ledger_run, _spool, _ospool) so that --dist loadfile puts them on three workers: as one
   # file they took 486 s on a laptop and set this job's wall time.
-  "$C/test/ledger/test_ledger_run.py 110 0"
+  "$C/test/ledger/test_ledger_run.py 112 0"
   "$C/test/ledger/test_ledger_spin_priors.py 24 0"
   "$C/test/ledger/test_ledger_spool.py 46 0"
   "$C/test/ledger/test_ledger_tidal_block.py 24 0"
