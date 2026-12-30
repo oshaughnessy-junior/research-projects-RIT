@@ -1,10 +1,10 @@
 """Time and distance of many kept draws at once, on the host.
 
 :func:`draw_time` and :func:`draw_distance` answer the question of the functions of those names in
-:mod:`RIFT.ledger.extrinsic`, from the same uniforms.  Those take one draw at a time and evaluate
-the distance table on the GPU from the host at least twice for each; every such call waits for the
-device.  Here the caller hands over kappa(t) of all draws after one transfer, and the arrays of a
-few hundred to a few thousand points per draw stay on the host.  The time grids are the same, so a
+:mod:`RIFT.ledger.extrinsic`, from the same uniforms.  Those evaluate the distance table on the GPU
+from the host at least three times a row, and every such call waits for the device; their distance
+grids are also finer.  Here the caller hands over kappa(t) of all draws after one transfer, and the
+arrays of a few hundred to a few thousand points per draw stay on the host.  The time grids are the same, so a
 time differs from theirs by round-off; the distance grid is coarser, so a distance differs by less
 than 0.02 of the width of its conditional density (relative change 4e-4 at most on GW150914,
 2.7e-3 seen at very low SNR, where that density is wide).  Engine setting `extrinsic_method` = "batched".
