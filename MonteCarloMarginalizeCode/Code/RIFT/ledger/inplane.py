@@ -41,6 +41,9 @@ COVER_MAX = 0.25                             # largest share of one round that a
 FIT_RANGE = 150.0                            # rows this far below the largest ln L leave the ln L fit
 NETS, CLOUD, CLOUD_COMPONENTS = 3, 8000, 40
 LOCAL_DF = 5.0
+CLOUD_DF = 5.0
+W_WARM, WARM_BETA, WARM_COMPONENTS = 0.20, 0.2, 12
+MIN_SHAPED = 3                               # shaped learning versions evaluated before a freeze
 
 
 def to_x(a):
@@ -384,7 +387,8 @@ class LnLFit:
 
 def cloud(fit, start, box, seed, n=CLOUD, moves=14, keep=0.6):
     """n points, in x, of the posterior that `fit` describes: a tempered particle cloud that starts as draws
-    of the proposal `start` and moves by differential evolution."""
+    of the proposal `start` and moves by differential evolution.  Also the cloud as it was at the first
+    temperature past WARM_BETA, when it still covers the regions of low ln L."""
     rng = np.random.default_rng([int(seed), 5])
     target_n, a = n, []
     j = 0
@@ -405,7 +409,7 @@ def cloud(fit, start, box, seed, n=CLOUD, moves=14, keep=0.6):
             q0[ok], q1[ok] = start.ln_q(a[ok]) - jac, lp[ok] + fit(a[ok]) - jac
         return q0, q1
 
-    x, (q0, q1), beta = to_x(a), both(a), 0.0
+    x, (q0, q1), beta, warm = to_x(a), both(a), 0.0, None
     while beta < 1.0:
         lo, hi = beta, 1.0
         for _ in range(40):
@@ -425,7 +429,9 @@ def cloud(fit, start, box, seed, n=CLOUD, moves=14, keep=0.6):
                 up = np.log(rng.random(n)) < (1 - beta) * (r0 - q0) + beta * (r1 - q1)
             up &= np.isfinite(r1)
             x[up], q0[up], q1[up] = y[up], r0[up], r1[up]
-    return x
+        if warm is None and beta >= WARM_BETA:
+            warm = x.copy()
+    return x, warm
 
 
 def _whitened_gmm(x, k, seed):
@@ -475,16 +481,18 @@ def shaped_version(a, ln_l, learn, ln_psi, n_draws, props, box, seed, coords, n_
     fit = LnLFit(a, ln_l, seed)
     means, chols = _local(x, ln_l, centres, sd)
     wide = InplaneProposal(broad, box, 0.7, np.ones(len(means)), means, chols, np.full(len(means), LOCAL_DF), seed + 1)
-    pts = cloud(fit, wide, box, seed)
-    w, m, c = _whitened_gmm(pts, CLOUD_COMPONENTS, seed)
+    cold, warm = cloud(fit, wide, box, seed)
+    parts = [_whitened_gmm(cold, CLOUD_COMPONENTS, seed), _whitened_gmm(warm, WARM_COMPONENTS, seed + 1)]
+    rest = 1.0 - W_BROAD - W_LOCAL - W_WARM
+    w = np.concatenate([rest * parts[0][0], W_WARM * parts[1][0]])
+    m, c = np.vstack([p[1] for p in parts]), parts[0][2] + parts[1][2]
 
     def build(centres):
         means, chols = _local(x, ln_l, centres, sd)
         k = len(means)
-        rest = 1.0 - W_BROAD - W_LOCAL
-        return InplaneProposal(broad, box, W_BROAD, np.concatenate([rest * w, np.full(k, W_LOCAL / k)]),
-                               np.vstack([m, means]), np.array(list(c) + list(chols)),
-                               np.concatenate([np.zeros(len(w)), np.full(k, LOCAL_DF)]), seed)
+        return InplaneProposal(broad, box, W_BROAD, np.concatenate([w, np.full(k, W_LOCAL / k)]),
+                               np.vstack([m, means]), np.array([v for v in c] + list(chols)),
+                               np.concatenate([np.full(len(w), CLOUD_DF), np.full(k, LOCAL_DF)]), seed)
 
     prop, added = build(centres), 0
     for _ in range(MAX_ADDED):                                # a component on each region the cloud has missed
@@ -501,9 +509,11 @@ def shaped_version(a, ln_l, learn, ln_psi, n_draws, props, box, seed, coords, n_
 
 
 def frozen(history):
-    """Freeze when the newest shaped version's own rows passed under its own density, the pooled weights
+    """Freeze when MIN_SHAPED shaped versions have been evaluated, the newest one's own rows passed under its own density, the pooled weights
     have no heavy tail, and no known row would hold a large share of a round of the new proposal."""
     last = history[-1]
+    if sum(h.get("stage") == "shaped" for h in history[:-1]) < MIN_SHAPED:
+        return False
     return bool(last.get("stage") == "shaped" and "k_hat_own" in last
                 and last["k_hat_own"] < adapt.K_FREEZE and last["k_hat_all"] < adapt.K_FREEZE
                 and last["beta"] == 1.0 and last["cover"] < COVER_MAX)

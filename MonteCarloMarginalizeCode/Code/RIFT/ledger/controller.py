@@ -189,8 +189,8 @@ def configure(box, grid_header=None, **overrides):
     full_box = Box.from_json(box.to_json(), tidal_block=cfg["tidal_block"],
                              eccentric_block=cfg["eccentric_block"],
                              inplane_block=cfg["inplane_block"])     # raises where the setting does not fit the prior
-    if cfg["inplane_block"] == "adaptive" and not 1 <= cfg["climb_after"] <= cfg["max_learn_versions"] - 3:
-        raise ValueError("climb_after must be at least 1 and leave three of the %d learning versions, got %r"
+    if cfg["inplane_block"] == "adaptive" and not 1 <= cfg["climb_after"] <= cfg["max_learn_versions"] - 5:
+        raise ValueError("climb_after must be at least 1 and leave five of the %d learning versions, got %r"
                          % (cfg["max_learn_versions"], cfg["climb_after"]))
     learn_min = cfg["learn_min_per_stream"]
     if learn_min < 0:

@@ -131,12 +131,13 @@ def test_coverage_names_a_missed_region():
 
 def test_frozen_needs_a_tested_shape_and_coverage():
     ok = dict(stage="shaped", k_hat_own=0.2, k_hat_all=0.3, beta=1.0, cover=0.02)
-    assert inplane.frozen([ok])
+    done = [dict(stage="shaped")] * inplane.MIN_SHAPED
+    assert inplane.frozen(done + [ok]) and not inplane.frozen(done[1:] + [ok])
     for bad in (dict(cover=0.5), dict(k_hat_own=0.8), dict(k_hat_all=0.9), dict(beta=0.5), dict(stage="broad")):
-        assert not inplane.frozen([dict(ok, **bad)])
+        assert not inplane.frozen(done + [dict(ok, **bad)])
     untested = dict(ok)
     del untested["k_hat_own"]
-    assert not inplane.frozen([untested])
+    assert not inplane.frozen(done + [untested])
 
 
 def test_configuration():
@@ -157,6 +158,7 @@ def test_run_certifies_a_known_answer(tmp_path, monkeypatch):
     monkeypatch.setattr(inplane, "GEN_MAX", 14)
     monkeypatch.setattr(inplane, "CLOUD", 2500)
     monkeypatch.setattr(inplane, "NETS", 1)
+    monkeypatch.setattr(inplane, "MIN_SHAPED", 1)
     box, sd = _box(), np.array([0.02, 0.06, 0.06, 0.2, 0.15, 0.15, 0.3, 0.3])
     path = str(tmp_path / "run")
     controller.init(path, Box(**BOX), inplane_block="adaptive", climb_after=3, block_a_coords="mu", target_n_eff=400,
