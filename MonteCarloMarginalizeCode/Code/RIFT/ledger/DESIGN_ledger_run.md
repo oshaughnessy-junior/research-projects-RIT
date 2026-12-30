@@ -211,12 +211,58 @@ peak narrower than the grid spacing weights a draw by where its arrival time fal
 kept extrinsic draws cluster on grid times. `bandlimited` and `peak-local` remove that.
 The setting changes the rows.
 
-With the CuPy backend one engine of a host fits a version's sky proposal and the others wait
+With the network-2d CuPy backend one engine of a host fits a version's sky proposal and the others wait
 for its file (`PilotClaim` in `backends/_sky_proposal.py`). Engines of a second host that shares
 the run directory do not wait: they fit their own. Other known limits: a claim left by a killed
 engine whose pid was reused holds the others for 600 s, a point whose precompute takes longer than
 that makes the waiting engines fit too, and of three or more waiters more than one may then fit.
 All cost time only, since every engine fits the same proposal and the first file written is kept.
+
+### Ring bank (experimental)
+
+Select `--resident-backend cupy-noloop-2dsky --resident-sky-proposal ring-bank`.
+Use an even `n_max_samples` of at least two. The mode requires two detectors,
+explicit orbital phase, both quadrupole signs, modes through at most degree
+four and standard precompute. It supports fixed-budget tiled rows. Fused rows,
+adaptive stopping, shared sky fits and extrinsic export are incompatible.
+The time rule for measurement stays under `--resident-time-quadrature`.
+
+A worker keeps its CuPy context across leases. Every row builds its own
+proposal because the matched-filter peaks depend on the intrinsic point.
+The two quadrupole peaks set the centers of short arrival-time windows.
+Independent peaks can be separated by more than the baseline permits.
+If the windows contain no physical pair, slide a maximum over the second
+detector as the first advances. Recenter both windows on the allowed
+pair with largest summed quadrupole power. The row records this in
+`ring_bank.coincident_fallback`. Disjoint Q grids still fail the row.
+For each physical delay pair, combine all mode correlations with the
+antenna factors around its ring. At fixed orientation the complex scalar
+a combines inverse distance and polarization. The Gaussian objective is
+
+    Re(conj(a) z) - (h |a|^2 + Re(k a^2)) / 4
+
+Here z is the sum of conjugate antenna and harmonic factors contracted
+with Q, h the Hermitian U norm and k the symmetric V contraction.
+Solve h a + conj(k a) = 2 z. Reject singular directions. The GPU keeps
+one winner per azimuth sector and inclination sign. Native time maxima
+guide local search. The configured time integral reranks the candidates.
+
+Keep three centers per sign. At each center, use an angular table for
+orbital phase and polarization and bounded local curvature estimates for
+the sky and inclination widths. Each side mixes these distributions with
+a uniform prior component. The correction uses the full mixture density
+within that side. Equal fresh counts give each hemisphere its original
+half of the prior. Only fresh draws evaluated by NoLoop enter the estimate.
+The pilot and fresh draws use separate random streams. A failed search
+fails the row. No candidate or fitted distribution crosses a row boundary.
+
+The shard field `ring_bank` records pilot evaluation counts, profile and
+search times, and two log contributions with their Kish effective counts.
+The log sum of the two contributions is the row log integral. The row
+`ntotal` counts fresh draws alone. The usual pooled Kish sigma is a
+diagnostic and can miss a poorly sampled weak side. Inspect both sides
+and repeat seeds before relying on branch odds. This path has no shared
+sky artifact.
 
 ### Fused integrator (opt-in)
 
@@ -389,6 +435,32 @@ setting from the default even though the numbers agree, because the last bits di
 | other IMRPhenomXPHM; IMRPhenomXHM, HM, XO4a, XPNR | LAL's own mode call |
 | any other approximant, `fmin_backstop`, `force_22_mode`, a tidal prior | refused when the engine starts |
 | nonzero lambda1 or lambda2, a sample count that is not a power of two | the row fails |
+
+`--resident-precompute lean-gpu` covers the same configurations with the same numbers to
+roundoff. A pool process does what needs LAL: the co-precessing modes, the precession angles,
+the time window and the frame rotation, or LAL's own modes where the table says so. The engine
+does the twist, the transforms, the overlaps and the pregrid on its GPU, where Q stays. The
+kernels are in `RIFT/likelihood/cuda_lean_row.cu`. Only an error of the row marks the row failed;
+an error of the device goes to the engine like one in the integration.
+
+One row, two detectors, ms per row on an RTX PRO 4000 Blackwell and one core of a Xeon E5-2670,
+2026-12-29. The first three columns are CPU time that the pool's processes share; the last one is
+spent in the engine's process, between rows.
+
+| Segment | RIFT's own | `lean` | `lean-gpu`, pool | `lean-gpu`, engine |
+|---|---|---|---|---|
+| 4 s, 2048 Hz | 605 | 82 | 21 | 10 |
+| 8 s, 4096 Hz | 1651 | 218 | 37 | 13 |
+| 32 s, 4096 Hz | 7013 | 882 | 125 | 43 |
+
+It pays only where the pool cannot keep up with the engine: when `lean`'s time over the number of
+pool processes exceeds the engine's own time per row, about 50 ms with the fused integrator at 8192
+draws. On GW150914 (2048 Hz) `lean` keeps up even with two processes, and the two ran at the same speed:
+78 and 87 ms per row with eight processes, 102 and 104 with two (`lean` first). Use `lean` there. At
+32 s and 4096 Hz, on a synthetic binary of chirp mass 3.5 with eight processes, `lean-gpu` had finished 13475
+rows and `lean` 8554 when both runs were stopped after 40 minutes. Eight processes at once each took two to
+three times the table's CPU time per row, so use the rule for its direction only. GPU memory grows with the
+segment: about 0.6 GB for the table's 32 s row.
 
 Replay and `verify` compare the code with itself. They do not show that this precompute agrees with
 RIFT's; `test/ledger/test_lean_precompute.py` does.
