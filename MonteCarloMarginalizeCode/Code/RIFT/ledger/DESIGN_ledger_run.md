@@ -82,7 +82,7 @@ come near the limit.
 
 **Cost.** Use it for signals that fail without it. The climb takes 5760 rows, or up to 21600 if it
 keeps gaining, and three shaped versions follow before a freeze. GW150914 certified with the same
-ln Z either way, in 822 s instead of 296 s (measured before the third shaped version was required).
+ln Z either way, in 1412 s instead of 296 s.
 
 **Limits.** A narrow peak that no ridge connects to the main mode is not found, and the
 certificate does not flag it: in a test world of that kind the climbs and the default scheme both
