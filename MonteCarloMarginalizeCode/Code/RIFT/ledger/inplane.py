@@ -253,6 +253,12 @@ class ClimbPlan:
         """Draws per stream of one generation."""
         return -(-len(self.starts) * POP // n_streams)
 
+    @staticmethod
+    def n_max(n_max_samples):
+        """Draws a climb row may take.  A search needs ln L to a few tenths, and rows that the version's sky
+        proposal fits badly would otherwise run to the full limit."""
+        return max(min(16384, n_max_samples), n_max_samples // 16)
+
     def ln_q(self, a):
         raise ValueError("climb rows are not draws from a density")
 

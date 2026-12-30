@@ -415,13 +415,15 @@ class Run:
         return "\n".join(self.cfg["grid_header"]) + "\n" + "".join(
             " ".join("%.18e" % v for v in [0.0, 0.0] + list(g)) + "\n" for g in grid_rows)
 
-    def write_leases(self, version, pl, missing, parts=1, defer=(), known_good=None, min_rows=1):
+    def write_leases(self, version, pl, missing, parts=1, defer=(), known_good=None, min_rows=1, n_max=None):
         """One lease per engine: the missing rows, split into `parts` contiguous pieces of at
         least `min_rows` rows.
         Keys in `defer` (version, stream, index) go last.  A lease that holds only such keys
         starts with plan row `known_good`, a key that already has a row: an engine that
         writes it again and then dies has shown that it works, so the death counts against
         the key it died on.  The repeated row is not used.
+
+        `n_max` replaces the run's `n_max_samples` for these rows.
 
         A lease name is never given two contents: its grid file is made with an exclusive
         create, so two ticks at once, which a shared filesystem cannot rule out, take
@@ -450,7 +452,7 @@ class Run:
                 f.flush()
                 os.fsync(f.fileno())
             self.write(self.p("leases", "lease-%s.json" % stem), canonical(dict(
-                version=version, seed=self.cfg["seed"], n_max_samples=self.cfg["n_max_samples"],
+                version=version, seed=self.cfg["seed"], n_max_samples=int(n_max or self.cfg["n_max_samples"]),
                 keys=[[int(pl["stream"][i]), int(pl["index"][i])] for i in j],
                 grid_sha256=hashlib.sha256(text.encode()).hexdigest())))
             out.append(dict(lease=self.p("leases", "lease-%s.dat" % stem), keys=self.p("leases", "lease-%s.json" % stem),
@@ -586,7 +588,8 @@ def tick(run, engines=1, defer=(), busy=(), min_lease_rows=1, hold=False):
             return dict(action="wait", ledger=stat, missing=int(missing.sum()))
         good = np.flatnonzero(cur["plan"]["ok"] & np.isfinite(cur["lnl"]))
         return dict(action="run", ledger=stat, leases=run.write_leases(
-            v, cur["plan"], todo, engines, defer, known_good=good[0] if len(good) else None, min_rows=min_lease_rows))
+            v, cur["plan"], todo, engines, defer, known_good=good[0] if len(good) else None, min_rows=min_lease_rows,
+            n_max=cur["prop"].n_max(cfg["n_max_samples"]) if cur["kind"] == "climb" else None))
     if hold:
         return dict(action="wait", ledger=stat, missing=0)
     if cur["kind"] == "climb":
@@ -1189,6 +1192,7 @@ def replay_lease(run, n):
     the last row kept before it, and a seeded random choice of the rest.  Rows go to replay/."""
     arts, (rows, _) = run.artifacts(), run.ledger()
     hist = load_history(run, arts, rows)
+    rows = {k: r for k, r in rows.items() if hist[k[0] - 1]["kind"] != "climb"}      # those had another n_max_samples
     want = []
     chaos = run.p("ctl", "chaos.jsonl")
     for rec in (json.loads(x) for x in open(chaos)) if os.path.exists(chaos) else []:

@@ -168,6 +168,8 @@ def test_run_certifies_a_known_answer(tmp_path, monkeypatch):
             break
         for lease in act.get("leases", ()):
             keys = json.load(open(lease["keys"]))
+            climb = controller.Run(path).artifacts()[-1]["kind"] == "climb"
+            assert keys["n_max_samples"] == (25000 if climb else 400000)
             g = np.loadtxt(lease["lease"], comments="#", ndmin=2)[:, 2:]
             a = np.column_stack([(g[:, 0] * g[:, 1]) ** 0.6 / (g[:, 0] + g[:, 1]) ** 0.2, (g[:, 0] - g[:, 1]) / (g[:, 0] + g[:, 1]),
                                  g[:, 4], g[:, 7], g[:, 2], g[:, 3], g[:, 5], g[:, 6]])
@@ -191,5 +193,7 @@ def test_run_certifies_a_known_answer(tmp_path, monkeypatch):
     truth = special.logsumexp(lp[keep] + _peak(a[keep]) - q) - np.log(len(x))
     cert = json.load(open(run.p("certificate.json")))["estimate"]
     assert abs(cert["lnZ"] - truth) < 4 * cert["lnZ_err"]
+    lease = json.load(open(controller.replay_lease(run, 12)["keys"]))
+    assert len(lease["versions"]) == 12 and 4 not in lease["versions"]       # the climb's rows are not replayed
     out = controller.verify(run)
     assert controller.verify_status(out) == 0
