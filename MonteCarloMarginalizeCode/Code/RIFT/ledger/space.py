@@ -33,6 +33,10 @@ With `eccentric_block` "adaptive", eccentricity stays in block B (with `meanPerA
 uniform prior) and fitted proposals replace the eccentricity prior with a bounded 1-D defensive
 mixture on `[e_min, e_max]` (in `e` for uniform, in `ln e` for log_uniform).
 
+With `inplane_block` "adaptive" the four in-plane spin components join block A as Cartesian
+columns s1x, s1y, s2x, s2y, and block B is empty (inplane.py).  For precessing priors without
+tides or eccentricity.
+
 Grid rows are `m1 m2 a1x a1y a1z a2x a2y a2z`,
 masses in solar masses, as in a hyperpipeline grid.
 """
@@ -43,6 +47,8 @@ GRID_COLUMNS = ("m1", "m2", "a1x", "a1y", "a1z", "a2x", "a2y", "a2z")
 ECC_COLUMNS = ("eccentricity",)
 ECC_MPA_COLUMNS = ("eccentricity", "meanPerAno")
 ECC_PRIORS = ("uniform", "log_uniform")
+INPLANE_BLOCKS = ("prior", "adaptive")        # whether in-plane spins are drawn from the prior or adapted
+INPLANE_COLUMNS = ("s1x", "s1y", "s2x", "s2y")
 ECCENTRIC_BLOCKS = ("prior", "adaptive")      # whether eccentricity is drawn from the prior or adapted
 TIDAL_COLUMNS = ("lambda1", "lambda2")
 TIDAL_GRID_COLUMNS = GRID_COLUMNS + TIDAL_COLUMNS
@@ -90,7 +96,7 @@ class Box:
     def __init__(self, mc_range, eta_range, chi_max, lambda1_range=None, lambda2_range=None,
                  tidal_block="prior", spin_prior="precessing",
                  ecc_range=None, ecc_prior="uniform", use_mean_per_ano=False,
-                 eccentric_block="prior"):
+                 eccentric_block="prior", inplane_block="prior"):
         self.mc_range = (float(mc_range[0]), float(mc_range[1]))
         self.eta_range = (float(eta_range[0]), float(eta_range[1]))
         self.chi_max = float(chi_max)
@@ -154,6 +160,15 @@ class Box:
         else:
             self.a_uniforms = 2 + spin_a_u
             self.b_uniforms = spin_b_u + len(ecc_cols) + (2 if self.has_tides else 0)
+        if inplane_block not in INPLANE_BLOCKS:
+            raise ValueError("inplane_block must be one of %s, got %r" % (INPLANE_BLOCKS, inplane_block))
+        self.inplane_block, self.four = inplane_block, None
+        if inplane_block == "adaptive":
+            if self.is_aligned or self.has_tides or self.has_eccentricity:
+                raise ValueError("inplane_block 'adaptive' needs a precessing prior without tides or eccentricity")
+            self.four = Box(mc_range, eta_range, chi_max, spin_prior=spin_prior)     # the same prior in two blocks
+            self.a_columns = A_COLUMNS + INPLANE_COLUMNS
+            self.a_uniforms, self.b_uniforms = self.four.a_uniforms + self.four.b_uniforms, 0
         self.a_dim = len(self.a_columns)
         # pseudo_pipe ends the eta range just below 0.25, so delta starts just above zero
         self.delta_min = float(np.sqrt(max(0.0, 1.0 - 4.0 * self.eta_range[1])))
@@ -166,7 +181,8 @@ class Box:
         self._delta_grid, self._delta_cdf = grid, cdf / cdf[-1]
 
     def to_json(self):
-        """The prior.  tidal_block and eccentric_block are not part of it: a run records them beside block_a_coords."""
+        """The prior.  tidal_block, eccentric_block and inplane_block are not part of it: a run records them
+        beside block_a_coords."""
         out = dict(mc_range=list(self.mc_range), eta_range=list(self.eta_range), chi_max=self.chi_max)
         if self.has_eccentricity:
             out["ecc_range"] = list(self.ecc_range)
@@ -180,13 +196,28 @@ class Box:
         return out
 
     @classmethod
-    def from_json(cls, d, tidal_block="prior", eccentric_block="prior"):
+    def from_json(cls, d, tidal_block="prior", eccentric_block="prior", inplane_block="prior"):
         return cls(d["mc_range"], d["eta_range"], d["chi_max"], lambda1_range=d.get("lambda1_range"),
                    lambda2_range=d.get("lambda2_range"), tidal_block=tidal_block,
                    spin_prior=d.get("spin_prior", "precessing"),
                    ecc_range=d.get("ecc_range"), ecc_prior=d.get("ecc_prior", "uniform"),
                    use_mean_per_ano=bool(d.get("use_mean_per_ano", False)),
-                   eccentric_block=eccentric_block)
+                   eccentric_block=eccentric_block, inplane_block=inplane_block)
+
+    def ln_prior_inplane(self, a):
+        """ln p(s1x, s1y, s2x, s2y | s1z, s2z), a density in the Cartesian components, for rows with the
+        eight columns of an adaptive in-plane block; -inf outside the spin bounds."""
+        a = np.atleast_2d(np.asarray(a, dtype=float))
+        out, R = np.zeros(len(a)), self.chi_max
+        with np.errstate(divide="ignore", invalid="ignore"):
+            for z, x, y in ((2, 4, 5), (3, 6, 7)):
+                sz, r2 = np.abs(a[:, z]), np.sum(a[:, (z, x, y)] ** 2, axis=1)
+                if self.spin_prior == "precessing":        # p(s) = 1 / (4 pi R s^2) in the ball
+                    val = -np.log(2.0 * np.pi * r2) - np.log(np.log(R / sz))
+                else:                                      # uniform in the ball: uniform on the disk at sz
+                    val = -np.log(np.pi * (R * R - sz * sz))
+                out += np.where(r2 < R * R, val, -np.inf)
+        return np.where(np.isnan(out), -np.inf, out)
 
     def _tidal_widths(self, d):
         """At mass difference d: the weights w1, w2, the smallest lambda_tilde, and the widths a1, a2."""
@@ -228,6 +259,8 @@ class Box:
         a = np.atleast_2d(np.asarray(a, dtype=float))
         if a.shape[1] != self.a_dim:
             raise ValueError("block A has the columns %s; got %d" % (self.a_columns, a.shape[1]))
+        if self.four is not None:
+            return self.four.ln_prior_A(a[:, :A_DIM]) + self.ln_prior_inplane(a)
         mc, d, s1z, s2z = a.T[:4]
         ok = ((mc > self.mc_range[0]) & (mc < self.mc_range[1]) & (d >= self.delta_min) & (d < self.delta_max)
               & (np.abs(s1z) < self.chi_max) & (np.abs(s2z) < self.chi_max))
@@ -254,6 +287,9 @@ class Box:
 
     def prior_A(self, u):
         """Block A from the prior.  u: `a_uniforms` uniforms."""
+        if self.four is not None:
+            n = self.four.a_uniforms
+            return self.add_inplane(self.four.prior_A(u[:n]), u[n:])
         lo, hi = self.mc_range
         mc = np.sqrt(lo * lo + u[0] * (hi * hi - lo * lo))
         delta = np.interp(u[1], self._delta_cdf, self._delta_grid)
@@ -273,12 +309,20 @@ class Box:
             out.append(low + a1 * u[next_u] + a2 * u[next_u + 1])
         return np.array(out)
 
+    def add_inplane(self, a4, u):
+        """One row (mc, delta, s1z, s2z) with in-plane spins drawn from their conditional prior by 4 uniforms."""
+        s1p, f1, s2p, f2 = self.four.draw_B(a4, u)[0]
+        return np.append(a4, [s1p * np.cos(f1), s1p * np.sin(f1), s2p * np.cos(f2), s2p * np.sin(f2)])
+
     def draw_B(self, a, u, ecc=None):
         """Block B, followed by optional eccentricity[, meanPerAno] and lambda1, lambda2 in
         `grid_columns` order, from the prior conditional on block A.  u: (n, `b_uniforms`) uniforms.
         When `ecc` is supplied (eccentric_block 'adaptive'), it populates the eccentricity column
         while `meanPerAno`, spins and tides still draw from the conditional prior."""
         a, u = np.atleast_2d(a), np.atleast_2d(u)
+        if self.four is not None:                  # nothing left to draw: block A holds the in-plane spins
+            return np.column_stack([np.hypot(a[:, 4], a[:, 5]), np.arctan2(a[:, 5], a[:, 4]),
+                                    np.hypot(a[:, 6], a[:, 7]), np.arctan2(a[:, 7], a[:, 6])])
         n_extra = len(self.grid_columns) - len(GRID_COLUMNS)
         out = np.zeros((len(a), 4 + n_extra))
         if self.spin_prior == "precessing":
