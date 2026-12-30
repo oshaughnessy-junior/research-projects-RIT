@@ -286,7 +286,7 @@ def test_fused_row_prune_floor_headroom_and_first_version_unpruned(tmp_path):
     be._target_sigma = None
     be._target_depth = None
     assert not be._uses_version_ref()
-    be._fused = SimpleNamespace(_prune_nats=None)
+    be._fused = SimpleNamespace(_prune_nats=None, _angle_proposal=None)
     assert not be._uses_version_ref()
     be._fused._prune_nats = 30.0
     be._target_refs = {}

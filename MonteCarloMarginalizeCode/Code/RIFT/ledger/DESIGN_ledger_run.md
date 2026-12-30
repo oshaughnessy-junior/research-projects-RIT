@@ -213,8 +213,8 @@ interpolator. This path keeps the original self term, time spacing and Simpson
 rule for resolved draws. By default it does not prune angular draws or prescribe a fixed
 upsampling factor; the opt-in `--resident-bandlimited-prune-nats` (>= 20) pre-screens
 under-resolved draws on a 2x reflected grid via Bernstein's inequality and skips dense
-FFT/LUT refinement only when the rigorous integrated upper bound (plus worst-case defensive
-sky weight) sits more than that many nats below the earlier versions' reference `ln L`
+FFT/LUT refinement only when the rigorous integrated upper bound (plus the largest weight
+the sky and orientation proposals can give) sits more than that many nats below the earlier versions' reference `ln L`
 (recorded in `target_ref` and checked by `rift-run verify`; the first version is unpruned).
 The FFT batches stay within one intrinsic row so that replay
 does not depend on its neighbours. The initial pass processes up to four rows
@@ -227,6 +227,43 @@ row alone and the rest of the lease one row per call. A failure that belongs to 
 point then stops the worker at that row and is charged to it. A failure of the device or of
 memory that is still there at the retry is charged to the first row of the call, whichever row
 met it, and so is a worker killed inside a call.
+
+### Orientation proposal (experimental, opt-in)
+
+`--resident-angle-proposal ridge`, with the fused integrator, draws inclination $\iota$, orbital
+phase $\phi$ and polarization $\psi$ given each draw's sky position. By default all three come
+from the prior, and few of those draws land where the likelihood is large.
+
+At fixed $\iota$, $\phi$ and time let $y$ be the point of the plane at angle $2\psi$ and radius
+$x = d_{ref}/d$. The likelihood is $\exp(s\cdot y - y\cdot M y/2)$: $s$ comes from the mode sum
+over detectors and $M$ from U and V. With the distance integrated out, $2\psi$ follows the
+angle of a normal vector with mean $M^{-1}s$ and covariance $M^{-1}$, whose density has a
+closed form. The kernel `draw_angles`
+
+1. finds the peak time on a 1 ms grid, over 6 inclinations and 8 phases, and forms the mode
+   sums at 16 time samples around it. Intermediate inclinations matter: a precessing source
+   seen nearly edge-on can peak at another time in the edge-on and face-on views;
+2. weights 64 nodes in $\cos\iota$ by the integrals of those Gaussians over phase and time, and
+   draws $\cos\iota$ from the piecewise linear density;
+3. does the same for 64 nodes in $\phi$ at that $\iota$;
+4. draws $2\psi$ from the mixture of the 16 angle distributions at that $\iota$ and $\phi$.
+
+One draw in ten comes from the prior, so the proposal covers all orientations and no weight
+exceeds ten times the prior's. The other kernels score every draw as before, and its weight
+carries the full mixture's prior-to-proposal ratio. An approximation in steps 1 to 3 therefore
+costs effective samples and does not bias the row, which is why the nodes' weights can be in
+single precision; the densities are in double. It uses only the draw's own numbers, so a row keeps the same bits whatever rows
+share the call.
+
+The kernel costs about 0.19 s for 65536 draws on an RTX PRO 4000 Blackwell card, where the rest of
+a Simpson row takes 0.04 to 0.05 s and a band-limited one 1.5 s or more. With Simpson weights it therefore pays once
+it raises the effective samples per draw about fivefold. On synthetic signals with a fitted sky
+proposal it raised them 21-fold at SNR 8 and by 360 or more at SNR 24 and 80. It needs more
+shared memory than a GPU block has at `l_max` 8, and refuses that. The sky pilot still draws
+its orientations from the prior.
+
+`RIFT/likelihood/DESIGN_helicity.md` describes the same angular structure for a CPU table in
+two angles. The option is an engine setting and changes the rows.
 
 ### Heterodyned precompute (experimental)
 

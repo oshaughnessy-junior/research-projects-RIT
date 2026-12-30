@@ -53,7 +53,8 @@ CUPY_DEFAULTS = {"cupy_tile": 4096, "sky_refit": "once", "target_sigma": None, "
                  "target_depth": None, "target_unreferenced": None, "extrinsic_draws": None,
                  "time_quadrature": None, "bandlimited_prune_nats": None, "precompute": None,
                  "hetero_ref_row": None, "hetero_n_bins": None, "hetero_n_refs": None,
-                 "extrinsic_method": None, "integrator": None, "fused_rows": None}
+                 "extrinsic_method": None, "integrator": None, "fused_rows": None,
+                 "angle_proposal": None}
 BANDLIMITED_PRUNE_NATS_MIN = 20.0
 # Replacements for RIFT's row precompute (None: RIFT's own, PrecomputeLikelihoodTerms).
 PRECOMPUTE_CHOICES = ("heterodyne", "lean", "heterodyne-modes")
@@ -159,7 +160,11 @@ def cupy_settings(meta: dict[str, Any] | None, first_start: bool = False) -> dic
     integrator: None is the tiled integrator of this module.  "fused" is backends/fused_row.py: the
     same likelihood and sky proposal in three GPU kernels, with draws from a counter-based generator.
     It changes the rows.  fused_rows (default 1) is how many lease rows one call evaluates; a row
-    has the same bits for any value."""
+    has the same bits for any value.
+
+    angle_proposal: None draws inclination, orbital phase and polarization from their prior.  "ridge"
+    (integrator "fused" only) draws them near the likelihood's peak at each draw's sky position, with
+    10% prior draws, and corrects by the density.  It changes the rows."""
     meta = meta or {}
     val = meta.get("cupy_tile") if meta.get("cupy_tile") is not None else CUPY_DEFAULTS["cupy_tile"]
     if isinstance(val, bool) or float(val) != int(float(val)) or int(float(val)) <= 0:
@@ -239,9 +244,15 @@ def cupy_settings(meta: dict[str, Any] | None, first_start: bool = False) -> dic
         if isinstance(n_rows, bool) or float(n_rows) != int(float(n_rows)) or int(float(n_rows)) < 1:
             raise ValueError(f"fused_rows must be a positive integer, got {n_rows!r} (fail-closed)")
         n_rows = int(float(n_rows))
+    angle = meta.get("angle_proposal")
+    if angle is not None and angle not in fused_row.ANGLE_PROPOSALS:
+        raise ValueError(f"angle_proposal must be one of {fused_row.ANGLE_PROPOSALS} or None, got {angle!r} (fail-closed)")
+    if angle is not None and integ is None:
+        raise ValueError("angle_proposal needs integrator 'fused' (fail-closed)")
     tq = _validate_time_quadrature(meta.get("time_quadrature"))
     prune_nats = _validate_bandlimited_prune_nats(meta.get("bandlimited_prune_nats"), integ, tq)
-    return {"integrator": integ, "fused_rows": n_rows, "precompute": pre, "hetero_ref_row": ref, "hetero_n_bins": nb,
+    return {"integrator": integ, "fused_rows": n_rows, "angle_proposal": angle, "precompute": pre,
+            "hetero_ref_row": ref, "hetero_n_bins": nb,
             "hetero_n_refs": n_refs, "cupy_tile": int(float(val)), "sky_refit": str(refit),
             "target_sigma": None if tgt is None else float(tgt), "target_min_draws": mind,
             "target_depth": None if depth is None else float(depth), "target_unreferenced": unref,
@@ -653,7 +664,8 @@ class CupyNoLoop2DSkyBackend(ResidentBackend):
             _cs = cupy_settings(self._meta)
             self._fused = fused_row.for_backend(
                 self, lut, _cs["fused_rows"],
-                bandlimited_prune_nats=_cs["bandlimited_prune_nats"])
+                bandlimited_prune_nats=_cs["bandlimited_prune_nats"],
+                angle_proposal=_cs["angle_proposal"])
 
         if self._sky_proposal_mode == "none":
             import RIFT.integrators.mcsamplerAdaptiveVolume as mcsamplerAV
@@ -681,6 +693,7 @@ class CupyNoLoop2DSkyBackend(ResidentBackend):
             "extrinsic_method": cupy_settings(self._meta)["extrinsic_method"],
             "precompute": cupy_settings(self._meta)["precompute"],
             "integrator": cupy_settings(self._meta)["integrator"],
+            "angle_proposal": cupy_settings(self._meta)["angle_proposal"],
             "pilot": dict(self._pilot),
             "run_seed": int(self._run_seed),
             "phase_marginalization": bool(self._phase_marginalization),
