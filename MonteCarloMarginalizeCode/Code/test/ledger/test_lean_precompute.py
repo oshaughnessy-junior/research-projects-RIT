@@ -7,12 +7,14 @@ waveform call, and for precessing IMRPhenomXPHM not the waveform call either.  C
 from __future__ import annotations
 
 import os
+import pickle
 import subprocess
 import sys
 from pathlib import Path
 
 import numpy as np
 import pytest
+import scipy.fft
 
 lal = pytest.importorskip("lal")
 pytest.importorskip("lalsimulation")
@@ -61,10 +63,26 @@ CASES = {
 }
 
 
+def _split_worker(xp=np, fft=scipy.fft):
+    """The "lean-gpu" row on ``xp``: the pool's half, sent through pickle, and the engine's half."""
+    def send(x):
+        return pickle.loads(pickle.dumps(x))
+
+    rows = lean.DeviceRows(xp, fft, lambda args: send(lean.event_state(args)))
+
+    def run(args):
+        packed, t = rows.finish(send(lean.device_worker(args)))
+        get = lambda a: a.get() if hasattr(a, "get") else a
+        return {k: v if k == "_error" else (*(get(a) for a in v[:3]), *v[3:]) for k, v in packed.items()}, t
+    return run
+
+
+@pytest.mark.parametrize("route", ["lean", "lean-gpu"])
 @pytest.mark.parametrize("case", sorted(CASES))
-def test_lean_worker_reproduces_stock_worker(workers, case, monkeypatch):
+def test_lean_worker_reproduces_stock_worker(workers, case, route, monkeypatch):
     """Protects: Q, U, V, epoch and modes of a row.  Oracle: reference (RIFT's row precompute)."""
     stock, fast = workers
+    fast = fast if route == "lean" else _split_worker()
     row, approx, over = CASES[case]
     over = dict(over, approx=approx)
     monkeypatch.setattr(cpre, "_W_FMAX", over.pop("fmax", FMAX))
@@ -84,10 +102,12 @@ NO_MSA = ((50.29532514702266, 40.639531566564365, -0.0646093082779596, -0.001759
            -0.3404371968771927, 0.011444250292569848, -0.7671756442284531))
 
 
+@pytest.mark.parametrize("route", ["lean", "lean-gpu"])
 @pytest.mark.parametrize("row", NO_MSA)
-def test_lean_follows_lal_where_msa_angles_fail(workers, row):
+def test_lean_follows_lal_where_msa_angles_fail(workers, row, route):
     """Protects: the waveform where LAL changes precession angles.  Oracle: reference (RIFT's row precompute)."""
     stock, fast = workers
+    fast = fast if route == "lean" else _split_worker()
     over = dict(approx="IMRPhenomXPHM", extra_waveform_kwargs=L_FRAME, reference_freq=20.0, fmin_template=20.0)
     a = stock((row, over))[0]
     nnlo = dict(over, extra_waveform_kwargs=dict(L_FRAME, extra_waveform_args={"PhenomXPrecVersion": 102}))
@@ -124,9 +144,11 @@ def _copy(series, scale=1.0, shift=0, length=None):
     return out
 
 
-def test_detectors_with_their_own_psd_and_start_time(workers, event, monkeypatch):
+@pytest.mark.parametrize("route", ["lean", "lean-gpu"])
+def test_detectors_with_their_own_psd_and_start_time(workers, event, route, monkeypatch):
     """Protects: weights, data and start time are each detector's own.  Oracle: reference (RIFT's row precompute)."""
     stock, fast = workers
+    fast = fast if route == "lean" else _split_worker()
     data, psd = event
     f = np.arange(psd["H1"].data.length) / SEGLEN
     line = np.where(np.abs(f - 60.0) < 1.0, 0.0, 1.0)                  # bins without weight inside the band
@@ -140,6 +162,41 @@ def test_detectors_with_their_own_psd_and_start_time(workers, event, monkeypatch
         a, b = stock((PRECESSING, dict(over, **more)))[0], fast((PRECESSING, dict(over, **more)))[0]
         assert _worst_relative_error(a, b) < TOL
         assert [a[det][3] for det in a] == [b[det][3] for det in a]
+
+
+def test_a_device_failure_is_not_a_failed_point(workers, monkeypatch):
+    """Protects: an error of the GPU reaches the engine; an error of the row marks the row.  A device error
+    recorded as a failed row would give the point zero weight."""
+    class DeviceError(RuntimeError):
+        pass
+
+    def broken(kind):
+        def fail(*a, **k):
+            raise kind("lost")
+        return fail
+
+    args = (PRECESSING, dict(approx="IMRPhenomXPHM", extra_waveform_kwargs=L_FRAME))
+    monkeypatch.setattr(lean, "precompute_arrays", broken(ValueError))
+    assert "lost" in _split_worker()(args)[0]["_error"]
+    monkeypatch.setattr(lean, "precompute_arrays", broken(DeviceError))
+    with pytest.raises(DeviceError):
+        _split_worker()(args)
+
+
+@pytest.mark.skipif(os.environ.get("RIFT_FUSED_ROW_TEST_GPU") != "1", reason="needs a GPU")
+@pytest.mark.parametrize("case", sorted(CASES))
+def test_lean_gpu_on_the_gpu(workers, case, monkeypatch):
+    """Protects: the engine's half with CuPy.  Oracle: reference (RIFT's row precompute)."""
+    import cupy
+    import cupyx.scipy.fft
+
+    row, approx, over = CASES[case]
+    over = dict(over, approx=approx)
+    monkeypatch.setattr(cpre, "_W_FMAX", over.pop("fmax", FMAX))
+    a, b = workers[0]((row, over))[0], _split_worker(cupy, cupyx.scipy.fft)((row, over))[0]
+    err = _worst_relative_error(a, b)
+    print("%s relative error %.2e" % (case, err))
+    assert err < TOL and [a[d][3:] for d in a] == [b[d][3:] for d in a]
 
 
 def test_lean_refuses_a_sample_count_that_is_not_a_power_of_two(workers, event, monkeypatch):
@@ -182,6 +239,7 @@ def test_precompute_setting_selects_the_lean_worker():
     settings = cupy_settings({"precompute": "lean"})
     cfg = dict(CFG, approx="IMRPhenomXPHM")
     assert _precompute_pool_setup(settings, cfg) == (cfg, {"worker_fn": lean.worker, "worker_init_fn": lean.worker_init})
+    assert _precompute_pool_setup(cupy_settings({"precompute": "lean-gpu"}), cfg)[1]["worker_fn"] is lean.device_worker
     with pytest.raises(ValueError):
         _precompute_pool_setup(settings, dict(CFG, approx="SEOBNRv4PHM"))       # refused when the engine starts
     with pytest.raises(ValueError):

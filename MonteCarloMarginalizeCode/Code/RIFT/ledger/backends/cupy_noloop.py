@@ -57,7 +57,7 @@ CUPY_DEFAULTS = {"cupy_tile": 4096, "sky_refit": "once", "target_sigma": None, "
                  "angle_proposal": None}
 BANDLIMITED_PRUNE_NATS_MIN = 20.0
 # Replacements for RIFT's row precompute (None: RIFT's own, PrecomputeLikelihoodTerms).
-PRECOMPUTE_CHOICES = ("heterodyne", "lean", "heterodyne-modes")
+PRECOMPUTE_CHOICES = ("heterodyne", "lean", "lean-gpu", "heterodyne-modes")
 HETERO_N_BINS_DEFAULT = 5000
 HETERO_MODES_N_BINS_DEFAULT = 256
 HETERO_MODES_N_BINS_MAX = 1024          # heterodyne-modes memory grows with the bins squared
@@ -150,6 +150,7 @@ def cupy_settings(meta: dict[str, Any] | None, first_start: bool = False) -> dic
     IMRPhenomD_NRTidalv2; the reference point has no tides.  It changes the rows.  "lean" is
     backends/lean_precompute.py: RIFT's own numbers to roundoff, without its repeated work, for
     the approximants SimInspiralChooseFDModes covers; any other configuration is refused.
+    "lean-gpu" is the same precompute with its array work on the engine's GPU.
     "heterodyne-modes" is backends/hetero_modes_precompute.py, the same idea for precessing
     IMRPhenomXPHM through its coprecessing modes (hetero_n_bins default 256, at most 1024;
     hetero_n_refs default 1, at most 16).  Its hetero_ref_row is "version" by default: each
@@ -301,11 +302,12 @@ def _precompute_pool_setup(settings, event_cfg):
     ``precompute`` setting.  None gives the pool's own worker and the configuration unchanged."""
     if settings.get("precompute") is None:
         return event_cfg, {}
-    if settings["precompute"] == "lean":
+    if settings["precompute"] in ("lean", "lean-gpu"):
         from . import lean_precompute
 
         lean_precompute.check_config(event_cfg)
-        return event_cfg, {"worker_fn": lean_precompute.worker, "worker_init_fn": lean_precompute.worker_init}
+        fn = lean_precompute.worker if settings["precompute"] == "lean" else lean_precompute.device_worker
+        return event_cfg, {"worker_fn": fn, "worker_init_fn": lean_precompute.worker_init}
     ref = settings["hetero_ref_row"]
     cfg = dict(event_cfg, hetero_ref_row=ref if ref == "version" else list(ref), hetero_n_bins=int(settings["hetero_n_bins"]))
     if settings["precompute"] == "heterodyne-modes":
@@ -495,6 +497,7 @@ class CupyNoLoop2DSkyBackend(ResidentBackend):
         self._event_cfg: dict[str, Any] | None = None
         self._meta: dict[str, Any] = {}
         self._pool: SpawnPrecomputePool | None = None
+        self._device_rows = None                     # the GPU half of the "lean-gpu" precompute
         self._cp = None
         self._fl = None
         self._mcsampler_av = None
@@ -647,6 +650,12 @@ class CupyNoLoop2DSkyBackend(ResidentBackend):
 
         import RIFT.likelihood.factored_likelihood as fl
 
+        if settings["precompute"] == "lean-gpu":
+            import cupyx.scipy.fft
+            from . import lean_precompute
+
+            self._device_rows = lean_precompute.DeviceRows(
+                cp, cupyx.scipy.fft, lambda args: self._pool.call(lean_precompute.event_state, args))
         self._fl = fl
         self._ref_dist_si = float(fl.distMpcRef) * 1e6 * float(lal.PC_SI)
         self._tvals_cp = fl.marginalization_time_grid(
@@ -1413,7 +1422,7 @@ class CupyNoLoop2DSkyBackend(ResidentBackend):
                 over.update(self._reference_override(pv))
 
         def take(idx):
-            packed_i, t_pre_i = self._pool.get_row(idx)
+            packed_i, t_pre_i = self._finish_packed(self._pool.get_row(idx))
             self._row_idx_queue[tuple(rows[idx])].popleft()
             self._pilot_cache.setdefault(tuple(rows[idx]), deque()).append((packed_i, t_pre_i))
             return packed_i
@@ -1423,7 +1432,7 @@ class CupyNoLoop2DSkyBackend(ResidentBackend):
         def precompute(r):                                       # all of them at the first call, one worker each
             if not ahead:
                 ahead.update({p: self._pool.submit_one(p, over) for p in plan_rows})
-            return ahead[r].result()[0]
+            return self._finish_packed(ahead[r].result())[0]
 
         return pilot_items_for_lease(rows, n_lead, plan_rows, self._pilot["pilot_points"], take, precompute,
                                      lambda: self._cancel_requested, progress)
@@ -1441,6 +1450,10 @@ class CupyNoLoop2DSkyBackend(ResidentBackend):
                 f"{self._artifact_proposal_path()!r}) (fail-closed)"
             )
 
+    def _finish_packed(self, result):
+        """A pool result with the GPU's half of the precompute done, if the run has one."""
+        return result if self._device_rows is None else self._device_rows.finish(result)
+
     def _fetch_packed(self, point_row: Sequence[float]) -> tuple[dict[str, Any], float]:
         row_key = tuple(float(x) for x in point_row)
         cached_q = self._pilot_cache.get(row_key)
@@ -1448,10 +1461,10 @@ class CupyNoLoop2DSkyBackend(ResidentBackend):
         if cached_q:
             out = cached_q.popleft()
         elif idx_q:
-            out = self._pool.get_row(idx_q.popleft())
+            out = self._finish_packed(self._pool.get_row(idx_q.popleft()))
         else:
             over = dict(self._lease_overrides, **self._row_overrides.get(row_key, {}))
-            out = self._pool.precompute_one(row_key, lease_overrides=over)
+            out = self._finish_packed(self._pool.precompute_one(row_key, lease_overrides=over))
         if "_route" in out[0]:
             self._routes[row_key] = out[0]["_route"]
         if "_hetero_ref_idx" in out[0]:

@@ -352,6 +352,12 @@ setting from the default even though the numbers agree, because the last bits di
 | any other approximant, `fmin_backstop`, `force_22_mode`, a tidal prior | refused when the engine starts |
 | nonzero lambda1 or lambda2, a sample count that is not a power of two | the row fails |
 
+`--resident-precompute lean-gpu` covers the same configurations with the same numbers to
+roundoff. A pool process does what needs LAL: the co-precessing modes, the precession angles,
+the time window and the frame rotation, or LAL's own modes where the table says so. The engine
+does the twist, the transforms, the overlaps and the pregrid on its GPU, and Q, U and V stay
+there. An error of the device stops the engine; only an error of the row marks the row failed.
+
 Replay and `verify` compare the code with itself. They do not show that this precompute agrees with
 RIFT's; `test/ledger/test_lean_precompute.py` does.
 

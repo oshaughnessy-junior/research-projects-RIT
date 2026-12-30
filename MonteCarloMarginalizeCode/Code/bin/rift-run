@@ -229,13 +229,14 @@ def parse():
                          "proposal weight) sits more than this many nats below the earlier versions' reference ln L "
                          "(at least 20).  Replay-invariant across batch sizes; the first version (or any version "
                          "with no earlier OK rows) is unpruned (default: off)")
-    ap.add_argument("--resident-precompute", choices=["heterodyne", "lean", "heterodyne-modes"],
+    ap.add_argument("--resident-precompute", choices=["heterodyne", "lean", "lean-gpu", "heterodyne-modes"],
                     help="CuPy backend, first start: replace RIFT's row precompute.  heterodyne "
                          "(RIFT/ledger/backends/hetero_precompute.py; needs --resident-hetero-ref-row) is an "
                          "approximation for aligned-spin (2,2) approximants, with tides for IMRPhenomD_NRTidalv2; it "
                          "changes the rows.  lean "
                          "(lean_precompute.py) gives RIFT's numbers to roundoff in less time, for approximants with "
-                         "frequency-domain modes in LAL.  heterodyne-modes (hetero_modes_precompute.py) "
+                         "frequency-domain modes in LAL.  lean-gpu does lean's array work on the GPU: the same numbers to "
+                         "roundoff.  heterodyne-modes (hetero_modes_precompute.py) "
                          "approximates precessing IMRPhenomXPHM about each version's best earlier row; it changes the rows "
                          "(default: RIFT's own)")
     ap.add_argument("--resident-hetero-ref-row", type=_hetero_ref_row,
@@ -340,10 +341,10 @@ def first_start(opts, fence=None):
             raise SystemExit("rift-run: %s" % exc)
     else:
         raise SystemExit("rift-run: give --prior-args-file, or --mc-range --eta-range --chi-max")
-    if getattr(opts, "resident_precompute", None) in ("lean", "heterodyne-modes") and box.has_tides:
+    if getattr(opts, "resident_precompute", None) in ("lean", "lean-gpu", "heterodyne-modes") and box.has_tides:
         raise SystemExit("rift-run: --resident-precompute %s does not support tidal priors (lambda1/lambda2)"
                          % opts.resident_precompute)
-    if getattr(opts, "resident_precompute", None) in ("lean", "heterodyne", "heterodyne-modes") and box.has_eccentricity:
+    if getattr(opts, "resident_precompute", None) in ("lean", "lean-gpu", "heterodyne", "heterodyne-modes") and box.has_eccentricity:
         raise SystemExit("rift-run: --resident-precompute %s does not support eccentric priors"
                          % opts.resident_precompute)
     header = rundir.grid_header(opts.grid_template, box=box)

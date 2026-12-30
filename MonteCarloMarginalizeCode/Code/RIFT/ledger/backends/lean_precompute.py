@@ -25,6 +25,10 @@ choice depends on the row and the configuration only.
 
 Use with the resident ledger engine: ``rift-run --resident-precompute lean``.
 Measurements: RIFT_roboto_paper analyses/ledger_speed_20261221/lean.
+
+``--resident-precompute lean-gpu`` splits the same work between the pool and the engine's GPU: ``device_worker``
+makes what needs LAL (the co-precessing modes, the angles, the window, the rotation), and ``DeviceRows`` does
+the twist, the transforms and the overlaps in the engine's process and leaves Q, U and V on the device.
 """
 from __future__ import annotations
 
@@ -96,19 +100,9 @@ def _wigner_terms(l, m, n):
             for k in range(max(0, n - m), min(l + n, l - m) + 1)]
 
 
-def xphm_modes(P, l_max, f_low, f_nyq):
-    """The modes lal_modes returns for precessing IMRPhenomXPHM, in about a seventh of the time.
-
-    LAL makes each of the 21 inertial modes on its own and repeats the co-precessing modes and
-    the precession angles for each.  Here LAL gives the five co-precessing modes C_{l,-m'}(f > 0)
-    and the angles at velocity 2 pi f / m' once, and the twist is
-
-        h_lm(f > 0)   = sum_m' C_{l,-m'} exp(i m' gamma) exp(-i m alpha) d^l_{m,-m'}(beta),
-        h_l,-m(-f)    = sum_m' (-1)^(l+m+m') conj[term m' of h_lm(f)].
-
-    The formulas are LAL's.  LAL's angles are ill-conditioned: changing one input by one unit in
-    the last place moves its modes by 2e-6 of their norm at the median, and the two routes can
-    differ by a similar amount.  Raises RuntimeError where the MSA angles do not exist."""
+def xphm_parts(P, l_max, f_low, f_nyq):
+    """LAL's part of ``xphm_modes``: the co-precessing modes C[l, m'] and the angles (alpha, gamma, cos beta)
+    of each m', on the bins [a, b) where a mode is nonzero.  Raises like it."""
     import lal
     import lalsimulation as lalsim
 
@@ -124,39 +118,105 @@ def xphm_modes(P, l_max, f_low, f_nyq):
             C[l, mp] = pos.data.data[: N // 2]             # without the +Nyquist sample
     used = np.flatnonzero(np.any([c != 0 for c in C.values()], axis=0))
     a, b = int(used[0]), int(used[-1]) + 1
+    if a <= 0:
+        raise ValueError("IMRPhenomXPHM modes reach zero frequency (fail-closed)")
     freqs = lal.CreateREAL8Vector(b - a)
     freqs.data = P.deltaF * np.arange(a, b)
-    lms = [(l, m) for l in range(2, max(l for l, _ in C) + 1) for m in range(-l, l + 1)]
-    where = {lm: i for i, lm in enumerate(lms)}
-    X = np.zeros((len(lms), N), dtype=np.complex128)
-    mirror = slice(N - a, N - b, -1) if a > 0 else None
-    if mirror is None:
-        raise ValueError("IMRPhenomXPHM modes reach zero frequency (fail-closed)")
     # Version 222 is LAL's default (223) without its fallback.  Where the MSA system cannot be set
     # up, LAL's modes switch to NNLO angles; this function would return meaningless ones under 223
     # and raises under 222, and the caller then takes LAL's own modes.
     strict = lal.CreateDict()
     lalsim.SimInspiralWaveformParamsInsertPhenomXPrecVersion(strict, 222)
+    angles = {}
     for mp in sorted({mp for _, mp in C}):
         alpha, gamma, cosbeta = lalsim.SimIMRPhenomXPMSAAngles(freqs, *spins, P.incl, P.fref, mp, strict)
         if not np.isfinite(alpha.data.sum() + gamma.data.sum() + cosbeta.data.sum()):
             raise FloatingPointError("non-finite IMRPhenomXPHM angles")
-        c = np.sqrt(np.abs(1.0 + cosbeta.data) / 2.0)
-        s = np.sqrt(np.abs(1.0 - cosbeta.data) / 2.0)
+        angles[mp] = (alpha.data, gamma.data, cosbeta.data)
+    return {"N": N, "band": (a, b), "C": {k: c[a:b] for k, c in C.items()}, "angles": angles}
+
+
+def _inertial_modes(C):
+    return [(l, m) for l in range(2, max(l for l, _ in C) + 1) for m in range(-l, l + 1)]
+
+
+def xphm_modes(P, l_max, f_low, f_nyq):
+    """The modes lal_modes returns for precessing IMRPhenomXPHM, in about a seventh of the time.
+
+    LAL makes each of the 21 inertial modes on its own and repeats the co-precessing modes and
+    the precession angles for each.  Here LAL gives the five co-precessing modes C_{l,-m'}(f > 0)
+    and the angles at velocity 2 pi f / m' once, and the twist is
+
+        h_lm(f > 0)   = sum_m' C_{l,-m'} exp(i m' gamma) exp(-i m alpha) d^l_{m,-m'}(beta),
+        h_l,-m(-f)    = sum_m' (-1)^(l+m+m') conj[term m' of h_lm(f)].
+
+    The formulas are LAL's.  LAL's angles are ill-conditioned: changing one input by one unit in
+    the last place moves its modes by 2e-6 of their norm at the median, and the two routes can
+    differ by a similar amount.  Raises RuntimeError where the MSA angles do not exist."""
+    parts = xphm_parts(P, l_max, f_low, f_nyq)
+    N, (a, b), C = parts["N"], parts["band"], parts["C"]
+    lms = _inertial_modes(C)
+    where = {lm: i for i, lm in enumerate(lms)}
+    X = np.zeros((len(lms), N), dtype=np.complex128)
+    mirror = slice(N - a, N - b, -1)
+    for mp, (alpha, gamma, cosbeta) in parts["angles"].items():
+        c = np.sqrt(np.abs(1.0 + cosbeta) / 2.0)
+        s = np.sqrt(np.abs(1.0 - cosbeta) / 2.0)
         ls = [l for l, q in C if q == mp]
         cp, sp = [np.ones_like(c)], [np.ones_like(s)]
         for _ in range(2 * max(ls)):
             cp.append(cp[-1] * c)
             sp.append(sp[-1] * s)
-        z, phase = np.exp(-1j * alpha.data), np.exp(1j * mp * gamma.data)
+        z, phase = np.exp(-1j * alpha), np.exp(1j * mp * gamma)
         for l in ls:
-            A = C[l, mp][a:b] * phase * np.conj(z) ** l
+            A = C[l, mp] * phase * np.conj(z) ** l
             for m in range(-l, l + 1):
                 h = A * sum(k * cp[p] * sp[2 * l - p] for k, p in _wigner_terms(l, m, -mp))
                 X[where[l, m], a:b] += h
                 X[where[l, -m], mirror] += (-1) ** (l + m + mp) * np.conj(h)
                 A = A * z
     return lms, X
+
+
+def _wigner_table(l, mp):
+    """coef[m, p] with d^l_{m,-m'}(beta) = sum_p coef[m, p] cos^p(beta/2) sin^(2l-p)(beta/2), m = -l .. l."""
+    coef = np.zeros((2 * l + 1, 2 * l + 1))
+    for m in range(-l, l + 1):
+        for k, p in _wigner_terms(l, m, -mp):
+            coef[m + l, p] += k
+    return coef
+
+
+def twist_batched(parts, xp):
+    """``xphm_modes`` from its parts with few array operations, for a device: [mode, N] in the order of
+    ``_inertial_modes``.  The sums run in another order, so the last bits differ."""
+    N, (a, b), C = parts["N"], parts["band"], parts["C"]
+    lms = _inertial_modes(C)
+    pos = xp.zeros((len(lms), b - a), dtype=xp.complex128)
+    neg = xp.zeros_like(pos)                                  # at -f
+    for mp, angles in parts["angles"].items():
+        alpha, gamma, cosbeta = xp.asarray(np.stack(angles))
+        ls = [l for l, q in C if q == mp]
+        top, one = max(ls), np.arange(0, 2 * max(ls) + 1)[:, None]
+        half = xp.sqrt(xp.abs(xp.stack([1.0 + cosbeta, 1.0 - cosbeta])) / 2.0)
+        cp, sp = [xp.ones_like(cosbeta)], [xp.ones_like(cosbeta)]
+        for _ in range(2 * top):
+            cp.append(cp[-1] * half[0])
+            sp.append(sp[-1] * half[1])
+        cp, sp = xp.stack(cp), xp.stack(sp)
+        # exp(i m' gamma - i m alpha), m = -top .. top
+        turn = xp.exp(1j * (mp * gamma - xp.asarray(one - top) * alpha))
+        for l in ls:
+            i = lms.index((l, -l))
+            d = xp.asarray(_wigner_table(l, mp)) @ (cp[: 2 * l + 1] * sp[: 2 * l + 1][::-1])
+            h = xp.asarray(C[l, mp]) * turn[top - l: top + l + 1] * d
+            sign = xp.asarray((-1.0) ** (np.arange(-l, l + 1) + l + mp))[:, None]
+            pos[i: i + 2 * l + 1] += h
+            neg[i: i + 2 * l + 1] += (sign * xp.conj(h))[::-1]
+    X = xp.zeros((len(lms), N), dtype=xp.complex128)
+    X[:, a:b] = pos
+    X[:, N - b + 1: N - a + 1] = neg[:, ::-1]
+    return X
 
 
 def _time_window(P, N, centering, end_taper_max, conditioned, cache):
@@ -201,8 +261,10 @@ def _frame_rotation(P, name, lms, precessing, L_frame, extra_params, f_low, f_ny
     return list(lms), np.diag(diag)
 
 
-def row_waveform(P, name, l_max, kwargs, cache):
-    """What the device side needs of one row: modes, window, rotation, roll."""
+def row_waveform(P, name, l_max, kwargs, cache, split=False):
+    """What the array side needs of one row: modes, window, rotation, roll.  With ``split`` the modes of the
+    short XPHM route stay in their parts ("parts", for twist_batched), and the high-pass is not applied to
+    any modes but returned."""
     if P.lambda1 != 0.0 or P.lambda2 != 0.0:              # LAL refuses these models too
         raise ValueError(f"lean precompute: {name} has no tides, got lambda {P.lambda1:g}, {P.lambda2:g} (fail-closed)")
     kw = dict(kwargs)
@@ -222,7 +284,11 @@ def row_waveform(P, name, l_max, kwargs, cache):
     f_nyq, f_low = 0.5 / P.deltaT, P.fmin * standoff
     if name == "IMRPhenomXPHM" and inplane >= _XPHM_MIN_INPLANE and not kw.get("extra_waveform_args"):
         try:
-            lms, X = xphm_modes(P, l_max, f_low, f_nyq)
+            if split:
+                X, parts = None, xphm_parts(P, l_max, f_low, f_nyq)
+                lms = _inertial_modes(parts["C"])
+            else:
+                lms, X = xphm_modes(P, l_max, f_low, f_nyq)
         except (RuntimeError, FloatingPointError):         # no MSA angles here: LAL falls back to others
             lms, X = lal_modes(P, l_max, f_low, f_nyq, extra)
     else:
@@ -236,13 +302,18 @@ def row_waveform(P, name, l_max, kwargs, cache):
             t[ramp] = 0.5 + 0.5 * np.cos(np.pi * (f[ramp] / P.fmin - 1) / (1 - standoff))
             t[f < P.fmin * standoff] = 0.0
             cache["highpass"] = np.concatenate([t[N // 2: N], t[: N // 2]])
-        X *= cache["highpass"]
+        if not split:
+            X *= cache["highpass"]
     win = _time_window(P, N, centering, kw.get("fd_end_taper_max_time", 1.0), conditioned, cache)
     n_roll = int(N * (1 - centering))
     out, D = _frame_rotation(P, name, lms, precessing, L_frame, extra, f_low, f_nyq)
+    row = {"lms": out, "window": win, "n_roll": n_roll, "epoch": -(N - n_roll) * P.deltaT}
+    if split:
+        row["highpass"] = cache["highpass"] if conditioned else None
+        if X is None:
+            return dict(row, parts=parts, D=D)
     live = np.flatnonzero(X.any(axis=1))                  # modes the model leaves empty
-    return {"X": X[live], "D": D[:, live], "lms": out, "window": win, "n_roll": n_roll,
-            "epoch": -(N - n_roll) * P.deltaT}
+    return dict(row, X=X[live], D=D[:, live])
 
 
 # ---- event side: weights and weighted data, once per configuration ---------------------------
@@ -332,14 +403,40 @@ class LeanEvent(object):
         return xp.conj(fft.fft(I, axis=-1, overwrite_x=True)[..., xp.asarray(idx)])
 
 
-def precompute_arrays(ev, wf, fft):
+    # What the array side needs, without LAL objects: sent once from a pool worker to the engine.
+    _ARRAYS = ("root_w", "dw_pos", "dw_neg")
+    _NUMBERS = ("N", "k0", "k1", "n_window", "detectors")
+
+    def state(self):
+        return {k: getattr(self, k) for k in self._ARRAYS + self._NUMBERS}
+
+    @classmethod
+    def from_state(cls, state, xp):
+        ev = cls.__new__(cls)
+        ev.xp = xp
+        for k in cls._NUMBERS:
+            setattr(ev, k, state[k])
+        for k in cls._ARRAYS:
+            setattr(ev, k, xp.asarray(state[k]))
+        return ev
+
+
+def precompute_arrays(ev, wf, fft, starts=None):
     """[(Q [mode, t], U, V) per detector] in the output modes, on ``ev.xp``, for one row."""
     xp = ev.xp
-    Gp, Gm = ev.spectra(xp.asarray(wf["X"]), wf["window"], wf["n_roll"], fft)
+    if "parts" in wf:
+        X = twist_batched(wf["parts"], xp)
+    else:
+        X = xp.asarray(wf["X"])
+    if wf.get("highpass") is not None:
+        X = X * xp.asarray(wf["highpass"])
+    Gp, Gm = ev.spectra(X, wf["window"], wf["n_roll"], fft)
     D = xp.asarray(wf["D"])
     Dc, Dt = xp.conj(D), D.T
     out = []
-    for d, (start, _) in enumerate(ev.placement(wf["epoch"])):
+    if starts is None:
+        starts = [start for start, _ in ev.placement(wf["epoch"])]
+    for d, start in enumerate(starts):
         U, V = ev.gram(d, Gp, Gm)
         Q = ev.overlap_window(d, Gp, Gm, start - wf["n_roll"], fft)
         out.append((Dc @ Q, Dc @ U @ Dt, D @ V @ Dt))
@@ -414,6 +511,97 @@ def worker(args):
         return packed, float(time.monotonic() - t0)
     except Exception as exc:
         return {"_error": f"{type(exc).__name__}: {str(exc)[:200]}"}, float(time.monotonic() - t0)
+
+
+# ---- the same split between the pool and the engine's GPU --------------------------------------
+
+def _checked_row(args):
+    """(configuration, waveform parameters, approximant) of a row, refused like ``worker`` refuses it."""
+    import RIFT.ledger.backends._cpu_precompute as cp_
+
+    row, overrides = args
+    if cp_._W_CFG is None or cp_._W_DATA is None or cp_._W_PSD is None:
+        raise RuntimeError("CPU precompute worker was not initialized with frame/PSD data")
+    cfg = dict(cp_._W_CFG, **overrides) if overrides else cp_._W_CFG
+    name = check_config(cfg)
+    P = cp_._make_waveform_params(row, cfg, cp_._W_DT, cp_._W_DF)
+    if P.eccentricity or P.meanPerAno:
+        raise ValueError("lean precompute does not support eccentric rows (fail-closed)")
+    return cfg, P, name
+
+
+def _state_key(cfg, P):
+    """Names the event arrays a row uses, the same in every process of the pool."""
+    return json.dumps([P.fmin, P.deltaT, P.deltaF, float(cfg["inv_spec_trunc_time"])])
+
+
+def device_worker(args):
+    """The pool's half of a "lean-gpu" row: ({"_split": what DeviceRows.finish takes}, t_pre)."""
+    import RIFT.ledger.backends._cpu_precompute as cp_
+
+    t0 = time.monotonic()
+    try:
+        cfg, P, name = _checked_row(args)
+        ev, cache = _event_for(cp_, cfg, P)
+        wf = row_waveform(P, name, int(cfg["l_max"]), cfg.get("extra_waveform_kwargs") or {}, cache, split=True)
+        place = ev.placement(wf["epoch"])
+        split = dict(wf=wf, starts=[n for n, _ in place], epochs=[e for _, e in place], args=args, key=_state_key(cfg, P),
+                     threshold=cfg.get("ignore_threshold"), q_factor=int(cfg.get("q_time_pregrid_factor", 1)))
+        return {"_split": split}, float(time.monotonic() - t0)
+    except Exception as exc:
+        return {"_error": f"{type(exc).__name__}: {str(exc)[:200]}"}, float(time.monotonic() - t0)
+
+
+def event_state(args):
+    """The event arrays behind a row of ``device_worker``, computed in the pool."""
+    import RIFT.ledger.backends._cpu_precompute as cp_
+
+    cfg, P, _ = _checked_row(args)
+    return _event_for(cp_, cfg, P)[0].state()
+
+
+class DeviceRows(object):
+    """The engine's half of "lean-gpu" rows.  ``fetch_state(args)`` runs ``event_state`` in the pool."""
+
+    def __init__(self, xp, fft, fetch_state):
+        self.xp, self.fft, self._fetch, self._events = xp, fft, fetch_state, {}
+
+    def finish(self, result):
+        """(packed, t_pre) as ``worker`` returns it, with Q, U and V on the device and its time added."""
+        packed, t_pre = result
+        if "_split" not in packed:
+            return result
+        import RIFT.likelihood.factored_likelihood as fl
+
+        xp, t0, row = self.xp, time.monotonic(), packed["_split"]
+        if row["key"] not in self._events:
+            self._events[row["key"]] = LeanEvent.from_state(self._fetch(row["args"]), xp)
+            t0 = time.monotonic()                          # once per run, not this row's time
+        ev = self._events[row["key"]]
+        try:
+            arrays = precompute_arrays(ev, row["wf"], self.fft, starts=row["starts"])
+            lms = row["wf"]["lms"]
+            order = list(range(len(lms)))
+            if row["threshold"] is not None:
+                U = arrays[0][1]
+                order = _mode_order(lms, U.get() if hasattr(U, "get") else U, row["threshold"], ev.detectors)
+            kept, out, bad = [tuple(int(x) for x in lms[i]) for i in order], {}, 0
+            for det, (Q, U, V), epoch in zip(ev.detectors, arrays, row["epochs"]):
+                if order != list(range(len(lms))):
+                    ix = xp.asarray(order)
+                    Q, U, V = Q[ix], U[ix][:, ix], V[ix][:, ix]
+                if row["q_factor"] > 1:
+                    Q, _ = fl.build_reflected_q_pregrid(Q, factor=row["q_factor"], xpy=xp)
+                out[det] = (xp.ascontiguousarray(Q.T), xp.ascontiguousarray(U), xp.ascontiguousarray(V), epoch, kept)
+                bad = bad + sum((~xp.isfinite(a)).sum() for a in out[det][:3])
+            if int(bad):                                   # also waits for the device
+                out = {"_error": "Non-finite Q/U/V arrays"}
+        except (ValueError, RuntimeError) as exc:
+            # A lost or full device says nothing about the point, so its error must reach the engine.
+            if type(exc) not in (ValueError, RuntimeError):
+                raise
+            out = {"_error": f"{type(exc).__name__}: {str(exc)[:200]}"}
+        return out, float(t_pre + time.monotonic() - t0)
 
 
 def worker_init(event_cfg: dict[str, Any]) -> None:
