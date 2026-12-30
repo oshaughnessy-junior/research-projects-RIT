@@ -467,13 +467,16 @@ def worker(args):
 
 # ---- the same split between the pool and the engine's GPU --------------------------------------
 
+def _require_event(cp_):
+    if cp_._W_CFG is None or cp_._W_DATA is None or cp_._W_PSD is None:
+        raise RuntimeError("CPU precompute worker was not initialized with frame/PSD data")
+
+
 def _checked_row(args):
     """(configuration, waveform parameters, approximant) of a row, refused like ``worker`` refuses it."""
     import RIFT.ledger.backends._cpu_precompute as cp_
 
     row, overrides = args
-    if cp_._W_CFG is None or cp_._W_DATA is None or cp_._W_PSD is None:
-        raise RuntimeError("CPU precompute worker was not initialized with frame/PSD data")
     cfg = dict(cp_._W_CFG, **overrides) if overrides else cp_._W_CFG
     name = check_config(cfg)
     P = cp_._make_waveform_params(row, cfg, cp_._W_DT, cp_._W_DF)
@@ -484,13 +487,17 @@ def _checked_row(args):
 
 def _state_key(cfg, P):
     """Names the event arrays a row uses, the same in every process of the pool."""
-    return json.dumps([P.fmin, P.deltaT, P.deltaF, float(cfg["inv_spec_trunc_time"])])
+    import RIFT.ledger.backends._cpu_precompute as cp_
+
+    return json.dumps([P.fmin, P.deltaT, P.deltaF, float(cp_._W_FMAX)] + [float(cfg[k]) for k in (
+        "inv_spec_trunc_time", "event_time", "internal_data_storage_window_half")])
 
 
 def device_worker(args):
     """The pool's half of a "lean-gpu" row: ({"_split": what DeviceRows.finish takes}, t_pre)."""
     import RIFT.ledger.backends._cpu_precompute as cp_
 
+    _require_event(cp_)
     t0 = time.monotonic()
     try:
         cfg, P, name = _checked_row(args)
@@ -508,6 +515,7 @@ def event_state(args):
     """The event arrays behind a row of ``device_worker``, computed in the pool."""
     import RIFT.ledger.backends._cpu_precompute as cp_
 
+    _require_event(cp_)
     cfg, P, _ = _checked_row(args)
     return _event_for(cp_, cfg, P)[0].state()
 

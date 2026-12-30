@@ -296,7 +296,7 @@ def test_rift_run_cli_refusals_and_resume_check(tmp_path):
     assert r1.returncode != 0 and "cannot be combined" in r1.stderr
 
     # Fast precomputes refused with eccentric box
-    for pre in ("lean", "heterodyne", "heterodyne-modes"):
+    for pre in ("lean", "lean-gpu", "heterodyne", "heterodyne-modes"):
         r_pre = subprocess.run(
             [sys.executable, "-B", RIFT_RUN, "--run-dir", str(tmp_path / f"r_{pre}"),
              "--mc-range", "[21.4,42.0]", "--eta-range", "[0.0454,0.25]", "--chi-max", "0.99",

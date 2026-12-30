@@ -355,8 +355,22 @@ setting from the default even though the numbers agree, because the last bits di
 `--resident-precompute lean-gpu` covers the same configurations with the same numbers to
 roundoff. A pool process does what needs LAL: the co-precessing modes, the precession angles,
 the time window and the frame rotation, or LAL's own modes where the table says so. The engine
-does the twist, the transforms, the overlaps and the pregrid on its GPU, and Q, U and V stay
-there. An error of the device stops the engine; only an error of the row marks the row failed.
+does the twist, the transforms, the overlaps and the pregrid on its GPU, where Q stays. The
+kernels are in `RIFT/likelihood/cuda_lean_row.cu`. Only an error of the row marks the row failed;
+an error of the device goes to the engine like one in the integration.
+
+One row, two detectors, ms per row on an RTX PRO 4000 Blackwell and one core of a Xeon E5-2670,
+2026-12-29. The first three columns are CPU time that the pool's processes share; the last one is
+spent in the engine's process, between rows.
+
+| Segment | RIFT's own | `lean` | `lean-gpu`, pool | `lean-gpu`, engine |
+|---|---|---|---|---|
+| 4 s, 2048 Hz | 605 | 82 | 21 | 10 |
+| 8 s, 4096 Hz | 1651 | 218 | 37 | 13 |
+| 32 s, 4096 Hz | 7013 | 882 | 125 | 43 |
+
+It pays where the pool cannot keep the GPU busy: few cores per GPU, or longer segments. Its
+memory grows with the segment: about 0.6 GB at 32 s and 4096 Hz with two detectors.
 
 Replay and `verify` compare the code with itself. They do not show that this precompute agrees with
 RIFT's; `test/ledger/test_lean_precompute.py` does.

@@ -78,7 +78,10 @@ class HostKernels:
             subprocess.run([cc, "-x", "c", "-O2", "-shared", "-fPIC", "-DLEAN_HOST", str(src), "-o", d + "/k.so", "-lm"], check=True)
             self._lib = ctypes.CDLL(d + "/k.so")
 
-    def run(self, name, _total, *args):
+    def run(self, name, total, *args):
+        # The GPU starts a thread for each of ``total`` elements; here the loops run by themselves.
+        n = [int(a) for a in args if isinstance(a, np.int32)]
+        assert total == (n[1] if name == "lean_twist" else n[4] * n[2] * n[3] if name == "lean_window" else n[4] * n[3] * n[1])
         fn = getattr(self._lib, name)
         fn.restype = None
         assert all(isinstance(a, np.int32) or a.flags.c_contiguous for a in args)
@@ -186,6 +189,49 @@ def test_detectors_with_their_own_psd_and_start_time(workers, event, route, monk
         assert [a[det][3] for det in a] == [b[det][3] for det in a]
 
 
+def test_backend_finishes_split_rows(workers):
+    """Protects: the engine's half runs wherever the backend takes a pool result: lease rows, single points and the
+    sky pilot.  Oracle: reference (the lean row)."""
+    from collections import deque
+    from types import SimpleNamespace
+    from RIFT.ledger.backends.cupy_noloop import CupyNoLoop2DSkyBackend
+
+    args = (PRECESSING, dict(approx="IMRPhenomXPHM", extra_waveform_kwargs=L_FRAME))
+    want = lean.worker(args)[0]
+    be = object.__new__(CupyNoLoop2DSkyBackend)
+    be._device_rows = lean.DeviceRows(np, scipy.fft, HostKernels(), lean.event_state)
+    be._pool = SimpleNamespace(get_row=lambda i: lean.device_worker(args), precompute_one=lambda *a, **k: lean.device_worker(args))
+    be._pilot_cache, be._row_overrides, be._lease_overrides, be._routes, be._route_ref_idx = {}, {}, {}, {}, {}
+    be._pilot, be._run_dir, be._cancel_requested = {"pilot_points": 1}, None, False
+    row = tuple(PRECESSING)
+    be._row_idx_queue = {row: deque([0, 1])}
+    pilot = be._pilot_items([row], 1, {})
+    for got in (pilot[0][1], be._fetch_packed(row)[0], be._fetch_packed(row)[0], be._fetch_packed(row)[0]):
+        assert _worst_relative_error(want, got) < TOL      # pilot, its cached row, the lease queue, a single point
+
+
+def test_every_element_gets_a_thread():
+    from types import SimpleNamespace
+
+    sizes = []
+    mod = SimpleNamespace(get_function=lambda name: lambda grid, block, args: sizes.append(grid[0] * block[0]))
+    k = lean.CudaKernels(SimpleNamespace(RawModule=lambda code: mod))
+    for total in (1, 127, 128, 129, 100000):
+        k.run("lean_gram", total)
+        assert total <= sizes[-1] < total + 128
+
+
+@pytest.mark.parametrize("route", ["lean", "lean-gpu"])
+def test_non_finite_overlaps_fail_the_row(workers, event, route, monkeypatch):
+    """Protects: a NaN in the data becomes a failed row, not a number."""
+    data, _ = event
+    bad = np.ones(data["L1"].data.length)
+    bad[len(bad) // 2 + 60 * int(SEGLEN)] = np.nan
+    monkeypatch.setattr(cpre, "_W_DATA", dict(data, L1=_copy(data["L1"], bad)))
+    run = workers[1] if route == "lean" else _split_worker()
+    assert "on-finite" in run((PRECESSING, dict(approx="IMRPhenomXPHM", extra_waveform_kwargs=L_FRAME)))[0]["_error"]
+
+
 def test_a_device_failure_is_not_a_failed_point(workers, monkeypatch):
     """Protects: an error of the GPU reaches the engine; an error of the row marks the row.  A device error
     recorded as a failed row would give the point zero weight."""
@@ -202,6 +248,9 @@ def test_a_device_failure_is_not_a_failed_point(workers, monkeypatch):
     assert "lost" in _split_worker()(args)[0]["_error"]
     monkeypatch.setattr(lean.DeviceRows, "_arrays", broken(DeviceError))
     with pytest.raises(DeviceError):
+        _split_worker()(args)
+    monkeypatch.setattr(cpre, "_W_DATA", None)              # a broken pool process, not a bad point either
+    with pytest.raises(RuntimeError, match="not initialized"):
         _split_worker()(args)
 
 
