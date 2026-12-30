@@ -1,6 +1,6 @@
 # Sampling directions about total angular momentum
 
-See the [ring bank](../DESIGN_ledger_run.md#ring-bank-experimental) for the two-detector search.
+See the [ring bank](../DESIGN_ledger_run.md#ring-bank-experimental) for the coherent search.
 
 Python lease clients can set `ring_frame="J"` in the backend metadata.
 The default L chart uses orbital inclination. The J chart splits by the
@@ -39,3 +39,41 @@ each contribution by sixteen for a bin-averaged conditional likelihood.
 A null lnL means zero sampled weight. Check the count and effective
 sample size before interpreting a quiet bin. These bins use only fresh
 draws and have correlated errors.
+
+## Detector frame
+
+The sky rotation and the orbital rotation are independent. For each
+intrinsic row, rank all baselines at least one meter long. For detector
+i, let p_i be the peak summed squared Q in the two quadrupole modes
+divided by the sum of their diagonal U norms. Rank pairs by
+
+    length² p_i p_j / (p_i + p_j).
+
+A zero denominator gives zero score. This heuristic favors long baselines
+with signal at both ends. It approximates inverse delay variance when
+the effective bandwidths agree. It does not measure timing uncertainty.
+Break ties by length and then detector name. Store the two names in
+`ring_bank.timing_pair`. The rotation is local to the row. With only one
+site or co-located instruments, use Earth-fixed axes, an equal-area grid
+and the strongest peak as time reference. The pair field is then empty.
+
+For ordered sites A and B the network z axis points from A to B.
+For a source direction n, t_A − t_B equals the baseline length times
+the network polar cosine divided by c. At each candidate sky azimuth
+and arrival time at A, the arrival at any other site D is
+
+    t_D = t_A − (r_D − r_A) · n / c.
+
+Subtract Q epochs before adding small offsets. Interpolate the complex
+Q linearly for these additional sites during the pilot. Reject times
+outside any series. A sector with no candidate starts refinement from
+another valid sector. Fail the row if a hemisphere has no usable direction.
+The coherent amplitude solve includes Q, U and V for all sites.
+Only the pilot uses this approximation. Refinement and fresh draws call
+the configured network NoLoop likelihood with physical sky angles.
+The time grid and sample interval assumptions match standard precompute.
+
+Use `RIFT_RING_TEST_GPU=1` with test_ring_bank.py to compare NumPy and
+CuPy candidate centers and exercise tiled NoLoop on synthetic HLV and
+HLVK correlations. These checks cover geometry and execution. They
+cannot establish real-event sampling efficiency.

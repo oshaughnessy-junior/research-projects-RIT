@@ -160,7 +160,7 @@ def parse():
                          "per row at 65536 draws, GW150914, one A100) and it refuses cubic time interpolation "
                          "at pregrid factor 1 (reads low by 0.35 nat)")
     ap.add_argument("--resident-sky-proposal", default=None, choices=["network-2d", "none", "ring-bank"],
-                    help="sky proposal (default network-2d). Experimental ring-bank uses two detectors, "
+                    help="sky proposal (default network-2d). Experimental ring-bank uses the detector network, "
                          "explicit phase, tiled CuPy and an even fresh draw count")
     ap.add_argument("--resident-cancel-grace", type=float, default=5.0,
                     help="seconds to wait for a resident worker to yield cleanly on cancel before SIGKILL")

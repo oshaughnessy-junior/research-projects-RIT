@@ -192,7 +192,7 @@ All cost time only, since every engine fits the same proposal and the first file
 ### Ring bank (experimental)
 
 Select `--resident-backend cupy-noloop-2dsky --resident-sky-proposal ring-bank`.
-Use an even `n_max_samples` of at least two. The mode requires two detectors,
+Use an even `n_max_samples` of at least two. The mode requires at least one detector,
 explicit orbital phase, both quadrupole signs, modes through at most degree
 four and standard precompute. It supports fixed-budget tiled rows. Fused rows,
 adaptive stopping, shared sky fits and extrinsic export are incompatible.
@@ -200,7 +200,10 @@ The time rule for measurement stays under `--resident-time-quadrature`.
 
 A worker keeps its CuPy context across leases. Every row builds its own
 proposal because the matched-filter peaks depend on the intrinsic point.
-The two quadrupole peaks set the centers of short arrival-time windows.
+For separated sites the [timing pair](backends/DESIGN_ring_frame.md) sets
+the sky axes. Every site contributes to the coherent score. A single
+site uses a full sphere grid. The timing pair's quadrupole peaks set
+the centers of short arrival-time windows.
 Independent peaks can be separated by more than the baseline permits.
 If the windows contain no physical pair, slide a maximum over the second
 detector as the first advances. Recenter both windows on the allowed

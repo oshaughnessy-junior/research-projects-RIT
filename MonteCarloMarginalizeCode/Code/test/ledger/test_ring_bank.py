@@ -91,7 +91,7 @@ def test_distinct_rows_one_upload_each_and_prior_mass(monkeypatch, chart):
         x = np.zeros((2, 16, 5))
         x[..., 1] = np.arange(16) * 2 * np.pi / 16
         x[..., 2] = 0.5
-        return x, False
+        return x, False, backend._R_net, ["H1","L1"]
 
     monkeypatch.setattr(bank, "bank", initial)
     b = Row()
@@ -174,7 +174,7 @@ def test_inconsistent_ifo_peaks_recenter():
         q[i] = 3.0
         q[6] = 2.0
         pk[d] = q, np.eye(2), np.zeros((2, 2)), 0.0, [(2, -2), (2, 2)]
-    x, recovered = bank.bank(backend, pk, 42)
+    x, recovered, _, _ = bank.bank(backend, pk, 42)
     assert recovered and x.shape == (2, 16, 5)
     assert np.all(abs(x[..., 0]) <= 1)
 
@@ -204,3 +204,109 @@ def test_empty_cosine_bins_and_endpoints():
     assert bins[1]["count"] == 0
     assert bins[-1]["lnL"] == pytest.approx(-900.-np.log(4.))
     json.dumps(bins, allow_nan=False)
+
+
+def test_network_delays_against_lal():
+    import lal
+    import lalsimulation as ls
+
+    gps = lal.LIGOTimeGPS(1126259462.391)
+    gmst = lal.GreenwichMeanSiderealTime(gps)
+    a, b, d = [ls.DetectorPrefixToLALDetector(ifo).location for ifo in ("L1", "V1", "K1")]
+    rotation = bank.build_network_frame(a, b)
+    mu = np.repeat([-.7, .2, .8], 32)
+    ra, dec = bank.network_to_equatorial(np.arccos(mu), np.arange(96)*.7, rotation, gmst)
+
+    def delays(site):
+        return np.array([lal.TimeDelayFromEarthCenter(site, r, t, gps) for r,t in zip(ra,dec)])
+
+    np.testing.assert_allclose(delays(a)-delays(b), mu*np.linalg.norm(b-a)/lal.C_SI, atol=1.e-12)
+    dt = 1/2048
+    idx = np.array([98, 100, 101])
+    q = np.arange(200)[:,None]*np.array([1+2j, -2j])
+    data, ok = bank.delayed_q(q, idx, .00037, dt, d-a, ra, dec, gmst)
+    expected = idx[:,None]+(.00037+(delays(d)-delays(a)).reshape(3,32))/dt
+    assert ok.all()
+    np.testing.assert_allclose(data, expected[...,None]*q[1], atol=1.e-9)
+
+
+def test_network_profile_uses_each_azimuth_and_masks_missing_times():
+    y, u = np.ones((2,1)), np.eye(1)
+    term = (np.ones(32), y, np.ones((1,1)), u, 0*u)
+    q = np.ones((1,32,1))
+    q[:,1::2] = 4
+    extra = (term[0], y, q, u, 0*u)
+    az = np.arange(32)[None,:]
+    args = ([term,term,extra], np.zeros((1,32)), az, np.array([.3]), np.array([.1]), np)
+    x, amp, value = bank.reduce_bank(*args)
+    np.testing.assert_allclose(x[0,:,1], np.arange(1,32,2))
+    np.testing.assert_allclose(amp,4.)
+    np.testing.assert_allclose(value,12.)
+    x, _, value = bank.reduce_bank(*args, valid=(az==0))
+    assert (x[...,1]==0).all()
+    np.testing.assert_allclose(value,3.)
+    with pytest.raises(ValueError, match="support"):
+        bank.reduce_bank(*args, valid=(az<0))
+
+
+@pytest.mark.parametrize("names", [("H1",), ("H1","H2"), ("H1","L1","V1"), ("K1","V1","H1","L1")])
+def test_network_pair_is_local_and_order_invariant(names):
+    be = SimpleNamespace(_detectors=names, _q_delta_t=.001, _gmst=.2, _cp=np)
+    pk = {}
+    for d in names:
+        q = np.zeros((160,2), complex)
+        q[80] = 10 if d in ("H1","L1") else .1
+        pk[d] = q, np.eye(2), np.zeros((2,2)), 0., [(2,-2),(2,2)]
+    x, _, rotation, pair = bank.bank(be, pk, 53)
+    assert pair == (["H1","L1"] if "L1" in names else [])
+    np.testing.assert_allclose(rotation @ rotation.T,np.eye(3),atol=1.e-14)
+    be._detectors = tuple(reversed(names))
+    y, _, _, other = bank.bank(be, pk, 53)
+    assert pair == other
+    np.testing.assert_array_equal(x,y)
+    if "V1" in names:
+        pk["V1"][0][80] = 200
+        assert "V1" in bank.bank(be,pk,53)[3]
+
+
+def test_noloop_network_smoke():
+    """Run with RIFT_RING_TEST_GPU=1 for a CuPy comparison including the full NoLoop calls."""
+    import os
+    import lal
+    import test_fused_row as fixture
+    from RIFT.ledger.backends.cupy_noloop import _build_distmarg_cupy
+
+    xp = np
+    if os.environ.get("RIFT_RING_TEST_GPU"):
+        import cupy as xp
+
+    world = fixture.world.__wrapped__()
+    cfg = next(world)
+    try:
+        be = fixture._tiled(cfg, "cubic", half=.015, manual_logarithm_offset=0.)
+        be._gmst = lal.GreenwichMeanSiderealTime(be._tref)
+        be._b_tile = 512
+        be._phase_marginalization = False
+        be._cp = xp
+        be._tvals_cp = xp.asarray(be._tvals_cp)
+        be._distmarg_fn = _build_distmarg_cupy(cfg[1],be._event_cfg,float(fixture.fl.distMpcRef),xp)
+        packed = fixture._packed(303)
+        packed["K1"] = fixture._packed(601)["V1"]
+        for names, chart in [(("H1","L1","V1"),None),
+                             (("H1","K1","L1","V1"),bank.j_frame([40,20,.53,.3,.1,.1,-.2,.2],20.))]:
+            be._detectors = names
+            pk = {d: packed[d] for d in names}
+            be._cp = np
+            cpu = bank.bank(be,pk,47,chart)
+            be._cp = xp
+            device = bank.bank(be,pk,47,chart)
+            assert cpu[3] == device[3]
+            np.testing.assert_allclose(cpu[0],device[0],atol=1.e-9)
+            ln, eff, _, diag = bank.integrate(be,pk,47,4096,chart)
+            assert diag["timing_pair"] == device[3]
+            assert np.isfinite(ln) and 0 < eff <= 4096
+            assert np.logaddexp(*(b["lnL"] for b in diag["branches"].values())) == pytest.approx(ln)
+            if chart is not None:
+                assert sum(b["count"] for b in diag["cos_theta_jn"]) == 4096
+    finally:
+        world.close()
