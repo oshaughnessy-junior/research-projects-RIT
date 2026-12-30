@@ -281,7 +281,9 @@ def test_run_certifies_a_known_answer(tmp_path, monkeypatch):
                                  g[:, 4], g[:, 7], g[:, 2], g[:, 3], g[:, 5], g[:, 6]])
             with open(lease["shard"], "a") as f:
                 for (s, i), y, p in zip(keys["keys"], _peak(a), g):
-                    f.write(json.dumps(dict(v=keys["version"], s=s, i=i, status="OK", lnL=float(y), sigma=0.01, effsamp=1e4,
+                    bad = climb and i % 2 == 0                   # half of the climb's rows fail: no reason to stop
+                    f.write(json.dumps(dict(v=keys["version"], s=s, i=i, status="FAILED" if bad else "OK",
+                                            lnL=None if bad else float(y), sigma=0.01, effsamp=1e4,
                                             ntotal=1, point=p.tolist())) + "\n")
     run = controller.Run(path)
     kinds = [x["kind"] for x in run.artifacts()]
@@ -306,7 +308,36 @@ def test_run_certifies_a_known_answer(tmp_path, monkeypatch):
     assert abs(cert["lnZ"] - truth) < 4 * cert["lnZ_err"]
     lease = json.load(open(controller.replay_lease(run, 12)["keys"]))
     assert len(lease["versions"]) == 12 and 4 not in lease["versions"]       # the climb's rows are not replayed
+    os.makedirs(run.p("ctl"), exist_ok=True)
+    with open(run.p("ctl", "chaos.jsonl"), "w") as f:                         # nor when an engine was killed on them
+        f.write("".join(json.dumps(dict(kill="engine", lease="lease-v04-n%04d" % k, in_flight=[0, k])) + "\n" for k in range(12)))
+    assert len(json.load(open(controller.replay_lease(run, 12)["keys"]))["versions"]) == 12
     before = {f: (tmp_path / "run" / "plans" / f).read_bytes() for f in os.listdir(run.p("plans"))}
     out = controller.verify(run)
     assert before == {f: (tmp_path / "run" / "plans" / f).read_bytes() for f in os.listdir(run.p("plans"))}
     assert controller.verify_status(out) == 0
+    _refit_uses_the_same_freeze_rule(run, tmp_path, monkeypatch)
+
+
+def _refit_uses_the_same_freeze_rule(run, tmp_path, monkeypatch):
+    """The run as if it had met its draw limit, refitted where the in-plane rule says no and adapt.frozen yes."""
+    import shutil
+    failed, child = str(tmp_path / "failed"), str(tmp_path / "child")
+    shutil.copytree(run.path, failed)
+    cfg = dict(run.cfg, target_n_eff=1e5, max_frozen_per_stream=run.head()["per_stream"])
+    controller.write_atomic(os.path.join(failed, "config.json"), json.dumps(cfg))
+    controller.write_atomic(os.path.join(failed, "config.sha256"), controller.sha256_file(os.path.join(failed, "config.json")))
+    os.remove(os.path.join(failed, "certificate.json"))
+    with open(os.path.join(failed, "engine.json"), "w") as f:
+        json.dump(dict(command="unused", mode="oneshot"), f)
+    again = controller.Run(failed)
+    again.set_head(**dict(run.head(), state="FROZEN"))
+    assert controller.tick(again)["action"] == "failed"
+    monkeypatch.setattr(inplane, "COVER_MAX", 0.0)
+    controller.make_final(failed, child, 1e5, refit_from=failed)
+    new = controller.Run(child)
+    assert new.artifacts()[-1]["kind"] == "frozen" and new.artifacts()[-1]["fit"]["frozen"] is False
+    arts, (rows, stat) = new.artifacts(), new.ledger()
+    hist = controller.load_history(new, arts, rows, new.head())
+    prop, _ = controller.fit_next(new, hist[:-1])
+    assert controller.canonical(prop.to_json()) == controller.canonical(arts[-1]["proposal"])

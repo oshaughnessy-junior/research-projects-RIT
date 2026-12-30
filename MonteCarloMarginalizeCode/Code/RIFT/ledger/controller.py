@@ -1212,6 +1212,8 @@ def replay_lease(run, n):
         if rec["kill"] != "engine":
             continue
         v = int(rec["lease"].split("-")[1][1:])
+        if hist[v - 1]["kind"] == "climb":
+            continue
         if rec["in_flight"]:
             want.append((v,) + tuple(rec["in_flight"]))
         shard = run.p("ledger", "shard-%s.jsonl" % rec["lease"][6:])

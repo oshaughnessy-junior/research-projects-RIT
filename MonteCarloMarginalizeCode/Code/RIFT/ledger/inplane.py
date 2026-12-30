@@ -33,7 +33,7 @@ PINS = (0.15, 0.35, 0.55, 0.70, 0.85)        # of chi_max: the ladder in the pri
 STARTS_PER_PIN = 3                           # apart by START_APART in the primary in-plane azimuth
 START_APART = 1.0
 POP, GEN_PINNED, GEN_FREE, GEN_MAX = 12, 20, 12, 120
-STALL_GENS, STALL_GAIN = 8, 0.5              # a free climb that gains less than this over so many generations stops
+STALL_GENS, STALL_GAIN = 12, 0.5             # a free climb that gains less than this over so many generations stops
 STALL_BEHIND = 25.0                          # and so does one this far below the best climb
 MAX_ADDED = 12                               # components a fit may add on rows the cloud has missed
 W_BROAD, W_LOCAL, W_FREE2 = 0.20, 0.15, 0.20      # mixture weights of a shaped proposal; the rest is the cloud's
@@ -264,7 +264,7 @@ class ClimbPlan:
         top = np.maximum.accumulate(y, axis=0)
         ran = np.isfinite(past[-1][0].reshape(n, POP, DIM)[:, 0, 0])
         with np.errstate(invalid="ignore"):
-            return ran & (top[-1] - top[-1 - STALL_GENS] > STALL_GAIN) & (top[-1] > top[-1].max() - STALL_BEHIND)
+            return ran & (top[-1] - top[max(0, len(past) - 1 - STALL_GENS)] > STALL_GAIN) & (top[-1] > top[-1].max() - STALL_BEHIND)
 
     def per_stream(self, n_streams):
         """Draws per stream of one generation."""
@@ -544,8 +544,9 @@ def _shaped_version(a, ln_l, learn, ln_psi, n_draws, props, box, seed, coords, n
 
 
 def frozen(history):
-    """Freeze when MIN_SHAPED shaped versions have been evaluated, the newest one's own rows passed under its own density, the pooled weights
-    have no heavy tail, and no known row would hold a large share of a round of the new proposal."""
+    """Freeze when MIN_SHAPED shaped versions have been evaluated, the newest one's own rows passed under
+    its own density, the pooled weights have no heavy tail, and no known row would hold a large share of a
+    round of the new proposal."""
     last = history[-1]
     if sum(h.get("stage") == "shaped" for h in history[:-1]) < MIN_SHAPED:
         return False
