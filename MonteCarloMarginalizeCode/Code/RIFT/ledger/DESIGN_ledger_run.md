@@ -407,6 +407,32 @@ setting from the default even though the numbers agree, because the last bits di
 | any other approximant, `fmin_backstop`, `force_22_mode`, a tidal prior | refused when the engine starts |
 | nonzero lambda1 or lambda2, a sample count that is not a power of two | the row fails |
 
+`--resident-precompute lean-gpu` covers the same configurations with the same numbers to
+roundoff. A pool process does what needs LAL: the co-precessing modes, the precession angles,
+the time window and the frame rotation, or LAL's own modes where the table says so. The engine
+does the twist, the transforms, the overlaps and the pregrid on its GPU, where Q stays. The
+kernels are in `RIFT/likelihood/cuda_lean_row.cu`. Only an error of the row marks the row failed;
+an error of the device goes to the engine like one in the integration.
+
+One row, two detectors, ms per row on an RTX PRO 4000 Blackwell and one core of a Xeon E5-2670,
+2026-12-29. The first three columns are CPU time that the pool's processes share; the last one is
+spent in the engine's process, between rows.
+
+| Segment | RIFT's own | `lean` | `lean-gpu`, pool | `lean-gpu`, engine |
+|---|---|---|---|---|
+| 4 s, 2048 Hz | 605 | 82 | 21 | 10 |
+| 8 s, 4096 Hz | 1651 | 218 | 37 | 13 |
+| 32 s, 4096 Hz | 7013 | 882 | 125 | 43 |
+
+It pays only where the pool cannot keep up with the engine: when `lean`'s time over the number of
+pool processes exceeds the engine's own time per row, about 50 ms with the fused integrator at 8192
+draws. On GW150914 (2048 Hz) `lean` keeps up even with two processes, and the two ran at the same speed:
+78 and 87 ms per row with eight processes, 102 and 104 with two (`lean` first). Use `lean` there. At
+32 s and 4096 Hz, on a synthetic binary of chirp mass 3.5 with eight processes, `lean-gpu` had finished 13475
+rows and `lean` 8554 when both runs were stopped after 40 minutes. Eight processes at once each took two to
+three times the table's CPU time per row, so use the rule for its direction only. GPU memory grows with the
+segment: about 0.6 GB for the table's 32 s row.
+
 Replay and `verify` compare the code with itself. They do not show that this precompute agrees with
 RIFT's; `test/ledger/test_lean_precompute.py` does.
 

@@ -165,7 +165,7 @@ CORE_UNITS=(
   # worker on an 8 s synthetic signal held in memory.  CPU, no frames.  14 s on SPORC.
   "$C/test/ledger/test_hetero_precompute.py 22 0"
   # -- the lean row precompute against RIFT's own worker on real LAL modes.  CPU, no frames.
-  "$C/test/ledger/test_lean_precompute.py 18 0"
+  "$C/test/ledger/test_lean_precompute.py 42 8"
   "$C/test/ledger/test_ledger_adaptive_proposals.py 17 0"
   "$C/test/ledger/test_ledger_eccentric.py 18 0"
   "$C/test/ledger/test_ledger_osg_extr_tides.py 10 0"
