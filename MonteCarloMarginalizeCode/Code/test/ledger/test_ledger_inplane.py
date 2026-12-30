@@ -64,7 +64,8 @@ def test_proposal_density_matches_its_draws(coords):
     broad, _ = inplane.broad_fit(a, box.ln_prior_A(a) + ln_l, box.ln_prior_A(a), 0.1, 5, coords)
     x = inplane.to_x(np.array([[28.0, 0.02, 0.1, 0.1, 0.3, 0.1, 0.0, 0.2], [28.5, 0.2, 0.0, 0.2, -0.4, 0.2, 0.1, -0.3]]))
     chol = np.diag([0.02, 0.05, 0.05, 0.12, 0.1, 0.1, 0.12, 0.12]) @ (np.eye(8) + 0.2 * np.tril(rng.normal(size=(8, 8)), -1))
-    prop = inplane.InplaneProposal(broad, box, 0.2, [1.0, 1.0], x, [chol] * 2, [0.0, 5.0], seed=9)
+    prop = inplane.InplaneProposal(broad, box, 0.2, [1.0, 1.0, 1.0], np.vstack([x, x[:1]]), [chol] * 3, [0.0, 5.0, 5.0],
+                                   seed=9, free2=[False, False, True])
     a = np.array([prop.draw(s, i)[0] for s in range(4) for i in range(n // 4)])
     ok = np.isfinite(inplane.ln_prior(box, a))
     xa, base = inplane.to_x(a[ok]), mu_coords.ln_jacobian(a[ok][:, :4]) - prop.ln_q(a[ok])
@@ -85,6 +86,24 @@ def test_proposal_density_matches_its_draws(coords):
     back = proposal.proposal_from_json(json.loads(json.dumps(prop.to_json())), box)
     np.testing.assert_array_equal(back.ln_q(a[ok]), prop.ln_q(a[ok]))
     np.testing.assert_array_equal(back.draw(2, 17)[0], prop.draw(2, 17)[0])
+
+
+def test_free_secondary_component_follows_the_prior_there():
+    """Draws of a free2 component alone: s2x^2 + s2y^2 given s2z has the prior's distribution, and q is its density."""
+    box = _box()
+    prop = _proposal(box, 1e-9)
+    prop.free2 = np.array([True, True])
+    a = np.array([prop.draw(1, i)[0] for i in range(6000)])
+    a = a[np.isfinite(a).all(axis=1)]
+    sz, r2 = np.abs(a[:, 3]), a[:, 6] ** 2 + a[:, 7] ** 2
+    u = np.log1p(r2 / sz ** 2) / (2 * np.log(box.chi_max / sz))                       # uniform under the prior
+    assert abs(np.mean(u) - 0.5) < 4 / np.sqrt(12 * len(u)) and abs(np.mean(u < 0.25) - 0.25) < 4 * np.sqrt(0.1875 / len(u))
+    x, lq = inplane.to_x(a), prop.ln_q(a) - mu_coords.ln_jacobian(a[:, :4])
+    b = a.copy()
+    b[:, 6:] *= 0.5                                       # only the prior factor may change
+    np.testing.assert_allclose(lq - (prop.ln_q(b) - mu_coords.ln_jacobian(b[:, :4])),
+                               box.ln_prior_inplane(a, (1,)) - box.ln_prior_inplane(b, (1,)), atol=1e-3)
+    assert x.shape[1] == 8
 
 
 def test_student_draws_have_student_tails():

@@ -204,13 +204,13 @@ class Box:
                    use_mean_per_ano=bool(d.get("use_mean_per_ano", False)),
                    eccentric_block=eccentric_block, inplane_block=inplane_block)
 
-    def ln_prior_inplane(self, a):
+    def ln_prior_inplane(self, a, spins=(0, 1)):
         """ln p(s1x, s1y, s2x, s2y | s1z, s2z), a density in the Cartesian components, for rows with the
-        eight columns of an adaptive in-plane block; -inf outside the spin bounds."""
+        eight columns of an adaptive in-plane block; -inf outside the spin bounds.  `spins`: the factors taken."""
         a = np.atleast_2d(np.asarray(a, dtype=float))
         out, R = np.zeros(len(a)), self.chi_max
         with np.errstate(divide="ignore", invalid="ignore"):
-            for z, x, y in ((2, 4, 5), (3, 6, 7)):
+            for z, x, y in [((2, 4, 5), (3, 6, 7))[k] for k in spins]:
                 sz, r2 = np.abs(a[:, z]), np.sum(a[:, (z, x, y)] ** 2, axis=1)
                 if self.spin_prior == "precessing":        # p(s) = 1 / (4 pi R s^2) in the ball
                     val = -np.log(2.0 * np.pi * r2) - np.log(np.log(R / sz))

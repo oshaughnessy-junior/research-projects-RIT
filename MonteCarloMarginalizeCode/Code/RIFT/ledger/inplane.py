@@ -36,13 +36,14 @@ POP, GEN_PINNED, GEN_FREE, GEN_MAX = 12, 20, 12, 120
 STALL_GENS, STALL_GAIN = 8, 0.5              # a free climb that gains less than this over so many generations stops
 STALL_BEHIND = 25.0                          # and so does one this far below the best climb
 MAX_ADDED = 12                               # components a fit may add on rows the cloud has missed
-W_BROAD, W_LOCAL = 0.25, 0.15                # mixture weights of a shaped proposal; the rest is the cloud's
+W_BROAD, W_LOCAL, W_FREE2 = 0.20, 0.15, 0.20      # mixture weights of a shaped proposal; the rest is the cloud's
 COVER_MAX = 0.25                             # largest share of one round that a known row may hold
 FIT_RANGE = 150.0                            # rows this far below the largest ln L leave the ln L fit
 NETS, CLOUD, CLOUD_COMPONENTS = 3, 8000, 40
 LOCAL_DF = 5.0
 CLOUD_DF = 5.0
-W_WARM, WARM_BETA, WARM_COMPONENTS = 0.20, 0.2, 12
+W_WARM, WARM_BETA, WARM_COMPONENTS = 0.15, 0.2, 12
+FREE2_COMPONENTS = 20
 MIN_SHAPED = 3                               # shaped learning versions evaluated before a freeze
 
 
@@ -72,18 +73,21 @@ class InplaneProposal:
     """w_broad q4(mc, delta, s1z, s2z) p(in-plane | s1z, s2z) + (1 - w_broad) J(a) [h(x) + h(fold x)].
 
     q4 is a block-A proposal of proposal.py.  h is a mixture of Gaussian (df 0) and Student-t components
-    in x.  The first term holds the prior's own shape in the in-plane spins, so a weight is at most
+    in x.  A component marked in `free2` acts on the first six numbers, and the secondary's in-plane spin
+    then follows its conditional prior: an unequal binary hardly constrains it.  The first term holds the prior's own shape in the in-plane spins, so a weight is at most
     1 / w_broad times what the broad scheme gives."""
     family = "inplane mixture"
     ecc_prop = None
 
-    def __init__(self, broad, box, w_broad=1.0, weights=(), means=(), chols=(), dfs=(), seed=0):
+    def __init__(self, broad, box, w_broad=1.0, weights=(), means=(), chols=(), dfs=(), seed=0,
+                 free2=None):
         self.broad, self.box, self.w_broad, self.seed = broad, box, float(w_broad), int(seed)
         self.weights = np.asarray(weights, dtype=float)
         n = len(self.weights)
         self.means = np.asarray(means, dtype=float).reshape(n, DIM)
         self.chols = np.asarray(chols, dtype=float).reshape(n, DIM, DIM)
         self.dfs = np.asarray(dfs, dtype=float).reshape(n)
+        self.free2 = np.zeros(n, dtype=bool) if free2 is None else np.asarray(free2, dtype=bool).reshape(n)
         if not 0.0 < self.w_broad <= 1.0 or (n == 0) != (self.w_broad == 1.0):
             raise ValueError("w_broad must be in (0, 1], and 1 exactly when there are no other components")
         self._cum = np.cumsum(self.weights / self.weights.sum()) if n else None
@@ -94,8 +98,13 @@ class InplaneProposal:
 
     def ln_h(self, x):
         lw = np.log(self.weights / self.weights.sum())
-        return special.logsumexp([w + (ln_student(x, m, c, df) if df > 0 else ln_normal(x, m, c))
-                                  for w, m, c, df in zip(lw, self.means, self.chols, self.dfs)], axis=0)
+        rest = self.box.ln_prior_inplane(x, spins=(1,)) if self.free2.any() else 0.0      # x[3] is s2z, as in a
+        parts = []
+        for w, m, c, df, free in zip(lw, self.means, self.chols, self.dfs, self.free2):
+            d = 6 if free else DIM
+            y = ln_student(x[:, :d], m[:d], c[:d, :d], df) if df > 0 else ln_normal(x[:, :d], m[:d], c[:d, :d])
+            parts.append(w + y + (rest if free else 0.0))
+        return special.logsumexp(parts, axis=0)
 
     def ln_broad(self, a):
         return self.broad.ln_q(a[:, :A_DIM]) + self.box.ln_prior_inplane(a)
@@ -124,18 +133,23 @@ class InplaneProposal:
         x = self.means[k] + np.array([sum(float(self.chols[k][i][j]) * float(z[j]) for j in range(i + 1))
                                       for i in range(DIM)]) * scale
         x[1] = abs(x[1])
+        if self.free2[k]:
+            if not 0.0 < abs(x[3]) < self.box.chi_max:
+                return np.full(DIM, np.nan), none
+            x[6:] = self.box.add_inplane(np.array([0.0, 0.0, x[3], x[3]]), rng.random(self.box.four.b_uniforms))[6:]
         return np.append(mu_coords.from_u(x[:A_DIM]), x[A_DIM:]), none
 
     def to_json(self):
         return dict(family=self.family, broad=self.broad.to_json(), w_broad=self.w_broad, weights=self.weights.tolist(),
-                    means=self.means.tolist(), chols=self.chols.tolist(), dfs=self.dfs.tolist(), seed=self.seed)
+                    means=self.means.tolist(), chols=self.chols.tolist(), dfs=self.dfs.tolist(), seed=self.seed,
+                    free2=self.free2.tolist())
 
     @classmethod
     def from_json(cls, d, box):
         for sub in (BlockProposal, MuBlockProposal):
             if d["broad"]["family"] == sub.family:
                 return cls(sub.from_json(d["broad"]), box, d["w_broad"], d["weights"], d["means"], d["chols"],
-                           d["dfs"], d["seed"])
+                           d["dfs"], d["seed"], d.get("free2"))
         raise ValueError("unknown block-A proposal family %r" % (d["broad"]["family"],))
 
 
@@ -434,15 +448,22 @@ def cloud(fit, start, box, seed, n=CLOUD, moves=14, keep=0.6):
     return x, warm
 
 
-def _whitened_gmm(x, k, seed):
+def _whitened_gmm(x, k, seed, dim=DIM):
+    """k Gaussians on the first `dim` numbers of x, folded copies included; in x's own size, the rest unused."""
     from sklearn.mixture import GaussianMixture
     rng = np.random.default_rng([int(seed), 6])
-    x = x * np.where(rng.random(len(x)) < 0.5, 1.0, -1.0)[:, None] ** (FOLD < 0)
+    x = (x * np.where(rng.random(len(x)) < 0.5, 1.0, -1.0)[:, None] ** (FOLD < 0))[:, :dim]
     c, L = x.mean(axis=0), np.linalg.cholesky(np.cov(x.T))
     y = linalg.solve_triangular(L, (x - c).T, lower=True).T
     g = GaussianMixture(min(k, len(x) // 100), covariance_type="full", reg_covar=1e-4, max_iter=200,
                         random_state=int(seed) % 2 ** 31).fit(y)
-    return g.weights_, c + g.means_ @ L.T, [np.tril(L @ np.linalg.cholesky(v)) for v in g.covariances_]
+    means, chols = np.zeros((len(g.weights_), DIM)), []
+    means[:, :dim] = c + g.means_ @ L.T
+    for v in g.covariances_:
+        full = np.eye(DIM)
+        full[:dim, :dim] = np.tril(L @ np.linalg.cholesky(v))
+        chols.append(full)
+    return g.weights_, means, chols
 
 
 def _local(x, ln_l, centres, sd, n_near=60):
@@ -493,17 +514,20 @@ def _shaped_version(a, ln_l, learn, ln_psi, n_draws, props, box, seed, coords, n
     start = type(broad).from_json(dict(broad.to_json(), seed=int(seed) + 500))      # not the proposal's own draws
     wide = InplaneProposal(start, box, 0.7, np.ones(len(means)), means, chols, np.full(len(means), LOCAL_DF), seed + 500)
     cold, warm = cloud(fit, wide, box, seed)
-    parts = [_whitened_gmm(cold, CLOUD_COMPONENTS, seed), _whitened_gmm(warm, WARM_COMPONENTS, seed + 1)]
-    rest = 1.0 - W_BROAD - W_LOCAL - W_WARM
-    w = np.concatenate([rest * parts[0][0], W_WARM * parts[1][0]])
-    m, c = np.vstack([p[1] for p in parts]), parts[0][2] + parts[1][2]
+    parts = [_whitened_gmm(cold, CLOUD_COMPONENTS, seed), _whitened_gmm(warm, WARM_COMPONENTS, seed + 1),
+             _whitened_gmm(cold, FREE2_COMPONENTS, seed + 2, 6)]
+    rest = 1.0 - W_BROAD - W_LOCAL - W_WARM - W_FREE2
+    w = np.concatenate([share * p[0] for share, p in zip((rest, W_WARM, W_FREE2), parts)])
+    m, c = np.vstack([p[1] for p in parts]), sum((p[2] for p in parts), [])
+    free2 = np.concatenate([np.full(len(p[0]), k == 2) for k, p in enumerate(parts)])
 
     def build(centres):
         means, chols = _local(x, ln_l, centres, sd)
         k = len(means)
         return InplaneProposal(broad, box, W_BROAD, np.concatenate([w, np.full(k, W_LOCAL / k)]),
                                np.vstack([m, means]), np.array([v for v in c] + list(chols)),
-                               np.concatenate([np.full(len(w), CLOUD_DF), np.full(k, LOCAL_DF)]), seed)
+                               np.concatenate([np.full(len(w), CLOUD_DF), np.full(k, LOCAL_DF)]), seed,
+                               np.concatenate([free2, np.zeros(k, dtype=bool)]))
 
     prop, added = build(centres), 0
     for _ in range(MAX_ADDED):                                # a component on each region the cloud has missed
