@@ -123,8 +123,8 @@ def cupy_settings(meta: dict[str, Any] | None, first_start: bool = False) -> dic
     row's importance weights, with time and distance drawn from their conditional posterior, in
     the sidecar beside the row's shard (RIFT/ledger/extrinsic.py).  It changes no row.
 
-    extrinsic_method: None draws the time and distance of each kept draw in turn, with calls to the
-    GPU for each (extrinsic.py).  "batched" reads kappa(t) of all kept draws once and draws them
+    extrinsic_method: None draws the time and distance of the kept draws with the distance table on the
+    GPU, called about three times a row (extrinsic.py).  "batched" reads kappa(t) of all kept draws once and draws them
     together on the host (extrinsic_batch.py) from the same uniforms: a time moves by round-off, a
     distance by less than 0.02 of its conditional width, and no row changes.
 

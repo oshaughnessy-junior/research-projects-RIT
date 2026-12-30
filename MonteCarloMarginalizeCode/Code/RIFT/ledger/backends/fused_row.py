@@ -375,7 +375,7 @@ class FusedRows:
     def finish(self, state, n_tot, tile, stop=None, min_draws=0, keep=None):
         """(ln Z, summed weight and squared weight in the scale exp(max), draws made) of a row: its
         draws summed tile by tile up to ``n_tot``, or to the first tile end at or past ``min_draws``
-        where ``stop(sw, sw2, m, n)`` is true.  ``keep(s_old, wc, angles_of, lnL)`` sees each tile."""
+        where ``stop(sw, sw2, m, n)`` is true.  ``keep(s_old, wc, s0, lnL)`` sees each tile, whose first draw is s0."""
         m_fin, sw, sw2 = -np.inf, 0.0, 0.0
         have = sum(len(p[0]) for p in state["parts"])
         row_floor = state.get("min_refine_lnL")
@@ -390,7 +390,7 @@ class FusedRows:
                     min_refine_lnLs=[row_floor] if row_floor is not None else None)
                 state["parts"].append((ln[0], lw[0], ang, 0))
                 have += count
-            lnL, lpq, where = self._slice(state["parts"], s0, s1)
+            lnL, lpq = self._slice(state["parts"], s0, s1)
             tot = lnL + lpq
             fin = np.isfinite(tot)
             if fin.any():
@@ -400,7 +400,7 @@ class FusedRows:
                 wc = np.zeros(len(tot))
                 wc[fin] = np.exp(tot[fin] - m_new)
                 if keep is not None:
-                    keep(sw * sp, wc, where, lnL)
+                    keep(sw * sp, wc, s0, lnL)
                 sw, sw2, m_fin = sw * sp + float(np.sum(wc)), sw2 * (sp * sp) + float(np.sum(wc * wc)), m_new
                 if stop is not None and min_draws <= s1 < n_tot and stop(sw, sw2, m_fin, s1):
                     n_tot = s1
@@ -409,25 +409,25 @@ class FusedRows:
         return lnZ, sw, sw2, n_tot
 
     def _slice(self, parts, s0, s1):
-        """Draws s0 .. s1 - 1 of a row held in pieces: (ln L, log p/q, angles_of(draw numbers))."""
-        lnL, lpq, spans, at = [], [], [], 0
-        for ln, lw, ang, off in parts:
+        """Draws s0 .. s1 - 1 of a row held in pieces: (ln L, log p/q)."""
+        lnL, lpq, at = [], [], 0
+        for ln, lw, _, _ in parts:
             a, b = max(s0, at), min(s1, at + len(ln))
             if a < b:
                 lnL.append(ln[a - at:b - at])
                 lpq.append(lw[a - at:b - at])
-                spans.append((a - s0, b - s0, ang, off + a - at))
             at += len(ln)
+        return np.concatenate(lnL), np.concatenate(lpq)
 
-        def angles_of(idx):
-            out = np.empty((len(idx), 5))
-            for a, b, ang, off in spans:
-                sel = np.flatnonzero((idx >= a) & (idx < b))
-                if len(sel):
-                    out[sel] = self.k.host(ang[self.xp.asarray(idx[sel] - a + off)])
-            return out
-
-        return np.concatenate(lnL), np.concatenate(lpq), angles_of
+    def angles_of(self, parts, draws):
+        """The angles (len(draws), 5) of a row's draws by number: one read of the device per piece that holds any."""
+        out, at = np.full((len(draws), 5), np.nan), 0
+        for ln, _, ang, off in parts:
+            sel = np.flatnonzero((draws >= at) & (draws < at + len(ln)))
+            if len(sel):
+                out[sel] = self.k.host(ang[self.xp.asarray(draws[sel] - at + off)])
+            at += len(ln)
+        return out
 
     # -- lease rows ahead of the one asked for ------------------------------------------------
     def set_lease(self, rows, lease_meta):
@@ -583,16 +583,19 @@ def _run_batch(be, items, n_max, stop_rule):
         if keeps:
             rng, slots = np.random.default_rng([item[2], be._EXTR_STREAM]), {}
 
-            def keep(s_old, wc, angles_of, lnL, rng=rng, slots=slots):
+            def keep(s_old, wc, s0, lnL, rng=rng, slots=slots):
                 take, idx = reservoir_step(rng, int(be._extr_k), s_old, wc, np)
                 if idx is None:
                     return
-                for name, val in zip(be._EXTR_NAMES, (*angles_of(idx).T, lnL[idx])):
-                    slots.setdefault(name, np.full(int(be._extr_k), np.nan))[take] = val
+                for name, val, none in (("draw", s0 + idx, -1), ("lnL_marg", lnL[idx], np.nan)):
+                    slots.setdefault(name, np.full(int(be._extr_k), none))[take] = val
 
         lnZ, sw, sw2, n = fr.finish(state, n_max, tile, stop if target is not None else None, be._target_min_draws, keep)
         sigma, neff = stop_rule(sw, sw2, n, None)[1:] if sw > 0.0 else (math.inf, 0.0)
         if keeps:
+            if slots:                               # the angles of the final slots only, read from the device once
+                ang = fr.angles_of(state["parts"], slots.pop("draw"))
+                slots = dict(zip(be._EXTR_NAMES, (*ang.T, slots["lnL_marg"])))
             res.update(rng=rng, up=state["up"], kept=slots or None)
             if slots:
                 done.append((res, state["batch"]))
@@ -609,7 +612,7 @@ def _draw_time_and_distance(be, done):
     through the backend's _extrinsic_draws_rows(slots_by_row, rngs, kappa, rho).  If that fails, each
     row's own _extrinsic_draws runs instead, from the same generator state, so one row's failure stays
     its own."""
-    fr, res = be._fused, [d[0] for d in done]
+    fr, res, t0 = be._fused, [d[0] for d in done], time.monotonic()
     try:
         up = done[0][1]
         if all(b is up for _, b in done) and len(done) == up["nrow"]:
@@ -617,10 +620,13 @@ def _draw_time_and_distance(be, done):
         else:                                       # a row without draws, or rows that did not stack
             got = [fr.kappa_rho(x["up"], [x["kept"]]) for x in res]
             kappa, rho = (fr.xp.concatenate(v) for v in zip(*got))
+        t_terms = (time.monotonic() - t0) / len(res)            # _extrinsic_draws_rows times only itself
         out = be._extrinsic_draws_rows([x["kept"] for x in res], [copy.deepcopy(x["rng"]) for x in res], kappa, rho)
     except Exception as exc:
         print("[fused] extrinsic draws of %d rows together failed, now row by row: %s: %s"
               % (len(res), type(exc).__name__, exc), flush=True)
         return
     for x, extr in zip(res, out):
+        if extr and "t_s" in extr:
+            extr["t_s"] += t_terms
         x["extr"] = extr

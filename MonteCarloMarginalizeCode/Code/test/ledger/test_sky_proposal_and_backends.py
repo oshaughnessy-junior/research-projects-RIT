@@ -2254,6 +2254,42 @@ def _mixed_draw_terms(k, tv, seed=4):
     return (rho * x0)[:, None] * np.exp(-0.5 * ((tv - t0) / s_t) ** 2) * np.cos(2.0 * np.pi * f_c * (tv - t0)), rho
 
 
+def test_time_draws_share_table_calls_and_keep_the_bits_they_have_alone():
+    """Protects: extrinsic.draw_time asks for the distance table once for all open draws of a round, not
+    once or more for each (every call waits for the GPU), and that sharing gives no draw another's grid,
+    self term or uniforms.
+    Oracle: reference.  Each draw made alone from its own pair of uniforms: equal to the last bit, for 48
+    draws of _mixed_draw_terms, whose grids differ in length, also with a bound on the nodes per call that
+    splits them.  Unsplit, all 48 take as many calls as the one that needs the most alone."""
+    from RIFT.ledger import extrinsic
+
+    tv, k = np.arange(-0.1, 0.1 + 0.5 / 2048, 1.0 / 2048), 48
+    kappa, rho = _mixed_draw_terms(k, tv)
+    tmpdir, bound = tempfile.mkdtemp(prefix="extrt_"), extrinsic.TIME_NODES_PER_CALL
+    try:
+        lut_path = os.path.join(tmpdir, "lut.npz")
+        _build_synthetic_distmarg_lut(lut_path, dmin=10.0, dmax=1500.0)
+        be, sizes = _extr_backend(lut_path, 10.0, 1500.0, k, 0), []
+        table = lambda ka, rh: sizes.append(np.size(ka)) or be._distmarg_np(ka, rh)
+        u = np.random.default_rng(3).random((k, 2))
+        alone, calls = [], []
+        for j in range(k):
+            sizes.clear()
+            alone.append(extrinsic.draw_time(tv, kappa[j:j + 1], rho[j:j + 1], table,
+                                             types.SimpleNamespace(random=lambda _shape: u[j:j + 1])))
+            calls.append(len(sizes))
+        for nodes in (2 ** 40, bound, 20000):
+            extrinsic.TIME_NODES_PER_CALL = nodes
+            sizes.clear()
+            rng = np.random.default_rng(3)
+            t, at = extrinsic.draw_time(tv, kappa, rho, table, rng)
+            assert np.array_equal(t, [a[0][0] for a in alone]) and np.array_equal(at, [a[1][0] for a in alone]), nodes
+            assert len(sizes) == max(calls) if nodes == 2 ** 40 else len(sizes) > max(calls), (nodes, sizes, calls)
+    finally:
+        extrinsic.TIME_NODES_PER_CALL = bound
+        shutil.rmtree(tmpdir, ignore_errors=True)
+
+
 def test_batched_extrinsic_draws_are_the_one_at_a_time_draws():
     """Protects: extrinsic_method "batched" changes how a kept draw's time and distance are computed,
     not what they are, and a row's draws do not depend on the rows drawn beside it.  From the same

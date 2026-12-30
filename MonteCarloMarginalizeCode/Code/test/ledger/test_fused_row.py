@@ -631,6 +631,61 @@ def test_kept_extrinsic_draws_follow_the_row_weights(world):
     assert abs(y.mean() - np.sum(w * x) / w.sum()) < 4.0 * y.std() / math.sqrt(4000)
 
 
+def test_kept_draws_are_read_once_and_finished_at_their_own_point(world, monkeypatch):
+    """Protects: a fused row reads the angles of its kept draws from the device once, after its last
+    tile, and they are still the draws the reservoir chose; and each draw's time and distance, by
+    either extrinsic_method, belong to that draw's own angles.
+    Oracle: reference.  The reservoir run tile by tile on the whole row's draws, evaluated in one piece, with
+    the angles of every take gathered at the time: equal to the last bit, for a row held in 6 pieces that
+    tiles straddle.  And lnL_draw against kappa(t) x - rho x^2 / 2 with kappa and rho of each draw evaluated alone,
+    to 1e-8, at times and distances that differ between the draws."""
+    from RIFT.ledger.extrinsic import _reflected_bandlimited_value, distance_log_density, reservoir_step
+
+    fr, pk, k, n, tile = _fused(world), _packed(2), 16, 8192, 1000
+    ln, lw, ang = fr.evaluate(fr.upload([pk]), [77], 0, n)
+    tot, ang = ln[0] + lw[0], np.asarray(fr.k.host(ang))
+    rng, want, s_old, m = np.random.default_rng([77, cupy_noloop._EXTR_STREAM]), np.empty((k, 6)), 0.0, -np.inf
+    for s0 in range(0, n, tile):
+        t = tot[s0:s0 + tile]
+        m_new = max(m, t.max())
+        wc, s_old = np.exp(t - m_new), s_old * math.exp(m - m_new)
+        take, idx = reservoir_step(rng, k, s_old, wc)
+        if idx is not None:
+            want[take] = np.column_stack([ang[s0 + idx], ln[0][s0 + idx]])
+        s_old, m = s_old + wc.sum(), m_new
+
+    be = _backend(fr, None, tile, k=k)
+    be._fetch_packed, be._extr_rng, be._extr_batched = lambda _row: (pk, 0.0), np.random.default_rng(0), False
+    monkeypatch.setattr(fused_row, "MAX_DRAWS_PER_CALL", 1500)
+    reads, host = [], fr.k.host
+    monkeypatch.setattr(fr.k, "host", lambda a: reads.append(a.shape) or host(a))
+    fused_row.integrate_row(be, (1, 0, 0), (0.0,), 77, n, cupy_noloop.target_sigma_met)
+    assert 1 <= sum(sh[-1] == 5 for sh in reads) <= 6, reads
+    kept = be._extr_slots
+    np.testing.assert_array_equal(np.stack([kept[name] for name in be._EXTR_NAMES], axis=1), want)
+
+    # time and distance by the backend's own two methods
+    cfg, xp = world[0], fr.xp
+    del be._extrinsic_draws_rows                    # the stand-in of _backend
+    be._fl, be._extr_lut, be._event_cfg = fl, world[1], dict(cfg)
+    be._cp = xp if xp is not np else be._cp
+    be._tvals_cp = fl.marginalization_time_grid(0.05, 1.0 / SRATE, xpy=np)
+    be._distmarg_fn = cupy_noloop._build_distmarg_cupy(world[1], cfg, float(fl.distMpcRef), xp)
+    be._ln_dprior = distance_log_density("Euclidean", cfg["d_min"], cfg["d_max"])
+    after = be._extr_rng.bit_generator.state
+    for batched in (False, True):
+        be._extr_batched, be._extr_rng.bit_generator.state = batched, after
+        out = be._extrinsic_draws(be._row_uploaded)
+        assert len(set(out["tgeo"])) > k // 2 and len(set(out["dist"])) > k // 2
+        for j in range(k):
+            one = {name: kept[name][j:j + 1] for name in be._EXTR_NAMES}
+            assert all(out[name][j] == one[name][0] for name in ("ra", "dec", "phiorb", "incl", "psi"))
+            kappa, rho = (np.asarray(host(a)) for a in fr.kappa_rho(be._row_uploaded, [one]))
+            x = float(fl.distMpcRef) / out["dist"][j]
+            at = _reflected_bandlimited_value(kappa[0], (out["tgeo"][j] - be._tvals_cp[0]) * SRATE)
+            assert abs(at * x - 0.5 * rho[0] * x * x - out["lnL_draw"][j]) < 1e-8, (batched, j)
+
+
 def test_bandlimited_sinc_matches_noloop_and_replays(world):
     """Compare the same angles against NoLoop. A fixed-grid substitution must fail.
     The same row must replay exactly alone and across the four-row batch boundary."""
