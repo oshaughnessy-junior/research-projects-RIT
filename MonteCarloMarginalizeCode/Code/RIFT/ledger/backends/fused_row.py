@@ -15,9 +15,9 @@ of lease rows evaluated in one call, therefore changes no row.
 
 The draws are not those of the tiled integrator, so a run keeps one integrator: the setting is in
 engine.json.  Supported: n_cal = 1, sampled phase, time-independent U and V, the 'nearest', 'cubic'
-(with a whole-number Q pregrid) and 'sinc' stencils, and Simpson, trapezoid or bandlimited time integration.
-Bandlimited uses the same fused draw, mode and stencil kernels, then the NoLoop adaptive
-quadrature with a fused lookup kernel on both coarse and refined grids.
+(with a whole-number Q pregrid) and 'sinc' stencils, and Simpson, trapezoid, bandlimited or peak-local
+time integration.  Bandlimited and peak-local use the same fused draw, mode and stencil kernels, then
+the NoLoop adaptive quadrature with a fused lookup kernel on both coarse and refined grids.
 """
 from __future__ import annotations
 
@@ -95,7 +95,10 @@ class CudaKernels:
         self._distance = mod.get_function("distance_grid")
 
     def distance(self, *args):
-        self._distance((int(args[4]),), (_THREADS,), args)
+        rows, cols = int(args[4]), int(args[5])
+        if rows <= 0 or cols <= 0:
+            return
+        self._distance((rows,), (min(_THREADS, cols),), args)
 
     def setup(self, n_draws, *args):
         self._setup(((n_draws + 127) // 128,), (128,), args)
@@ -136,11 +139,24 @@ class FusedRows:
 
     def __init__(self, kernels, detectors, geometry, event_cfg, lut, tref, gmst_like, tvals, deltaT, q_dt, time_weights,
                  dist_mpc_ref, sinc_halfwidth, rows_per_call=FUSED_ROWS_DEFAULT, bandlimited=False,
-                 bandlimited_prune_nats=None):
-        self._bandlimited, self._deltaT = bool(bandlimited), float(deltaT)
+                 bandlimited_prune_nats=None, time_quadrature=None):
+        if time_quadrature is not None:
+            if time_quadrature not in ("simpson", "trapezoid", "bandlimited", "peak-local"):
+                raise ValueError(f"integrator 'fused' has no time_quadrature {time_quadrature!r} (fail-closed)")
+            if bandlimited and time_quadrature != "bandlimited":
+                raise ValueError(
+                    f"conflicting bandlimited=True and time_quadrature={time_quadrature!r} (fail-closed)"
+                )
+            self._time_quadrature = str(time_quadrature)
+        else:
+            self._time_quadrature = "bandlimited" if bandlimited else None
+        self._bandlimited = self._time_quadrature == "bandlimited"
+        self._deltaT = float(deltaT)
         if bandlimited_prune_nats is not None:
-            if not self._bandlimited:
-                raise ValueError("bandlimited_prune_nats requires bandlimited=True (fail-closed)")
+            if not self._adaptive_time:
+                raise ValueError(
+                    "bandlimited_prune_nats requires bandlimited=True or time_quadrature in ('bandlimited', 'peak-local') (fail-closed)"
+                )
             if isinstance(bandlimited_prune_nats, bool) or not math.isfinite(float(bandlimited_prune_nats)) or float(bandlimited_prune_nats) < 20.0:
                 raise ValueError(f"bandlimited_prune_nats must be a finite number >= 20.0, got {bandlimited_prune_nats!r} (fail-closed)")
             self._prune_nats = float(bandlimited_prune_nats)
@@ -179,6 +195,10 @@ class FusedRows:
         self._lease: list[tuple] = []
         self._ahead: dict[tuple, Any] = {}
         self._alone, self._fetched = False, {}      # after a failed call: one row per call, and its precompute
+
+    @property
+    def _adaptive_time(self):
+        return bool(self._bandlimited or getattr(self, "_time_quadrature", None) == "peak-local")
 
     def _set(self, **kw):
         for name, val in kw.items():
@@ -233,7 +253,7 @@ class FusedRows:
         self.k.setup(tot, P, np.int32(nrow), np.int32(n), np.int32(i0), np.int32(angles is not None), sky, R,
                      xp.asarray(np.asarray(seeds, dtype=np.uint64)), self._det, up["dt"], *ylm, up["U"], up["V"],
                      ang, buf[0], buf[1], first, frac, A)
-        emit = want_kappa or self._bandlimited
+        emit = want_kappa or self._adaptive_time
         out = xp.empty((tot, int(run["npts"][0]))) if emit else buf[2]
         ntaps, npts = int(run["ntaps"][0]), int(run["npts"][0])
         ncf, per_row = (npts - 1) * int(run["stride"][0]) + ntaps, -(-n // _GROUP)
@@ -249,7 +269,7 @@ class FusedRows:
                        shared_doubles=ntaps * nd + int(run["nseg"][0]))
         if want_kappa:
             return out, buf[1]
-        if self._bandlimited:
+        if self._adaptive_time:
             if min_refine_lnLs is not None and len(min_refine_lnLs) != nrow:
                 raise ValueError(
                     f"min_refine_lnLs length ({len(min_refine_lnLs)}) must match nrow ({nrow})"
@@ -260,23 +280,47 @@ class FusedRows:
 
     def _integrate_time(self, P, kappa, buf, n, min_refine_lnLs=None):
         from RIFT.likelihood import factored_likelihood as fl
-        from RIFT.likelihood.time_marginalization_quadrature import time_marginalize_bandlimited
 
         xp = self.xp
 
         def distance(k, rho):
-            # Reflected FFT slices need not be contiguous. rho is constant along time.
-            result = xp.empty(k.shape, dtype=np.float64)
-            self.k.distance(P, self._lut, xp.ascontiguousarray(k), xp.ascontiguousarray(rho[:, 0]),
-                            np.int32(len(k)), np.int32(k.shape[1]), result)
-            return result
+            # Reflected FFT slices (2-D) and peak-local crest/tail vectors (1-D) need not be
+            # contiguous.  rho is constant along time on 2-D calls and per-point on 1-D calls.
+            k_arr = xp.asarray(k, dtype=np.float64)
+            if k_arr.size == 0:
+                return xp.empty(k_arr.shape, dtype=np.float64)
+            if k_arr.ndim == 1:
+                rho_arr = xp.asarray(rho, dtype=np.float64)
+                if rho_arr.ndim == 2 and rho_arr.shape[1] == 1:
+                    rho_arr = rho_arr[:, 0]
+                rho_1d = xp.ascontiguousarray(xp.broadcast_to(rho_arr, k_arr.shape))
+                result = xp.empty((len(k_arr), 1), dtype=np.float64)
+                self.k.distance(P, self._lut, xp.ascontiguousarray(k_arr[:, None]), rho_1d,
+                                np.int32(len(k_arr)), np.int32(1), result)
+                return result[:, 0]
+            if k_arr.ndim == 2:
+                rho_arr = xp.asarray(rho, dtype=np.float64)
+                rho_col = rho_arr[:, 0] if rho_arr.ndim == 2 else rho_arr
+                rho_1d = xp.ascontiguousarray(xp.broadcast_to(rho_col, (len(k_arr),)))
+                result = xp.empty(k_arr.shape, dtype=np.float64)
+                self.k.distance(P, self._lut, xp.ascontiguousarray(k_arr), rho_1d,
+                                np.int32(len(k_arr)), np.int32(k_arr.shape[1]), result)
+                return result
+            raise ValueError(f"distance callback expects 1-D or 2-D kappa, got shape {k_arr.shape}")
 
-        # Keep FFT groups independent of the other lease rows, even on single-key replay.
-        simps = fl.time_quadrature_rule("bandlimited", xp)
+        # Keep quadrature groups independent of the other lease rows, even on single-key replay.
+        if getattr(self, "_time_quadrature", None) == "peak-local":
+            from RIFT.likelihood.time_marginalization_peak_local import time_marginalize_peak_local
+            fn = time_marginalize_peak_local
+            simps = fl.time_quadrature_rule("peak-local", xp)
+        else:
+            from RIFT.likelihood.time_marginalization_quadrature import time_marginalize_bandlimited
+            fn = time_marginalize_bandlimited
+            simps = fl.time_quadrature_rule("bandlimited", xp)
         for row_idx, start in enumerate(range(0, len(kappa), n)):
             sl = slice(start, start + n)
             floor = None if min_refine_lnLs is None else min_refine_lnLs[row_idx]
-            buf[2, sl] = time_marginalize_bandlimited(
+            buf[2, sl] = fn(
                 kappa[sl], buf[1, sl, None], self._deltaT, distance,
                 phase_marginalization=False, simps=simps, xpy=xp,
                 min_refine_lnL=floor)
@@ -285,8 +329,9 @@ class FusedRows:
         """ln L of given extrinsic points (device arrays) of one row, as a device array."""
         xp, up, n = self.xp, self.upload([pk]), len(ra)
         ang, out = xp.stack([ra, dec, phi, incl, psi], axis=1), np.empty(n)
-        for s0 in range(0, n, MAX_DRAWS_PER_CALL):
-            s1 = min(n, s0 + MAX_DRAWS_PER_CALL)
+        step = BANDLIMITED_DRAWS if self._adaptive_time else MAX_DRAWS_PER_CALL
+        for s0 in range(0, n, step):
+            s1 = min(n, s0 + step)
             out[s0:s1] = self.evaluate(up, [0], 0, s1 - s0, angles=ang[s0:s1])[0][0]
         return xp.asarray(out)
 
@@ -311,12 +356,12 @@ class FusedRows:
         if len(shape) > 1 and len(packs) > 1:       # points with different modes do not stack
             return [st for pk, seed, flr in zip(packs, seeds, floors)
                     for st in self.begin([pk], [seed], n, min_refine_lnLs=[flr])]
-        if self._bandlimited and len(packs) > 4:
+        if self._adaptive_time and len(packs) > 4:
             return [st for i in range(0, len(packs), 4)
                     for st in self.begin(packs[i:i + 4], seeds[i:i + 4], n, min_refine_lnLs=floors[i:i + 4])]
         up, states = self.upload(packs), []
         per = max(1, MAX_DRAWS_PER_CALL // len(packs))
-        if self._bandlimited:
+        if self._adaptive_time:
             per = BANDLIMITED_DRAWS
         parts = [self.evaluate(up, seeds, s0, min(per, n - s0), min_refine_lnLs=floors)
                  for s0 in range(0, n, per)]
@@ -340,7 +385,7 @@ class FusedRows:
             # The stopping tile can be arbitrarily large. Bound the correlation
             # matrix without moving the tile boundary for reduction or reservoir draws.
             while s1 > have:
-                count = min(s1 - have, BANDLIMITED_DRAWS) if self._bandlimited else s1 - have
+                count = min(s1 - have, BANDLIMITED_DRAWS) if self._adaptive_time else s1 - have
                 ln, lw, ang = self.evaluate(
                     state["up"], [state["seed"]], have, count,
                     min_refine_lnLs=[row_floor] if row_floor is not None else None)
@@ -426,7 +471,7 @@ def for_backend(be, lut, rows_per_call, bandlimited_prune_nats=None):
 
     if be._phase_marginalization:
         raise ValueError("integrator 'fused' samples the orbital phase; the lookup table marginalizes it (fail-closed)")
-    if be._time_quadrature not in (None, "simpson", "trapezoid", "bandlimited"):
+    if be._time_quadrature not in (None, "simpson", "trapezoid", "bandlimited", "peak-local"):
         raise ValueError(f"integrator 'fused' has no time_quadrature {be._time_quadrature!r} (fail-closed)")
     fl, cp = be._fl, be._cp
     rule = fl.time_quadrature_rule(be._time_quadrature or fl.TIME_QUADRATURE_DEFAULT, np)
@@ -434,7 +479,7 @@ def for_backend(be, lut, rows_per_call, bandlimited_prune_nats=None):
     return FusedRows(CudaKernels(cp), be._detectors, {d: fl._detector_geometry(d, np) for d in be._detectors}, be._event_cfg,
                      lut, be._tref, lal.GreenwichMeanSiderealTime(be._tref), tvals, be._deltaT, be._q_delta_t,
                      fl._simps_weights(rule, len(tvals), be._deltaT, np), fl.distMpcRef, fl.SINC_HALFWIDTH_DEFAULT,
-                     rows_per_call=rows_per_call, bandlimited=be._time_quadrature == "bandlimited",
+                     rows_per_call=rows_per_call, time_quadrature=be._time_quadrature,
                      bandlimited_prune_nats=bandlimited_prune_nats)
 
 

@@ -346,7 +346,7 @@ def last_report():
     Shares the row-classification keys of
     :func:`time_marginalization_quadrature.last_report` -- ``n_rows``,
     ``n_wrap_exposed_rows``, ``n_unmeasurable_rows``, ``n_flat_rows``,
-    ``n_refined_rows`` -- which mean exactly what they mean there, and adds:
+    ``n_refined_rows``, ``n_pruned_rows`` -- which mean exactly what they mean there, and adds:
 
     ``n_peak_local_rows``  rows actually integrated by this module's rule.
     ``n_dense_fallback_rows``  refined rows handed to the dense band-limited path.
@@ -932,7 +932,8 @@ def _logaddexp_reduce(parts, xpy=np):
 
 def time_marginalize_peak_local(kappa, rho_sq, deltaT, loglikelihood,
                                 phase_marginalization=False, simps=None,
-                                lnL_coarse=None, xpy=np, return_peaks=False):
+                                lnL_coarse=None, xpy=np, return_peaks=False,
+                                min_refine_lnL=None):
     """``log \\int dt exp(lnL(t))``, refining only around the enumerated peaks.
 
     Signature, preconditions, row classification and fallback semantics are those of
@@ -943,10 +944,16 @@ def time_marginalize_peak_local(kappa, rho_sq, deltaT, loglikelihood,
 
     ``return_peaks=True`` additionally returns a list, one entry per input row, of
     ``(t_star, sigma)`` arrays for the peaks that were enumerated and kept --
-    ``None`` for a row this rule did not handle.  These are the same ``t_star`` a
-    time-first reordering of the marginalizations would need, and they are
-    distance- and callback-independent (see the module docstring), so they are
-    exposed as an output rather than kept as a temporary.
+    ``None`` for a row this rule did not handle (including pruned rows).  These are
+    the same ``t_star`` a time-first reordering of the marginalizations would need,
+    and they are distance- and callback-independent (see the module docstring), so
+    they are exposed as an output rather than kept as a temporary.
+
+    ``min_refine_lnL`` (opt-in, default ``None``) applies the same rigorous 2x
+    reflected Bernstein pre-screen as :func:`time_marginalize_bandlimited`: rows
+    whose integrated upper bound sits strictly below ``min_refine_lnL`` skip peak
+    enumeration, localization, and dense fallback, keeping their coarse Simpson
+    integral.  Rows above ``UPSAMPLE_FACTOR_MAX`` are never pruned and still raise.
     """
     if phase_marginalization:
         # Deliberate scope cut, not an oversight -- see the module docstring.  Refuse
@@ -958,6 +965,7 @@ def time_marginalize_peak_local(kappa, rho_sq, deltaT, loglikelihood,
             "rho_sq and the curvature alone.  Production marginalizes over distance, "
             "not phase.  Use time_quadrature='bandlimited', which does support it.")
 
+    min_refine_lnL = _tmq._validate_min_refine_lnL(min_refine_lnL)
     simps = _default_simps(simps, xpy)
 
     kappa = xpy.asarray(kappa)
@@ -984,7 +992,18 @@ def time_marginalize_peak_local(kappa, rho_sq, deltaT, loglikelihood,
      factors) = _tmq._classify_rows(lnL_coarse, deltaT, npts, xpy=xpy)
     refined = has_peak & (factors > 1)
 
-    out = _log_simps_rows(lnL_coarse, deltaT, simps, xpy=xpy)
+    pruned = _tmq._select_pruned_rows(
+        kappa, rho_col, lnL_coarse, factors, refined, npts, deltaT,
+        loglikelihood, False, min_refine_lnL, xpy=xpy,
+    )
+    refined = refined & (~pruned)
+
+    out = xpy.empty((n_rows,), dtype=xpy.asarray(lnL_coarse).dtype)
+    unrefined = ~refined
+    if bool(xpy.any(unrefined)):
+        idx_unrefined = xpy.where(unrefined)[0]
+        out[idx_unrefined] = _log_simps_rows(
+            lnL_coarse[idx_unrefined], deltaT, simps, xpy=xpy)
     peaks_out = [None] * n_rows if return_peaks else None
 
     stats = dict(n_peak_local_rows=0, n_dense_fallback_cost=0,
@@ -1021,10 +1040,12 @@ def time_marginalize_peak_local(kappa, rho_sq, deltaT, loglikelihood,
             # The dense band-limited path is the BACKSTOP, deliberately: a row this
             # rule declines is given a value from the reviewed reference
             # implementation, not an approximation with a caveat attached.
+            # Candidates were already Bernstein pre-screened above, so pass
+            # min_refine_lnL=None here (pathological rows above ceiling still raise).
             out[di_x] = time_marginalize_bandlimited(
                 kappa[di_x], rho_sq[di_x], deltaT, loglikelihood,
                 phase_marginalization=phase_marginalization, simps=simps,
-                lnL_coarse=lnL_coarse[di_x], xpy=xpy)
+                lnL_coarse=lnL_coarse[di_x], xpy=xpy, min_refine_lnL=None)
             n_dense = int(di.size)
 
     _LAST_REPORT.clear()
@@ -1034,6 +1055,7 @@ def time_marginalize_peak_local(kappa, rho_sq, deltaT, loglikelihood,
         n_unmeasurable_rows=int(xpy.sum(unmeasurable)),
         n_flat_rows=int(xpy.sum(flat)),
         n_refined_rows=int(xpy.sum(refined)),
+        n_pruned_rows=int(xpy.sum(pruned)),
         n_dense_fallback_rows=n_dense,
         **stats)
     if return_peaks:
