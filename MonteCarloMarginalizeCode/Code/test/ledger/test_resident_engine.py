@@ -774,6 +774,17 @@ def test_verify_rejects_silent_engine_backend_swap(tmp_path):
     assert v.returncode == 1
 
 
+def test_engine_does_not_import_gwsignal():
+    """Protects: the start-up time.  gwsignal loads pyseobnr, which no ledger row uses."""
+    code = ("import sys, RIFT.ledger.resident as r; r._run_persistent = r._run_oneshot = lambda *a: 0;"
+            "r.main(['--run-dir', '.', '--backend', 'fake', '--ipc-r', '0', '--ipc-w', '1']);"
+            "import RIFT.likelihood.factored_likelihood as fl; print('RESULT', fl.has_GWS, 'RIFT.physics.GWSignal' in sys.modules)")
+    env = _env()
+    env.pop("RIFT_NO_GWSIGNAL", None)
+    out = subprocess.run([sys.executable, "-c", code], env=env, capture_output=True, text=True, timeout=300)
+    assert "RESULT False False" in out.stdout, out.stdout + out.stderr
+
+
 def test_default_rift_run_unchanged(tmp_path):
     """Default rift-run (omitted or --resident-backend none) writes legacy engine.json unchanged."""
     fake_cmd = f"{sys.executable} -B {os.path.join(HERE, 'fake_engine.py')} {{lease}} {{keys}} {{shard}}"
@@ -854,7 +865,8 @@ def test_resident_settings_recorded_at_first_start_and_read_from_the_record(tmp_
             "target_min_draws": None, "target_depth": None, "target_unreferenced": None,
             "extrinsic_draws": None, "time_quadrature": None, "bandlimited_prune_nats": None,
             "precompute": None, "hetero_ref_row": None, "hetero_n_bins": None,
-            "hetero_n_refs": None, "extrinsic_method": None, "integrator": None, "fused_rows": None}
+            "hetero_n_refs": None, "extrinsic_method": None, "integrator": None, "fused_rows": None,
+            "angle_proposal": None}
     assert {k: eng.get(k) for k in want} == want
     assert sorted(want) == engine_setting_keys("cupy-noloop-2dsky")
     assert not any(k.startswith("dist_") or k.startswith("xla") for k in eng)
@@ -944,7 +956,11 @@ def test_resident_settings_recorded_at_first_start_and_read_from_the_record(tmp_
     assert (eng_f["integrator"], eng_f["fused_rows"]) == ("fused", 1)
     with pytest.raises(SystemExit, match="--resident-fused-rows"):
         cli.check_resident_settings(_parse_rift_run(cli, ["--run-dir", fu_dir, "--resident-fused-rows", "8"]), eng_f)
-    for bad in ({"fused_rows": 8}, {"integrator": "tiled"}, {"integrator": "fused", "fused_rows": 0}):
+    # The angle proposal is off unless asked for, and needs the fused integrator.
+    assert eng_f["angle_proposal"] is None
+    assert cupy_settings({"integrator": "fused", "angle_proposal": "ridge"})["angle_proposal"] == "ridge"
+    for bad in ({"fused_rows": 8}, {"integrator": "tiled"}, {"integrator": "fused", "fused_rows": 0},
+                {"angle_proposal": "ridge"}, {"integrator": "fused", "angle_proposal": "table"}):
         with pytest.raises(ValueError):
             cupy_settings(bad)
     # The heterodyned precompute is recorded with its reference and bins; a later start that names

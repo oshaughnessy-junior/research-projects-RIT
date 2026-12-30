@@ -53,7 +53,8 @@ CUPY_DEFAULTS = {"cupy_tile": 4096, "sky_refit": "once", "target_sigma": None, "
                  "target_depth": None, "target_unreferenced": None, "extrinsic_draws": None,
                  "time_quadrature": None, "bandlimited_prune_nats": None, "precompute": None,
                  "hetero_ref_row": None, "hetero_n_bins": None, "hetero_n_refs": None,
-                 "extrinsic_method": None, "integrator": None, "fused_rows": None}
+                 "extrinsic_method": None, "integrator": None, "fused_rows": None,
+                 "angle_proposal": None}
 BANDLIMITED_PRUNE_NATS_MIN = 20.0
 # Replacements for RIFT's row precompute (None: RIFT's own, PrecomputeLikelihoodTerms).
 PRECOMPUTE_CHOICES = ("heterodyne", "lean", "heterodyne-modes")
@@ -159,7 +160,12 @@ def cupy_settings(meta: dict[str, Any] | None, first_start: bool = False) -> dic
     integrator: None is the tiled integrator of this module.  "fused" is backends/fused_row.py: the
     same likelihood and sky proposal in three GPU kernels, with draws from a counter-based generator.
     It changes the rows.  fused_rows (default 1) is how many lease rows one call evaluates; a row
-    has the same bits for any value."""
+    has the same bits for any value.
+
+    angle_proposal: None draws inclination, orbital phase and polarization from their prior.  "ridge"
+    (integrator "fused" only) draws them near the likelihood's peak at each draw's sky position, with
+    10% prior draws, and corrects by the density; the sky proposal's pilot does the same.  It changes the
+    rows."""
     meta = meta or {}
     val = meta.get("cupy_tile") if meta.get("cupy_tile") is not None else CUPY_DEFAULTS["cupy_tile"]
     if isinstance(val, bool) or float(val) != int(float(val)) or int(float(val)) <= 0:
@@ -239,9 +245,15 @@ def cupy_settings(meta: dict[str, Any] | None, first_start: bool = False) -> dic
         if isinstance(n_rows, bool) or float(n_rows) != int(float(n_rows)) or int(float(n_rows)) < 1:
             raise ValueError(f"fused_rows must be a positive integer, got {n_rows!r} (fail-closed)")
         n_rows = int(float(n_rows))
+    angle = meta.get("angle_proposal")
+    if angle is not None and angle not in fused_row.ANGLE_PROPOSALS:
+        raise ValueError(f"angle_proposal must be one of {fused_row.ANGLE_PROPOSALS} or None, got {angle!r} (fail-closed)")
+    if angle is not None and integ is None:
+        raise ValueError("angle_proposal needs integrator 'fused' (fail-closed)")
     tq = _validate_time_quadrature(meta.get("time_quadrature"))
     prune_nats = _validate_bandlimited_prune_nats(meta.get("bandlimited_prune_nats"), integ, tq)
-    return {"integrator": integ, "fused_rows": n_rows, "precompute": pre, "hetero_ref_row": ref, "hetero_n_bins": nb,
+    return {"integrator": integ, "fused_rows": n_rows, "angle_proposal": angle, "precompute": pre,
+            "hetero_ref_row": ref, "hetero_n_bins": nb,
             "hetero_n_refs": n_refs, "cupy_tile": int(float(val)), "sky_refit": str(refit),
             "target_sigma": None if tgt is None else float(tgt), "target_min_draws": mind,
             "target_depth": None if depth is None else float(depth), "target_unreferenced": unref,
@@ -678,7 +690,8 @@ class CupyNoLoop2DSkyBackend(ResidentBackend):
             _cs = cupy_settings(self._meta)
             self._fused = fused_row.for_backend(
                 self, lut, _cs["fused_rows"],
-                bandlimited_prune_nats=_cs["bandlimited_prune_nats"])
+                bandlimited_prune_nats=_cs["bandlimited_prune_nats"],
+                angle_proposal=_cs["angle_proposal"])
 
         if self._sky_proposal_mode == "none":
             import RIFT.integrators.mcsamplerAdaptiveVolume as mcsamplerAV
@@ -706,6 +719,7 @@ class CupyNoLoop2DSkyBackend(ResidentBackend):
             "extrinsic_method": cupy_settings(self._meta)["extrinsic_method"],
             "precompute": cupy_settings(self._meta)["precompute"],
             "integrator": cupy_settings(self._meta)["integrator"],
+            "angle_proposal": cupy_settings(self._meta)["angle_proposal"],
             "pilot": dict(self._pilot),
             "run_seed": int(self._run_seed),
             "phase_marginalization": bool(self._phase_marginalization),
@@ -725,11 +739,18 @@ class CupyNoLoop2DSkyBackend(ResidentBackend):
 
     def fit_settings(self) -> dict[str, Any]:
         """Settings a frozen sky proposal of this run must have been fitted with.  sky_refit is
-        named only when it is not "once", so a proposal fitted before the setting existed loads."""
+        named only when it is not "once", so a proposal fitted before the setting existed loads;
+        angle_proposal, which the pilot shares with the rows, only when it is on."""
         out = dict(self._pilot, seed=int(self._run_seed), backend=self.name, cupy_tile=int(self._b_tile))
         if self._sky_refit != "once":
             out.update(sky_refit=self._sky_refit, version=self._sky_version)
+        if self._pilot_angles():
+            out.update(angle_proposal=self._pilot_angles())
         return out
+
+    def _pilot_angles(self) -> str | None:
+        """The proposal of the pilot's orientations: the rows' own, or None for the prior."""
+        return None if self._fused is None else self._fused._angle_proposal
 
     def _select_sky_version(self, version: int) -> None:
         """sky_refit "version": make the proposal of ``version`` the one in use, loading its
@@ -853,9 +874,10 @@ class CupyNoLoop2DSkyBackend(ResidentBackend):
         if not valid_items:
             return
 
-        def eval_lnL(pk, d):
+        def eval_lnL(pk, d, seed=None):
             """The GPU part of the pilot: the likelihood of one point's draws (shared NumPy
-            code in _sky_proposal.run_pilot draws them and fits)."""
+            code in _sky_proposal.run_pilot draws them and fits).  With an angle proposal the
+            orientations are drawn here too, from ``seed``."""
             ra_c, dec_c = _network_to_equatorial_cp(
                 cp.arccos(cp.clip(cp.asarray(d["ct"], dtype=cp.float64), -1.0, 1.0)),
                 cp.asarray(d["ph"], dtype=cp.float64),
@@ -863,6 +885,8 @@ class CupyNoLoop2DSkyBackend(ResidentBackend):
                 self._gmst,
                 cp,
             )
+            if seed is not None:
+                return self._fused.eval_oriented(pk, ra_c, dec_c, seed)[:2]
             return cp.asnumpy(
                 self.eval_noloop_tiled(
                     pk,
@@ -875,7 +899,8 @@ class CupyNoLoop2DSkyBackend(ResidentBackend):
             )
 
         prop, diag, _ = run_pilot(valid_items, eval_lnL, self._pilot, self._run_seed, self._R_net, self._gmst,
-                                  progress=progress, direct=self._fused is not None)
+                                  progress=progress, direct=self._fused is not None,
+                                  oriented=self._pilot_angles() is not None)
         self._pilot_diagnostics = diag
         print("[cupy-noloop] pilot %s" % json.dumps(diag, sort_keys=True), flush=True)
         if prop is None:

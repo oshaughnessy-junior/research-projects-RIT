@@ -155,7 +155,7 @@ CORE_UNITS=(
   "$C/test/interpolators/test_periodic_gp.py 6 0"
   # -- the fused integrator's kernel source built for the host.  CPU, no frames.
   # skips: 1 needs a GPU.
-  "$C/test/ledger/test_fused_row.py 13 1"
+  "$C/test/ledger/test_fused_row.py 29 1"
   # -- multi-reference medoid bank for heterodyne-modes precompute (IMRPhenomXPHM).  CPU, no frames.
   "$C/test/ledger/test_hetero_modes_multiref.py 9 0"
   # -- the heterodyned row precompute for precessing IMRPhenomXPHM (hetero_modes_precompute.py), and
@@ -180,8 +180,8 @@ CORE_UNITS=(
   "$C/test/ledger/test_ledger_tidal_block.py 24 0"
   # -- resident engine (RIFT/ledger/resident.py, RIFT/ledger/backends): the persistent worker with the
   # stand-in backend, and the sky proposal in NumPy.  No GPU, no jax, no cupy.
-  "$C/test/ledger/test_resident_engine.py 20 0"
-  "$C/test/ledger/test_ring_bank.py 13 0"
+  "$C/test/ledger/test_resident_engine.py 21 0"
+  "$C/test/ledger/test_ring_bank.py 16 0"
   # skips: 1 needs jax, 1 needs a GPU.
   "$C/test/ledger/test_sky_proposal_and_backends.py 30 2"
   # skips: 1 needs EOBRun_module.

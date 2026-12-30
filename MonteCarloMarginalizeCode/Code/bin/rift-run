@@ -226,8 +226,8 @@ def parse():
                          "the grid to the peak.  It changes the rows (default: the likelihood's, simpson)")
     ap.add_argument("--resident-bandlimited-prune-nats", type=float,
                     help="CuPy fused bandlimited integrator, first start: skip dense FFT refinement on draws "
-                         "whose rigorous Bernstein band-limited integral upper bound (plus worst-case defensive "
-                         "sky weight) sits more than this many nats below the earlier versions' reference ln L "
+                         "whose rigorous Bernstein band-limited integral upper bound (plus the largest "
+                         "proposal weight) sits more than this many nats below the earlier versions' reference ln L "
                          "(at least 20).  Replay-invariant across batch sizes; the first version (or any version "
                          "with no earlier OK rows) is unpruned (default: off)")
     ap.add_argument("--resident-precompute", choices=["heterodyne", "lean", "heterodyne-modes"],
@@ -258,6 +258,10 @@ def parse():
     ap.add_argument("--resident-fused-rows", type=int,
                     help="with --resident-integrator fused: lease rows evaluated in one GPU call; a row has the "
                          "same bits for any value (default 1)")
+    ap.add_argument("--resident-angle-proposal", choices=["ridge"],
+                    help="EXPERIMENTAL, with --resident-integrator fused: 'ridge' draws inclination, orbital phase and "
+                         "polarization near the likelihood's peak at each draw's sky position, not from the prior: the "
+                         "same integral from fewer draws, so it changes the rows (default: from the prior)")
     ap.add_argument("--replay-keys", type=int, default=64)
     ap.add_argument("--final-dir", help="final: the final stage's run directory (made at the first call)")
     ap.add_argument("--target-n-eff", type=float, help="final: the n_eff the extended frozen round must reach")
@@ -282,6 +286,7 @@ _SETTING_OPTION = {
     "hetero_ref_row": "--resident-hetero-ref-row", "hetero_n_bins": "--resident-hetero-n-bins",
     "hetero_n_refs": "--resident-hetero-n-refs", "extrinsic_method": "--resident-extrinsic-method",
     "integrator": "--resident-integrator", "fused_rows": "--resident-fused-rows",
+    "angle_proposal": "--resident-angle-proposal",
 }
 
 

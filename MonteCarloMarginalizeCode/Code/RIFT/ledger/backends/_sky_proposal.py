@@ -588,10 +588,12 @@ class Defensive2DNetworkSkyProposal:
 # ---------------------------------------------------------------------------------------
 # The pilot, shared by both GPU backends: they supply only the likelihood of the draws.
 # ---------------------------------------------------------------------------------------
-def draw_pilot_point(prev: Defensive2DNetworkSkyProposal | None, n: int, seed: int, direct: bool = False) -> dict[str, np.ndarray]:
+def draw_pilot_point(prev: Defensive2DNetworkSkyProposal | None, n: int, seed: int, direct: bool = False,
+                     orient: bool = True) -> dict[str, np.ndarray]:
     """``n`` pilot draws of one point: network sky from the prior (``prev`` None, stage 1) or
     from the previous stage's mixture, then isotropic orientation.  ``log_pq`` is
-    log(p_sky / q_sky): 0 for prior draws, ``-log(4 pi) - log q`` for mixture draws."""
+    log(p_sky / q_sky): 0 for prior draws, ``-log(4 pi) - log q`` for mixture draws.  Without
+    ``orient`` the same sky draws alone."""
     rng = np.random.default_rng(int(seed))
     n = int(n)
     if prev is None:
@@ -600,6 +602,8 @@ def draw_pilot_point(prev: Defensive2DNetworkSkyProposal | None, n: int, seed: i
         log_pq = np.zeros(n, dtype=np.float64)
     else:
         ct, ph, log_pq = prev.sample_network(n, rng, direct=direct)
+    if not orient:
+        return {"ct": ct, "ph": ph, "log_pq": log_pq}
     incl = np.arccos(rng.uniform(-1.0, 1.0, n))
     phi_orb = rng.uniform(0.0, 2.0 * np.pi, n)
     psi = rng.uniform(0.0, np.pi, n)
@@ -622,6 +626,7 @@ def run_pilot(
     keep_draws: bool = False,
     progress: Callable[[], None] | None = None,
     direct: bool = False,
+    oriented: bool = False,
 ):
     """Fit the run's sky proposal from pilot points ``items = [(row, payload), ...]``.
 
@@ -632,6 +637,8 @@ def run_pilot(
     alone.  ``eval_lnL(payload, draws)`` is the backend's likelihood of the draws.  One line per
     evaluation goes to stdout, the lease's log in an engine, and ``progress`` is called.
     ``direct`` takes the draws' proposal density from log_q_direct: the fit moves by round-off.
+    With ``oriented`` the backend draws the orientation itself, given the sky: ``eval_lnL(payload,
+    draws, seed)`` returns (lnL, log p/q of the orientation), and the second joins ``log_pq``.
 
     Returns ``(proposal or None, diagnostics, kept)``; ``kept`` holds every stage's draws with
     ``lnL`` and ``log_w`` when ``keep_draws``.  None when a stage has no finite weight."""
@@ -646,13 +653,19 @@ def run_pilot(
         # A stage-2 point's draws and their density take longer on one core than its likelihood on a
         # GPU, so threads make them ahead.  Each point has its own seed: the draws are the same.
         ahead = ThreadPoolExecutor(max_workers=min(len(items), usable_cpus()))
-        drawn = deque(ahead.submit(draw_pilot_point, prop, n, pilot_draw_seed(run_seed, stage, idx, row), direct)
+        drawn = deque(ahead.submit(draw_pilot_point, prop, n, pilot_draw_seed(run_seed, stage, idx, row), direct,
+                                    not oriented)
                       for idx, row in enumerate(rows))
         ahead.shutdown(wait=False)
         for idx, (row, payload) in enumerate(items):
             t1 = time.monotonic()
             d = drawn.popleft().result()
-            lnL = np.asarray(eval_lnL(payload, d), dtype=np.float64)
+            if oriented:
+                lnL, lpq = eval_lnL(payload, d, pilot_draw_seed(run_seed, stage, idx, row))
+                d["log_pq"] = d["log_pq"] + lpq
+            else:
+                lnL = eval_lnL(payload, d)
+            lnL = np.asarray(lnL, dtype=np.float64)
             lw = pilot_log_weights(lnL, d["log_pq"])
             # The engine's sign of work: on one CPU core the pilot runs for over an hour before the
             # lease's first row, and an engine whose log and shard stand still is killed as hung.

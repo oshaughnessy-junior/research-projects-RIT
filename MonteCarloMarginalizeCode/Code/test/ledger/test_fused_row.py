@@ -4,6 +4,7 @@ cupy."""
 import ctypes
 import importlib.util
 import json
+import itertools
 import math
 import os
 import shutil
@@ -21,7 +22,7 @@ lal = pytest.importorskip("lal")
 import test_sky_proposal_and_backends as T
 import RIFT.likelihood.factored_likelihood as fl
 from RIFT.ledger import resident
-from RIFT.ledger.backends import cupy_noloop, fused_row
+from RIFT.ledger.backends import _sky_proposal, cupy_noloop, fused_row
 from RIFT.ledger.engine import derive_key_seed
 from RIFT.ledger.extrinsic import sidecar_path
 
@@ -50,6 +51,9 @@ class HostKernels:
 
     def setup(self, _n, *args):
         self._call(self._lib.draw_setup, args)
+
+    def angles(self, _n, *args, shared_floats):
+        self._call(self._lib.draw_angles, args)
 
     def mix(self, *args, ndet, nlm):
         self._call(self._lib.draw_mix, args)
@@ -118,13 +122,15 @@ def world():
     shutil.rmtree(d, ignore_errors=True)
 
 
-def _fused(world, interp="sinc", pregrid=1, half=0.05, rows_per_call=1, prop=None, bandlimited=False):
+def _fused(world, interp="sinc", pregrid=1, half=0.05, rows_per_call=1, prop=None, bandlimited=False, angle=None,
+           dets=DETS, srate=SRATE):
     cfg, lut = dict(world[0], time_interp=interp), world[1]
-    tv = fl.marginalization_time_grid(half, 1.0 / SRATE, xpy=np)
-    w = fl._simps_weights(fl.time_quadrature_rule("simpson", np), len(tv), 1.0 / SRATE, np)
-    fr = fused_row.FusedRows(_kernels(), DETS, {d: fl._detector_geometry(d, np) for d in DETS}, cfg, lut, TREF,
-                             lal.GreenwichMeanSiderealTime(TREF), tv, 1.0 / SRATE, 1.0 / SRATE / pregrid, w, fl.distMpcRef,
-                             fl.SINC_HALFWIDTH_DEFAULT, rows_per_call=rows_per_call, bandlimited=bandlimited)
+    tv = fl.marginalization_time_grid(half, 1.0 / srate, xpy=np)
+    w = fl._simps_weights(fl.time_quadrature_rule("simpson", np), len(tv), 1.0 / srate, np)
+    fr = fused_row.FusedRows(_kernels(), dets, {d: fl._detector_geometry(d, np) for d in dets}, cfg, lut, TREF,
+                             lal.GreenwichMeanSiderealTime(TREF), tv, 1.0 / srate, 1.0 / srate / pregrid, w, fl.distMpcRef,
+                             fl.SINC_HALFWIDTH_DEFAULT, rows_per_call=rows_per_call, bandlimited=bandlimited,
+                             angle_proposal=angle)
     prop = prop or _prop()
     fr.set_sky(prop, prop.R, prop.gmst)
     return fr
@@ -238,27 +244,29 @@ def _rows(fr, packs, seeds, n, tile=2048):
     return [fr.finish(st, n, tile) for st in fr.begin(packs, seeds, n)]
 
 
-def test_row_integral_is_the_prior_average_of_the_likelihood(world):
+@pytest.mark.parametrize("angle", [None, "ridge"])
+def test_row_integral_is_the_prior_average_of_the_likelihood(world, angle):
     """Protects: a fused row's evidence is the average of the likelihood over the isotropic prior, so
     the draws, the sky proposal's density and the row sum agree with each other.  Oracle: calibration,
-    40 rows of 4096 draws against 4e5 isotropic draws of the same likelihood, within 4 standard errors;
+    40 rows of 4096 draws (1024 with the ridge proposal) against 4e5 isotropic draws of the same likelihood, within 4 standard errors;
     and E_q[p/q] = 1 with E_q[f p/q] = E_p[f] for sky and orientation functions f, as in
-    test_cupy_sky_draw_matches_numpy_density."""
-    fr = _fused(world)
+    test_cupy_sky_draw_matches_numpy_density.  The same with the ridge proposal of the angles."""
+    fr = _fused(world, angle=angle)
     pk = _weaker(_packed(3), 0.35)                  # weak enough for prior draws to integrate
     flat = np.concatenate([_given(fr, pk, _angles(100000, 100 + i)) for i in range(4)])
     L = np.where(np.isfinite(flat), np.exp(flat), 0.0)
     want, se_w = L.mean(), L.std() / math.sqrt(len(L))
-    lnz = np.array([r[0] for r in _rows(fr, [pk] * 40, list(range(40)), 4096)])
+    lnz = np.array([r[0] for r in _rows(fr, [pk] * 40, list(range(40)), 1024 if angle else 4096)])
     got, se = np.exp(lnz).mean(), np.exp(lnz).std(ddof=1) / math.sqrt(40)
     assert se < 0.05 * want and abs(got - want) < 4.0 * math.hypot(se, se_w), (got, want, se, se_w)
 
     up = fr.upload([pk])
-    _, lpq, ang = fr.evaluate(up, [12345], 0, 200000)
+    _, lpq, ang = fr.evaluate(up, [12345], 0, 20000 if angle else 200000)
     ra, dec, phi, incl, psi = fr.k.host(ang).T
     prop = fr._sky_of
     th, ph = T.equatorial_to_network(ra, dec, prop.R, prop.gmst)
-    assert np.max(np.abs(-math.log(4 * math.pi) - prop.log_q(np.cos(th), ph) - lpq[0])) < 1e-9
+    if angle is None:
+        assert np.max(np.abs(-math.log(4 * math.pi) - prop.log_q(np.cos(th), ph) - lpq[0])) < 1e-9
     w = np.exp(lpq[0])
     for f, mean in ((1.0, 1.0), (np.sin(ph), 0.0), (np.cos(ph), 0.0), (np.cos(th), 0.0), ((ph < np.pi) * 1.0, 0.5),
                     (np.cos(incl), 0.0), (np.sin(phi), 0.0), (np.sin(2 * psi), 0.0), (np.cos(2 * psi) * np.cos(ph), 0.0)):
@@ -266,26 +274,247 @@ def test_row_integral_is_the_prior_average_of_the_likelihood(world):
         assert abs(x.mean() - mean) < 4.0 * x.std() / math.sqrt(len(x)), mean
 
 
-def test_a_row_does_not_depend_on_the_rows_beside_it(world):
+@pytest.mark.parametrize("angle", [None, "ridge"])
+def test_a_row_does_not_depend_on_the_rows_beside_it(world, angle):
     """Protects: a row is fixed by its seed, its point and its draw count: the rows of a call, their
     number and order, the pieces it was evaluated in, and rows evaluated ahead change no bit, so replay
     of one key reproduces a row made in a batch; and rows of different keys use different draws.
     Oracle: metamorphic, bit for bit against the row evaluated alone."""
-    fr = _fused(world)
-    packs, seeds, n = [_packed(s) for s in range(5)], [11, 12, 13, 14, 15], 4096
+    fr = _fused(world, angle=angle)
+    packs, seeds, n = [_packed(s) for s in range(5)], [11, 12, 13, 14, 15], 1024 if angle else 4096
     alone = [_rows(fr, [p], [s], n)[0] for p, s in zip(packs, seeds)]
     assert _rows(fr, packs, seeds, n) == alone
     assert _rows(fr, packs[::-1], seeds[::-1], n) == alone[::-1]
     old = fused_row.MAX_DRAWS_PER_CALL, fused_row.MIX_BYTES
     try:
-        fused_row.MAX_DRAWS_PER_CALL, fused_row.MIX_BYTES = 1500, 2 ** 20      # groups of draws cut elsewhere, and short ones
+        fused_row.MAX_DRAWS_PER_CALL, fused_row.MIX_BYTES = 375 if angle else 1500, 2 ** 20      # groups of draws cut elsewhere, and short ones
         assert _rows(fr, packs, seeds, n) == alone
     finally:
         fused_row.MAX_DRAWS_PER_CALL, fused_row.MIX_BYTES = old
     # draws: the same key repeats them, another key shares none
-    a = [fr.k.host(fr.evaluate(fr.upload(packs[:2]), sd, 0, 512)[2]).reshape(2, 512, 5) for sd in ([11, 12], [12, 11])]
+    # (the ridge proposal of the angles reads the point too, so there the points change places with the keys)
+    a = [fr.k.host(fr.evaluate(fr.upload(packs[:2][::s if angle else 1]), sd, 0, 512)[2]).reshape(2, 512, 5)
+         for s, sd in ((1, [11, 12]), (-1, [12, 11]))]
     assert np.array_equal(a[0][0], a[1][1]) and np.array_equal(a[0][1], a[1][0])
     assert not np.isin(a[0][0], a[0][1]).any()
+
+
+def _angle_draws(fr, pk, point, n, seed=3):
+    """n draws of the ridge proposal at one (ra, dec): their angles (n, 5) and ln p/q."""
+    xp, up = fr.xp, fr.upload([pk])
+    fr.evaluate(up, [1], 0, 1)                      # sets the run's mode count
+    ang, lw = xp.asarray(np.tile([point[0], point[1], 0.0, 0.0, 0.0], (n, 1))), xp.zeros(n)
+    fr._draw_angles(xp.asarray(fr.run.view(np.uint8)), up, xp.asarray(np.array([seed], dtype=np.uint64)), n, n, 0, ang, lw)
+    return fr.k.host(ang), fr.k.host(lw)
+
+
+@pytest.mark.parametrize("scale,modes,floor", [(1.0, None, 0.2), (3.0, None, 0.2), (3.0, [(2, -2), (2, 2)], 0.03), (0.0, None, 0.9)])
+def test_ridge_proposal_integrates_the_orientation(world, scale, modes, floor):
+    """Protects: at one sky position the ridge proposal's draws and densities give the integral of the
+    likelihood over inclination, phase and polarization, whatever the SNR and the mode content, and
+    place many draws where it is large.  Oracle: reference (Gauss-Legendre in cos(inclination) times
+    a periodic grid in both angles, of the same likelihood) within 5 standard errors, and an
+    effective-sample fraction above ``floor``, where prior draws have 0.0001 to 0.05; without data
+    (scale 0) the likelihood is flat.  A proposal with the wrong sign of an angle has a fraction near zero."""
+    fr, pk = _fused(world, interp="cubic", angle="ridge"), _weaker(_packed(3), scale)
+    if modes:
+        at = [MODES.index(lm) for lm in modes]
+        pk = {d: (np.ascontiguousarray(v[0][:, at]), np.ascontiguousarray(v[1][np.ix_(at, at)]),
+                  np.ascontiguousarray(v[2][np.ix_(at, at)]), v[3], modes) for d, v in pk.items()}
+    n = 40000
+    ang, lw = _angle_draws(fr, pk, (1.1, 0.4), n)
+    assert np.all((ang[:, 2] >= 0) & (ang[:, 2] < 2 * np.pi) & (ang[:, 4] >= 0) & (ang[:, 4] < np.pi))
+    assert np.isfinite(ang).all() and np.isfinite(lw).all() and lw.max() < math.log(10.0) + 1e-6    # a tenth is from the prior
+    assert abs(np.mean(np.exp(lw)) - 1.0) < 5.0 * np.std(np.exp(lw)) / math.sqrt(n) + 1e-6
+    for f in (np.cos(ang[:, 3]), np.sin(ang[:, 2]), np.sin(2 * ang[:, 4]), np.cos(2 * ang[:, 4]) * np.cos(ang[:, 2])):
+        x = np.exp(lw) * f                          # E_q[f p / q] = E_p[f] = 0
+        assert abs(x.mean()) < 5.0 * x.std() / math.sqrt(n)
+
+    def grid_of(lo, hi, nc, m):
+        """(ln L, weights) on nc Gauss-Legendre nodes in cos(inclination) over [lo, hi] and m x m angles."""
+        xg, wg = np.polynomial.legendre.leggauss(nc)
+        c, phi, psi = (x.ravel() for x in np.meshgrid(0.5 * (hi - lo) * xg + 0.5 * (hi + lo), 2 * np.pi * np.arange(m) / m,
+                                                      np.pi * np.arange(m) / m, indexing="ij"))
+        v = _given(fr, pk, np.stack([np.full(len(c), 1.1), np.full(len(c), 0.4), phi, np.arccos(c), psi], axis=1))
+        return np.where(np.isfinite(v), v, -np.inf), 0.5 * (hi - lo) * xg + 0.5 * (hi + lo), 0.25 * (hi - lo) * wg
+
+    coarse, c, _ = grid_of(-1.0, 1.0, 32, 36)       # then a grid that resolves the peak, over the views that matter
+    near = c[coarse.reshape(32, -1).max(axis=1) > coarse.max() - 12.0]
+    lo, hi = max(-1.0, near.min() - 0.06), min(1.0, near.max() + 0.06)
+    grid, _, wc = grid_of(lo, hi, 24, 140 if scale > 1.0 else 40)
+    lnL = _given(fr, pk, ang)
+    top = grid[np.isfinite(grid)].max()
+    want = np.dot(wc, np.exp(grid - top).reshape(24, -1).mean(axis=1))
+    w = np.where(np.isfinite(lnL), np.exp(lnL + lw - top), 0.0)
+    print("scale", scale, "SNR", math.sqrt(2 * max(top, 0.0)), "fraction", w.sum() ** 2 / (w ** 2).sum() / n, "ratio", w.mean() / want, "+-", w.std() / math.sqrt(n) / want)
+    assert abs(w.mean() - want) < 5.0 * w.std() / math.sqrt(n) + 1e-6 * want
+    assert w.sum() ** 2 / (w ** 2).sum() / n > floor
+
+
+def test_ridge_proposal_shared_memory():
+    """Protects: the wrapper asks for the scratch the kernel uses, and a mode set that does not fit a GPU block's
+    shared memory is refused by name, not by a launch error.  Oracle: the kernel file's own size, for every l_max."""
+    from types import SimpleNamespace
+
+    size = HostKernels()._lib.angle_shared
+    for l, ndet in itertools.product(range(2, 9), (1, 3, 6)):
+        nlm = (l + 1) ** 2 - 4
+        assert fused_row.angle_shared(nlm, ndet, l) == size(nlm, ndet, l, fused_row.ANGLE_NODES, fused_row.ANGLE_TIMES)
+    asked = []
+    k = SimpleNamespace(_angles=lambda *a, shared_mem: asked.append(shared_mem))
+    fused_row.CudaKernels.angles(k, 1, shared_floats=fused_row.angle_shared(60, 6, 7))
+    assert asked[0] <= fused_row.SHARED_BYTES
+    with pytest.raises(ValueError, match="l_max"):
+        fused_row.CudaKernels.angles(k, 1, shared_floats=fused_row.angle_shared(77, 3, 8))
+
+
+def test_ridge_proposal_finds_an_inclined_precessing_signal(world):
+    """Protects: the search for the peak time looks at intermediate inclinations.  A precessing signal seen
+    at 1.45 rad peaks at another time in the face-on and the edge-on views, and a search over those views alone gave a
+    fraction near zero.  Oracle: calibration, the effective-sample fraction at the signal's own sky."""
+    import lalsimulation as lalsim
+    import RIFT.lalsimutils as lsu
+
+    P = lsu.ChooseWaveformParams(m1=36.0 * lal.MSUN_SI, m2=20.0 * lal.MSUN_SI)
+    P.s1x, P.s1y, P.s1z, P.s2x, P.s2y, P.s2z = 0.5, 0.2, 0.1, 0.0, 0.3, -0.1
+    P.incl, P.phiref, P.psi, P.phi, P.theta = 1.45, 0.7, 1.1, 1.95, -1.27
+    P.approx, P.radec, P.dist = lalsim.IMRPhenomXPHM, True, 1e9 * lal.PC_SI
+    P.fmin = P.fref = 20.0
+    P.tref, P.deltaT, P.deltaF, srate = TREF, 1.0 / 2048, 0.25, 2048.0
+    psd, dets, data = lalsim.SimNoisePSDaLIGOZeroDetHighPower, ("H1", "L1"), {}
+    ip = lsu.ComplexIP(20.0, 900.0, srate / 2, P.deltaF, psd, True, False, 0.0)
+    for scale in (1.0, None):                       # the second pass at the distance of SNR 24
+        if scale is None:
+            P.dist *= math.sqrt(sum(ip.norm(x) ** 2 for x in data.values())) / 24.0
+        for P.detector in dets:
+            data[P.detector] = lsu.non_herm_hoff(P)
+    T0 = P.manual_copy()
+    T0.radec, T0.dist = False, fl.distMpcRef * 1e6 * lal.PC_SI
+    T0.incl = T0.phiref = T0.psi = T0.theta = T0.phi = 0.0
+    interp, U, V, rho, _, _ = fl.PrecomputeLikelihoodTerms(TREF, 0.1, T0, data, {d: psd for d in dets}, 4, 900.0, True, False, 0.0,
+                                                           verbose=False, quiet=True, skip_interpolation=True)
+    pk = {}
+    for d in dets:
+        lms, _, _, u, v, q, _, epoch = fl.PackLikelihoodDataStructuresAsArrays(list(rho[d]), interp[d], rho[d], U[d], V[d])
+        pk[d] = (np.ascontiguousarray(np.asarray(q, complex).T), np.ascontiguousarray(np.asarray(u, complex)),
+                 np.ascontiguousarray(np.asarray(v, complex)), float(epoch), [tuple(int(x) for x in lm) for lm in lms])
+    fr = _fused(world, interp="cubic", angle="ridge", dets=dets, srate=srate)
+    n = 4000
+    ang, lw = _angle_draws(fr, pk, (1.95, -1.27), n)
+    t = _given(fr, pk, ang) + lw
+    w = np.exp(np.where(np.isfinite(t), t, -np.inf) - t[np.isfinite(t)].max())
+    print("inclined precessing: fraction", w.sum() ** 2 / (w ** 2).sum() / n)
+    assert w.sum() ** 2 / (w ** 2).sum() / n > 0.3
+
+
+def test_prune_floor_allows_for_the_orientation_weight(world):
+    """Protects: bandlimited_prune_nats with the ridge proposal skips no draw whose ln L + ln p/q is within
+    the stated nats of the reference: the floor on ln L allows for the largest weight of the sky and of the
+    orientation.  Oracle: the weights of 20000 drawn points, and the exact floor without the option."""
+    pk, floor = _weaker(_packed(3), 0.45), {}
+    for angle in (None, "ridge"):
+        fr = _fused(world, angle=angle)
+        fr._prune_nats = 25.0
+        be = _backend(fr, {}, 2048)
+        be._version_reference = lambda _v: 100.0
+        floor[angle] = fused_row._row_prune_floor(be, fr, (2, 0, 0))
+        assert fr.evaluate(fr.upload([pk]), [5], 0, 20000)[1].max() <= 75.0 - floor[angle] + 1e-6
+    assert abs(floor[None] - 75.0 - math.log(fr._sky_of.w_prior)) < 1e-12
+    assert abs(floor["ridge"] - floor[None] - math.log(fused_row.ANGLE_UNIFORM)) < 1e-12
+
+
+def test_ridge_proposal_outside_the_data(world):
+    """Protects: a draw whose arrival times leave the Q buffer still gets angles and a finite weight.
+    Oracle: the prior, which is what the proposal must fall back to without any sample."""
+    fr = _fused(world, interp="cubic", angle="ridge")
+    pk = {d: (*v[:3], v[3] + 10.0, v[4]) for d, v in _packed(3).items()}
+    ang, lw = _angle_draws(fr, pk, (1.1, 0.4), 4000)
+    assert np.isfinite(ang).all() and np.isfinite(lw).all()
+    assert abs(np.mean(np.exp(lw)) - 1.0) < 0.1
+
+
+def _pilot(world, angle, packs, run_dir, monkeypatch, n=8192, stages=2):
+    """A backend that fitted its sky proposal to the points ``packs``, and the pilot's kept draws."""
+    kept = []
+
+    def keeping(*a, **kw):
+        out = _sky_proposal.run_pilot(*a, keep_draws=True, **kw)
+        kept.extend(out[2])
+        return out
+
+    monkeypatch.setattr(cupy_noloop, "run_pilot", keeping)
+    fr = _fused(world, interp="cubic", angle=angle)
+    be = _backend(fr, {}, 2048)
+    be._cp = T._NumpyAsCupy() if fr.xp is np else fr.xp
+    be._cp.asnumpy = fr.k.host
+    be._R_net_cp, be._sky_prop, be._run_dir = fr.xp.asarray(be._R_net), None, str(run_dir)
+    be._run_seed, be._pilot = 7, dict(be._pilot, pilot_draws=n, pilot_stages=stages, pilot_resample=4000)
+    be._fit_sky_proposal_from_pilot([((float(i),), pk) for i, pk in enumerate(packs)])
+    return be, kept
+
+
+def test_pilot_without_an_angle_proposal_is_unchanged(world, tmp_path, monkeypatch):
+    """Protects: with the option off the pilot draws its orientations from the prior and fits what it
+    fitted before the option existed, and its record names no new setting.  Oracle: reference, bit for
+    bit (run_pilot with the given-angle likelihood of its own prior draws)."""
+    pk = _weaker(_packed(3), 0.5)
+    be, _ = _pilot(world, None, [pk], tmp_path, monkeypatch)
+    R, gmst, fr = be._R_net, be._gmst, be._fused
+
+    def lnL(p, d):
+        ra, dec = _sky_proposal.network_to_equatorial(np.arccos(d["ct"]), d["ph"], R, gmst)
+        return _given(fr, p, np.stack([ra, dec, d["phi_orb"], d["incl"], d["psi"]], axis=1))
+
+    want = _sky_proposal.run_pilot([((0.0,), pk)], lnL, be._pilot, 7, R, gmst, direct=True)[0]
+    got = be._sky_prop.to_dict()
+    if fr.xp is np:
+        assert got == want.to_dict()
+    assert "angle_proposal" not in be.fit_settings()
+
+
+def test_pilot_with_the_ridge_proposal_weighs_its_draws_by_the_integrand(world, tmp_path, monkeypatch):
+    """Protects: with the option on, each stage's pilot weights, ln L + ln p/q of the sky and of the
+    orientation, average to the evidence, so the sky proposal is fitted to the sky posterior; more
+    of the stage-1 draws count than with prior orientations; and the pieces a point is evaluated in change
+    no bit.  Oracle: calibration (4e5 isotropic draws, within 4 standard errors) for a point weak
+    enough for prior draws; metamorphic (smaller calls)."""
+    pk = _weaker(_packed(3), 0.45)
+    be, kept = _pilot(world, "ridge", [pk], tmp_path / "a", monkeypatch, n=20000)
+    flat = np.concatenate([_given(be._fused, pk, _angles(100000, 100 + i)) for i in range(4)])
+    L = np.where(np.isfinite(flat), np.exp(flat), 0.0)
+    assert len(kept) == 2
+    for (d,) in kept:
+        w = np.where(np.isfinite(d["log_w"]), np.exp(d["log_w"]), 0.0)
+        se = math.hypot(w.std() / math.sqrt(len(w)), L.std() / math.sqrt(len(L)))
+        assert se < 0.05 * L.mean() and abs(w.mean() - L.mean()) < 4.0 * se, (w.mean(), L.mean(), se)
+    prior = _pilot(world, None, [pk], tmp_path / "b", monkeypatch, n=20000)[0]
+    kish = [b._pilot_diagnostics["stages"][0]["kish_neff_per_point"][0] for b in (be, prior)]
+    assert kish[0] > 2.0 * kish[1], kish
+    monkeypatch.setattr(fused_row, "MAX_DRAWS_PER_CALL", 3000)
+    assert _pilot(world, "ridge", [pk], tmp_path / "c", monkeypatch, n=20000)[0]._sky_prop.to_dict() == be._sky_prop.to_dict()
+
+
+def test_pilot_records_its_angle_proposal(world, tmp_path, monkeypatch):
+    """Protects: the proposal file names the angle proposal its pilot used; a run with the option
+    set otherwise refuses the file; the same run seed writes the same proposal again, and verify knows it
+    by its hash; without the option there are no oriented draws.  Oracle: the exact records."""
+    packs = [_weaker(_packed(3), 0.5), _weaker(_packed(4), 0.5)]
+    on, _ = _pilot(world, "ridge", packs, tmp_path / "a", monkeypatch, n=4096)
+    off, _ = _pilot(world, None, packs, tmp_path / "b", monkeypatch, n=4096)
+    again, _ = _pilot(world, "ridge", packs, tmp_path / "c", monkeypatch, n=4096)
+    files = [be._artifact_proposal_path() for be in (on, off, again)]
+    recs = [json.load(open(f)) for f in files]
+    assert recs[0]["fit_settings"] == dict(recs[1]["fit_settings"], angle_proposal="ridge")
+    for be, other in ((on, files[1]), (off, files[0])):
+        with pytest.raises(RuntimeError, match="fail-closed"):
+            _sky_proposal.load_proposal_file(other, be.fit_settings())
+    assert {k: v for k, v in recs[0].items() if k != "pilot"} == {k: v for k, v in recs[2].items() if k != "pilot"}
+    assert _sky_proposal.load_proposal_file(files[0], again.fit_settings()).to_dict() == on._sky_prop.to_dict()
+    rows = {(1, 0, 0): {"sky": on._sky_prop.source_sha16}}
+    assert _sky_proposal.verify_sky_records(str(tmp_path / "a"), rows, {})["ok"]
+    assert not _sky_proposal.verify_sky_records(str(tmp_path / "b"), rows, {})["ok"]
+    with pytest.raises(ValueError, match="fail-closed"):
+        off._fused.eval_oriented(packs[0], np.zeros(1), np.zeros(1), 1)
 
 
 class _Pool:
