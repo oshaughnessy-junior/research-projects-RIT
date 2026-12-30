@@ -89,7 +89,7 @@ def test_distinct_rows_one_upload_each_and_prior_mass(monkeypatch):
         x = np.zeros((2, 16, 5))
         x[..., 1] = np.arange(16) * 2 * np.pi / 16
         x[..., 2] = 0.5
-        return x, None, None
+        return x, False
 
     monkeypatch.setattr(bank, "bank", initial)
     b = Row()
@@ -129,3 +129,37 @@ def test_restart_proposal(tmp_path, monkeypatch):
                     cli["check_resident_settings"](opts, engine)
             else:
                 cli["check_resident_settings"](opts, engine)
+
+
+def test_coincident_against_all_pairs():
+    rng = np.random.default_rng(500)
+    for epoch in [-1.1, -0.201, 0, 0.3, 1.1]:
+        for size in [1, 5, 13, 21]:
+            a, b = rng.random(size), rng.random(16)
+            dt, travel = 0.05, 0.15
+            choices = [
+                (a[i] + b[j], (i, j))
+                for i in range(len(a))
+                for j in range(len(b))
+                if abs(epoch + (i - j) * dt) <= travel
+            ]
+            if choices:
+                assert bank.coincident(a, b, epoch, dt, travel) == max(choices)[1]
+            else:
+                with pytest.raises(ValueError, match="no physical delays"):
+                    bank.coincident(a, b, epoch, dt, travel)
+
+
+def test_inconsistent_ifo_peaks_recenter():
+    backend = SimpleNamespace(
+        _detectors=["H1", "V1"], _q_delta_t=0.001, _gmst=0.5, _R_net=np.eye(3), _cp=np
+    )
+    pk = {}
+    for d, i in zip(backend._detectors, [5, 95]):
+        q = np.zeros((100, 2), complex)
+        q[i] = 3.0
+        q[6] = 2.0
+        pk[d] = q, np.eye(2), np.zeros((2, 2)), 0.0, [(2, -2), (2, 2)]
+    x, recovered = bank.bank(backend, pk, 42)
+    assert recovered and x.shape == (2, 16, 5)
+    assert np.all(abs(x[..., 0]) <= 1)

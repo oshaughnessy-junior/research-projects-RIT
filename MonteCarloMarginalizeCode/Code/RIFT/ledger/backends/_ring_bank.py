@@ -20,6 +20,31 @@ BASE = np.array([0.004, 1 / np.sqrt(32.0), 0.18])
 _DRAW_STREAM = 241011
 
 
+def coincident(left, right, epoch_difference, dt, travel):
+    """Maximize summed quadrupole power within the physical lag window in linear time."""
+    from collections import deque
+
+    if not (dt > 0 and travel > 0):
+        raise ValueError("invalid baseline or sampling interval")
+    window = deque()
+    best, pair, j = -np.inf, None, 0
+    for i, strength in enumerate(left):
+        # j increases as the arrival-time difference decreases.
+        while j < len(right) and epoch_difference + (i - j) * dt >= -travel:
+            while window and right[window[-1]] < right[j]:
+                window.pop()
+            window.append(j)
+            j += 1
+        while window and epoch_difference + (i - window[0]) * dt > travel:
+            window.popleft()
+        if window and strength + right[window[0]] > best:
+            pair = i, window[0]
+            best = strength + right[window[0]]
+    if pair is None:
+        raise ValueError("no physical delays on the full Q grids")
+    return pair
+
+
 def bank(backend, pk, seed):
     """Use the local peak in each IFO to propose arrival-time pairs."""
     import lalsimulation as ls
@@ -35,26 +60,33 @@ def bank(backend, pk, seed):
     ci, phi = np.meshgrid(np.arange(1, 16, 2) / 16, (np.arange(16) + rng.random()) * TAU / 16)
     ci, phi = ci.ravel(), phi.ravel()
     incl = np.arccos(np.r_[-ci, ci])
-    rows, times = [], []
+    rows, times, power = [], [], []
     for d in dets:
         q, u, v, t, lm = pk[d]
         lm = list(map(tuple, lm))
         if any(l > 4 for l, m in lm) or not {(2, 2), (2, -2)}.issubset(lm):
             raise ValueError("ring-bank requires both quadrupole signs and l_max <= 4")
         idx = [lm.index((2, m)) for m in (-2, 2)]
-        j = int(np.argmax(np.sum(abs(q[:, idx]) ** 2, axis=1)))
+        power.append(np.sum(abs(q[:, idx]) ** 2, axis=1))
+        j = int(np.argmax(power[-1]))
         y = SphericalHarmonicsVectorized(np.asarray(lm), incl, -np.tile(phi, 2), xpy=np, l_max=4)
         times.append((t, j))
         rows.append((q, u, v, y))
     (t, i), (s, j) = times
     # Probe early and late samples in each detector. Never tune the offsets to an anchor.
     shifts = np.unique(np.rint(np.linspace(-0.0025, 0.0025, 11) / dt).astype(int))
-    a, b = np.meshgrid(shifts, shifts)
-    a, b = i + a.ravel(), j + b.ravel()
-    mu = ((t - s) + (a - b) * dt) / travel
-    valid = (abs(mu) <= 1) & (a >= 0) & (b >= 0) & (a < len(rows[0][0])) & (b < len(rows[1][0]))
-    if not valid.any():
-        raise ValueError("no physical delays")
+    da, db = np.meshgrid(shifts, shifts)
+
+    def neighbors(i, j):
+        a, b = i + da.ravel(), j + db.ravel()
+        mu = ((t - s) + (a - b) * dt) / travel
+        valid = (abs(mu) <= 1) & (a >= 0) & (b >= 0) & (a < len(rows[0][0])) & (b < len(rows[1][0]))
+        return a, b, mu, valid
+
+    a, b, mu, valid = neighbors(i, j)
+    recovered = not valid.any()
+    if recovered:
+        a, b, mu, valid = neighbors(*coincident(*power, t - s, dt, travel))
     az = (np.arange(32) + rng.random()) * TAU / 32
     ct, az = np.broadcast_arrays(mu[valid, None], az)
     ra, dec = network_to_equatorial(np.arccos(ct.ravel()), az.ravel(), backend._R_net, backend._gmst)
@@ -63,7 +95,7 @@ def bank(backend, pk, seed):
         f = ComputeDetAMResponse(site.response, ra, dec, np.zeros_like(ra), backend._gmst, xpy=np)
         data = q[indices[valid]]
         terms.append((f, y, data, u, v))
-    return reduce_bank(terms, ct, az, ci, phi, backend._cp)
+    return reduce_bank(terms, ct, az, ci, phi, backend._cp)[0], recovered
 
 
 def reduce_bank(terms, ct, az, ci, phi, xp):
@@ -237,7 +269,7 @@ def integrate(backend, pk, seed, n):
     if n < 2 or n % 2:
         raise ValueError("ring-bank needs an even number of fresh draws >= 2")
     start = monotonic()
-    initial, _, _ = bank(backend, pk, seed)
+    initial, recovered = bank(backend, pk, seed)
     profile_time = monotonic() - start
     cp = backend._cp
     uploaded = backend._upload_packed_once(pk)
@@ -296,6 +328,7 @@ def integrate(backend, pk, seed, n):
     total = summarize(np.concatenate(weights), n)
     diag = dict(
         branches=sides,
+        coincident_fallback=recovered,
         profile_s=profile_time,
         search_s=search_time,
         pilot_native=calls[1],

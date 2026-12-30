@@ -201,6 +201,11 @@ The time rule for measurement stays under `--resident-time-quadrature`.
 A worker keeps its CuPy context across leases. Every row builds its own
 proposal because the matched-filter peaks depend on the intrinsic point.
 The two quadrupole peaks set the centers of short arrival-time windows.
+Independent peaks can be separated by more than the baseline permits.
+If the windows contain no physical pair, slide a maximum over the second
+detector as the first advances. Recenter both windows on the allowed
+pair with largest summed quadrupole power. The row records this in
+`ring_bank.coincident_fallback`. Disjoint Q grids still fail the row.
 For each physical delay pair, combine all mode correlations with the
 antenna factors around its ring. At fixed orientation the complex scalar
 a combines inverse distance and polarization. The Gaussian objective is
