@@ -373,8 +373,9 @@ It pays only where the pool cannot keep up with the engine: when `lean`'s time o
 pool processes exceeds the engine's own time per row, about 50 ms with the fused integrator at 8192
 draws. On GW150914 (2048 Hz) `lean` keeps up even with two processes, and the two ran at the same speed:
 78 and 87 ms per row with eight processes, 102 and 104 with two (`lean` first). Use `lean` there. At
-32 s and 4096 Hz `lean` needs more than ten processes to keep up; no whole run was done there. GPU memory grows
-with the segment: about 0.6 GB at 32 s and 4096 Hz with two detectors.
+32 s and 4096 Hz, on a synthetic binary of chirp mass 3.5 with eight processes, `lean-gpu` finished 13475
+rows in 40 minutes and `lean` 8554; the GPU was busy 61% and 14% of the time. GPU memory grows with the
+segment: about 0.6 GB there, with two detectors.
 
 Replay and `verify` compare the code with itself. They do not show that this precompute agrees with
 RIFT's; `test/ledger/test_lean_precompute.py` does.
