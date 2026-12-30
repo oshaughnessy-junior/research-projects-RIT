@@ -22,7 +22,7 @@ lal = pytest.importorskip("lal")
 import test_sky_proposal_and_backends as T
 import RIFT.likelihood.factored_likelihood as fl
 from RIFT.ledger import resident
-from RIFT.ledger.backends import cupy_noloop, fused_row
+from RIFT.ledger.backends import _sky_proposal, cupy_noloop, fused_row
 from RIFT.ledger.engine import derive_key_seed
 from RIFT.ledger.extrinsic import sidecar_path
 
@@ -431,6 +431,90 @@ def test_ridge_proposal_outside_the_data(world):
     ang, lw = _angle_draws(fr, pk, (1.1, 0.4), 4000)
     assert np.isfinite(ang).all() and np.isfinite(lw).all()
     assert abs(np.mean(np.exp(lw)) - 1.0) < 0.1
+
+
+def _pilot(world, angle, packs, run_dir, monkeypatch, n=8192, stages=2):
+    """A backend that fitted its sky proposal to the points ``packs``, and the pilot's kept draws."""
+    kept = []
+
+    def keeping(*a, **kw):
+        out = _sky_proposal.run_pilot(*a, keep_draws=True, **kw)
+        kept.extend(out[2])
+        return out
+
+    monkeypatch.setattr(cupy_noloop, "run_pilot", keeping)
+    fr = _fused(world, interp="cubic", angle=angle)
+    be = _backend(fr, {}, 2048)
+    be._cp = T._NumpyAsCupy() if fr.xp is np else fr.xp
+    be._cp.asnumpy = fr.k.host
+    be._R_net_cp, be._sky_prop, be._run_dir = fr.xp.asarray(be._R_net), None, str(run_dir)
+    be._run_seed, be._pilot = 7, dict(be._pilot, pilot_draws=n, pilot_stages=stages, pilot_resample=4000)
+    be._fit_sky_proposal_from_pilot([((float(i),), pk) for i, pk in enumerate(packs)])
+    return be, kept
+
+
+def test_pilot_without_an_angle_proposal_is_unchanged(world, tmp_path, monkeypatch):
+    """Protects: with the option off the pilot draws its orientations from the prior and fits what it
+    fitted before the option existed, and its record names no new setting.  Oracle: reference, bit for
+    bit (run_pilot with the given-angle likelihood of its own prior draws)."""
+    pk = _weaker(_packed(3), 0.5)
+    be, _ = _pilot(world, None, [pk], tmp_path, monkeypatch)
+    R, gmst, fr = be._R_net, be._gmst, be._fused
+
+    def lnL(p, d):
+        ra, dec = _sky_proposal.network_to_equatorial(np.arccos(d["ct"]), d["ph"], R, gmst)
+        return _given(fr, p, np.stack([ra, dec, d["phi_orb"], d["incl"], d["psi"]], axis=1))
+
+    want = _sky_proposal.run_pilot([((0.0,), pk)], lnL, be._pilot, 7, R, gmst, direct=True)[0]
+    got = be._sky_prop.to_dict()
+    if fr.xp is np:
+        assert got == want.to_dict()
+    assert "angle_proposal" not in be.fit_settings()
+
+
+def test_pilot_with_the_ridge_proposal_weighs_its_draws_by_the_integrand(world, tmp_path, monkeypatch):
+    """Protects: with the option on, each stage's pilot weights, ln L + ln p/q of the sky and of the
+    orientation, average to the evidence, so the sky proposal is fitted to the sky posterior; more
+    of the stage-1 draws count than with prior orientations; and the pieces a point is evaluated in change
+    no bit.  Oracle: calibration (4e5 isotropic draws, within 4 standard errors) for a point weak
+    enough for prior draws; metamorphic (smaller calls)."""
+    pk = _weaker(_packed(3), 0.45)
+    be, kept = _pilot(world, "ridge", [pk], tmp_path / "a", monkeypatch, n=20000)
+    flat = np.concatenate([_given(be._fused, pk, _angles(100000, 100 + i)) for i in range(4)])
+    L = np.where(np.isfinite(flat), np.exp(flat), 0.0)
+    assert len(kept) == 2
+    for (d,) in kept:
+        w = np.where(np.isfinite(d["log_w"]), np.exp(d["log_w"]), 0.0)
+        se = math.hypot(w.std() / math.sqrt(len(w)), L.std() / math.sqrt(len(L)))
+        assert se < 0.05 * L.mean() and abs(w.mean() - L.mean()) < 4.0 * se, (w.mean(), L.mean(), se)
+    prior = _pilot(world, None, [pk], tmp_path / "b", monkeypatch, n=20000)[0]
+    kish = [b._pilot_diagnostics["stages"][0]["kish_neff_per_point"][0] for b in (be, prior)]
+    assert kish[0] > 2.0 * kish[1], kish
+    monkeypatch.setattr(fused_row, "MAX_DRAWS_PER_CALL", 3000)
+    assert _pilot(world, "ridge", [pk], tmp_path / "c", monkeypatch, n=20000)[0]._sky_prop.to_dict() == be._sky_prop.to_dict()
+
+
+def test_pilot_records_its_angle_proposal(world, tmp_path, monkeypatch):
+    """Protects: the proposal file names the angle proposal its pilot used; a run with the option
+    set otherwise refuses the file; the same run seed writes the same proposal again, and verify knows it
+    by its hash; without the option there are no oriented draws.  Oracle: the exact records."""
+    packs = [_weaker(_packed(3), 0.5), _weaker(_packed(4), 0.5)]
+    on, _ = _pilot(world, "ridge", packs, tmp_path / "a", monkeypatch, n=4096)
+    off, _ = _pilot(world, None, packs, tmp_path / "b", monkeypatch, n=4096)
+    again, _ = _pilot(world, "ridge", packs, tmp_path / "c", monkeypatch, n=4096)
+    files = [be._artifact_proposal_path() for be in (on, off, again)]
+    recs = [json.load(open(f)) for f in files]
+    assert recs[0]["fit_settings"] == dict(recs[1]["fit_settings"], angle_proposal="ridge")
+    for be, other in ((on, files[1]), (off, files[0])):
+        with pytest.raises(RuntimeError, match="fail-closed"):
+            _sky_proposal.load_proposal_file(other, be.fit_settings())
+    assert {k: v for k, v in recs[0].items() if k != "pilot"} == {k: v for k, v in recs[2].items() if k != "pilot"}
+    assert _sky_proposal.load_proposal_file(files[0], again.fit_settings()).to_dict() == on._sky_prop.to_dict()
+    rows = {(1, 0, 0): {"sky": on._sky_prop.source_sha16}}
+    assert _sky_proposal.verify_sky_records(str(tmp_path / "a"), rows, {})["ok"]
+    assert not _sky_proposal.verify_sky_records(str(tmp_path / "b"), rows, {})["ok"]
+    with pytest.raises(ValueError, match="fail-closed"):
+        off._fused.eval_oriented(packs[0], np.zeros(1), np.zeros(1), 1)
 
 
 class _Pool:

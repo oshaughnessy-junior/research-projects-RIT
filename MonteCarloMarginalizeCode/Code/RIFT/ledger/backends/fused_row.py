@@ -334,6 +334,24 @@ class FusedRows:
             out[s0:s1] = self.evaluate(up, [0], 0, s1 - s0, angles=ang[s0:s1])[0][0]
         return xp.asarray(out)
 
+    def eval_oriented(self, pk, ra, dec, seed):
+        """(ln L, log p/q of the orientation, angles (draw, 5)) of one row at given sky positions (device
+        arrays), with inclination, phase and polarization drawn by the ridge proposal at each: the sky
+        proposal's pilot.  Draw i is a function of ``seed``, i and its sky position."""
+        if not self._angle_proposal:
+            raise ValueError("eval_oriented needs an angle_proposal (fail-closed)")
+        xp, up, n = self.xp, self.upload([pk]), len(ra)
+        zero, keys = xp.zeros(n), np.asarray([seed], dtype=np.uint64)
+        ang, lpq, out = xp.stack([ra, dec, zero, zero, zero], axis=1), xp.zeros(n), np.empty(n)
+        self._set(nlm=self._ylm[up["modes"]][1], nterm=self._ylm[up["modes"]][2])
+        P = xp.asarray(self.run.view(np.uint8))
+        for s0 in range(0, n, MAX_DRAWS_PER_CALL):
+            sl = slice(s0, min(n, s0 + MAX_DRAWS_PER_CALL))
+            m = sl.stop - s0
+            self._draw_angles(P, up, xp.asarray(keys), m, m, s0, ang[sl], lpq[sl])
+            out[sl] = self.evaluate(up, [0], 0, m, angles=ang[sl])[0][0]
+        return out, self.k.host(lpq), ang
+
     def kappa_rho(self, up, slots):
         """(kappa(t), rho) of the kept draws of the rows of ``up``, on the device: shapes (rows k, times)
         and (rows k,), rows in turn.  ``slots`` holds each row's k kept draws by angle name."""
