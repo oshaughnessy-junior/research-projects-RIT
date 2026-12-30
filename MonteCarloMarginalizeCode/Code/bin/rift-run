@@ -159,8 +159,9 @@ def parse():
                          "EXPERIMENTAL: its sinc kernel is slower than cupy-noloop-2dsky (0.45 s against 0.19 s "
                          "per row at 65536 draws, GW150914, one A100) and it refuses cubic time interpolation "
                          "at pregrid factor 1 (reads low by 0.35 nat)")
-    ap.add_argument("--resident-sky-proposal", default="network-2d", choices=["network-2d", "none"],
-                    help="sky proposal mode for resident backends (default: network-2d)")
+    ap.add_argument("--resident-sky-proposal", default=None, choices=["network-2d", "none", "ring-bank"],
+                    help="sky proposal (default network-2d). Experimental ring-bank uses two detectors, "
+                         "explicit phase, tiled CuPy and an even fresh draw count")
     ap.add_argument("--resident-cancel-grace", type=float, default=5.0,
                     help="seconds to wait for a resident worker to yield cleanly on cancel before SIGKILL")
     ap.add_argument("--resident-dist-grid", choices=["loguniform", "uniform"],
@@ -298,6 +299,10 @@ def check_resident_settings(opts, engine):
     """Settings given again at a later start must equal the run's; the new options are refused
     without a resident backend (the --resident-dist-* ones keep their old meaning there: none)."""
     given = resident_setting_opts(opts)
+    requested = opts.resident_sky_proposal
+    stored = engine.get("sky_proposal")
+    if requested is not None and requested != stored and "ring-bank" in (requested, stored):
+        raise SystemExit("rift-run: ring-bank requires a matching resident run")
     if engine.get("mode") != "resident":
         new = sorted(_SETTING_OPTION[k] for k in given if not k.startswith("dist_"))
         if new:
@@ -312,6 +317,8 @@ def check_resident_settings(opts, engine):
 def first_start(opts, fence=None):
     from RIFT.ledger import controller, rundir
     from RIFT.ledger.space import Box
+    if opts.resident_sky_proposal is None:
+        opts.resident_sky_proposal = "network-2d"
     if opts.resident_backend == "none":
         check_resident_settings(opts, {})               # before the run directory is made
     engine = dict(cwd=os.getcwd())
@@ -343,7 +350,12 @@ def first_start(opts, fence=None):
                          % opts.resident_precompute)
     header = rundir.grid_header(opts.grid_template, box=box)
     try:
-        controller.configure(box, header, **overrides)          # before anything is written
+        config = controller.configure(box, header, **overrides)  # before anything is written
+        if opts.resident_sky_proposal == "ring-bank":
+            if config["n_max_samples"] < 2 or config["n_max_samples"] % 2:
+                raise ValueError("ring-bank needs an even n_max_samples >= 2")
+            if config.get("extrinsic_required"):
+                raise ValueError("ring-bank does not export extrinsic draws")
     except ValueError as exc:
         raise SystemExit("rift-run: %s" % exc)
     if opts.resident_backend != "none":
@@ -362,6 +374,8 @@ def first_start(opts, fence=None):
         engine["mode"] = "resident"
         engine["backend"] = opts.resident_backend
         engine["sky_proposal"] = opts.resident_sky_proposal
+        if opts.resident_sky_proposal == "ring-bank" and opts.resident_backend != "cupy-noloop-2dsky":
+            raise SystemExit("rift-run: ring-bank requires cupy-noloop-2dsky")
         engine["protocol_version"] = 1
         engine["ile_args"] = tokens
         given = resident_setting_opts(opts)
@@ -377,6 +391,9 @@ def first_start(opts, fence=None):
                                                                _normalize_tokens, unapplied_ile_options)
             try:
                 engine.update(engine_settings(opts.resident_backend, given))
+                if opts.resident_sky_proposal == "ring-bank":
+                    from RIFT.ledger.backends.cupy_noloop import validate_ring_bank
+                    validate_ring_bank(engine)
             except ValueError as exc:
                 raise SystemExit("rift-run: %s" % exc)
             if engine.get("precompute") == "heterodyne":

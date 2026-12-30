@@ -182,12 +182,53 @@ peak narrower than the grid spacing weights a draw by where its arrival time fal
 kept extrinsic draws cluster on grid times. `bandlimited` and `peak-local` remove that.
 The setting changes the rows.
 
-With the CuPy backend one engine of a host fits a version's sky proposal and the others wait
+With the network-2d CuPy backend one engine of a host fits a version's sky proposal and the others wait
 for its file (`PilotClaim` in `backends/_sky_proposal.py`). Engines of a second host that shares
 the run directory do not wait: they fit their own. Other known limits: a claim left by a killed
 engine whose pid was reused holds the others for 600 s, a point whose precompute takes longer than
 that makes the waiting engines fit too, and of three or more waiters more than one may then fit.
 All cost time only, since every engine fits the same proposal and the first file written is kept.
+
+### Ring bank (experimental)
+
+Select `--resident-backend cupy-noloop-2dsky --resident-sky-proposal ring-bank`.
+Use an even `n_max_samples` of at least two. The mode requires two detectors,
+explicit orbital phase, both quadrupole signs, modes through at most degree
+four and standard precompute. It supports fixed-budget tiled rows. Fused rows,
+adaptive stopping, shared sky fits and extrinsic export are incompatible.
+The time rule for measurement stays under `--resident-time-quadrature`.
+
+A worker keeps its CuPy context across leases. Every row builds its own
+proposal because the matched-filter peaks depend on the intrinsic point.
+The two quadrupole peaks set the centers of short arrival-time windows.
+For each physical delay pair, combine all mode correlations with the
+antenna factors around its ring. At fixed orientation the complex scalar
+a combines inverse distance and polarization. The Gaussian objective is
+
+    Re(conj(a) z) - (h |a|^2 + Re(k a^2)) / 4
+
+Here z is the sum of conjugate antenna and harmonic factors contracted
+with Q, h the Hermitian U norm and k the symmetric V contraction.
+Solve h a + conj(k a) = 2 z. Reject singular directions. The GPU keeps
+one winner per azimuth sector and inclination sign. Native time maxima
+guide local search. The configured time integral reranks the candidates.
+
+Keep three centers per sign. At each center, use an angular table for
+orbital phase and polarization and bounded local curvature estimates for
+the sky and inclination widths. Each side mixes these distributions with
+a uniform prior component. The correction uses the full mixture density
+within that side. Equal fresh counts give each hemisphere its original
+half of the prior. Only fresh draws evaluated by NoLoop enter the estimate.
+The pilot and fresh draws use separate random streams. A failed search
+fails the row. No candidate or fitted distribution crosses a row boundary.
+
+The shard field `ring_bank` records pilot evaluation counts, profile and
+search times, and two log contributions with their Kish effective counts.
+The log sum of the two contributions is the row log integral. The row
+`ntotal` counts fresh draws alone. The usual pooled Kish sigma is a
+diagnostic and can miss a poorly sampled weak side. Inspect both sides
+and repeat seeds before relying on branch odds. This path has no shared
+sky artifact.
 
 ### Fused integrator (opt-in)
 
