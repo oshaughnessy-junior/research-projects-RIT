@@ -296,6 +296,19 @@ def summarize(w, total):
     )
 
 
+def cosine_bins(c, w, n):
+    """Sixteen equal-width bins on [-1,1], normalized against all n draws."""
+    ix = np.clip(np.floor((c + 1.) * 8).astype(int), 0, 15)
+    result = []
+    for j in range(16):
+        values = w[ix == j]
+        if np.isfinite(values).any():
+            result.append(summarize(values, n))
+        else:
+            result.append(dict(count=len(values), lnL=None, ess=0.))
+    return result
+
+
 def integrate(backend, pk, seed, n, frame=None):
     """Return offset-free log integral, Kish ESS, tile time and row diagnostics."""
     if n < 2 or n % 2:
@@ -338,6 +351,7 @@ def integrate(backend, pk, seed, n, frame=None):
     u, v = np.meshgrid(np.arange(SIZE) * TAU / SIZE, np.arange(SIZE) * np.pi / SIZE)
     u, v = u.ravel(), v.ravel()
     sides = {}
+    cosines = []
     weights = []
     for sign, name in [(-1, "negative"), (1, "positive")]:
         components = []
@@ -358,7 +372,9 @@ def integrate(backend, pk, seed, n, frame=None):
         w = score(a, b, c, phi, psi) + corr
         sides[name] = summarize(w, n)
         weights.append(w)
-    total = summarize(np.concatenate(weights), n)
+        cosines.append(c)
+    all_w = np.concatenate(weights)
+    total = summarize(all_w, n)
     diag = dict(
         branches=sides,
         coincident_fallback=recovered,
@@ -368,5 +384,6 @@ def integrate(backend, pk, seed, n, frame=None):
         pilot_full=calls[0] - n,
     )
     if frame is not None:
-        diag.update(frame="J", cos_beta=float(frame[2, 2]))
+        diag.update(frame="J", cos_beta=float(frame[2, 2]),
+                    cos_theta_jn=cosine_bins(np.concatenate(cosines), all_w, n))
     return total["lnL"], total["ess"], t_like, diag

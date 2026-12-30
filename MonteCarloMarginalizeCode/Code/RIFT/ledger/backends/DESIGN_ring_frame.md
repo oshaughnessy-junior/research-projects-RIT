@@ -31,3 +31,11 @@ The regression compares both charts on a density proportional to
 cos(i) by c cos(beta). The positive hemisphere contributes
 0.5 + 0.2 cos(beta) to the total integral. The negative hemisphere
 contributes the remainder. This checks the sign convention and prior.
+
+J rows also retain sixteen equal bins of cos(thetaJN) from −1 to 1
+in `ring_bank.cos_theta_jn`. Each lnL includes the bin prior mass.
+Sum the contributions in linear space to recover the row. Multiply
+each contribution by sixteen for a bin-averaged conditional likelihood.
+A null lnL means zero sampled weight. Check the count and effective
+sample size before interpreting a quiet bin. These bins use only fresh
+draws and have correlated errors.

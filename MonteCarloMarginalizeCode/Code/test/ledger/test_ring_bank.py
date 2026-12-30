@@ -108,6 +108,13 @@ def test_distinct_rows_one_upload_each_and_prior_mass(monkeypatch, chart):
         assert b.count - before == n + info["pilot_full"] + info["pilot_native"]
         sides = info["branches"]
         assert info.get("frame", "L") == chart
+        if chart == "J":
+            bins = info["cos_theta_jn"]
+            assert sum(b["count"] for b in bins) == n
+            for group, label in [(bins[:8], "negative"), (bins[8:], "positive")]:
+                assert np.logaddexp.reduce([b["lnL"] for b in group]) == pytest.approx(sides[label]["lnL"])
+        else:
+            assert "cos_theta_jn" not in info
         shift = .2 * info.get("cos_beta", 1.)
         for name, mass in [("positive", .5+shift), ("negative", .5-shift)]:
             assert np.exp(sides[name]["lnL"] - point[0]) == pytest.approx(mass, abs=0.025)
@@ -188,3 +195,12 @@ def test_j_chart_against_lal():
         np.testing.assert_allclose(np.cos(ref), c, atol=1.e-12)
     with pytest.raises(ValueError):
         bank.j_frame([1.] * 8, 0.)
+
+
+def test_empty_cosine_bins_and_endpoints():
+    bins = bank.cosine_bins(np.array([-1., 0., .01, 1.]), np.array([0., -np.inf, -np.inf, -900.]), 4)
+    assert bins[0]["lnL"] == pytest.approx(-np.log(4.))
+    assert bins[8] == dict(count=2, lnL=None, ess=0.)
+    assert bins[1]["count"] == 0
+    assert bins[-1]["lnL"] == pytest.approx(-900.-np.log(4.))
+    json.dumps(bins, allow_nan=False)
