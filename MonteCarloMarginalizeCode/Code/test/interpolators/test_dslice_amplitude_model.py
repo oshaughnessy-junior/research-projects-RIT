@@ -272,7 +272,7 @@ def test_normalization_grid_refines_for_narrow_distance_peaks():
         g[:, :2], g[:, 2], 0.3 * np.ones(len(g)))
     assert m.report["dgrid_nodes"] > 256 and m.report["dgrid_check_nats"] <= 0.01, m.report
     for x0 in (-0.5, 0.0, 0.5):
-        dg = np.linspace(1.0, 2000.0, 40000)        # 0.05 Mpc; the peak is about 1 Mpc wide
+        dg = np.linspace(1.0, 2000.0, 40000)        # 0.05 Mpc; the peak is about 10 Mpc wide
         lnl = m.predict(np.column_stack([np.full(len(dg), x0), dg]))
         top = lnl.max()
         marg = top + np.log(_trapz(np.exp(lnl - top) * dg ** 2, dg))
