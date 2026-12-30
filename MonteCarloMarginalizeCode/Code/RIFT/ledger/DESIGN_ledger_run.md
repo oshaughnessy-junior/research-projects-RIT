@@ -255,9 +255,9 @@ costs effective samples and does not bias the row, which is why the nodes' weigh
 single precision; the densities are in double. It uses only the draw's own numbers, so a row keeps the same bits whatever rows
 share the call.
 
-The kernel costs about 0.19 s for 65536 draws on an RTX PRO 4000 Blackwell card, where the rest of
+The kernel costs about 0.14 s for 65536 draws on an RTX PRO 4000 Blackwell card, where the rest of
 a Simpson row takes 0.04 to 0.05 s and a band-limited one 1.5 s or more. With Simpson weights it therefore pays once
-it raises the effective samples per draw about fivefold. On synthetic signals with a fitted sky
+it raises the effective samples per draw more than about fourfold. On synthetic signals with a fitted sky
 proposal it raised them 21-fold at SNR 8 and by 360 or more at SNR 24 and 80. It needs more
 shared memory than a GPU block has at `l_max` 8, and refuses that.
 
@@ -269,9 +269,10 @@ The sky proposal's pilot uses the same proposal. Each pilot draw takes its sky f
 Its weight is the likelihood times both prior-to-proposal ratios, so the fit still targets the
 sky posterior. The orientations come from the kernel's generator, keyed by the pilot point's own
 seed. `fit_settings` in the proposal file names `angle_proposal` when the option is on, and
-a run refuses a file whose setting differs from its own. At the kernel cost above, the default
-pilot (8 points, 2 stages, 262144 draws each) takes about 12 s longer once per proposal; that figure
-is scaled from the row timing, not measured.
+a run refuses a file whose setting differs from its own. The default pilot (8 points, 2 stages,
+262144 draws each) takes about 27 s per proposal in place of 7 s, on an RTX PRO 4000 Blackwell.
+On GW150914 its second stage then has tens of thousands of effective samples per point in place
+of tens, so fewer pilot draws should do.
 
 ### Heterodyned precompute (experimental)
 
