@@ -84,8 +84,10 @@ class Row(CupyNoLoop2DSkyBackend):
         return np.stack([z - 1, z], axis=-1) if return_lnLt else z
 
 
-def test_distinct_rows_one_upload_each_and_prior_mass(monkeypatch):
-    def initial(backend, packed, seed):
+@pytest.mark.parametrize("chart", ["L", "J"])
+def test_distinct_rows_one_upload_each_and_prior_mass(monkeypatch, chart):
+    def initial(backend, packed, seed, frame):
+        assert (frame is None) == (chart == "L")
         x = np.zeros((2, 16, 5))
         x[..., 1] = np.arange(16) * 2 * np.pi / 16
         x[..., 2] = 0.5
@@ -93,23 +95,28 @@ def test_distinct_rows_one_upload_each_and_prior_mass(monkeypatch):
 
     monkeypatch.setattr(bank, "bank", initial)
     b = Row()
+    b._event_cfg["reference_freq"] = 20.
+    b._meta["ring_frame"] = chart
     n = 80000
     for i in range(2):
         before = b.count
-        row = b.integrate_point([i], (1, 0, i), 31 + i, n)
+        point = [50+i, 12., .8, -.3, -.2, .3, .2, -.1]
+        row = b.integrate_point(point, (1, 0, i), 31 + i, n)
         assert row["status"] == "OK"
         info = row["ring_bank"]
         assert row["ntotal"] == n and info["pilot_full"] > 0 and info["pilot_native"] > 0
         assert b.count - before == n + info["pilot_full"] + info["pilot_native"]
         sides = info["branches"]
-        for name, mass in [("positive", 0.7), ("negative", 0.3)]:
-            assert np.exp(sides[name]["lnL"] - i) == pytest.approx(mass, abs=0.025)
+        assert info.get("frame", "L") == chart
+        shift = .2 * info.get("cos_beta", 1.)
+        for name, mass in [("positive", .5+shift), ("negative", .5-shift)]:
+            assert np.exp(sides[name]["lnL"] - point[0]) == pytest.approx(mass, abs=0.025)
             assert sides[name]["count"] == n // 2
         assert np.logaddexp(*(s["lnL"] for s in sides.values())) == pytest.approx(row["lnL"])
         assert row["sigma"] ** 2 == pytest.approx(1 / row["effsamp"] - 1 / n)
         json.dumps(row, allow_nan=False)
-    assert b.uploads == [0, 1]
-    assert b.integrate_point([0], (1, 0, 0), 31, 13)["status"] == "FAILED"
+    assert b.uploads == [50, 51]
+    assert b.integrate_point(point, (1, 0, 0), 31, 13)["status"] == "FAILED"
 
 
 def test_restart_proposal(tmp_path, monkeypatch):
@@ -163,3 +170,21 @@ def test_inconsistent_ifo_peaks_recenter():
     x, recovered = bank.bank(backend, pk, 42)
     assert recovered and x.shape == (2, 16, 5)
     assert np.all(abs(x[..., 0]) <= 1)
+
+
+def test_j_chart_against_lal():
+    lal = pytest.importorskip("lalsimulation")
+    rng = np.random.default_rng(231)
+    for m1, m2, spins in [(50., 18., [.6, -.4, .2, .1, .3, -.5]),
+                          (90., 5., [.04, .1, -.96, .1, .3, .1]),
+                          (32., 21., [0., 0., .4, 0., 0., -.2])]:
+        frame = bank.j_frame([m1, m2, *spins], 20.)
+        np.testing.assert_allclose(frame.T @ frame, np.eye(3), atol=1.e-13)
+        assert np.linalg.det(frame) == pytest.approx(1.)
+        c = rng.uniform(-1., 1., 300)
+        inc, phase = bank.waveform_angles(c, rng.uniform(0., 2*np.pi, len(c)), frame)
+        ref = [lal.SimInspiralTransformPrecessingWvf2PE(i, *spins, m1, m2, 20., p)[0]
+               for i, p in zip(inc, phase)]
+        np.testing.assert_allclose(np.cos(ref), c, atol=1.e-12)
+    with pytest.raises(ValueError):
+        bank.j_frame([1.] * 8, 0.)

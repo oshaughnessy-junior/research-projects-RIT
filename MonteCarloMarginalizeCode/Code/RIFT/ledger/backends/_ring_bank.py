@@ -45,7 +45,39 @@ def coincident(left, right, epoch_difference, dt, travel):
     return pair
 
 
-def bank(backend, pk, seed):
+def j_frame(point, frequency):
+    """Return a proper rotation with J as its third column in the (incl, phiref) chart."""
+    from lalsimulation import SimInspiralTransformPrecessingWvf2PE
+
+    if len(point) != 8 or not np.isfinite(frequency) or frequency <= 0:
+        raise ValueError("J proposal needs masses, Cartesian spins and positive reference frequency")
+    m1, m2, *spins = map(float, point)
+    # Inverse LAL transform takes solar masses. Probe the three chart axes
+    # to avoid duplicating LAL's orbital angular momentum and phase conventions.
+    def projection(i, p):
+        return np.cos(SimInspiralTransformPrecessingWvf2PE(i, *spins, m1, m2, frequency, p)[0])
+
+    h = np.pi / 2
+    z = np.array([projection(h, 0.), projection(h, h), projection(0., 0.)])
+    norm = np.linalg.norm(z)
+    if not np.isfinite(norm) or abs(norm - 1.) > 1.e-8:
+        raise ValueError("undefined J axis")
+    z /= norm
+    # Shortest rotation from the north pole, with a second chart near the south pole.
+    pole = np.array([0., 0., 1. if z[2] >= 0 else -1.])
+    x = np.array([1., 0., 0.]) - z[0] * (z + pole) / (1. + abs(z[2]))
+    return np.column_stack((x, np.cross(z, x), z))
+
+
+def waveform_angles(c, phi, frame):
+    if frame is None:
+        return np.arccos(c), phi
+    r = np.sqrt(np.maximum(0., 1. - c*c))
+    x, y, z = frame @ np.array([r*np.cos(phi), r*np.sin(phi), c])
+    return np.arccos(np.clip(z, -1., 1.)), np.arctan2(y, x) % TAU
+
+
+def bank(backend, pk, seed, frame=None):
     """Use the local peak in each IFO to propose arrival-time pairs."""
     import lalsimulation as ls
     from lal import C_SI
@@ -59,7 +91,7 @@ def bank(backend, pk, seed):
     dt = backend._q_delta_t or backend._deltaT
     ci, phi = np.meshgrid(np.arange(1, 16, 2) / 16, (np.arange(16) + rng.random()) * TAU / 16)
     ci, phi = ci.ravel(), phi.ravel()
-    incl = np.arccos(np.r_[-ci, ci])
+    incl, phase = waveform_angles(np.r_[-ci, ci], np.tile(phi, 2), frame)
     rows, times, power = [], [], []
     for d in dets:
         q, u, v, t, lm = pk[d]
@@ -69,7 +101,7 @@ def bank(backend, pk, seed):
         idx = [lm.index((2, m)) for m in (-2, 2)]
         power.append(np.sum(abs(q[:, idx]) ** 2, axis=1))
         j = int(np.argmax(power[-1]))
-        y = SphericalHarmonicsVectorized(np.asarray(lm), incl, -np.tile(phi, 2), xpy=np, l_max=4)
+        y = SphericalHarmonicsVectorized(np.asarray(lm), incl, -phase, xpy=np, l_max=4)
         times.append((t, j))
         rows.append((q, u, v, y))
     (t, i), (s, j) = times
@@ -264,12 +296,12 @@ def summarize(w, total):
     )
 
 
-def integrate(backend, pk, seed, n):
+def integrate(backend, pk, seed, n, frame=None):
     """Return offset-free log integral, Kish ESS, tile time and row diagnostics."""
     if n < 2 or n % 2:
         raise ValueError("ring-bank needs an even number of fresh draws >= 2")
     start = monotonic()
-    initial, recovered = bank(backend, pk, seed)
+    initial, recovered = bank(backend, pk, seed, frame)
     profile_time = monotonic() - start
     cp = backend._cp
     uploaded = backend._upload_packed_once(pk)
@@ -281,7 +313,8 @@ def integrate(backend, pk, seed, n):
     def score(ct, az, ci, phi, psi, native=False):
         nonlocal t_like
         ra, dec = network_to_equatorial(np.arccos(ct), az, backend._R_net, backend._gmst)
-        args = ra, dec, phi, np.arccos(ci), psi
+        inc, phase = waveform_angles(ci, phi, frame)
+        args = ra, dec, phase, inc, psi
         out = []
         tick = monotonic()
         for j in range(0, len(phi), tile):
@@ -334,4 +367,6 @@ def integrate(backend, pk, seed, n):
         pilot_native=calls[1],
         pilot_full=calls[0] - n,
     )
+    if frame is not None:
+        diag.update(frame="J", cos_beta=float(frame[2, 2]))
     return total["lnL"], total["ess"], t_like, diag

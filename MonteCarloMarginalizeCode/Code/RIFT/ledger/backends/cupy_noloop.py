@@ -565,6 +565,10 @@ class CupyNoLoop2DSkyBackend(ResidentBackend):
         # Every setting that changes the proposal or a row comes from the run record (meta is
         # engine.json as resident.py loads it), never from the environment.
         self._sky_proposal_mode = str(self._meta.get("sky_proposal") or "network-2d").strip().lower()
+        if self._meta.get("ring_frame", "L") not in ("L", "J") or (
+            "ring_frame" in self._meta and self._sky_proposal_mode != "ring-bank"
+        ):
+            raise ValueError("ring_frame requires ring-bank and L or J")
         if self._sky_proposal_mode not in ("network-2d", "none", "ring-bank"):
             raise ValueError(f"Unsupported sky_proposal mode {self._sky_proposal_mode!r}")
         self._b_tile = cupy_settings(self._meta)["cupy_tile"]
@@ -1492,10 +1496,13 @@ class CupyNoLoop2DSkyBackend(ResidentBackend):
         extr = None
         ring_info = None
         if self._sky_proposal_mode == "ring-bank":
-            from ._ring_bank import integrate
+            from ._ring_bank import integrate, j_frame
 
             try:
-                log_integral, neff_val, t_like, ring_info = integrate(self, packed, key_seed, n_tot)
+                frame = None
+                if self._meta.get("ring_frame", "L") == "J":
+                    frame = j_frame(point_row, self._event_cfg["reference_freq"])
+                log_integral, neff_val, t_like, ring_info = integrate(self, packed, key_seed, n_tot, frame)
             except ValueError as exc:
                 return _failed_row(point_row, n_tot, t_pre=t_pre, t_int=time.monotonic() - t0, err=str(exc))
             sigma_val = math.sqrt(max(0.0, 1.0 / neff_val - 1.0 / n_tot))
