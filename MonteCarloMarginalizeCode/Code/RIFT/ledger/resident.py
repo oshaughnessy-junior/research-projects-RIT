@@ -508,6 +508,9 @@ def _run_oneshot(opts, trailing: list[str]) -> int:
 
 def main(argv: list[str] | None = None) -> int:
     opts, trailing = _parse_args(list(sys.argv[1:] if argv is None else argv))
+    # As in engine.py, the ILE driver and the precompute pool: no row uses gwsignal, and importing it loads
+    # pyseobnr, which took 85 s of numba compilation in a job with an empty home directory (2026-12-30).
+    os.environ.setdefault("RIFT_NO_GWSIGNAL", "True")
     if opts.oneshot:
         return _run_oneshot(opts, trailing)
     return _run_persistent(opts, trailing)
