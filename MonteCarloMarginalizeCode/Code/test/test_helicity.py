@@ -30,6 +30,9 @@ def test_precompute_uses_waveform_epoch_not_rholm_epoch(monkeypatch):
     data = SimpleNamespace(epoch=100.0, deltaF=.25)
     params = SimpleNamespace(fmin=20., deltaF=.25, deltaT=.25,
                              phi=.2, theta=.4)
+    params.copy = lambda: SimpleNamespace(fmin=params.fmin, deltaF=params.deltaF,
+                                          deltaT=params.deltaT, phi=params.phi,
+                                          theta=params.theta)
     monkeypatch.setattr(helicity, "_project", lambda bank, sign: bank)
     monkeypatch.setattr(helicity.fl, "ComputeArrivalTimeAtDetector",
                         lambda det, phi, theta, event_time: event_time + 3.0)
