@@ -6,10 +6,13 @@ waveform call, and for precessing IMRPhenomXPHM not the waveform call either.  C
 """
 from __future__ import annotations
 
+import ctypes
 import os
 import pickle
+import shutil
 import subprocess
 import sys
+import tempfile
 from pathlib import Path
 
 import numpy as np
@@ -63,12 +66,31 @@ CASES = {
 }
 
 
-def _split_worker(xp=np, fft=scipy.fft):
+class HostKernels:
+    """cuda_lean_row.cu built by the host's C compiler."""
+
+    def __init__(self):
+        cc = shutil.which("cc") or shutil.which("gcc") or shutil.which("clang")
+        if cc is None:
+            pytest.skip("no C compiler")
+        src = Path(lean.__file__).resolve().parents[2] / lean.KERNEL_FILE
+        with tempfile.TemporaryDirectory() as d:
+            subprocess.run([cc, "-x", "c", "-O2", "-shared", "-fPIC", "-DLEAN_HOST", str(src), "-o", d + "/k.so", "-lm"], check=True)
+            self._lib = ctypes.CDLL(d + "/k.so")
+
+    def run(self, name, _total, *args):
+        fn = getattr(self._lib, name)
+        fn.restype = None
+        assert all(isinstance(a, np.int32) or a.flags.c_contiguous for a in args)
+        fn(*[ctypes.c_int(int(a)) if isinstance(a, np.int32) else ctypes.c_void_p(a.ctypes.data) for a in args])
+
+
+def _split_worker(xp=np, fft=scipy.fft, kernels=None):
     """The "lean-gpu" row on ``xp``: the pool's half, sent through pickle, and the engine's half."""
     def send(x):
         return pickle.loads(pickle.dumps(x))
 
-    rows = lean.DeviceRows(xp, fft, lambda args: send(lean.event_state(args)))
+    rows = lean.DeviceRows(xp, fft, kernels or HostKernels(), lambda args: send(lean.event_state(args)))
 
     def run(args):
         packed, t = rows.finish(send(lean.device_worker(args)))
@@ -176,9 +198,9 @@ def test_a_device_failure_is_not_a_failed_point(workers, monkeypatch):
         return fail
 
     args = (PRECESSING, dict(approx="IMRPhenomXPHM", extra_waveform_kwargs=L_FRAME))
-    monkeypatch.setattr(lean, "precompute_arrays", broken(ValueError))
+    monkeypatch.setattr(lean.DeviceRows, "_arrays", broken(ValueError))
     assert "lost" in _split_worker()(args)[0]["_error"]
-    monkeypatch.setattr(lean, "precompute_arrays", broken(DeviceError))
+    monkeypatch.setattr(lean.DeviceRows, "_arrays", broken(DeviceError))
     with pytest.raises(DeviceError):
         _split_worker()(args)
 
@@ -193,7 +215,7 @@ def test_lean_gpu_on_the_gpu(workers, case, monkeypatch):
     row, approx, over = CASES[case]
     over = dict(over, approx=approx)
     monkeypatch.setattr(cpre, "_W_FMAX", over.pop("fmax", FMAX))
-    a, b = workers[0]((row, over))[0], _split_worker(cupy, cupyx.scipy.fft)((row, over))[0]
+    a, b = workers[0]((row, over))[0], _split_worker(cupy, cupyx.scipy.fft, lean.CudaKernels(cupy))((row, over))[0]
     err = _worst_relative_error(a, b)
     print("%s relative error %.2e" % (case, err))
     assert err < TOL and [a[d][3:] for d in a] == [b[d][3:] for d in a]

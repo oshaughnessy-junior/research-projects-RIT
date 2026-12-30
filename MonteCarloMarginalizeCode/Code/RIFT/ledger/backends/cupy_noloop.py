@@ -655,7 +655,8 @@ class CupyNoLoop2DSkyBackend(ResidentBackend):
             from . import lean_precompute
 
             self._device_rows = lean_precompute.DeviceRows(
-                cp, cupyx.scipy.fft, lambda args: self._pool.call(lean_precompute.event_state, args))
+                cp, cupyx.scipy.fft, lean_precompute.CudaKernels(cp),
+                lambda args: self._pool.call(lean_precompute.event_state, args))
         self._fl = fl
         self._ref_dist_si = float(fl.distMpcRef) * 1e6 * float(lal.PC_SI)
         self._tvals_cp = fl.marginalization_time_grid(
