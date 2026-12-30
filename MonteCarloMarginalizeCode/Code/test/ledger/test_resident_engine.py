@@ -774,6 +774,17 @@ def test_verify_rejects_silent_engine_backend_swap(tmp_path):
     assert v.returncode == 1
 
 
+def test_engine_does_not_import_gwsignal():
+    """Protects: the start-up time.  gwsignal loads pyseobnr, which no ledger row uses."""
+    code = ("import sys, RIFT.ledger.resident as r; r._run_persistent = r._run_oneshot = lambda *a: 0;"
+            "r.main(['--run-dir', '.', '--backend', 'fake', '--ipc-r', '0', '--ipc-w', '1']);"
+            "import RIFT.likelihood.factored_likelihood as fl; print('RESULT', fl.has_GWS, 'RIFT.physics.GWSignal' in sys.modules)")
+    env = _env()
+    env.pop("RIFT_NO_GWSIGNAL", None)
+    out = subprocess.run([sys.executable, "-c", code], env=env, capture_output=True, text=True, timeout=300)
+    assert "RESULT False False" in out.stdout, out.stdout + out.stderr
+
+
 def test_default_rift_run_unchanged(tmp_path):
     """Default rift-run (omitted or --resident-backend none) writes legacy engine.json unchanged."""
     fake_cmd = f"{sys.executable} -B {os.path.join(HERE, 'fake_engine.py')} {{lease}} {{keys}} {{shard}}"
