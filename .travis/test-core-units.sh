@@ -168,6 +168,7 @@ CORE_UNITS=(
   "$C/test/ledger/test_lean_precompute.py 18 0"
   "$C/test/ledger/test_ledger_adaptive_proposals.py 17 0"
   "$C/test/ledger/test_ledger_eccentric.py 18 0"
+  "$C/test/ledger/test_ledger_inplane.py 11 0"
   "$C/test/ledger/test_ledger_osg_extr_tides.py 10 0"
   "$C/test/ledger/test_ledger_ospool.py 11 0"
   # -- ledger runs (RIFT/ledger, bin/rift-run): the controller driven end to end with a

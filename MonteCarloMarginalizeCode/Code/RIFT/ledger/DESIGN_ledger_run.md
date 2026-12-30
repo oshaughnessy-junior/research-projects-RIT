@@ -57,6 +57,35 @@ no eccentricity draw falls outside support, `p(e) / q(e) <= 1 / w_prior` everywh
 carries the exact `ln p(e) - ln q(e)` term; `ln_psi` and `own_tail` include each version's eccentricity
 density. Draws are deterministic and index-addressable via exact inverse CDF (no SVD).
 
+### Loud precessing signals: `inplane_block` "adaptive" (experimental, opt-in)
+
+Drawing the in-plane spins from the prior caps the frozen round's efficiency when the data
+constrain them. The posterior can also have a narrow ridge at large in-plane spin, which rare
+single draws then hit with a large weight. With `--set inplane_block=adaptive` the four Cartesian
+in-plane components join block A, and the run learns in three stages (`inplane.py`):
+
+| Versions | Proposal |
+|---|---|
+| 1 to `climb_after` (4) | as above, with the in-plane spins from the prior |
+| one `climb` version | no density. 15 CMA-ES climbs of ln L from the best rows, 32 generations of 12 points each. The primary in-plane spin is pinned at 0.15 to 0.85 of `chi_max` for 20 generations and then released. Its plan grows one generation at a time, and `ln_pq` is -inf |
+| later versions | 25% the block-A mixture times the in-plane prior, 60% Gaussians fitted to a particle cloud of a fit to ln L, 15% Student-t components where ln L is largest |
+
+The climb is the transverse-spin seed climb of `util_TransverseSeedClimb.py`, with ledger rows as its
+objective. Its rows train the ln L fit and never enter ψ, a weight or the estimate. The fit (three
+small networks) only shapes a normalized density, so its errors cost efficiency.
+
+A proposal that misses a region reports a good n_eff, because no draw lands there. The freeze
+therefore needs, besides the tail index of the pooled weights and of the newest version's own
+rows, that no known row would hold 25% of a round of `frozen_per_stream` draws under the new
+proposal. The climb's rows count in that check. The fit adds a component at up to four rows that
+come near the limit.
+
+**Limits.** A narrow peak that no ridge connects to the main mode is not found: in a test
+world of that kind the climbs, and the default scheme, both missed it. For precessing priors
+without tides or eccentricity only. Each shaped fit takes one to three minutes of one core.
+Use `block_a_coords=mu` with it. `verify` refits the networks, so it needs the same
+scikit-learn version as well as the same CPU model.
+
 | Stage | Rule |
 |---|---|
 | Version 1 | block A and block B from the prior |
