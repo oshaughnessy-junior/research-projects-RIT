@@ -591,7 +591,7 @@ def tick(run, engines=1, defer=(), busy=(), min_lease_rows=1, hold=False):
         return dict(action="wait", ledger=stat, missing=0)
     if cur["kind"] == "climb":
         past = cur["prop"].past(cur["plan"], cur["lnl"], cfg["n_streams"])
-        if len(past) < cur["prop"].generations:
+        if cur["prop"].climbing(past).any():
             per = cur["prop"].per_stream(cfg["n_streams"])
             run.write_plan(v, per * len(past), per * (len(past) + 1), cur["prop"].rows(cfg["n_streams"], past))
             run.set_head(**dict(head, per_stream=per * (len(past) + 1)))

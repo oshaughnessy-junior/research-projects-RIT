@@ -67,7 +67,7 @@ in-plane components join block A, and the run learns in three stages (`inplane.p
 | Versions | Proposal |
 |---|---|
 | 1 to `climb_after` (4) | as above, with the in-plane spins from the prior |
-| one `climb` version | no density. 15 CMA-ES climbs of ln L from the best rows, 32 generations of 12 points each. The primary in-plane spin is pinned at 0.15 to 0.85 of `chi_max` for 20 generations and then released. Its plan grows one generation at a time, and `ln_pq` is -inf |
+| one `climb` version | no density. Up to 15 CMA-ES climbs of ln L from the best rows, 12 points a generation. The primary in-plane spin is pinned at 0.15 to 0.85 of `chi_max` for 20 generations and then released. After 32 generations a climb goes on while it gains 0.5 in 8 generations, to at most 120. Its plan grows one generation at a time, and `ln_pq` is -inf |
 | later versions | 25% the block-A mixture times the in-plane prior, 60% Gaussians fitted to a particle cloud of a fit to ln L, 15% Student-t components where ln L is largest |
 
 The climb is the transverse-spin seed climb of `util_TransverseSeedClimb.py`, with ledger rows as its
@@ -77,7 +77,7 @@ small networks) only shapes a normalized density, so its errors cost efficiency.
 A proposal that misses a region reports a good n_eff, because no draw lands there. The freeze
 therefore needs, besides the tail index of the pooled weights and of the newest version's own
 rows, that no known row would hold 25% of a round of `frozen_per_stream` draws under the new
-proposal. The climb's rows count in that check. The fit adds a component at up to four rows that
+proposal. The climb's rows count in that check. The fit adds a component at up to twelve rows that
 come near the limit.
 
 **Limits.** A narrow peak that no ridge connects to the main mode is not found: in a test

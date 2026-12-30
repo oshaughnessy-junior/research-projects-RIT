@@ -32,7 +32,10 @@ FOLD = np.array([1.0, -1.0] + [1.0] * 6)
 PINS = (0.15, 0.35, 0.55, 0.70, 0.85)        # of chi_max: the ladder in the primary in-plane spin
 STARTS_PER_PIN = 3                           # apart by START_APART in the primary in-plane azimuth
 START_APART = 1.0
-POP, GEN_PINNED, GEN_FREE = 12, 20, 12
+POP, GEN_PINNED, GEN_FREE, GEN_MAX = 12, 20, 12, 120
+STALL_GENS, STALL_GAIN = 8, 0.5              # a free climb that gains less than this over so many generations stops
+STALL_BEHIND = 25.0                          # and so does one this far below the best climb
+MAX_ADDED = 12                               # components a fit may add on rows the cloud has missed
 W_BROAD, W_LOCAL = 0.25, 0.15                # mixture weights of a shaped proposal; the rest is the cloud's
 COVER_MAX = 0.25                             # largest share of one round that a known row may hold
 FIT_RANGE = 150.0                            # rows this far below the largest ln L leave the ln L fit
@@ -232,7 +235,19 @@ class ClimbPlan:
         self.box, self.starts, self.pins = box, np.asarray(starts, dtype=float), [float(p) for p in pins]
         self.scale, self.seed = np.asarray(scale, dtype=float), int(seed)
 
-    generations = GEN_PINNED + GEN_FREE
+    def climbing(self, past):
+        """Which climbs take part in the next generation.  All do until GEN_FREE generations after the pin is
+        released; then a climb goes on while it gains.  A climb that has stopped has nan rows and stays stopped."""
+        n = len(self.starts)
+        if len(past) < GEN_PINNED + GEN_FREE:
+            return np.ones(n, dtype=bool)
+        if len(past) >= GEN_MAX:
+            return np.zeros(n, dtype=bool)
+        y = np.array([p[1].reshape(n, POP).max(axis=1) for p in past])           # generation, climb
+        top = np.maximum.accumulate(y, axis=0)
+        ran = np.isfinite(past[-1][0].reshape(n, POP, DIM)[:, 0, 0])
+        with np.errstate(invalid="ignore"):
+            return ran & (top[-1] - top[-1 - STALL_GENS] > STALL_GAIN) & (top[-1] > top[-1].max() - STALL_BEHIND)
 
     def per_stream(self, n_streams):
         """Draws per stream of one generation."""
@@ -246,8 +261,11 @@ class ClimbPlan:
 
     def points(self, past):
         """The next generation, rows of block A.  `past`: (a, ln L) of each earlier one, ln L -inf where failed."""
-        out = []
+        out, climbing = [], self.climbing(past)
         for k, (x0, pin) in enumerate(zip(self.starts, self.pins)):
+            if not climbing[k]:
+                out.append(np.full((POP, DIM), np.nan))
+                continue
             cma = _Cma(x0, self.scale, [i for i in range(DIM) if i != 4])
             best = (-np.inf, x0)
             for g, (a, y) in enumerate(past):
@@ -316,7 +334,7 @@ def plan_climb(a, ln_l, box, seed):
     if not starts:
         raise ValueError("no row of the learning versions can start a climb")
     return (ClimbPlan(box, starts, pins, scale, seed),
-            dict(stage="climb", climbs=len(starts), generations=ClimbPlan.generations, lnL_start=float(ln_l.max())))
+            dict(stage="climb", climbs=len(starts), lnL_start=float(ln_l.max())))
 
 
 # ---- the shaped proposal ---------------------------------------------------------
@@ -463,7 +481,7 @@ def shaped_version(a, ln_l, learn, ln_psi, n_draws, props, box, seed, coords, n_
                                np.concatenate([np.zeros(len(w)), np.full(k, LOCAL_DF)]), seed)
 
     prop, added = build(centres), 0
-    for _ in range(4):                                        # a component on each region the cloud has missed
+    for _ in range(MAX_ADDED):                                # a component on each region the cloud has missed
         share = coverage(a, ln_pl, prop, ln_z, n_round)
         j = int(np.argmax(share))
         if share[j] <= 0.5 * COVER_MAX:

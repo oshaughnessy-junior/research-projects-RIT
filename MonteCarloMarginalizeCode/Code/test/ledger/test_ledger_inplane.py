@@ -88,7 +88,8 @@ def test_climb_finds_a_peak_and_resumes_from_its_records():
     plan, info = inplane.plan_climb(a, _peak(a), box, 77)
     assert info["climbs"] == len(plan.starts) >= 5
     past, whole = [], []
-    for g in range(plan.generations):
+    while plan.climbing(past).any():
+        g = len(past)
         pl = plan.rows(4, past)
         assert pl["index"].min() == g * plan.per_stream(4) and np.all(pl["ln_pq"] == -np.inf)
         lnl = np.full(len(pl["ok"]), np.nan)
@@ -98,7 +99,10 @@ def test_climb_finds_a_peak_and_resumes_from_its_records():
         shuffled = np.lexsort((joined["index"], joined["stream"]))           # as Run.plan returns it
         past = plan.past({k: v[shuffled] for k, v in joined.items()}, np.concatenate([w[1] for w in whole])[shuffled], 4)
         assert len(past) == g + 1
-    assert max(y.max() for _, y in past) > 4.5
+    assert max(y.max() for _, y in past) > 4.9
+    assert inplane.GEN_PINNED + inplane.GEN_FREE <= len(past) < inplane.GEN_MAX
+    stopped = [~np.isfinite(p[0].reshape(-1, inplane.POP, 8)[:, 0, 0]) for p in past]
+    assert not stopped[0].any() and all((b >= a).all() for a, b in zip(stopped, stopped[1:]))      # none comes back
     pinned = inplane.to_chart(past[3][0])[:, 4]
     np.testing.assert_allclose(pinned, np.repeat(plan.pins, inplane.POP), atol=1e-9)
     again = proposal.proposal_from_json(json.loads(json.dumps(plan.to_json())), box)
@@ -149,7 +153,8 @@ def test_configuration():
 def test_run_certifies_a_known_answer(tmp_path, monkeypatch):
     """The whole controller loop on a Gaussian in x, with ln Z known; then `verify` rebuilds every fit."""
     monkeypatch.setattr(inplane, "GEN_PINNED", 6)
-    monkeypatch.setattr(inplane.ClimbPlan, "generations", 10)
+    monkeypatch.setattr(inplane, "GEN_FREE", 4)
+    monkeypatch.setattr(inplane, "GEN_MAX", 14)
     monkeypatch.setattr(inplane, "CLOUD", 2500)
     monkeypatch.setattr(inplane, "NETS", 1)
     box, sd = _box(), np.array([0.02, 0.06, 0.06, 0.2, 0.15, 0.15, 0.3, 0.3])
