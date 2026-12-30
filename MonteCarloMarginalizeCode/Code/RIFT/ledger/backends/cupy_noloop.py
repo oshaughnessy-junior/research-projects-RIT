@@ -327,6 +327,20 @@ class _PVec:
     """Lightweight extrinsic sample container expected by factored_likelihood."""
 
 
+def validate_ring_bank(settings):
+    """Reject incompatible run-level settings before allocating workers."""
+    from ._sky_proposal import PILOT_DEFAULTS
+
+    if any(settings.get(k, default) != default for k, default in PILOT_DEFAULTS.items()):
+        raise ValueError("ring-bank does not use network-2d pilot settings")
+    if settings.get("precompute") is not None:
+        raise ValueError("ring-bank requires standard mode precompute")
+    if (settings.get("integrator") or settings.get("extrinsic_draws") or
+            settings.get("target_sigma") or settings.get("sky_refit","once")!="once" or
+            settings.get("sky_proposal_dict") is not None or settings.get("sky_proposal_file")):
+        raise ValueError("ring-bank requires fixed-budget tiled rows without sky files, refits or extrinsic export")
+
+
 def _failed_row(
     point_row: Sequence[float],
     ntotal: int,
@@ -563,7 +577,11 @@ class CupyNoLoop2DSkyBackend(ResidentBackend):
         # Every setting that changes the proposal or a row comes from the run record (meta is
         # engine.json as resident.py loads it), never from the environment.
         self._sky_proposal_mode = str(self._meta.get("sky_proposal") or "network-2d").strip().lower()
-        if self._sky_proposal_mode not in ("network-2d", "none"):
+        if self._meta.get("ring_frame", "L") not in ("L", "J") or (
+            "ring_frame" in self._meta and self._sky_proposal_mode != "ring-bank"
+        ):
+            raise ValueError("ring_frame requires ring-bank and L or J")
+        if self._sky_proposal_mode not in ("network-2d", "none", "ring-bank"):
             raise ValueError(f"Unsupported sky_proposal mode {self._sky_proposal_mode!r}")
         self._b_tile = cupy_settings(self._meta)["cupy_tile"]
         self._sky_refit = cupy_settings(self._meta)["sky_refit"]
@@ -609,13 +627,20 @@ class CupyNoLoop2DSkyBackend(ResidentBackend):
 
         self._gmst = float(lal.GreenwichMeanSiderealTime(self._tref))
         self._R_net = None
-        if self._sky_proposal_mode == "network-2d" and len(self._detectors) >= 2:
+        if self._sky_proposal_mode == "ring-bank":
+            validate_ring_bank(self._meta)
+            if len(self._detectors) != 2 or self._phase_marginalization or int(self._event_cfg["l_max"]) > 4:
+                raise ValueError("ring-bank requires two detectors, explicit phase and l_max <= 4")
+        if self._sky_proposal_mode in ("network-2d", "ring-bank") and len(self._detectors) >= 2:
             loc1 = np.asarray(lalsim.DetectorPrefixToLALDetector(self._detectors[0]).location, dtype=np.float64)
             loc2 = np.asarray(lalsim.DetectorPrefixToLALDetector(self._detectors[1]).location, dtype=np.float64)
             try:
                 self._R_net = build_network_frame(loc1, loc2)
             except ValueError:
                 self._R_net = None
+
+        if self._sky_proposal_mode == "ring-bank" and self._R_net is None:
+            raise ValueError("ring-bank requires a nonzero detector baseline")
 
         # Spawn CPU precompute workers BEFORE touching CuPy / CUDA.
         n_workers = self._meta.get("precompute_workers")
@@ -1494,7 +1519,19 @@ class CupyNoLoop2DSkyBackend(ResidentBackend):
 
         t0 = time.monotonic()
         extr = None
-        if self._sky_proposal_mode == "none":
+        ring_info = None
+        if self._sky_proposal_mode == "ring-bank":
+            from ._ring_bank import integrate, j_frame
+
+            try:
+                frame = None
+                if self._meta.get("ring_frame", "L") == "J":
+                    frame = j_frame(point_row, self._event_cfg["reference_freq"])
+                log_integral, neff_val, t_like, ring_info = integrate(self, packed, key_seed, n_tot, frame)
+            except ValueError as exc:
+                return _failed_row(point_row, n_tot, t_pre=t_pre, t_int=time.monotonic() - t0, err=str(exc))
+            sigma_val = math.sqrt(max(0.0, 1.0 / neff_val - 1.0 / n_tot))
+        elif self._sky_proposal_mode == "none":
             lnZ_raw, sigma_val, neff_val, t_like = self._integrate_av_tiled(packed, key_seed, n_tot)
         else:
             ref = self._target_reference(int(key[0]))
@@ -1527,7 +1564,8 @@ class CupyNoLoop2DSkyBackend(ResidentBackend):
         if self._fused is not None:                 # the clock above also holds the wait for precompute
             t_int = float(t_like + ((extr or {}).get("t_s") or 0.0))
 
-        lnZ_val = float(lnZ_raw) - float(self._event_cfg["manual_logarithm_offset"])
+        lnZ_val = (log_integral if ring_info is not None else
+                   float(lnZ_raw) - float(self._event_cfg["manual_logarithm_offset"]))
         if not (np.isfinite(lnZ_val) and np.isfinite(sigma_val) and np.isfinite(neff_val)):
             return _failed_row(point_row, n_tot, t_pre=t_pre, t_int=t_int, t_like=t_like, err="non-finite integral result")
 
@@ -1548,6 +1586,8 @@ class CupyNoLoop2DSkyBackend(ResidentBackend):
             "t_int": t_int,
             "t_like": float(t_like),
         }
+        if ring_info is not None:
+            out["ring_bank"] = ring_info
         row_key = tuple(float(x) for x in point_row)
         route = self._routes.pop(row_key, None)
         ref_idx = self._route_ref_idx.pop(row_key, None)

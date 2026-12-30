@@ -181,6 +181,7 @@ CORE_UNITS=(
   # -- resident engine (RIFT/ledger/resident.py, RIFT/ledger/backends): the persistent worker with the
   # stand-in backend, and the sky proposal in NumPy.  No GPU, no jax, no cupy.
   "$C/test/ledger/test_resident_engine.py 21 0"
+  "$C/test/ledger/test_ring_bank.py 16 0"
   # skips: 1 needs jax, 1 needs a GPU.
   "$C/test/ledger/test_sky_proposal_and_backends.py 31 2"
   # skips: 1 needs EOBRun_module.
