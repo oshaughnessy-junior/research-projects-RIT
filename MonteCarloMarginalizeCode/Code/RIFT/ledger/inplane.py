@@ -38,7 +38,8 @@ START_APART = 1.0
 GEN_SHORT = 12                               # generations of the first climb version
 NOISE, MAX_SIGMA = 2.0, 0.5                  # climbs rank rows by ln L - NOISE sigma; a fit leaves out rows above MAX_SIGMA
 SCOUTS, SCOUT_APART = 6, 1.0                 # climbs that hold nothing, from rows this far apart (in sd of all rows)
-POP, GEN_PINNED, GEN_FREE, GEN_MAX = 12, 20, 12, 120
+POP, GEN_PINNED, GEN_FREE, GEN_MAX = 12, 24, 8, 120
+GEN_SWAP = 10                                # at this generation a grid climb tries the other climbs' best points
 STALL_GENS, STALL_GAIN = 12, 0.5             # a free climb that gains less than this over so many generations stops
 STALL_BEHIND = 25.0                          # and so does one this far below the best climb
 MAX_ADDED = 12                               # components a fit may add on rows the cloud has missed
@@ -293,6 +294,25 @@ class ClimbPlan:
     def valid(self, c):
         return np.isfinite(ln_prior(self.box, from_chart(c, self.box)))
 
+    def swaps(self, k):
+        """Whether climb k holds the secondary's in-plane spin at a node of the grid.  Such a climb can settle at a
+        primary azimuth or a mass ratio that its node does not favour while another climb has found the better one."""
+        return self.gens is None and self.axes[k] == [6, 7]
+
+    def swapped(self, k, past):
+        """The best points of the other climbs, best first, with the secondary's in-plane spin of climb k."""
+        n = len(self.starts)
+        a = np.array([p[0] for p in past]).reshape(len(past), n, POP, DIM).swapaxes(0, 1).reshape(n, -1, DIM)
+        y = np.array([p[1] for p in past]).reshape(len(past), n, POP).swapaxes(0, 1).reshape(n, -1)
+        y = np.where(np.isfinite(y), y, -np.inf)
+        top, at = y.max(axis=1), y.argmax(axis=1)
+        others = [q for q in np.argsort(-top, kind="stable") if q != k and np.isfinite(top[q])]
+        if not others:
+            return np.empty((0, DIM))
+        c = to_chart(a[others, at[others]])
+        c[:, self.axes[k]] = self.pins[k]
+        return c[self.valid(c)][:POP]
+
     def points(self, past):
         """The next generation, rows of block A.  `past`: (a, ln L) of each earlier one, ln L -inf where failed."""
         out, climbing = [], self.climbing(past)
@@ -305,9 +325,14 @@ class ClimbPlan:
             for g, (a, y) in enumerate(past):
                 sel = slice(k * POP, (k + 1) * POP)
                 c, yy = to_chart(a[sel]), np.where(np.isfinite(y[sel]), y[sel], -np.inf)
-                if yy.max() > best[0]:
+                better = yy.max() > best[0]
+                if better:
                     best = (yy.max(), c[int(np.argmax(yy))])
-                cma.tell(c, yy)
+                if g == GEN_SWAP and self.swaps(k):          # not draws of this climb: move to a better one or go on
+                    if better:
+                        cma = _Cma(best[1], self.scale, cma.free)
+                else:
+                    cma.tell(c, yy)
                 if g + 1 == GEN_PINNED:                      # release the pin, with steps the climb has learned
                     sd = np.zeros(DIM)
                     sd[cma.free] = cma.sigma * np.sqrt(np.diag(cma.C)) * self.scale[cma.free]
@@ -315,6 +340,9 @@ class ClimbPlan:
             out.append(from_chart(cma.ask(np.random.default_rng([self.seed, k, len(past)]), self.valid), self.box))
             if not past:
                 out[-1][0] = from_chart(x0, self.box)[0]              # the start itself, a point near a good row
+            if len(past) == GEN_SWAP and self.swaps(k):
+                c = self.swapped(k, past)
+                out[-1][:len(c)] = from_chart(c, self.box)
         return np.vstack(out)
 
     def order(self):
