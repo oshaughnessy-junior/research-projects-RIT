@@ -196,7 +196,7 @@ def test_a_climb_versions_first_rows_are_the_best_starts():
     assert len({json.dumps([k, p]) for k, p in zip(pinned[:8], plan.pins[:8])}) > 1
 
 
-def test_climb_starts_ignore_noise_and_the_grid_scales_with_chi_max():
+def test_the_grid_scales_with_chi_max_and_starts_from_the_best_row_near_each_node():
     box = Box(**dict(BOX, chi_max=0.5), inplane_block="adaptive")
     a = _prior_rows(box, 3000, 4)
     plan, _ = inplane.plan_climb(a, _peak(a), box, 5)
@@ -206,7 +206,7 @@ def test_climb_starts_ignore_noise_and_the_grid_scales_with_chi_max():
     turn = lambda d: np.abs((d + np.pi) % (2 * np.pi) - np.pi)
     for k in i:                                           # each node starts from the best row near it, angles on a circle
         r, f = plan.pins[k]
-        near = (np.abs(c[:, 6] - r) <= 0.1) & (turn(c[:, 7] - f) <= np.pi / 6)
+        near = (np.abs(c[:, 6] - r) <= 0.1) & (turn(c[:, 7] - f) <= np.pi / 6) & (c[:, 3] ** 2 + r ** 2 < 0.25)
         best = c[near][np.argmax(_peak(a)[near])]
         np.testing.assert_allclose(plan.starts[k][:6], best[:6], atol=1e-9)
 
