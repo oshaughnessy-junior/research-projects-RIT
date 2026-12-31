@@ -30,9 +30,10 @@ from .space import A_DIM
 DIM = 8
 FOLD = np.array([1.0, -1.0] + [1.0] * 6)
 PINS = (0.15, 0.35, 0.55, 0.70, 0.85)        # of chi_max: the ladder in the primary in-plane spin
-STARTS_PER_PIN = 3                           # apart by START_APART in the pinned spin's in-plane azimuth
+STARTS_PER_PIN = 2                           # apart by START_APART in the pinned spin's in-plane azimuth
 PINS_2 = (0.35, 0.60, 0.85)                  # the same for the secondary, STARTS_PER_PIN_2 climbs each
 STARTS_PER_PIN_2 = 5
+PINS_BOTH, STARTS_PER_PIN_BOTH = ((0.70, 0.70),), 5       # both held
 START_APART = 1.0
 POP, GEN_PINNED, GEN_FREE, GEN_MAX = 12, 20, 12, 120
 STALL_GENS, STALL_GAIN = 12, 0.5             # a free climb that gains less than this over so many generations stops
@@ -252,8 +253,8 @@ class ClimbPlan:
 
     def __init__(self, box, starts, pins, scale, seed, axes=None):
         """axes: the chart coordinate each climb's pin holds, 4 (primary in-plane spin) or 6 (secondary)."""
-        self.box, self.starts, self.pins = box, np.asarray(starts, dtype=float), [float(p) for p in pins]
-        self.axes = [4] * len(self.pins) if axes is None else [int(k) for k in axes]
+        self.box, self.starts, self.pins = box, np.asarray(starts, dtype=float), list(pins)
+        self.axes = [4] * len(self.pins) if axes is None else [k if isinstance(k, int) else [int(j) for j in k] for k in axes]
         self.scale, self.seed = np.asarray(scale, dtype=float), int(seed)
 
     def climbing(self, past):
@@ -293,7 +294,7 @@ class ClimbPlan:
             if not climbing[k]:
                 out.append(np.full((POP, DIM), np.nan))
                 continue
-            cma = _Cma(x0, self.scale, [i for i in range(DIM) if i != axis])
+            cma = _Cma(x0, self.scale, [i for i in range(DIM) if i not in np.atleast_1d(axis)])
             best = (-np.inf, x0)
             for g, (a, y) in enumerate(past):
                 sel = slice(k * POP, (k + 1) * POP)
@@ -345,20 +346,23 @@ def plan_climb(a, ln_l, box, seed):
     sd = c[near].std(axis=0)
     scale = np.concatenate([np.maximum(sd[:4], 1e-6), [0.15, 1.6, 0.4, 1.6]])
     starts, pins, axes = [], [], []
-    for axis, frac, count in [(4, f, STARTS_PER_PIN) for f in PINS] + [(6, f, STARTS_PER_PIN_2) for f in PINS_2]:
-        pin, got = frac * box.chi_max, []
-        order = np.argsort(-ln_l + 1e3 * (np.abs(c[:, axis] - pin) > 0.1 * box.chi_max), kind="stable")
-        for i in order[:2000]:
+    ladder = ([(4, f, STARTS_PER_PIN) for f in PINS] + [(6, f, STARTS_PER_PIN_2) for f in PINS_2]
+              + [([4, 6], f, STARTS_PER_PIN_BOTH) for f in PINS_BOTH])
+    for axis, frac, count in ladder:
+        held, pin, got = np.atleast_1d(axis), np.atleast_1d(frac) * box.chi_max, []
+        far = np.any(np.abs(c[:, held] - pin) > 0.1 * box.chi_max * len(held), axis=1)
+        for i in np.argsort(-ln_l + 1e3 * far, kind="stable")[:2000]:
             x = c[i].copy()
-            x[axis] = pin
+            x[held] = pin
             if not np.isfinite(ln_prior(box, from_chart(x, box))[0]):     # the pinned spin breaks the bound
                 continue
-            if all(abs((x[axis + 1] - s[axis + 1] + np.pi) % (2 * np.pi) - np.pi) > START_APART for s in got):
+            # azimuths of the pinned spins: a start differs from each other one in at least one of them
+            if all(np.any(np.abs((x[held + 1] - s[held + 1] + np.pi) % (2 * np.pi) - np.pi) > START_APART) for s in got):
                 got.append(x)
             if len(got) == count:
                 break
         starts += got
-        pins += [pin] * len(got)
+        pins += [pin.tolist() if len(pin) > 1 else float(pin[0])] * len(got)
         axes += [axis] * len(got)
     if not starts:
         raise ValueError("no row of the learning versions can start a climb")

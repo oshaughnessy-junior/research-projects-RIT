@@ -57,6 +57,16 @@ no eccentricity draw falls outside support, `p(e) / q(e) <= 1 / w_prior` everywh
 carries the exact `ln p(e) - ln q(e)` term; `ln_psi` and `own_tail` include each version's eccentricity
 density. Draws are deterministic and index-addressable via exact inverse CDF (no SVD).
 
+### Closing a frozen round: `max_refits` (default 0)
+
+One heavy draw can put a frozen round out of reach of its target: the proposal draws a region too
+rarely, and that row then holds a large share of the weight. With `--set max_refits=N` the run closes
+such a round and fits a new proposal on all its rows. The new frozen round makes its own draws. A round is closed when it reaches
+`max_frozen_per_stream` with a check failing, or when its forecast lies beyond twice that limit.
+Only the last round enters the estimate. The certificate lists the closed rounds in `abandoned` with
+their ln Z, n_eff and checks. Trying again favours rounds without a heavy draw, so compare the
+certified ln Z with those.
+
 ### Loud precessing signals: `inplane_block` "adaptive" (experimental, opt-in)
 
 Drawing the in-plane spins from the prior caps the frozen round's efficiency when the data
@@ -67,7 +77,7 @@ in-plane components join block A, and the run learns in three stages (`inplane.p
 | Versions | Proposal |
 |---|---|
 | 1 to `climb_after` (4) | as above, with the in-plane spins from the prior |
-| one `climb` version | no density. Up to 15 CMA-ES climbs of ln L from the best rows, 12 points a generation. The primary in-plane spin is pinned at 0.15 to 0.85 of `chi_max` for 20 generations and then released. After 32 generations a climb goes on while it gains 0.5 in 12 generations, to at most 120. Its plan grows one generation at a time, and `ln_pq` is -inf. A row takes at most 1/16 of `n_max_samples` draws (at least 16384), and `replay` leaves these rows out |
+| one `climb` version | no density. Up to 30 CMA-ES climbs of ln L from the best rows, 12 points a generation. For 20 generations each holds an in-plane spin fixed: the primary's at 0.15 to 0.85 of `chi_max` (10 climbs), the secondary's at 0.35 to 0.85 (15), or both at 0.7 (5). Then it is released. After 32 generations a climb goes on while it gains 0.5 in 12 generations, to at most 120. Its plan grows one generation at a time, and `ln_pq` is -inf. A row takes at most 1/16 of `n_max_samples` draws (at least 16384), and `replay` leaves these rows out |
 | later versions | 20% the block-A mixture times the in-plane prior, 30% a mixture fitted to a particle cloud of a fit to ln L, 20% one that leaves the secondary's in-plane spin at its prior, 15% one fitted to the cloud while still warm, 15% components where ln L is largest; Student-t throughout |
 
 The climb is the transverse-spin seed climb of `util_TransverseSeedClimb.py`, with ledger rows as its
@@ -80,14 +90,15 @@ rows, that no known row would hold 25% of a round of `frozen_per_stream` draws u
 proposal. The climb's rows count in that check. The fit adds a component at up to twelve rows that
 come near the limit.
 
-**Cost.** Use it for signals that fail without it. The climb takes 5760 rows, or up to 21600 if it
+**Cost.** Use it for signals that fail without it. The climb takes 11520 rows, or up to 43200 if it
 keeps gaining, and three shaped versions follow before a freeze. GW150914 certified with the same
 ln Z either way, in 1412 s instead of 296 s.
 
 **Limits.** A narrow peak that no ridge connects to the main mode is not found, and the
 certificate does not flag it: in a test world of that kind the climbs and the default scheme both
 missed it and certified with ln Z low by up to 0.09. A single tail draw can still fail a round;
-`rift-run final --refit-from` then starts a new one that has learned from it. `freeze_check` has no
+`--set max_refits=2` lets the run start a new
+one that has learned from it (below), and `rift-run final --refit-from` does so afterwards. `freeze_check` has no
 effect here: the freeze always tests the newest version's own rows. The mixture weights and
 thresholds were set on one synthetic event. For precessing priors
 without tides or eccentricity only. Each shaped fit takes one to three minutes of one core.

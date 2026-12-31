@@ -47,7 +47,7 @@ DEFAULTS = dict(seed=20261119, n_streams=4, learn_per_stream=375, learn_min_per_
                 max_frozen_per_stream=2000, min_extension=64, extension_margin=1.1, extension_factor=1.5,
                 lnl_offset=0.0, n_max_samples=400000, max_failed_fraction=0.002, max_failed_fraction_learn=0.2,
                 freeze_check="psi", block_a_coords="mc", tidal_block="prior", eccentric_block="prior",
-                min_bin_n_eff=10.0, extrinsic_required=False, inplane_block="prior", climb_after=4)
+                min_bin_n_eff=10.0, extrinsic_required=False, inplane_block="prior", climb_after=4, max_refits=0)
 # freeze_check: "psi" freezes on the tail index of p Lhat / psi over every learning row (adapt.frozen).
 # "own" also requires the newest learning version's own rows to pass against that version's density,
 # an out-of-sample test of the proposal the fits have converged to.  A run made before the setting
@@ -66,6 +66,9 @@ BLOCK_A_COORDS = ("mc", "mu")
 # inplane_block: "prior" draws the in-plane spins from the prior; "adaptive" learns them with the rest, for loud
 # precessing signals: after `climb_after` learning versions one version searches ln L by hill climbs, and later
 # versions are shaped by a fit of ln L (inplane.py).  A run made before the setting existed reads as "prior".
+# max_refits: how many times a run may close a frozen round that cannot pass, learn from all its rows, and
+# start another with new draws (refit_due).  Only the last round enters the estimate; the certificate lists
+# the others in `abandoned`.  A run made before the setting existed reads 0.
 # learn_min_per_stream: 0 disables early-wave ramping (every learning version draws learn_per_stream);
 # when > 0 (must be >= 16, < learn_per_stream, and learn_min_per_stream * n_streams >= n_fit), 1-indexed
 # learning version v draws min(learn_per_stream, learn_min_per_stream * 2**(v - 1)) rows per stream.
@@ -186,6 +189,8 @@ def configure(box, grid_header=None, **overrides):
         raise ValueError("block_a_coords must be one of %s, got %r" % (BLOCK_A_COORDS, cfg["block_a_coords"]))
     if cfg["min_extension"] < 1:
         raise ValueError("min_extension must be at least 1, or a frozen round may never grow")
+    if cfg["max_refits"] < 0:
+        raise ValueError("max_refits must be at least 0")
     full_box = Box.from_json(box.to_json(), tidal_block=cfg["tidal_block"],
                              eccentric_block=cfg["eccentric_block"],
                              inplane_block=cfg["inplane_block"])     # raises where the setting does not fit the prior
@@ -551,6 +556,16 @@ def is_frozen(run, history):
     return adapt.frozen(history)
 
 
+def refit_due(run, hist, head, res):
+    """Whether the frozen round is to be closed and learned from.  One heavy draw can cut n_eff so far that the
+    forecast lies beyond twice the draw limit; at the limit itself any failing check will do."""
+    cfg = run.cfg
+    if res["stop"] or sum(h["kind"] == "frozen" for h in hist) > int(cfg.get("max_refits", 0)):
+        return False
+    need = head["per_stream"] + res["forecast_more"] / cfg["n_streams"]
+    return head["per_stream"] >= cfg["max_frozen_per_stream"] or need > 2.0 * cfg["max_frozen_per_stream"]
+
+
 def tick(run, engines=1, defer=(), busy=(), min_lease_rows=1, hold=False):
     """One tick.  Returns the next action: again, run (with leases), wait, done or failed.
     `defer` lists keys the transport wants at the end of their lease.  `busy` lists keys
@@ -640,6 +655,14 @@ def tick(run, engines=1, defer=(), busy=(), min_lease_rows=1, hold=False):
         lost = _extrinsic_records(run, v, cur["plan"], sel, _rows_of(rows, v, cur["plan"], sel))[1].get("error")
         if lost and coming:                         # a lease still open may be writing them
             return dict(action="wait", ledger=stat, missing=0)
+    if not hopeless and not lost and refit_due(run, hist, head, res):
+        prop, info = fit_next(run, hist)
+        info["frozen"] = bool(is_frozen(run, [h["fit"] for h in hist if h["fit"]] + [info]))
+        info["fitted_on"] = cpu_model()
+        sha = run.publish(v + 1, "frozen", prop, info)
+        run.set_head(state="FROZEN", version=v + 1, proposal_sha=sha, per_stream=cfg["frozen_per_stream"])
+        return dict(action="again", note="closed frozen round %d at %d per stream, n_eff %.0f; published version %d "
+                    "(frozen)" % (v, head["per_stream"], res["estimate"]["n_eff"], v + 1), fit=info)
     if res["stop"] or hopeless or lost or head["per_stream"] >= cfg["max_frozen_per_stream"]:
         res, tables = certificate(run, hist, rows, stat)
         for name, text in tables.items():
@@ -816,6 +839,8 @@ def make_final(parent, child, target_n_eff, overrides=None, engine_update=None, 
         raise FileExistsError("config.json exists in %s" % child)
     cfg = dict(prun.cfg)
     cfg.pop("refit_of", None)                        # a stage made from this one refits only if asked
+    if "max_refits" in cfg:
+        cfg["max_refits"] = 0
     n_eff, per = float(cert["estimate"]["n_eff"]), int(cert["per_stream"])
     if failed_run:
         if not target_n_eff >= cfg["target_n_eff"]:
@@ -927,6 +952,13 @@ def certificate(run, hist, rows, stat):
                         "ln L is a lower bound, and `collapsed` gives the share of the weight such rows carry.  "
                         "`engine_history` with more than one entry means the engine file changed during the run "
                         "and a start accepted the change as giving the same likelihood."))
+    if int(cfg.get("max_refits", 0)) > 0:
+        res["abandoned"] = []
+        for n, h in enumerate(hist[:-1]):
+            if h["kind"] == "frozen":
+                old = estimator.frozen_estimate(cfg, h["plan"], h["lnl"])
+                res["abandoned"].append(dict(version=n + 1, draws=int(len(h["plan"]["ok"])), checks=old["checks"],
+                                             **{k: old["estimate"][k] for k in ("lnZ", "lnZ_err", "n_eff", "k_hat")}))
     tables = product_tables(run, cur, rows, v, res)
     # A final stage promises the joint extrinsic posterior: without that table it is not certified.
     res["certified"] = bool(res["stop"] and (not cfg.get("extrinsic_required") or extrinsic.EXTRINSIC_TABLE in tables))

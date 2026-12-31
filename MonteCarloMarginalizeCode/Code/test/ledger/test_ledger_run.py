@@ -1353,6 +1353,47 @@ def test_a_refit_final_stage_fits_on_a_stopped_stage_and_runs_a_new_frozen_round
     assert status == 1 and res["fits"][-1]["same_bytes"] is False
 
 
+def test_refit_due_names_the_rounds_that_cannot_pass():
+    """Protects: a frozen round is closed at its limit, or when its forecast lies beyond twice the limit, only
+    while `max_refits` allows another, never when it passes; and never in a run made before the setting."""
+    class R:
+        cfg = dict(controller.DEFAULTS, max_refits=1, max_frozen_per_stream=1000, n_streams=4)
+    one, two = [dict(kind="learn"), dict(kind="frozen")], [dict(kind="frozen"), dict(kind="frozen")]
+
+    def due(per, more, hist=one, stop=False):
+        return controller.refit_due(R, hist, dict(per_stream=per), dict(stop=stop, forecast_more=more))
+    assert due(1000, 10.0) and due(500, 4 * 1501.0)
+    assert not due(500, 4 * 1499.0) and not due(1000, 0.0, stop=True) and not due(1000, 10.0, two)
+    R.cfg = {k: v for k, v in R.cfg.items() if k != "max_refits"}
+    assert not due(1000, 10.0)
+    with pytest.raises(ValueError, match="max_refits"):
+        controller.configure(controller.Box(**fake_engine.BOX), max_refits=-1)
+
+
+def test_a_run_closes_a_frozen_round_and_starts_another(tmp_path):
+    """Protects: with `max_refits` a round that cannot pass becomes learning rows of a new frozen version, whose own
+    draws alone make the estimate; the certificate lists the closed round, `verify` agrees, and a round after
+    the last refit ends the run.  Oracle: differential, against the same run without refits."""
+    plain, run = str(tmp_path / "plain"), str(tmp_path / "run")
+    extra = ["--set", "target_n_eff=1500", "--set", "max_frozen_per_stream=300"]
+    for d, more in ((plain, []), (run, ["--set", "max_refits=1"])):
+        cmd, env = _command(d, extra + more)
+        assert run_bounded(cmd, env=env).returncode == inproc.EXIT_FAILED
+    old, new = (json.load(open(os.path.join(d, "certificate.json"))) for d in (plain, run))
+    assert "abandoned" not in old and new["version"] == old["version"] + 1 and not new["certified"]
+    (gone,) = new["abandoned"]
+    # the forecast lay beyond twice the limit after the first 250 draws per stream: the round went no further
+    assert gone["version"] == old["version"] and gone["draws"] == 1000 < old["draws"] and not gone["checks"]["n_eff"]
+    assert abs(gone["lnZ"]) < 4 * gone["lnZ_err"]
+    assert new["draws"] == 1200 and abs(new["estimate"]["lnZ"]) < 4 * new["estimate"]["lnZ_err"]
+    weighted = np.genfromtxt(os.path.join(run, "posterior_weighted.dat"), skip_header=1, names=True)
+    assert len(weighted) == new["draws"] - new["outside_support"]
+    assert verify_as(run, "cli")[0] == 0
+    r = controller.Run(run)
+    assert controller.make_final(run, str(tmp_path / "made"), 3000.0, {}, refit_from=run)["max_refits"] == 0
+    assert [a["kind"] for a in r.artifacts()][-2:] == ["frozen", "frozen"]
+
+
 def test_a_run_that_reached_its_draw_limit_is_refitted_and_other_failures_are_refused(tmp_path):
     """Protects: `rift-run final --refit-from RUN --run-dir RUN` starts from a run whose frozen round
     reached its draw limit uncertified, fits one more version on its rows, and certifies a new round
