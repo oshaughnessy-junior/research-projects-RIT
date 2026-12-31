@@ -8,7 +8,7 @@ learns in three stages (controller.tick):
     broad   versions 1 to climb_after: block A's four numbers as adapt.py fits them, the in-plane spins from
             the prior
     climb   one version of rows that search and carry no weight: CMA-ES climbs of ln L from the best broad
-            rows, first with the primary in-plane spin pinned on a ladder, then free
+            rows, first with the in-plane spin of one black hole pinned on a ladder, then free
             (Paper 3's transverse-spin seed climb; RIFT/integrators/unreliable_oracle/ladder_climber.py)
     shaped  versions whose proposal comes from a fit of ln L to every row so far, the climb's included
 
@@ -30,7 +30,9 @@ from .space import A_DIM
 DIM = 8
 FOLD = np.array([1.0, -1.0] + [1.0] * 6)
 PINS = (0.15, 0.35, 0.55, 0.70, 0.85)        # of chi_max: the ladder in the primary in-plane spin
-STARTS_PER_PIN = 3                           # apart by START_APART in the primary in-plane azimuth
+STARTS_PER_PIN = 3                           # apart by START_APART in the pinned spin's in-plane azimuth
+PINS_2 = (0.35, 0.60, 0.85)                  # the same for the secondary, STARTS_PER_PIN_2 climbs each
+STARTS_PER_PIN_2 = 5
 START_APART = 1.0
 POP, GEN_PINNED, GEN_FREE, GEN_MAX = 12, 20, 12, 120
 STALL_GENS, STALL_GAIN = 12, 0.5             # a free climb that gains less than this over so many generations stops
@@ -248,8 +250,10 @@ class ClimbPlan:
     family = "transverse-spin climb"
     ecc_prop = None
 
-    def __init__(self, box, starts, pins, scale, seed):
+    def __init__(self, box, starts, pins, scale, seed, axes=None):
+        """axes: the chart coordinate each climb's pin holds, 4 (primary in-plane spin) or 6 (secondary)."""
         self.box, self.starts, self.pins = box, np.asarray(starts, dtype=float), [float(p) for p in pins]
+        self.axes = [4] * len(self.pins) if axes is None else [int(k) for k in axes]
         self.scale, self.seed = np.asarray(scale, dtype=float), int(seed)
 
     def climbing(self, past):
@@ -285,11 +289,11 @@ class ClimbPlan:
     def points(self, past):
         """The next generation, rows of block A.  `past`: (a, ln L) of each earlier one, ln L -inf where failed."""
         out, climbing = [], self.climbing(past)
-        for k, (x0, pin) in enumerate(zip(self.starts, self.pins)):
+        for k, (x0, axis) in enumerate(zip(self.starts, self.axes)):
             if not climbing[k]:
                 out.append(np.full((POP, DIM), np.nan))
                 continue
-            cma = _Cma(x0, self.scale, [i for i in range(DIM) if i != 4])
+            cma = _Cma(x0, self.scale, [i for i in range(DIM) if i != axis])
             best = (-np.inf, x0)
             for g, (a, y) in enumerate(past):
                 sel = slice(k * POP, (k + 1) * POP)
@@ -326,11 +330,12 @@ class ClimbPlan:
         return [(a[g * n:g * n + m], y[g * n:g * n + m]) for g in range(len(a) // n)]
 
     def to_json(self):
-        return dict(family=self.family, starts=self.starts.tolist(), pins=self.pins, scale=self.scale.tolist(), seed=self.seed)
+        return dict(family=self.family, starts=self.starts.tolist(), pins=self.pins, scale=self.scale.tolist(), seed=self.seed,
+                    axes=self.axes)
 
     @classmethod
     def from_json(cls, d, box):
-        return cls(box, d["starts"], d["pins"], d["scale"], d["seed"])
+        return cls(box, d["starts"], d["pins"], d["scale"], d["seed"], d.get("axes"))
 
 
 def plan_climb(a, ln_l, box, seed):
@@ -339,24 +344,25 @@ def plan_climb(a, ln_l, box, seed):
     near = np.argsort(-ln_l)[:max(40, int(np.sum(ln_l > ln_l.max() - 8.0)))]
     sd = c[near].std(axis=0)
     scale = np.concatenate([np.maximum(sd[:4], 1e-6), [0.15, 1.6, 0.4, 1.6]])
-    starts, pins = [], []
-    for frac in PINS:
+    starts, pins, axes = [], [], []
+    for axis, frac, count in [(4, f, STARTS_PER_PIN) for f in PINS] + [(6, f, STARTS_PER_PIN_2) for f in PINS_2]:
         pin, got = frac * box.chi_max, []
-        order = np.argsort(-ln_l + 1e3 * (np.abs(c[:, 4] - pin) > 0.1 * box.chi_max), kind="stable")
+        order = np.argsort(-ln_l + 1e3 * (np.abs(c[:, axis] - pin) > 0.1 * box.chi_max), kind="stable")
         for i in order[:2000]:
             x = c[i].copy()
-            x[4] = pin
+            x[axis] = pin
             if not np.isfinite(ln_prior(box, from_chart(x, box))[0]):     # the pinned spin breaks the bound
                 continue
-            if all(abs((x[5] - s[5] + np.pi) % (2 * np.pi) - np.pi) > START_APART for s in got):
+            if all(abs((x[axis + 1] - s[axis + 1] + np.pi) % (2 * np.pi) - np.pi) > START_APART for s in got):
                 got.append(x)
-            if len(got) == STARTS_PER_PIN:
+            if len(got) == count:
                 break
         starts += got
         pins += [pin] * len(got)
+        axes += [axis] * len(got)
     if not starts:
         raise ValueError("no row of the learning versions can start a climb")
-    return (ClimbPlan(box, starts, pins, scale, seed),
+    return (ClimbPlan(box, starts, pins, scale, seed, axes),
             dict(stage="climb", climbs=len(starts), lnL_start=float(ln_l.max())))
 
 

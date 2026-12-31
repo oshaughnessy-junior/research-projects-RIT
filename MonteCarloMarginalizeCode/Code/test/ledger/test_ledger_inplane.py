@@ -149,10 +149,33 @@ def test_climb_finds_a_peak_and_resumes_from_its_records():
     assert inplane.GEN_PINNED + inplane.GEN_FREE <= len(past) < inplane.GEN_MAX
     stopped = [~np.isfinite(p[0].reshape(-1, inplane.POP, 8)[:, 0, 0]) for p in past]
     assert not stopped[0].any() and all((b >= a).all() for a, b in zip(stopped, stopped[1:]))      # none comes back
-    pinned = inplane.to_chart(past[3][0])[:, 4]
+    pinned = inplane.to_chart(past[3][0])[np.arange(len(past[3][0])), np.repeat(plan.axes, inplane.POP)]
     np.testing.assert_allclose(pinned, np.repeat(plan.pins, inplane.POP), atol=1e-9)
+    assert set(plan.axes) == {4, 6}
     again = proposal.proposal_from_json(json.loads(json.dumps(plan.to_json())), box)
     np.testing.assert_array_equal(again.points(past[:25]), plan.points(past[:25]))
+
+
+def _lobe(a):
+    """A narrow lobe at large in-plane spin of the secondary, apart from the main peak; its own height is 3."""
+    c = inplane.to_x(np.array([[28.4, 0.22, 0.05, 0.3, 0.35, -0.1, 0.1, 0.8]]))
+    return 3.0 - 0.5 * np.sum(((inplane.to_x(a) - c) / [0.01, 0.03, 0.05, 0.1, 0.1, 0.1, 0.1, 0.08]) ** 2, axis=1)
+
+
+@pytest.mark.parametrize("secondary", [True, False])
+def test_the_secondary_ladder_finds_a_lobe_at_large_secondary_spin(monkeypatch, secondary):
+    """GW241011 has such a lobe.  Climbs that hold only the primary's spin leave no row in this one."""
+    if not secondary:
+        monkeypatch.setattr(inplane, "PINS_2", ())
+    box = _box()
+    a = _prior_rows(box, 6000, 4)
+    f = lambda a: np.logaddexp(_peak(a), _lobe(a))
+    plan, _ = inplane.plan_climb(a, f(a), box, 77)
+    past = []
+    while len(past) < inplane.GEN_PINNED:
+        x = plan.points(past)
+        past.append((x, f(x)))
+    assert (max(_lobe(x).max() for x, _ in past) > 0.0) == secondary
 
 
 def test_climb_survives_failed_rows():
