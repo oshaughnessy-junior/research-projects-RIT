@@ -356,8 +356,8 @@ last frequency use RIFT's own precompute.
 for precessing IMRPhenomXPHM with l_max up to 4. An inertial mode has no smooth ratio to a
 reference, because precession mixes the coprecessing modes. Each inertial mode is written as
 a sum over coprecessing reference modes with smooth coefficients, held at
-`--resident-hetero-n-bins` + 1 nodes (default 257) and joined by a cubic spline. Two error
-estimates come with every row, and a row over either limit takes the `lean` precompute. So
+`--resident-hetero-n-bins` + 1 nodes (default 257) and joined by a cubic spline. Three error
+estimates come with every row, and a row over any limit takes the `lean` precompute. So
 does a row with mass ratio above 0.99: LAL's precession angles can swing there within 1 Hz,
 between two nodes.
 
@@ -371,12 +371,19 @@ versions' top-likelihood rows (starting with the best row as medoid 0 and adding
 greedy farthest-first traversal in standardized chirp mass, symmetric mass ratio, effective aligned
 spin and effective precession spin). Each trial row ranks the bank by distance in those coordinates
 and tries references in order (reusing the trial's node-frequency modes across references), falling
-back to `lean` only if no reference passes both error limits. Each row records
+back to `lean` only if no reference passes the error limits. Each row records
 its route (`precompute`: `modes` or `lean`) and the key of its reference (`hetero_ref`).
 `rift-run status` counts the routes by version, and `rift-run verify` checks the references.
 At the current limits 91% to 97% of the frozen version's rows took the fast path in six
 events; in a blind test of 12 events two had 69% and 72% (RIFT_roboto_paper
 `analyses/ledger_speed_20261221/prechet`).
+
+The three estimates cover the spline (0.003), the difference between the row's time tapers and the
+reference's (0.002), and leakage in the reference (0.01). The tapers move some of a mode's power from
+fmin to higher frequencies. A reference whose signal ends just above fmin has little else there, and
+a lighter row multiplies it by a large ratio. Before the third limit a reference of 1177 solar masses
+passed rows of GW200220_061928 (4 s, 20 Hz) that were off by up to 1.14 nat. That limit was chosen on
+25 public events (RIFT_roboto_paper `analyses/ledger_speed_20261221/multiref`).
 
 Limits of heterodyne-modes:
 

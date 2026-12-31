@@ -18,8 +18,8 @@ factored_likelihood.PrecomputeLikelihoodTerms.  Hlmoft's tapers in time are appl
 reference modes, not to the trial's: a trial mode whose arrival time at some frequency falls in a
 taper while the reference's does not (or the reverse) differs there.
 
-Rows either approximation fails on go to ``lean_precompute.worker``, RIFT's own numbers.  Both
-tests come from C itself (``coefficients``' third output), not from a comparison with RIFT.
+Rows the approximations fail on go to ``lean_precompute.worker``, RIFT's own numbers.  The three
+tests come from C and the reference (``coefficients``' third output), not from a comparison with RIFT.
 A reference near the posterior keeps most rows off that route: 91% to 97% of the frozen
 version's rows in six events, but 69% and 72% in two of 12 events of a blind test.
 
@@ -30,7 +30,7 @@ of the earlier versions (``version_reference``), and the first version runs on l
 ``--resident-hetero-n-refs K`` (K > 1), each version builds a deterministic medoid bank of up to K
 references via farthest-first traversal in standardized (mc, eta, chi_eff, chi_p) coordinates
 (``version_references``, ``SummaryBank``), falling back to lean only when no bank member passes
-MAX_NODE_ERROR and MAX_TAPER_ERROR.
+all three limits.
 Measurements: RIFT_roboto_paper analyses/ledger_speed_20261221/prechet.
 """
 import json
@@ -46,15 +46,23 @@ N_BINS_DEFAULT = 256
 N_REFS_DEFAULT = 1
 N_REFS_MAX = 16
 DEFAULT_DELTA_LNL = 15.0
-# Rows above either limit take the lean route.  They hold ln L within 0.05 nat, but for a few rows in 1000;
+# Rows above any limit take the lean route.  They hold ln L within 0.05 nat, but for a few rows in 1000;
 # an error e in the modes moves ln L by about e times the SNR, or more far from the peak.
 MAX_NODE_ERROR = 0.003
 MAX_TAPER_ERROR = 0.002
+# A reference whose signal ends just above fmin has little power of its own at higher frequencies, and the
+# tapers move some of the power at fmin there.  A lighter row multiplies that by a large ratio.
+MAX_LEAK_ERROR = 0.01
 # Above this mass ratio LAL's precession angles can swing within 1 Hz, between the nodes, where the
 # error estimate does not see it: such rows take the lean route, and none is a version's reference.
 MAX_MASS_RATIO = 0.99
 FLOOR = 1e-2                        # of the reference amplitude's power law
 _BLOCK = 16                         # nodes; a cardinal spline falls by 0.27 per node
+
+
+def _within_limits(err):
+    nodes, taper, leak = err
+    return nodes <= MAX_NODE_ERROR and taper <= MAX_TAPER_ERROR and leak <= MAX_LEAK_ERROR
 
 
 class NodeMeasure(object):
@@ -198,15 +206,16 @@ class ModesEvent(object):
         ks = np.arange(int(np.ceil(P.fmin * self.kw.get("fd_standoff_factor", 0.9) / df - 1e-9)), half)
         ref, self.ref_nodes, self.t_ref = self._reference(P, ks * df)
         self._taper_cache = {}
-        ref = self._taper(P, ref, ks)[:, kmin - ks[0]:kmax - ks[0]]
+        raw, ref = [h[:, kmin - ks[0]:kmax - ks[0]] for h in (ref, self._taper(P, ref, ks))]
         self.w_ref = self._window(P)[self._time_index(self.t_ref)]
         self.epoch = -(N - self.n_roll) * dt
         self.N_window = nw = int(2 * t_window / dt)
         self.T, self.S, self.epochs = {}, {}, {}
-        self.power = np.zeros((nc, nn))
+        self.power, total = np.zeros((nc, nn)), 0.0
         for det in self.detectors:
             data = data_dict[det]
             w = 2 * df * lsu.ComplexIP(P.fmin, fMax, 1. / 2 / dt, df, psd_dict[det], False, False, 0.0).weights2side[half + k]
+            total = total + w
             t_det = fl.ComputeArrivalTimeAtDetector(det, P.phi, P.theta, event_time)
             rho_epoch = data.epoch - lal.LIGOTimeGPS(self.epoch)
             shift = int(float(float(t_det) - float(t_window) - float(rho_epoch)) / dt + 0.5)
@@ -237,6 +246,12 @@ class ModesEvent(object):
                       for i in range(0, nn, _BLOCK)]
             self.S[det] = [(r, c, S[r, c].copy()) for r, c in blocks]
             self.power += np.real(np.einsum("ccf,fe->ce", d, np.abs(B)))
+        # power the tapers moved between frequencies: the tapered reference less its untapered self times
+        # the window at the stationary-phase time, summed over the grid points nearest each node
+        near = np.searchsorted(0.5 * (self.f_nodes[1:] + self.f_nodes[:-1]), k * df)
+        moved = ref - raw * [np.interp(k * df, self.f_nodes, x) for x in self.w_ref]
+        self.raw_power, self.moved_power = [np.array([np.bincount(near, np.abs(x) ** 2 * total, nn) for x in h])
+                                            for h in (raw, moved)]
 
     def _prepare(self, P):
         import RIFT.lalsimutils as lsu
@@ -317,17 +332,20 @@ class ModesEvent(object):
 
     # ---- one row ---------------------------------------------------------------------------------
     def _error_from_ratios(self, h, win):
-        """(e_nodes, e_taper) of mode ratios h against the reference's nodes and time window."""
-        miss = taper = norm = 0.0
-        for x, w, t, w_ref in zip(h, self.power, self.t_ref, self.w_ref):
+        """(e_nodes, e_taper, e_leak) of mode ratios h against the reference's nodes and time window."""
+        miss = taper = norm = leak = raw = 0.0
+        for x, w, t, w_ref, w_moved, w_raw in zip(h, self.power, self.t_ref, self.w_ref, self.moved_power, self.raw_power):
             miss += 2 * np.sum(np.abs(x[:, 1::2] - x[:, ::2] @ self.B_half.T) ** 2 * w[1::2])
-            power = np.sum(np.abs(x) ** 2, axis=0) * w
+            square = np.sum(np.abs(x) ** 2, axis=0)
+            power = square * w
             norm += np.sum(power)
+            leak += np.sum(square * w_moved)
+            raw += np.sum(square * w_raw)
             y = x[np.argmax(np.sum(np.abs(x) ** 2 * w, axis=1))]
             slope = np.angle(y[1:] * np.conj(y[:-1])) / (2 * np.pi * np.diff(self.f_nodes))
             t = t - np.concatenate([slope[:1], 0.5 * (slope[1:] + slope[:-1]), slope[-1:]])
             taper += np.sum(power * (win[self._time_index(t)] - w_ref) ** 2)
-        return float(np.sqrt(miss / norm)), float(np.sqrt(taper / norm))
+        return float(np.sqrt(miss / norm)), float(np.sqrt(taper / norm)), float(np.sqrt(leak / raw))
 
     def _pack_coefficients(self, h, rot):
         Cp, Cn = {}, {}
@@ -340,11 +358,12 @@ class ModesEvent(object):
         return Cp, Cn
 
     def coefficients(self, P):
-        """(Cp, Cn, (e_nodes, e_taper)).  Cp and Cn are {l: [2l+1, coprecessing modes of l, nodes]}.
+        """(Cp, Cn, (e_nodes, e_taper, e_leak)).  Cp and Cn are {l: [2l+1, coprecessing modes of l, nodes]}.
 
         The errors are relative norms weighted by the reference's power: e_nodes, of C against its
         spline through every second node; e_taper, of the reference's time tapers against the
-        trial's, each at the arrival time stationary phase gives."""
+        trial's, each at the arrival time stationary phase gives; e_leak, of what the tapers moved
+        between frequencies in the reference, which C then scales as if it were signal."""
         P = self._prepare(P)
         rot = static_rotations(P, self.Lmax, bool(self.kw.get("fd_L_frame")))
         h = [x / r for x, r in zip(jframe_modes(P, self.f_nodes, self.co), self.ref_nodes)]
@@ -421,7 +440,7 @@ class SummaryBank(object):
 
     Each reference has standardized intrinsic coordinates (mc, eta, chi_eff, chi_p).  For a trial
     row, references are ranked by Euclidean distance in those coordinates (deterministic tie-break
-    by reference index) and tried in order until one passes both MAX_NODE_ERROR and MAX_TAPER_ERROR.
+    by reference index) and tried in order until one passes the three error limits.
     Node-frequency modes for the trial point are computed once and reused across bank members.
     """
 
@@ -490,10 +509,10 @@ class SummaryBank(object):
         return order
 
     def evaluate_row(self, row, P):
-        """Try ranked references against MAX_NODE_ERROR and MAX_TAPER_ERROR.
+        """Try ranked references against the three error limits.
 
         Returns (arrays, ev, ref_idx, err) on success, or (None, None, None, best_err) if no
-        reference in the bank passes both gates.
+        reference in the bank passes them.
         """
         order = self.rank_references(row)
         if self.max_tries is not None:
@@ -515,7 +534,7 @@ class SummaryBank(object):
                 err = ev._error_from_ratios(h, win)
                 if all(math.isfinite(v) for v in err) and (best_err is None or max(err) < max(best_err)):
                     best_err = err
-                if err[0] <= MAX_NODE_ERROR and err[1] <= MAX_TAPER_ERROR:
+                if _within_limits(err):
                     Cp, Cn = ev._pack_coefficients(h, rot)
                     arrays = ev.evaluate(Cp, Cn)
                     self.hits[idx] += 1
@@ -524,7 +543,7 @@ class SummaryBank(object):
                 Cp, Cn, err = ev.coefficients(P)
                 if all(math.isfinite(v) for v in err) and (best_err is None or max(err) < max(best_err)):
                     best_err = err
-                if err[0] <= MAX_NODE_ERROR and err[1] <= MAX_TAPER_ERROR:
+                if _within_limits(err):
                     arrays = ev.evaluate(Cp, Cn)
                     self.hits[idx] += 1
                     return arrays, ev, idx, err
@@ -794,7 +813,7 @@ def worker(args):
             try:
                 ev = _event_for(cp_, cfg)
                 Cp, Cn, miss = ev.coefficients(P)
-                if miss[0] <= MAX_NODE_ERROR and miss[1] <= MAX_TAPER_ERROR:
+                if _within_limits(miss):
                     arrays = ev.evaluate(Cp, Cn)
             except (ArithmeticError, LookupError, RuntimeError, ValueError) as exc:
                 print("[heterodyne-modes] %s: %s; this row takes lean" % (type(exc).__name__, str(exc)[:200]), flush=True)

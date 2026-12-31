@@ -253,7 +253,7 @@ def test_multiref_recovers_single_ref_fallbacks_accurately(worker_env, monkeypat
     monkeypatch.setattr(bank, "rank_references", lambda _row: [2, 1, 0])
     P = cpre._make_waveform_params(ROWS["node limit"], CFG, 1.0 / SRATE, 1.0 / SEGLEN)
     arrays, ev, idx, err = bank.evaluate_row(ROWS["node limit"], P)
-    assert arrays is not None and idx == 1 and err[0] <= modes.MAX_NODE_ERROR and err[1] <= modes.MAX_TAPER_ERROR
+    assert arrays is not None and idx == 1 and modes._within_limits(err)
     assert len(calls) == 1
 
 

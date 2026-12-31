@@ -16,6 +16,7 @@ import RIFT.ledger.backends.hetero_modes_precompute as modes
 import RIFT.ledger.backends.lean_precompute as lean
 import RIFT.likelihood.factored_likelihood as fl
 from RIFT.ledger.backends.cupy_noloop import _precompute_pool_setup, cupy_settings
+import test_hetero_precompute
 from test_hetero_precompute import CFG as HETERO_CFG, EVENT_TIME, FMAX, SEGLEN, SRATE, _event
 
 REF_ROW = (14.0, 12.0, 0.1, 0.05, 0.05, -0.1, 0.0, -0.03)
@@ -73,12 +74,12 @@ def test_ln_l_of_a_row(stock, name):
     assert np.max(np.abs(La - Lb)) < TOL_LNL
     for det in a:
         assert abs(a[det][3] - b[det][3]) < 1e-9 and list(a[det][4]) == list(b[det][4])     # epoch, mode order
-    # which of the two error limits a row passes, and the route it takes for that or for its mass ratio
+    # which of the three error limits a row passes, and the route it takes for that or for its mass ratio
     P = cpre._make_waveform_params(ROWS[name], CFG, 1.0 / SRATE, 1.0 / SEGLEN)
-    node, taper = modes._event_for(cpre, CFG).coefficients(P)[2]
-    over = (node > modes.MAX_NODE_ERROR, taper > modes.MAX_TAPER_ERROR)
+    node, taper, leak = modes._event_for(cpre, CFG).coefficients(P)[2]
+    over = (node > modes.MAX_NODE_ERROR, taper > modes.MAX_TAPER_ERROR, leak > modes.MAX_LEAK_ERROR)
     if name not in ("near-equal-mass", "unresolved"):
-        assert over == (name == "node limit", False)
+        assert over == (name == "node limit", False, False)
     assert b["_route"] == ("lean" if any(over) or name == "near-equal-mass" else "modes")
 
 
@@ -100,10 +101,40 @@ def test_a_row_whose_tapers_differ_from_the_references_takes_lean(stock):
     here).  From 15 Hz the higher modes are longer than the segment.  Oracle: lean's arrays."""
     row, over = (16.688, 10.462, 0.165, -0.243, 0.224, -0.075, 0.253, -0.246), dict(fmin_template=15.0, reference_freq=15.0)
     cfg = dict(CFG, **over)
-    node, taper = modes._event_for(cpre, cfg).coefficients(cpre._make_waveform_params(row, cfg, 1.0 / SRATE, 1.0 / SEGLEN))[2]
+    node, taper, _ = modes._event_for(cpre, cfg).coefficients(cpre._make_waveform_params(row, cfg, 1.0 / SRATE, 1.0 / SEGLEN))[2]
     assert node < modes.MAX_NODE_ERROR and taper > modes.MAX_TAPER_ERROR
     got = modes.worker((row, over))[0]
     assert got["_route"] == "lean" and np.array_equal(got["H1"][0], lean.worker((row, over))[0]["H1"][0])
+
+
+@pytest.mark.parametrize("bank", [False, True])
+def test_a_reference_that_ends_near_fmin_does_not_serve_lighter_rows(monkeypatch, bank):
+    """Protects: ln L of a row whose reference has little signal of its own above fmin, only what the tapers moved
+    there from fmin (18 nat here).  The node and taper limits pass this row.  Oracle: reference (RIFT's row precompute)."""
+    row, light = (110.0, 75.0, 0.1, 0.0, 0.05, 0.0, 0.0, -0.1), [90.0, 60.0, 0.0, 0.0, 0.05, 0.0, 0.0, -0.03]
+    heavy = [1150.0, 29.0, 0.1, 0.0, 0.0, 0.0, 0.0, 0.0]
+    segment = 4.0                                               # its tapers are the sharper for being short
+    monkeypatch.setattr(test_hetero_precompute, "SEGLEN", segment)
+    data, psd = _event(REF_ROW=tuple(light), FMIN=20.0)
+    for p in psd.values():
+        p.data.data *= 100.0                                    # peak ln L of order 100
+    cfg = dict(CFG, fmin_template=20.0, reference_freq=20.0, hetero_ref_row=heavy, data_start_time=EVENT_TIME + 2.0 - segment)
+    if bank:                                                    # the row is nearest the heavy one in these scales
+        cfg.update(hetero_n_refs=2, hetero_ref_rows=[heavy, light], hetero_ref_scales=[1e6, 1e6, 1e6, 0.01])
+    for name, val in (("_W_CFG", cfg), ("_W_DATA", data), ("_W_PSD", psd), ("_W_DT", 1.0 / SRATE),
+                      ("_W_DF", 1.0 / segment), ("_W_FMAX", FMAX)):
+        monkeypatch.setattr(cpre, name, val)
+    for name in ("_EVENTS", "_BANKS"):
+        monkeypatch.setattr(modes, name, {})
+    monkeypatch.setattr(lean, "_EVENTS", {})
+    want, got = _lnl(cpre._worker_precompute_row((row, {}))[0]), modes.worker((row, {}))[0]
+    assert (got["_route"], got.pop("_hetero_ref_idx", None)) == (("modes", 1) if bank else ("lean", None))
+    assert np.max(np.abs(_lnl(got) - want)) < TOL_LNL
+    monkeypatch.setattr(modes, "MAX_LEAK_ERROR", np.inf)        # the case is real: without the limit the row is wrong
+    wrong = modes.worker((row, {}))[0]
+    assert wrong["_route"] == "modes" and wrong.pop("_hetero_ref_idx", 0) == 0
+    print("without the limit: max |d ln L| %.3f nat, ln L up to %.1f" % (np.max(np.abs(_lnl(wrong) - want)), want.max()))
+    assert np.max(np.abs(_lnl(wrong) - want)) > 5 * TOL_LNL
 
 
 def test_two_references_in_one_process(stock):
