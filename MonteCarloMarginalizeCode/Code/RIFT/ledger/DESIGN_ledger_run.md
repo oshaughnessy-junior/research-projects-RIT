@@ -106,6 +106,15 @@ does one of three things: fit and publish the next proposal, extend or close the
 frozen round, or write leases for the rows still missing. It holds nothing in memory
 between ticks, so a killed run resumes from the directory.
 
+### Conditional distance draws
+
+For `cosmo_sourceframe`, both scalar and batched draws use Planck15.
+The host tabulates the source rate per redshift, divides by the
+luminosity distance derivative and normalizes over the distance bounds.
+Both grids for batched draws use the full log density plus the log distance
+Jacobian. Only Euclidean draws use the cached distance-squared expression.
+Supply a distance table built for the same prior and bounds.
+
 ## Keys and reproducibility
 
 A key is (version, stream, index). Draw `index` of stream `stream` comes from a

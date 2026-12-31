@@ -210,11 +210,11 @@ def draw_distance(kappa, rho, d_min: float, d_max: float, d_ref: float, ln_dprio
     span, refined where ln of the density steps by more than STEP_NATS between nodes within
     STEP_WITHIN_NATS of the peak.  A draw lies within one such cell of the other function's, about
     0.01 of the density's width, and lnI within 1e-4 nat.  ``ln_dprior`` is
-    extrinsic.distance_log_density's, a constant plus 2 ln D (the one prior it supports);
+    the normalized log density in D. Only Euclidean draws use the cached 3 ln D shortcut;
     ``uniforms`` is (N, 2)."""
     kappa, rho = np.asarray(kappa, dtype=float), np.asarray(rho, dtype=float)
     uniforms = np.asarray(uniforms, dtype=float)
-    lnorm = float(ln_dprior(1.0))
+    lnorm = getattr(ln_dprior, 'euclidean_log_norm', None)
     u_lo, u_hi = math.log(d_min), math.log(d_max)
     x_lo, x_hi = d_ref / d_max, d_ref / d_min
 
@@ -226,7 +226,7 @@ def draw_distance(kappa, rho, d_min: float, d_max: float, d_ref: float, ln_dprio
         u, x, half_x2, u3 = _coarse_grid(u_lo, u_hi, d_ref, n)
         lp = kappa[rows][:, None] * x
         lp -= rho[rows][:, None] * half_x2
-        lp += u3
+        lp += u3 if lnorm is not None else ln_dprior(np.exp(u)) + u
         keep = lp > np.max(lp, axis=-1, keepdims=True) - SPAN_NATS
         a[rows] = u[np.maximum(np.argmax(keep, axis=-1) - 1, 0)]
         b[rows] = u[np.minimum(n - np.argmax(keep[:, ::-1], axis=-1), n - 1)]
@@ -240,7 +240,11 @@ def draw_distance(kappa, rho, d_min: float, d_max: float, d_ref: float, ln_dprio
         lp = (-0.5 * rho[todo])[:, None] * x                     # (kappa - rho x / 2) x + 3 u + constant
         lp += kappa[todo][:, None]
         lp *= x
-        lp += (3.0 * h)[:, None] * np.arange(n)
+        if lnorm is not None:
+            lp += (3.0 * h)[:, None] * np.arange(n)
+        else:
+            u = a[todo, None] + h[:, None] * np.arange(n)
+            lp += ln_dprior(np.exp(u)) + u
         top = np.max(lp, axis=-1)
         lp -= top[:, None]
         near = lp > -STEP_WITHIN_NATS
@@ -251,7 +255,8 @@ def draw_distance(kappa, rho, d_min: float, d_max: float, d_ref: float, ln_dprio
             f = np.exp(lp[good])
             cdf = np.cumsum(f[:, :-1] + f[:, 1:], axis=-1)
             tot = cdf[:, -1]
-            out_lni[rows] = lnorm + 3.0 * a[rows] + top[good] + np.log(0.5 * h * tot)
+            offset = lnorm + 3.0 * a[rows] if lnorm is not None else 0.0
+            out_lni[rows] = offset + top[good] + np.log(0.5 * h * tot)
             c = np.minimum(np.sum(cdf <= (uniforms[rows, 0] * tot)[:, None], axis=-1), n - 2)
             j = np.arange(len(rows))
             fa, fb, r = f[j, c], f[j, c + 1], uniforms[rows, 1]

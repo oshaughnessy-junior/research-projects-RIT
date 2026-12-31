@@ -148,13 +148,41 @@ def _reflected_bandlimited_value(x, u: float) -> float:
     return float(np.real(np.sum(val)))
 
 
+def _source_frame_log_density(d_min, d_max):
+    """Planck15 dVc/dz / (1 + z) in luminosity distance, as in util_InitMargTable."""
+    # This runs before GPU selection. Avoid importing JAX or probing CuPy here.
+    from astropy import units as u
+    from astropy.cosmology import Planck15 as cosmo, z_at_value
+    from scipy.integrate import simpson
+    from scipy.interpolate import PchipInterpolator
+
+    if not 0 < d_min < d_max < math.inf:
+        raise ValueError("source-frame distance draws require 0 < d_min < d_max < infinity")
+    bounds = [z_at_value(cosmo.luminosity_distance, d * u.Mpc, zmin=0.,
+                         zmax=200., ztol=1e-12).value for d in (d_min, d_max)]
+    z = np.geomspace(*bounds, 4097)
+    d = cosmo.luminosity_distance(z).value
+    rate = cosmo.differential_comoving_volume(z).value / (1 + z)
+    # In a flat universe dL = (1+z) Dc and dDc/dz = DH/E(z).
+    jac = d / (1 + z) + (1 + z) * cosmo.hubble_distance.value / cosmo.efunc(z)
+    ln_p = np.log(rate / jac / simpson(rate, x=z))
+    interp = PchipInterpolator(np.log(d), ln_p)
+    return lambda distance: interp(np.log(distance))
+
+
 def distance_log_density(d_prior: str, d_min: float, d_max: float):
-    """ln of the normalized distance prior the lookup table was built with (util_InitMargTable).
-    Only its default, Euclidean (3 D^2 / (dmax^3 - dmin^3)), is supported; others fail closed."""
+    """Normalized log density on the distance interval used by util_InitMargTable."""
+    if d_prior == "cosmo_sourceframe":
+        return _source_frame_log_density(d_min, d_max)
     if str(d_prior) not in ("Euclidean", "dL^2"):
-        raise ValueError(f"extrinsic draws support the Euclidean distance prior only, got --d-prior {d_prior!r} (fail-closed)")
+        raise ValueError(f"unsupported distance prior for extrinsic draws: {d_prior!r} (fail-closed)")
     lnorm = math.log(3.0) - math.log(d_max ** 3 - d_min ** 3)
-    return lambda d: lnorm + 2.0 * np.log(d)
+
+    def density(d):
+        return lnorm + 2.0 * np.log(d)
+
+    density.euclidean_log_norm = lnorm
+    return density
 
 
 def draw_distance(kappa, rho, d_min: float, d_max: float, d_ref: float, ln_prior, rng: np.random.Generator):
