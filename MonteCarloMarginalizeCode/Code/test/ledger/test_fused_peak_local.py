@@ -354,6 +354,14 @@ def test_fused_peak_local_selective_pruning_end_to_end(world, tmp_path, monkeypa
     expected_floor = 300.0 + 40.0 - 25.0 - (-math.log(0.05))
     assert fused_row._row_prune_floor(be, be._fused, (2, 0, 0)) == pytest.approx(expected_floor)
 
+    fr_ridge = fused_row.for_backend(
+        be, world[1], 1, bandlimited_prune_nats=25.0, angle_proposal="ridge"
+    )
+    assert fr_ridge._time_quadrature == "peak-local"
+    assert fused_row._row_prune_floor(be, fr_ridge, (2, 0, 0)) == pytest.approx(
+        expected_floor - (-math.log(fused_row.ANGLE_UNIFORM))
+    )
+
     rows_ok = {
         (1, 0, 0): {"status": "OK", "lnL": 300.0, "target_ref": None},
         (2, 0, 0): {"status": "OK", "lnL": 305.0, "target_ref": 300.0},

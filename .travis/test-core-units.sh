@@ -157,7 +157,7 @@ CORE_UNITS=(
   "$C/test/ledger/test_fused_peak_local.py 6 0"
   # -- the fused integrator's kernel source built for the host.  CPU, no frames.
   # skips: 1 needs a GPU.
-  "$C/test/ledger/test_fused_row.py 13 1"
+  "$C/test/ledger/test_fused_row.py 30 1"
   # -- multi-reference medoid bank for heterodyne-modes precompute (IMRPhenomXPHM).  CPU, no frames.
   "$C/test/ledger/test_hetero_modes_multiref.py 9 0"
   # -- the heterodyned row precompute for precessing IMRPhenomXPHM (hetero_modes_precompute.py), and
@@ -167,7 +167,7 @@ CORE_UNITS=(
   # worker on an 8 s synthetic signal held in memory.  CPU, no frames.  14 s on SPORC.
   "$C/test/ledger/test_hetero_precompute.py 22 0"
   # -- the lean row precompute against RIFT's own worker on real LAL modes.  CPU, no frames.
-  "$C/test/ledger/test_lean_precompute.py 18 0"
+  "$C/test/ledger/test_lean_precompute.py 42 8"
   "$C/test/ledger/test_ledger_adaptive_proposals.py 17 0"
   "$C/test/ledger/test_ledger_eccentric.py 18 0"
   "$C/test/ledger/test_ledger_osg_extr_tides.py 10 0"
@@ -176,15 +176,16 @@ CORE_UNITS=(
   # known-answer engine and a stand-in ILE on the real AV sampler; no likelihood.  Three files
   # (test_ledger_run, _spool, _ospool) so that --dist loadfile puts them on three workers: as one
   # file they took 486 s on a laptop and set this job's wall time.
-  "$C/test/ledger/test_ledger_run.py 110 0"
+  "$C/test/ledger/test_ledger_run.py 112 0"
   "$C/test/ledger/test_ledger_spin_priors.py 24 0"
   "$C/test/ledger/test_ledger_spool.py 46 0"
   "$C/test/ledger/test_ledger_tidal_block.py 24 0"
   # -- resident engine (RIFT/ledger/resident.py, RIFT/ledger/backends): the persistent worker with the
   # stand-in backend, and the sky proposal in NumPy.  No GPU, no jax, no cupy.
-  "$C/test/ledger/test_resident_engine.py 20 0"
+  "$C/test/ledger/test_resident_engine.py 21 0"
+  "$C/test/ledger/test_ring_bank.py 16 0"
   # skips: 1 needs jax, 1 needs a GPU.
-  "$C/test/ledger/test_sky_proposal_and_backends.py 30 2"
+  "$C/test/ledger/test_sky_proposal_and_backends.py 31 2"
   # skips: 1 needs EOBRun_module.
   "$C/test/test_advanced_parameter_ports.py 21 1"
   "$C/test/test_alternate_iteration_format_guard.py 3 0"

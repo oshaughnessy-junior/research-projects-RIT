@@ -146,6 +146,9 @@ def _load_meta_and_args(run_dir: str, trailing: list[str], backend_name: str, sk
                                f"bin/rift-run writes them at a run's first start (fail-closed)")
     meta = dict(eng_cfg)
     meta["run_dir"] = os.path.abspath(run_dir)
+    if "ring-bank" in (sky_proposal, eng_cfg.get("sky_proposal")):
+        if backend_name != "cupy-noloop-2dsky" or sky_proposal != eng_cfg.get("sky_proposal"):
+            raise ValueError("ring-bank requires a matching CuPy resident engine record")
     meta["sky_proposal"] = sky_proposal
     if "box" in cfg and "box" not in meta:
         meta["box"] = cfg["box"]
@@ -246,6 +249,8 @@ def execute_lease(
                 row["lnL"] = float(lnl)
                 row["sigma"] = None if sigma is None else float(sigma)
                 row["effsamp"] = None if effsamp is None else float(effsamp)
+                if "ring_bank" in res:
+                    row["ring_bank"] = res["ring_bank"]
                 if res.get("collapsed"):
                     row["collapsed"] = True
                     row["collapse_reason"] = str(res.get("collapse_reason", ""))[:200]
@@ -305,7 +310,7 @@ def _parse_args(argv: list[str]):
     ap = argparse.ArgumentParser(prog="python -m RIFT.ledger.resident")
     ap.add_argument("--run-dir", required=True)
     ap.add_argument("--backend", required=True)
-    ap.add_argument("--sky-proposal", default="network-2d", choices=["network-2d", "none"])
+    ap.add_argument("--sky-proposal", default="network-2d", choices=["network-2d", "none", "ring-bank"])
     ap.add_argument("--gpu", default=None)
     ap.add_argument("--oneshot", action="store_true")
     ap.add_argument("--ipc-r", type=int)
@@ -508,6 +513,9 @@ def _run_oneshot(opts, trailing: list[str]) -> int:
 
 def main(argv: list[str] | None = None) -> int:
     opts, trailing = _parse_args(list(sys.argv[1:] if argv is None else argv))
+    # As in engine.py, the ILE driver and the precompute pool: no row uses gwsignal, and importing it loads
+    # pyseobnr, which took 85 s of numba compilation in a job with an empty home directory (2026-12-30).
+    os.environ.setdefault("RIFT_NO_GWSIGNAL", "True")
     if opts.oneshot:
         return _run_oneshot(opts, trailing)
     return _run_persistent(opts, trailing)

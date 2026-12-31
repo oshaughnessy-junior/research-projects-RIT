@@ -772,6 +772,14 @@ class SpawnPrecomputePool:
                 self._worker_fn, (tuple(float(x) for x in row), dict(lease_overrides or {}))
             )
 
+    def call(self, fn: Callable[[Any], Any], arg: Any) -> Any:
+        """``fn(arg)`` in one worker process."""
+        with self._lock:
+            if self._closed:
+                raise RuntimeError("SpawnPrecomputePool is closed")
+            fut = self._executor.submit(fn, arg)
+        return fut.result()
+
     def inflight_count(self) -> int:
         with self._lock:
             return len(self._futures)
