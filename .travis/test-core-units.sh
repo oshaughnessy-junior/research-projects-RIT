@@ -153,6 +153,8 @@ CORE_UNITS=(
   "$C/test/interpolators/test_dslice_amplitude_model.py 16 2"
   "$C/test/interpolators/test_dslice_rf_tails.py 10 0"
   "$C/test/interpolators/test_periodic_gp.py 6 0"
+  # -- fused integrator peak-local time quadrature and shared Bernstein selective pruning.  CPU, no frames.
+  "$C/test/ledger/test_fused_peak_local.py 6 0"
   # -- the fused integrator's kernel source built for the host.  CPU, no frames.
   # skips: 1 needs a GPU.
   "$C/test/ledger/test_fused_row.py 30 1"

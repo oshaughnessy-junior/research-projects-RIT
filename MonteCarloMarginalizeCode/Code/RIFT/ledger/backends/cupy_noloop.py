@@ -136,10 +136,10 @@ def cupy_settings(meta: dict[str, Any] | None, first_start: bool = False) -> dic
     changes the rows.
 
     bandlimited_prune_nats: None (default, off) or a finite float >= 20.0 (requires integrator
-    "fused" and time_quadrature "bandlimited").  Passes each row's deterministic floor
-    ``target_reference(v) + manual_logarithm_offset - bandlimited_prune_nats - max_lpq`` as
-    ``min_refine_lnL`` to ``time_marginalize_bandlimited`` (first version unpruned), where
-    ``max_lpq = -log(w_prior)`` bounds the defensive sky weight.  Every OK row records
+    "fused" and time_quadrature "bandlimited" or "peak-local").  Passes each row's deterministic
+    floor ``target_reference(v) + manual_logarithm_offset - bandlimited_prune_nats - max_lpq`` as
+    ``min_refine_lnL`` to the adaptive time-marginalization rule (first version unpruned), where
+    ``max_lpq`` bounds the defensive sky and orientation proposal weights.  Every OK row records
     ``target_ref`` for ``rift-run verify``.  It changes the rows.
 
     precompute: None is RIFT's own row precompute.  "heterodyne" is backends/hetero_precompute.py:
@@ -299,8 +299,10 @@ def _validate_bandlimited_prune_nats(val, integrator, time_quadrature):
         raise ValueError(f"bandlimited_prune_nats must be a finite number >= {BANDLIMITED_PRUNE_NATS_MIN:g}, got {val!r} (fail-closed)") from None
     if not math.isfinite(out) or out < BANDLIMITED_PRUNE_NATS_MIN:
         raise ValueError(f"bandlimited_prune_nats must be finite and at least {BANDLIMITED_PRUNE_NATS_MIN:g}, got {val!r} (fail-closed)")
-    if integrator != "fused" or time_quadrature != "bandlimited":
-        raise ValueError("bandlimited_prune_nats requires integrator 'fused' and time_quadrature 'bandlimited' (fail-closed)")
+    if integrator != "fused" or time_quadrature not in ("bandlimited", "peak-local"):
+        raise ValueError(
+            "bandlimited_prune_nats requires integrator 'fused' and time_quadrature 'bandlimited' or 'peak-local' (fail-closed)"
+        )
     return out
 
 

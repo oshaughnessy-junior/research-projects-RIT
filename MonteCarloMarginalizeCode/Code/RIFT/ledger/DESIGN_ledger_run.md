@@ -249,20 +249,24 @@ setting changes the rows, and both options are engine settings, refused on a res
 names other values.
 
 It covers sampled phase, time-independent U and V, the `nearest`, `cubic` (with a Q
-pregrid) and `sinc` stencils and the Simpson, trapezoid or bandlimited time rule. It refuses peak-local.
+pregrid) and `sinc` stencils and the Simpson, trapezoid, bandlimited or peak-local time rule.
 
-For `--resident-integrator fused --resident-time-quadrature bandlimited` the third
-kernel returns the real correlation on the original grid. The NoLoop bandlimited
-rule classifies each draw and uses reflected FFT refinement on the same closed
-window. The GPU distance kernel evaluates both grids with the fixed-grid
-interpolator. This path keeps the original self term, time spacing and Simpson
-rule for resolved draws. By default it does not prune angular draws or prescribe a fixed
-upsampling factor; the opt-in `--resident-bandlimited-prune-nats` (>= 20) pre-screens
-under-resolved draws on a 2x reflected grid via Bernstein's inequality and skips dense
-FFT/LUT refinement only when the rigorous integrated upper bound (plus the largest weight
-the sky and orientation proposals can give) sits more than that many nats below the earlier versions' reference `ln L`
-(recorded in `target_ref` and checked by `rift-run verify`; the first version is unpruned).
-The FFT batches stay within one intrinsic row so that replay
+For `--resident-integrator fused` with `--resident-time-quadrature bandlimited` or
+`peak-local`, the third kernel returns the real correlation on the original grid. The
+NoLoop adaptive rule classifies each draw and refines the same reflected band-limited
+interpolant on the closed window (`bandlimited` by reflected FFT across the full window;
+`peak-local` by localizing crests and integrating merged peak intervals with dense
+band-limited fallback whenever its tail or structure certificates decline). The GPU
+distance kernel evaluates coarse, dense, peak-local interval, and 1-D crest/tail grids
+with the fixed-grid interpolator. Both paths keep the original self term, time spacing
+and Simpson rule for resolved draws. By default neither prunes angular draws or
+prescribes a fixed upsampling factor; the opt-in `--resident-bandlimited-prune-nats`
+(>= 20) pre-screens under-resolved draws on a 2x reflected grid via Bernstein's
+inequality and skips refinement only when the rigorous integrated upper bound (plus
+the largest weight the sky and orientation proposals can give) sits more than that many
+nats below the earlier versions' reference `ln L` (recorded in `target_ref` and checked
+by `rift-run verify`; the first version is unpruned).
+The quadrature batches stay within one intrinsic row so that replay
 does not depend on its neighbours. The initial pass processes up to four rows
 at a time with up to 16384 draws per row. Target-sigma extensions use the same
 per-row bound and still test for convergence at the requested tile boundaries.

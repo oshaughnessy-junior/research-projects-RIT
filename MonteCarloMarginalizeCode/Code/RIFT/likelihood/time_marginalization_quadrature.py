@@ -1325,6 +1325,63 @@ def _bernstein_lnI_upper(kappa_rows, rho_col_rows, npts, deltaT, loglikelihood,
     return xpy.concatenate(lnI_pieces), xpy.concatenate(lnL_pieces)
 
 
+def _validate_min_refine_lnL(min_refine_lnL):
+    """Validate optional ``min_refine_lnL`` selective pruning threshold."""
+    if min_refine_lnL is None:
+        return None
+    if isinstance(min_refine_lnL, bool):
+        raise ValueError(
+            f"min_refine_lnL must be a finite float, got {min_refine_lnL!r}"
+        )
+    out = float(min_refine_lnL)
+    if not np.isfinite(out):
+        raise ValueError(
+            f"min_refine_lnL must be finite, got {min_refine_lnL!r}"
+        )
+    return out
+
+
+def _select_pruned_rows(kappa, rho_col, lnL_coarse, factors, refined, npts,
+                        deltaT, loglikelihood, phase_marginalization,
+                        min_refine_lnL, xpy=np):
+    """Return boolean mask of refined rows provably below ``min_refine_lnL``.
+
+    Shared by :func:`time_marginalize_bandlimited` and
+    :func:`time_marginalization_peak_local.time_marginalize_peak_local`.
+    Only rows with ``M < factors <= UPSAMPLE_FACTOR_MAX`` are pre-screened;
+    pathological rows above ``UPSAMPLE_FACTOR_MAX`` are never pruned.
+    """
+    n_rows = kappa.shape[0]
+    pruned = xpy.zeros((n_rows,), dtype=bool)
+    if min_refine_lnL is None or npts <= 1:
+        return pruned
+    m_pre = (_PRUNE_PRESCREEN_FACTOR_ABS if phase_marginalization
+             else _PRUNE_PRESCREEN_FACTOR_REAL)
+    cand = refined & (factors > m_pre) & (factors <= UPSAMPLE_FACTOR_MAX)
+    if not bool(xpy.any(cand)):
+        return pruned
+    cand_idx = xpy.where(cand)[0]
+    lnI_up, lnL_up = _bernstein_lnI_upper(
+        kappa[cand_idx], rho_col[cand_idx], npts, deltaT,
+        loglikelihood, phase_marginalization=phase_marginalization, xpy=xpy,
+    )
+    lnL_c_sub = lnL_coarse[cand_idx]
+    fin_c = xpy.isfinite(lnL_c_sub)
+    has_fin_c = xpy.any(fin_c, axis=-1)
+    row_max_c = xpy.max(xpy.where(fin_c, lnL_c_sub, -np.inf), axis=-1)
+    # Monotonicity sanity guard: never prune if lnL_upper is non-finite
+    # or falls below the observed coarse peak.
+    cand_pruned = (
+        has_fin_c
+        & xpy.isfinite(lnL_up)
+        & xpy.isfinite(lnI_up)
+        & (lnL_up >= row_max_c - 1e-9)
+        & (lnI_up < min_refine_lnL)
+    )
+    pruned[cand_idx] = cand_pruned
+    return pruned
+
+
 def time_marginalize_bandlimited(kappa, rho_sq, deltaT, loglikelihood,
                                  phase_marginalization=False, simps=None,
                                  lnL_coarse=None, return_time_draw=False,
@@ -1387,16 +1444,7 @@ def time_marginalize_bandlimited(kappa, rho_sq, deltaT, loglikelihood,
         With ``return_time_draw=True``, returns
         ``(lnL, time_draw, lnL_at_draw)``.
     """
-    if min_refine_lnL is not None:
-        if isinstance(min_refine_lnL, bool):
-            raise ValueError(
-                f"min_refine_lnL must be a finite float, got {min_refine_lnL!r}"
-            )
-        min_refine_lnL = float(min_refine_lnL)
-        if not np.isfinite(min_refine_lnL):
-            raise ValueError(
-                f"min_refine_lnL must be finite, got {min_refine_lnL!r}"
-            )
+    min_refine_lnL = _validate_min_refine_lnL(min_refine_lnL)
 
     simps = _default_simps(simps, xpy)
 
@@ -1425,34 +1473,11 @@ def time_marginalize_bandlimited(kappa, rho_sq, deltaT, loglikelihood,
     # pruned below ``min_refine_lnL`` -- gets the historical Simpson value.
     refined = has_peak & (factors > 1)
 
-    pruned = xpy.zeros((n_rows,), dtype=bool)
-    if min_refine_lnL is not None and npts > 1:
-        m_pre = _PRUNE_PRESCREEN_FACTOR_ABS if phase_marginalization else _PRUNE_PRESCREEN_FACTOR_REAL
-        # Only pre-screen rows whose factor exceeds the Mx Bernstein pre-screen
-        # and does not exceed UPSAMPLE_FACTOR_MAX (pathological rows must still
-        # reach _integrate_group and fail closed).
-        cand = refined & (factors > m_pre) & (factors <= UPSAMPLE_FACTOR_MAX)
-        if bool(xpy.any(cand)):
-            cand_idx = xpy.where(cand)[0]
-            lnI_up, lnL_up = _bernstein_lnI_upper(
-                kappa[cand_idx], rho_col[cand_idx], npts, deltaT,
-                loglikelihood, phase_marginalization=phase_marginalization, xpy=xpy,
-            )
-            lnL_c_sub = lnL_coarse[cand_idx]
-            fin_c = xpy.isfinite(lnL_c_sub)
-            has_fin_c = xpy.any(fin_c, axis=-1)
-            row_max_c = xpy.max(xpy.where(fin_c, lnL_c_sub, -np.inf), axis=-1)
-            # Monotonicity sanity guard: never prune if lnL_upper is non-finite
-            # or falls below the observed coarse peak.
-            cand_pruned = (
-                has_fin_c
-                & xpy.isfinite(lnL_up)
-                & xpy.isfinite(lnI_up)
-                & (lnL_up >= row_max_c - 1e-9)
-                & (lnI_up < min_refine_lnL)
-            )
-            pruned[cand_idx] = cand_pruned
-            refined = refined & (~pruned)
+    pruned = _select_pruned_rows(
+        kappa, rho_col, lnL_coarse, factors, refined, npts, deltaT,
+        loglikelihood, phase_marginalization, min_refine_lnL, xpy=xpy,
+    )
+    refined = refined & (~pruned)
 
     # Do not pay for the historical coarse-grid integral on rows that we already
     # know will be overwritten by the dense reconstruction below.  In ordinary

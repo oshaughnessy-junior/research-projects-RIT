@@ -203,7 +203,7 @@ def test_fused_lnL_is_the_noloop_likelihood(world, interp, pregrid, half):
 def test_for_backend_carries_the_run_s_settings(world, monkeypatch):
     """Protects: the fused integrator built from a backend uses that backend's settings (Q pregrid, time
     rule, the event's own distance range inside the table's, depth rule) and refuses those it does not
-    implement (a phase-marginalized table, peak-local time).  Oracle: reference (the same backend's
+    implement (a phase-marginalized table, unknown time rule).  Oracle: reference (the same backend's
     tiled path at the same draws, to 1e-9 nat, where changing the setting moves ln L by far more); for the
     depth rule, a row far below its reference makes the floor's draws and one at its reference makes all."""
     kernels = _kernels()                            # made first: on a GPU this is the class replaced below
@@ -213,7 +213,7 @@ def test_for_backend_carries_the_run_s_settings(world, monkeypatch):
     seen = {}
     for name, pk, interp, pregrid, rule, cfg in (
             ("plain", raw, "cubic", 1, None, {}), ("pregrid", fine, "cubic", 2, None, {}), ("trapezoid", raw, "cubic", 1, "trapezoid", {}),
-            ("bandlimited", raw, "cubic", 1, "bandlimited", {}),
+            ("bandlimited", raw, "cubic", 1, "bandlimited", {}), ("peak-local", raw, "cubic", 1, "peak-local", {}),
             ("distance", raw, "cubic", 1, "simpson", dict(d_min=200.0, d_max=700.0))):
         be = _tiled(world, interp, pregrid, **cfg)
         be._time_quadrature = rule
@@ -224,7 +224,7 @@ def test_for_backend_carries_the_run_s_settings(world, monkeypatch):
         seen[name] = np.where(fin, want, 0.0)
     assert all(np.max(np.abs(seen[k] - seen["plain"])) > 1e-4 for k in ("trapezoid", "distance"))
 
-    for attr, val in (("_phase_marginalization", True), ("_time_quadrature", "peak-local")):
+    for attr, val in (("_phase_marginalization", True), ("_time_quadrature", "gauss")):
         be = _tiled(world, "cubic")
         setattr(be, attr, val)
         with pytest.raises(ValueError, match="fail-closed"):
