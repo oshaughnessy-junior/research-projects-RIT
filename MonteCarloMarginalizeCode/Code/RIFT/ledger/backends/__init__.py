@@ -102,7 +102,7 @@ def engine_settings(backend: str, given: dict | None = None, environ=None) -> di
 OPTIONAL_ENGINE_SETTINGS = frozenset({"target_sigma", "target_min_draws", "target_depth", "target_unreferenced",
                                       "extrinsic_draws", "time_quadrature", "bandlimited_prune_nats", "precompute",
                                       "hetero_ref_row", "hetero_n_bins", "hetero_n_refs", "extrinsic_method",
-                                      "integrator", "fused_rows"})
+                                      "integrator", "fused_rows", "angle_proposal"})
 
 
 def engine_setting_keys(backend: str) -> list:

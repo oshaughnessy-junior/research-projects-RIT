@@ -18,6 +18,10 @@ engine.json.  Supported: n_cal = 1, sampled phase, time-independent U and V, the
 (with a whole-number Q pregrid) and 'sinc' stencils, and Simpson, trapezoid or bandlimited time integration.
 Bandlimited uses the same fused draw, mode and stencil kernels, then the NoLoop adaptive
 quadrature with a fused lookup kernel on both coarse and refined grids.
+
+With ``angle_proposal`` "ridge" (opt-in) a fourth kernel draws inclination, orbital phase and polarization
+given each draw's sky, from the peak of its own mode sums, instead of from the prior.  The other
+kernels then score the draw as before, and the weight carries the prior-to-proposal ratio.
 """
 from __future__ import annotations
 
@@ -33,6 +37,11 @@ import numpy as np
 from RIFT.ledger.extrinsic import reservoir_step
 
 INTEGRATORS = ("fused",)
+ANGLE_PROPOSALS = ("ridge",)
+ANGLE_NODES, ANGLE_TIMES, ANGLE_UNIFORM = 64, 16, 0.1      # of the "ridge" proposal; they change the rows
+ANGLE_SCAN_S = 1e-3                # spacing of its search for the peak time
+_ANGLE_THREADS = 64
+SHARED_BYTES = 48 * 1024           # shared memory a block can have, on any card
 FUSED_ROWS_DEFAULT = 1
 KERNEL_FILE = os.path.join("likelihood", "cuda_ledger_row.cu")
 # Draws in one kernel call; more are done in several.  No effect on a row.  It bounds the memory:
@@ -49,6 +58,13 @@ _INTS = ("ndet", "nlm", "npts", "ntaps", "tap_first", "stride", "interp", "nseg"
 _DBLS = ("tval0", "q_dt", "gmst_like", "gmst_sky", "phi_shift", "w_prior", "w_ring", "w_gmm",
          "lut_s0", "lut_smax", "lut_ids", "lut_t0", "lut_tmax", "lut_idt", "bref", "sqrt_bmax", "xmin", "xmax")
 RUN_DTYPE = np.dtype([(k, "<i4") for k in _INTS] + [(k, "<f8") for k in _DBLS])
+
+
+def angle_shared(nlm: int, ndet: int, mmax: int) -> int:
+    """Floats of shared memory of the "ridge" kernel without its threads' own: ANGLE_SHARED of the kernel file."""
+    nm = 2 * mmax + 1
+    return (2 * (nlm * (nlm + 1) + 2 * (4 * mmax + 1) + ANGLE_TIMES * (nlm + nm) + 32 * nm)
+            + 64 + ANGLE_NODES + 6 * ANGLE_TIMES + 6 * nlm + 3 * 6 * 8 + 2 * ndet)
 
 
 def ylm_table(modes: Sequence[tuple[int, int]]) -> tuple[np.ndarray, np.ndarray, np.ndarray, int]:
@@ -93,12 +109,20 @@ class CudaKernels:
         self._setup, self._mix, self._lnL = (mod.get_function(n) for n in ("draw_setup", "draw_mix", "draw_lnL"))
 
         self._distance = mod.get_function("distance_grid")
+        self._angles = mod.get_function("draw_angles")
 
     def distance(self, *args):
         self._distance((int(args[4]),), (_THREADS,), args)
 
     def setup(self, n_draws, *args):
         self._setup(((n_draws + 127) // 128,), (128,), args)
+
+    def angles(self, n_draws, *args, shared_floats):
+        size = 48 + 4 * int(shared_floats + 2 * _ANGLE_THREADS)
+        if size > SHARED_BYTES:
+            raise ValueError("angle_proposal needs %d bytes of shared memory for these modes, and a GPU block has %d: "
+                             "lower l_max or leave the option off" % (size, SHARED_BYTES))
+        self._angles((int(n_draws),), (_ANGLE_THREADS,), args, shared_mem=size)
 
     def mix(self, P, g0, n_groups, *args, ndet, nlm):
         self._mix((n_groups * ndet,), (_THREADS,), (P, g0) + args, shared_mem=8 * 2 * _GROUP * nlm)
@@ -136,7 +160,10 @@ class FusedRows:
 
     def __init__(self, kernels, detectors, geometry, event_cfg, lut, tref, gmst_like, tvals, deltaT, q_dt, time_weights,
                  dist_mpc_ref, sinc_halfwidth, rows_per_call=FUSED_ROWS_DEFAULT, bandlimited=False,
-                 bandlimited_prune_nats=None):
+                 bandlimited_prune_nats=None, angle_proposal=None):
+        if angle_proposal not in (None,) + ANGLE_PROPOSALS:
+            raise ValueError(f"unknown angle_proposal {angle_proposal!r} (fail-closed)")
+        self._angle_proposal = angle_proposal
         self._bandlimited, self._deltaT = bool(bandlimited), float(deltaT)
         if bandlimited_prune_nats is not None:
             if not self._bandlimited:
@@ -216,7 +243,7 @@ class FusedRows:
                     V=self._stack(packs, 2), dt=self.xp.asarray(dt))
 
     def evaluate(self, up, seeds, i0, n, angles=None, want_kappa=False, min_refine_lnLs=None):
-        """(ln L, log p/q of the sky, angles) of draws i0 .. i0 + n - 1 of each row, or of the given
+        """(ln L, log p/q of the angles, angles) of draws i0 .. i0 + n - 1 of each row, or of the given
         ``angles`` (row * n + draw, 5: ra, dec, phiref, incl, psi).  ln L and log p/q come back as NumPy
         arrays (row, draw); the angles stay on the device, (row * n + draw, 5).  With ``want_kappa``
         returns (kappa(t), rho) of the draws at the reference distance instead, on the device."""
@@ -230,9 +257,14 @@ class FusedRows:
         A = xp.empty((tot, nd, nlm), dtype=np.complex128)
         P = xp.asarray(run.view(np.uint8))
         sky, R = (self._sky, self._R) if angles is None else (self._det, self._det)      # unread for given angles
+        keys = xp.asarray(np.asarray(seeds, dtype=np.uint64))
         self.k.setup(tot, P, np.int32(nrow), np.int32(n), np.int32(i0), np.int32(angles is not None), sky, R,
-                     xp.asarray(np.asarray(seeds, dtype=np.uint64)), self._det, up["dt"], *ylm, up["U"], up["V"],
-                     ang, buf[0], buf[1], first, frac, A)
+                     keys, self._det, up["dt"], *ylm, up["U"], up["V"], ang, buf[0], buf[1], first, frac, A)
+        if angles is None and self._angle_proposal:
+            # The sky is drawn; now the orientation given it, and the setup again for the finished draws.
+            self._draw_angles(P, up, keys, tot, n, i0, ang, buf[0])
+            self.k.setup(tot, P, np.int32(nrow), np.int32(n), np.int32(i0), np.int32(1), self._det, self._det,
+                         keys, self._det, up["dt"], *ylm, up["U"], up["V"], ang, xp.empty(tot), buf[1], first, frac, A)
         emit = want_kappa or self._bandlimited
         out = xp.empty((tot, int(run["npts"][0]))) if emit else buf[2]
         ntaps, npts = int(run["ntaps"][0]), int(run["npts"][0])
@@ -257,6 +289,18 @@ class FusedRows:
             self._integrate_time(P, out, buf, n, min_refine_lnLs=min_refine_lnLs)
         got = self.k.host(buf)
         return got[2].reshape(nrow, n), got[0].reshape(nrow, n), ang
+
+    def _draw_angles(self, P, up, keys, tot, n, i0, ang, lpq):
+        """Replace the orientation of the draws ``ang`` by draws of the "ridge" proposal of
+        cuda_ledger_row.cu, and add its log prior-to-proposal ratio to ``lpq``."""
+        ylm, nlm, _ = self._ylm[up["modes"]]
+        mmax = max(abs(m) for _, m in up["modes"])
+        nd = len(self.detectors)
+        scan = max(1, int(round(ANGLE_SCAN_S / self._deltaT)))
+        opt = self.xp.asarray(np.array([ANGLE_UNIFORM, 0.5 if self._bandlimited else 0.1]))
+        self.k.angles(tot, P, np.int32(up["nrow"]), np.int32(n), np.int32(i0), keys, self._det, up["dt"], *ylm, up["U"],
+                      up["V"], up["Q"], np.int32(up["nq"]), np.int32(mmax), np.int32(ANGLE_NODES), np.int32(ANGLE_TIMES),
+                      np.int32(scan), opt, ang, lpq, shared_floats=angle_shared(nlm, nd, mmax))
 
     def _integrate_time(self, P, kappa, buf, n, min_refine_lnLs=None):
         from RIFT.likelihood import factored_likelihood as fl
@@ -289,6 +333,24 @@ class FusedRows:
             s1 = min(n, s0 + MAX_DRAWS_PER_CALL)
             out[s0:s1] = self.evaluate(up, [0], 0, s1 - s0, angles=ang[s0:s1])[0][0]
         return xp.asarray(out)
+
+    def eval_oriented(self, pk, ra, dec, seed):
+        """(ln L, log p/q of the orientation, angles (draw, 5)) of one row at given sky positions (device
+        arrays), with inclination, phase and polarization drawn by the ridge proposal at each: the sky
+        proposal's pilot.  Draw i is a function of ``seed``, i and its sky position."""
+        if not self._angle_proposal:
+            raise ValueError("eval_oriented needs an angle_proposal (fail-closed)")
+        xp, up, n = self.xp, self.upload([pk]), len(ra)
+        zero, keys = xp.zeros(n), np.asarray([seed], dtype=np.uint64)
+        ang, lpq, out = xp.stack([ra, dec, zero, zero, zero], axis=1), xp.zeros(n), np.empty(n)
+        self._set(nlm=self._ylm[up["modes"]][1], nterm=self._ylm[up["modes"]][2])
+        P = xp.asarray(self.run.view(np.uint8))
+        for s0 in range(0, n, MAX_DRAWS_PER_CALL):
+            sl = slice(s0, min(n, s0 + MAX_DRAWS_PER_CALL))
+            m = sl.stop - s0
+            self._draw_angles(P, up, xp.asarray(keys), m, m, s0, ang[sl], lpq[sl])
+            out[sl] = self.evaluate(up, [0], 0, m, angles=ang[sl])[0][0]
+        return out, self.k.host(lpq), ang
 
     def kappa_rho(self, up, slots):
         """(kappa(t), rho) of the kept draws of the rows of ``up``, on the device: shapes (rows k, times)
@@ -331,7 +393,7 @@ class FusedRows:
     def finish(self, state, n_tot, tile, stop=None, min_draws=0, keep=None):
         """(ln Z, summed weight and squared weight in the scale exp(max), draws made) of a row: its
         draws summed tile by tile up to ``n_tot``, or to the first tile end at or past ``min_draws``
-        where ``stop(sw, sw2, m, n)`` is true.  ``keep(s_old, wc, angles_of, lnL)`` sees each tile."""
+        where ``stop(sw, sw2, m, n)`` is true.  ``keep(s_old, wc, s0, lnL)`` sees each tile, whose first draw is s0."""
         m_fin, sw, sw2 = -np.inf, 0.0, 0.0
         have = sum(len(p[0]) for p in state["parts"])
         row_floor = state.get("min_refine_lnL")
@@ -346,7 +408,7 @@ class FusedRows:
                     min_refine_lnLs=[row_floor] if row_floor is not None else None)
                 state["parts"].append((ln[0], lw[0], ang, 0))
                 have += count
-            lnL, lpq, where = self._slice(state["parts"], s0, s1)
+            lnL, lpq = self._slice(state["parts"], s0, s1)
             tot = lnL + lpq
             fin = np.isfinite(tot)
             if fin.any():
@@ -356,7 +418,7 @@ class FusedRows:
                 wc = np.zeros(len(tot))
                 wc[fin] = np.exp(tot[fin] - m_new)
                 if keep is not None:
-                    keep(sw * sp, wc, where, lnL)
+                    keep(sw * sp, wc, s0, lnL)
                 sw, sw2, m_fin = sw * sp + float(np.sum(wc)), sw2 * (sp * sp) + float(np.sum(wc * wc)), m_new
                 if stop is not None and min_draws <= s1 < n_tot and stop(sw, sw2, m_fin, s1):
                     n_tot = s1
@@ -365,25 +427,25 @@ class FusedRows:
         return lnZ, sw, sw2, n_tot
 
     def _slice(self, parts, s0, s1):
-        """Draws s0 .. s1 - 1 of a row held in pieces: (ln L, log p/q, angles_of(draw numbers))."""
-        lnL, lpq, spans, at = [], [], [], 0
-        for ln, lw, ang, off in parts:
+        """Draws s0 .. s1 - 1 of a row held in pieces: (ln L, log p/q)."""
+        lnL, lpq, at = [], [], 0
+        for ln, lw, _, _ in parts:
             a, b = max(s0, at), min(s1, at + len(ln))
             if a < b:
                 lnL.append(ln[a - at:b - at])
                 lpq.append(lw[a - at:b - at])
-                spans.append((a - s0, b - s0, ang, off + a - at))
             at += len(ln)
+        return np.concatenate(lnL), np.concatenate(lpq)
 
-        def angles_of(idx):
-            out = np.empty((len(idx), 5))
-            for a, b, ang, off in spans:
-                sel = np.flatnonzero((idx >= a) & (idx < b))
-                if len(sel):
-                    out[sel] = self.k.host(ang[self.xp.asarray(idx[sel] - a + off)])
-            return out
-
-        return np.concatenate(lnL), np.concatenate(lpq), angles_of
+    def angles_of(self, parts, draws):
+        """The angles (len(draws), 5) of a row's draws by number: one read of the device per piece that holds any."""
+        out, at = np.full((len(draws), 5), np.nan), 0
+        for ln, _, ang, off in parts:
+            sel = np.flatnonzero((draws >= at) & (draws < at + len(ln)))
+            if len(sel):
+                out[sel] = self.k.host(ang[self.xp.asarray(draws[sel] - at + off)])
+            at += len(ln)
+        return out
 
     # -- lease rows ahead of the one asked for ------------------------------------------------
     def set_lease(self, rows, lease_meta):
@@ -420,7 +482,7 @@ class FusedRows:
         return out
 
 
-def for_backend(be, lut, rows_per_call, bandlimited_prune_nats=None):
+def for_backend(be, lut, rows_per_call, bandlimited_prune_nats=None, angle_proposal=None):
     """The FusedRows of an initialized CupyNoLoop2DSkyBackend."""
     import lal
 
@@ -435,7 +497,7 @@ def for_backend(be, lut, rows_per_call, bandlimited_prune_nats=None):
                      lut, be._tref, lal.GreenwichMeanSiderealTime(be._tref), tvals, be._deltaT, be._q_delta_t,
                      fl._simps_weights(rule, len(tvals), be._deltaT, np), fl.distMpcRef, fl.SINC_HALFWIDTH_DEFAULT,
                      rows_per_call=rows_per_call, bandlimited=be._time_quadrature == "bandlimited",
-                     bandlimited_prune_nats=bandlimited_prune_nats)
+                     bandlimited_prune_nats=bandlimited_prune_nats, angle_proposal=angle_proposal)
 
 
 def integrate_row(be, key, point_row, seed, n_max, stop_rule):
@@ -491,6 +553,8 @@ def _row_prune_floor(be, fr, key):
         max_lpq = max(0.0, -math.log(w_prior))
     else:
         max_lpq = 0.0
+    if fr._angle_proposal:                          # the orientation's own p/q, at most 1 / its prior share
+        max_lpq -= math.log(ANGLE_UNIFORM)
     return float(ref) + float(be._event_cfg["manual_logarithm_offset"]) - float(fr._prune_nats) - max_lpq
 
 
@@ -537,16 +601,19 @@ def _run_batch(be, items, n_max, stop_rule):
         if keeps:
             rng, slots = np.random.default_rng([item[2], be._EXTR_STREAM]), {}
 
-            def keep(s_old, wc, angles_of, lnL, rng=rng, slots=slots):
+            def keep(s_old, wc, s0, lnL, rng=rng, slots=slots):
                 take, idx = reservoir_step(rng, int(be._extr_k), s_old, wc, np)
                 if idx is None:
                     return
-                for name, val in zip(be._EXTR_NAMES, (*angles_of(idx).T, lnL[idx])):
-                    slots.setdefault(name, np.full(int(be._extr_k), np.nan))[take] = val
+                for name, val, none in (("draw", s0 + idx, -1), ("lnL_marg", lnL[idx], np.nan)):
+                    slots.setdefault(name, np.full(int(be._extr_k), none))[take] = val
 
         lnZ, sw, sw2, n = fr.finish(state, n_max, tile, stop if target is not None else None, be._target_min_draws, keep)
         sigma, neff = stop_rule(sw, sw2, n, None)[1:] if sw > 0.0 else (math.inf, 0.0)
         if keeps:
+            if slots:                               # the angles of the final slots only, read from the device once
+                ang = fr.angles_of(state["parts"], slots.pop("draw"))
+                slots = dict(zip(be._EXTR_NAMES, (*ang.T, slots["lnL_marg"])))
             res.update(rng=rng, up=state["up"], kept=slots or None)
             if slots:
                 done.append((res, state["batch"]))
@@ -563,7 +630,7 @@ def _draw_time_and_distance(be, done):
     through the backend's _extrinsic_draws_rows(slots_by_row, rngs, kappa, rho).  If that fails, each
     row's own _extrinsic_draws runs instead, from the same generator state, so one row's failure stays
     its own."""
-    fr, res = be._fused, [d[0] for d in done]
+    fr, res, t0 = be._fused, [d[0] for d in done], time.monotonic()
     try:
         up = done[0][1]
         if all(b is up for _, b in done) and len(done) == up["nrow"]:
@@ -571,10 +638,13 @@ def _draw_time_and_distance(be, done):
         else:                                       # a row without draws, or rows that did not stack
             got = [fr.kappa_rho(x["up"], [x["kept"]]) for x in res]
             kappa, rho = (fr.xp.concatenate(v) for v in zip(*got))
+        t_terms = (time.monotonic() - t0) / len(res)            # _extrinsic_draws_rows times only itself
         out = be._extrinsic_draws_rows([x["kept"] for x in res], [copy.deepcopy(x["rng"]) for x in res], kappa, rho)
     except Exception as exc:
         print("[fused] extrinsic draws of %d rows together failed, now row by row: %s: %s"
               % (len(res), type(exc).__name__, exc), flush=True)
         return
     for x, extr in zip(res, out):
+        if extr and "t_s" in extr:
+            extr["t_s"] += t_terms
         x["extr"] = extr

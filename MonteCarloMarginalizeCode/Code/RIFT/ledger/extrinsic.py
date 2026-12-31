@@ -39,6 +39,7 @@ POSTERIOR_HEADER = ("m1 m2 a1x a1y a1z a2x a2y a2z mc eta ra dec time phiorb inc
                     "mtotal q chi_eff chi_p m1_source m2_source mc_source mtotal_source redshift")
 MAX_DRAWS = 64
 N_GRID_MAX = 1_000_001
+TIME_NODES_PER_CALL = 2 ** 20    # of draw_time, in one call of the distance table: bounds its memory
 EXTRINSIC_TABLE = "extrinsic_posterior_samples.dat"
 
 
@@ -103,21 +104,30 @@ def draw_time(tvals, kappa, rho, distmarg, rng: np.random.Generator):
     lnl = np.asarray(distmarg(kappa, np.broadcast_to(rho[:, None], kappa.shape)), dtype=float)
     sigma, _, meas = tmq.peak_width_from_lnL(lnl, dt)
     factors = tmq.required_upsample_factors(np.where(meas, sigma, np.inf), dt)
-    t_out, k_out = np.empty(len(kappa)), np.empty(len(kappa))
-    for j in range(len(kappa)):
-        f = int(factors[j])
-        while True:
-            if f > tmq.UPSAMPLE_FACTOR_MAX:
-                raise RuntimeError(f"time draw needs an upsampling factor above {tmq.UPSAMPLE_FACTOR_MAX} (fail-closed)")
-            k_up = np.real(tmq.reflected_bandlimited_upsample(kappa[j:j + 1], f)) if f > 1 else kappa[j:j + 1]
-            l_up = np.asarray(distmarg(k_up, np.full(k_up.shape, rho[j])), dtype=float)
-            s_up, _, m_up = tmq.peak_width_from_lnL(l_up, dt / f)
-            if int(tmq.required_upsample_factors(np.where(m_up, s_up, np.inf), dt / f)[0]) <= 1:
-                break
-            f *= 2
-        t, _ = tmq.draw_piecewise_linear_log_posterior(l_up, dt / f, t0=float(tvals[0]), uniforms=rng.random((1, 2)))
-        t_out[j] = float(t[0])
-        k_out[j] = _reflected_bandlimited_value(kappa[j], (t_out[j] - float(tvals[0])) / dt)
+    k_n = len(kappa)
+    t_out, k_out, u = np.empty(k_n), np.empty(k_n), rng.random((k_n, 2))
+    todo = list(range(k_n))
+    while todo:
+        # One call of the table for as many open draws as fit: each call waits for the GPU, and one
+        # draw at a time that was at least one wait per draw.  The table works element by element and
+        # each FFT stays its own, so a draw keeps the bits it has alone.
+        sizes = np.array([(kappa.shape[1] - 1) * int(factors[j]) + 1 for j in todo])
+        n = max(1, int(np.searchsorted(np.cumsum(sizes), TIME_NODES_PER_CALL, side="right")))
+        now, sizes, todo = todo[:n], sizes[:n], todo[n:]
+        if max(int(factors[j]) for j in now) > tmq.UPSAMPLE_FACTOR_MAX:
+            raise RuntimeError(f"time draw needs an upsampling factor above {tmq.UPSAMPLE_FACTOR_MAX} (fail-closed)")
+        ups = [np.real(tmq.reflected_bandlimited_upsample(kappa[j:j + 1], int(factors[j])))[0] if factors[j] > 1 else kappa[j]
+               for j in now]
+        lnls = np.split(np.asarray(distmarg(np.concatenate(ups), np.repeat(rho[now], sizes)), dtype=float), np.cumsum(sizes)[:-1])
+        for j, l_up in zip(now, lnls):
+            l_up, dx = l_up[None], dt / int(factors[j])
+            s_up, _, m_up = tmq.peak_width_from_lnL(l_up, dx)
+            if int(tmq.required_upsample_factors(np.where(m_up, s_up, np.inf), dx)[0]) > 1:
+                factors[j] *= 2
+                todo.append(j)
+                continue
+            t_out[j] = float(tmq.draw_piecewise_linear_log_posterior(l_up, dx, t0=float(tvals[0]), uniforms=u[j:j + 1])[0][0])
+            k_out[j] = _reflected_bandlimited_value(kappa[j], (t_out[j] - float(tvals[0])) / dt)
     return t_out, k_out
 
 

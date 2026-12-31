@@ -182,12 +182,58 @@ peak narrower than the grid spacing weights a draw by where its arrival time fal
 kept extrinsic draws cluster on grid times. `bandlimited` and `peak-local` remove that.
 The setting changes the rows.
 
-With the CuPy backend one engine of a host fits a version's sky proposal and the others wait
+With the network-2d CuPy backend one engine of a host fits a version's sky proposal and the others wait
 for its file (`PilotClaim` in `backends/_sky_proposal.py`). Engines of a second host that shares
 the run directory do not wait: they fit their own. Other known limits: a claim left by a killed
 engine whose pid was reused holds the others for 600 s, a point whose precompute takes longer than
 that makes the waiting engines fit too, and of three or more waiters more than one may then fit.
 All cost time only, since every engine fits the same proposal and the first file written is kept.
+
+### Ring bank (experimental)
+
+Select `--resident-backend cupy-noloop-2dsky --resident-sky-proposal ring-bank`.
+Use an even `n_max_samples` of at least two. The mode requires two detectors,
+explicit orbital phase, both quadrupole signs, modes through at most degree
+four and standard precompute. It supports fixed-budget tiled rows. Fused rows,
+adaptive stopping, shared sky fits and extrinsic export are incompatible.
+The time rule for measurement stays under `--resident-time-quadrature`.
+
+A worker keeps its CuPy context across leases. Every row builds its own
+proposal because the matched-filter peaks depend on the intrinsic point.
+The two quadrupole peaks set the centers of short arrival-time windows.
+Independent peaks can be separated by more than the baseline permits.
+If the windows contain no physical pair, slide a maximum over the second
+detector as the first advances. Recenter both windows on the allowed
+pair with largest summed quadrupole power. The row records this in
+`ring_bank.coincident_fallback`. Disjoint Q grids still fail the row.
+For each physical delay pair, combine all mode correlations with the
+antenna factors around its ring. At fixed orientation the complex scalar
+a combines inverse distance and polarization. The Gaussian objective is
+
+    Re(conj(a) z) - (h |a|^2 + Re(k a^2)) / 4
+
+Here z is the sum of conjugate antenna and harmonic factors contracted
+with Q, h the Hermitian U norm and k the symmetric V contraction.
+Solve h a + conj(k a) = 2 z. Reject singular directions. The GPU keeps
+one winner per azimuth sector and inclination sign. Native time maxima
+guide local search. The configured time integral reranks the candidates.
+
+Keep three centers per sign. At each center, use an angular table for
+orbital phase and polarization and bounded local curvature estimates for
+the sky and inclination widths. Each side mixes these distributions with
+a uniform prior component. The correction uses the full mixture density
+within that side. Equal fresh counts give each hemisphere its original
+half of the prior. Only fresh draws evaluated by NoLoop enter the estimate.
+The pilot and fresh draws use separate random streams. A failed search
+fails the row. No candidate or fitted distribution crosses a row boundary.
+
+The shard field `ring_bank` records pilot evaluation counts, profile and
+search times, and two log contributions with their Kish effective counts.
+The log sum of the two contributions is the row log integral. The row
+`ntotal` counts fresh draws alone. The usual pooled Kish sigma is a
+diagnostic and can miss a poorly sampled weak side. Inspect both sides
+and repeat seeds before relying on branch odds. This path has no shared
+sky artifact.
 
 ### Fused integrator (opt-in)
 
@@ -213,8 +259,8 @@ interpolator. This path keeps the original self term, time spacing and Simpson
 rule for resolved draws. By default it does not prune angular draws or prescribe a fixed
 upsampling factor; the opt-in `--resident-bandlimited-prune-nats` (>= 20) pre-screens
 under-resolved draws on a 2x reflected grid via Bernstein's inequality and skips dense
-FFT/LUT refinement only when the rigorous integrated upper bound (plus worst-case defensive
-sky weight) sits more than that many nats below the earlier versions' reference `ln L`
+FFT/LUT refinement only when the rigorous integrated upper bound (plus the largest weight
+the sky and orientation proposals can give) sits more than that many nats below the earlier versions' reference `ln L`
 (recorded in `target_ref` and checked by `rift-run verify`; the first version is unpruned).
 The FFT batches stay within one intrinsic row so that replay
 does not depend on its neighbours. The initial pass processes up to four rows
@@ -227,6 +273,52 @@ row alone and the rest of the lease one row per call. A failure that belongs to 
 point then stops the worker at that row and is charged to it. A failure of the device or of
 memory that is still there at the retry is charged to the first row of the call, whichever row
 met it, and so is a worker killed inside a call.
+
+### Orientation proposal (experimental, opt-in)
+
+`--resident-angle-proposal ridge`, with the fused integrator, draws inclination $\iota$, orbital
+phase $\phi$ and polarization $\psi$ given each draw's sky position. By default all three come
+from the prior, and few of those draws land where the likelihood is large.
+
+At fixed $\iota$, $\phi$ and time let $y$ be the point of the plane at angle $2\psi$ and radius
+$x = d_{ref}/d$. The likelihood is $\exp(s\cdot y - y\cdot M y/2)$: $s$ comes from the mode sum
+over detectors and $M$ from U and V. With the distance integrated out, $2\psi$ follows the
+angle of a normal vector with mean $M^{-1}s$ and covariance $M^{-1}$, whose density has a
+closed form. The kernel `draw_angles`
+
+1. finds the peak time on a 1 ms grid, over 6 inclinations and 8 phases, and forms the mode
+   sums at 16 time samples around it. Intermediate inclinations matter: a precessing source
+   seen nearly edge-on can peak at another time in the edge-on and face-on views;
+2. weights 64 nodes in $\cos\iota$ by the integrals of those Gaussians over phase and time, and
+   draws $\cos\iota$ from the piecewise linear density;
+3. does the same for 64 nodes in $\phi$ at that $\iota$;
+4. draws $2\psi$ from the mixture of the 16 angle distributions at that $\iota$ and $\phi$.
+
+One draw in ten comes from the prior, so the proposal covers all orientations and no weight
+exceeds ten times the prior's. The other kernels score every draw as before, and its weight
+carries the full mixture's prior-to-proposal ratio. An approximation in steps 1 to 3 therefore
+costs effective samples and does not bias the row, which is why the nodes' weights can be in
+single precision; the densities are in double. It uses only the draw's own numbers, so a row keeps the same bits whatever rows
+share the call.
+
+The kernel costs about 0.14 s for 65536 draws on an RTX PRO 4000 Blackwell card, where the rest of
+a Simpson row takes 0.04 to 0.05 s and a band-limited one 1.5 s or more. With Simpson weights it therefore pays once
+it raises the effective samples per draw more than about fourfold. On synthetic signals with a fitted sky
+proposal it raised them 21-fold at SNR 8 and by 360 or more at SNR 24 and 80. It needs more
+shared memory than a GPU block has at `l_max` 8, and refuses that.
+
+`RIFT/likelihood/DESIGN_helicity.md` describes the same angular structure for a CPU table in
+two angles. The option is an engine setting and changes the rows.
+
+The sky proposal's pilot uses the same proposal. Each pilot draw takes its sky from the prior
+(stage 1) or the stage-1 fit (stage 2), and then its orientation from the ridge at that sky.
+Its weight is the likelihood times both prior-to-proposal ratios, so the fit still targets the
+sky posterior. The orientations come from the kernel's generator, keyed by the pilot point's own
+seed. `fit_settings` in the proposal file names `angle_proposal` when the option is on, and
+a run refuses a file whose setting differs from its own. The default pilot (8 points, 2 stages,
+262144 draws each) takes about 27 s per proposal in place of 7 s, on an RTX PRO 4000 Blackwell.
+On GW150914 its second stage then has tens of thousands of effective samples per point in place
+of tens, so fewer pilot draws should do.
 
 ### Heterodyned precompute (experimental)
 
@@ -329,6 +421,32 @@ setting from the default even though the numbers agree, because the last bits di
 | other IMRPhenomXPHM; IMRPhenomXHM, HM, XO4a, XPNR | LAL's own mode call |
 | any other approximant, `fmin_backstop`, `force_22_mode`, a tidal prior | refused when the engine starts |
 | nonzero lambda1 or lambda2, a sample count that is not a power of two | the row fails |
+
+`--resident-precompute lean-gpu` covers the same configurations with the same numbers to
+roundoff. A pool process does what needs LAL: the co-precessing modes, the precession angles,
+the time window and the frame rotation, or LAL's own modes where the table says so. The engine
+does the twist, the transforms, the overlaps and the pregrid on its GPU, where Q stays. The
+kernels are in `RIFT/likelihood/cuda_lean_row.cu`. Only an error of the row marks the row failed;
+an error of the device goes to the engine like one in the integration.
+
+One row, two detectors, ms per row on an RTX PRO 4000 Blackwell and one core of a Xeon E5-2670,
+2026-12-29. The first three columns are CPU time that the pool's processes share; the last one is
+spent in the engine's process, between rows.
+
+| Segment | RIFT's own | `lean` | `lean-gpu`, pool | `lean-gpu`, engine |
+|---|---|---|---|---|
+| 4 s, 2048 Hz | 605 | 82 | 21 | 10 |
+| 8 s, 4096 Hz | 1651 | 218 | 37 | 13 |
+| 32 s, 4096 Hz | 7013 | 882 | 125 | 43 |
+
+It pays only where the pool cannot keep up with the engine: when `lean`'s time over the number of
+pool processes exceeds the engine's own time per row, about 50 ms with the fused integrator at 8192
+draws. On GW150914 (2048 Hz) `lean` keeps up even with two processes, and the two ran at the same speed:
+78 and 87 ms per row with eight processes, 102 and 104 with two (`lean` first). Use `lean` there. At
+32 s and 4096 Hz, on a synthetic binary of chirp mass 3.5 with eight processes, `lean-gpu` had finished 13475
+rows and `lean` 8554 when both runs were stopped after 40 minutes. Eight processes at once each took two to
+three times the table's CPU time per row, so use the rule for its direction only. GPU memory grows with the
+segment: about 0.6 GB for the table's 32 s row.
 
 Replay and `verify` compare the code with itself. They do not show that this precompute agrees with
 RIFT's; `test/ledger/test_lean_precompute.py` does.
