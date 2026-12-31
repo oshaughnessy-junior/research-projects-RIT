@@ -46,13 +46,14 @@ N_BINS_DEFAULT = 256
 N_REFS_DEFAULT = 1
 N_REFS_MAX = 16
 DEFAULT_DELTA_LNL = 15.0
-# Rows above any limit take the lean route.  They hold ln L within 0.05 nat, but for a few rows in 1000;
-# an error e in the modes moves ln L by about e times the SNR, or more far from the peak.
+# Rows above any limit take the lean route.  With the best row as reference they hold ln L within 0.05 nat, but
+# for a few rows in 1000; an error e in the modes moves ln L by about e times the SNR, or more far from the peak.
 MAX_NODE_ERROR = 0.003
 MAX_TAPER_ERROR = 0.002
 # A reference whose signal ends just above fmin has little power of its own at higher frequencies, and the
-# tapers move some of the power at fmin there.  A lighter row multiplies that by a large ratio.
-MAX_LEAK_ERROR = 0.01
+# tapers move some of the power at fmin there.  A lighter row multiplies that by a large ratio.  This holds
+# ln L to about 0.1 nat at SNR 20 for references several times heavier than the rows.
+MAX_LEAK_ERROR = 0.005
 # Above this mass ratio LAL's precession angles can swing within 1 Hz, between the nodes, where the
 # error estimate does not see it: such rows take the lean route, and none is a version's reference.
 MAX_MASS_RATIO = 0.99

@@ -258,7 +258,7 @@ def test_multiref_recovers_single_ref_fallbacks_accurately(worker_env, monkeypat
 
 
 def test_multiref_falls_back_to_lean_when_all_refs_fail_or_near_equal_mass(worker_env):
-    """When no reference passes both error gates (or on near-equal-mass rows), multi-ref routes
+    """When no reference passes the error limits (or on near-equal-mass rows), multi-ref routes
     to lean_precompute.worker with bit-identical arrays."""
     ref_bank = [
         list(REF_ROW),

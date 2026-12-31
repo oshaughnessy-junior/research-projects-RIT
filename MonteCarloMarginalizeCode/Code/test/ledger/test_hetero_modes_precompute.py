@@ -96,23 +96,30 @@ def test_ln_l_and_modes_without_the_l_frame_and_with_an_ignore_threshold(stock):
     assert err < TOL_LNL
 
 
-def test_a_row_whose_tapers_differ_from_the_references_takes_lean(stock):
+def test_a_row_whose_tapers_differ_from_the_references_takes_lean(stock, monkeypatch):
     """Protects: ln L where hlmoft's time tapers cut other frequencies of the row than of the reference (0.56 nat
     here).  From 15 Hz the higher modes are longer than the segment.  Oracle: lean's arrays."""
     row, over = (16.688, 10.462, 0.165, -0.243, 0.224, -0.075, 0.253, -0.246), dict(fmin_template=15.0, reference_freq=15.0)
     cfg = dict(CFG, **over)
     node, taper, _ = modes._event_for(cpre, cfg).coefficients(cpre._make_waveform_params(row, cfg, 1.0 / SRATE, 1.0 / SEGLEN))[2]
     assert node < modes.MAX_NODE_ERROR and taper > modes.MAX_TAPER_ERROR
+    # power the start taper removes is not leakage: from 20 Hz a light reference keeps its rows
+    fits = dict(CFG, fmin_template=20.0, reference_freq=20.0)
+    leak = modes._event_for(cpre, fits).coefficients(cpre._make_waveform_params(ROWS["aligned"], fits, 1.0 / SRATE, 1.0 / SEGLEN))[2][2]
+    assert leak < 0.6 * modes.MAX_LEAK_ERROR
+    monkeypatch.setattr(modes, "MAX_LEAK_ERROR", np.inf)        # the taper limit alone must reject it
     got = modes.worker((row, over))[0]
     assert got["_route"] == "lean" and np.array_equal(got["H1"][0], lean.worker((row, over))[0]["H1"][0])
 
 
-@pytest.mark.parametrize("bank", [False, True])
-def test_a_reference_that_ends_near_fmin_does_not_serve_lighter_rows(monkeypatch, bank):
+@pytest.mark.parametrize("heavy, bank, off", [((1150.0, 29.0), False, 10.0), ((1150.0, 29.0), True, 10.0),
+                                              ((700.0, 50.0), False, 1.0), ((420.0, 59.0), False, 0.04)])
+def test_a_reference_that_ends_near_fmin_does_not_serve_lighter_rows(monkeypatch, heavy, bank, off):
     """Protects: ln L of a row whose reference has little signal of its own above fmin, only what the tapers moved
-    there from fmin (18 nat here).  The node and taper limits pass this row.  Oracle: reference (RIFT's row precompute)."""
+    there from fmin.  The node and taper limits pass this row, which is then wrong by more than ``off`` nat; the last
+    case has twice the leakage limit.  Oracle: reference (RIFT's row precompute)."""
     row, light = (110.0, 75.0, 0.1, 0.0, 0.05, 0.0, 0.0, -0.1), [90.0, 60.0, 0.0, 0.0, 0.05, 0.0, 0.0, -0.03]
-    heavy = [1150.0, 29.0, 0.1, 0.0, 0.0, 0.0, 0.0, 0.0]
+    heavy = [*heavy, 0.1, 0.0, 0.0, 0.0, 0.0, 0.0]
     segment = 4.0                                               # its tapers are the sharper for being short
     monkeypatch.setattr(test_hetero_precompute, "SEGLEN", segment)
     data, psd = _event(REF_ROW=tuple(light), FMIN=20.0)
@@ -134,7 +141,7 @@ def test_a_reference_that_ends_near_fmin_does_not_serve_lighter_rows(monkeypatch
     wrong = modes.worker((row, {}))[0]
     assert wrong["_route"] == "modes" and wrong.pop("_hetero_ref_idx", 0) == 0
     print("without the limit: max |d ln L| %.3f nat, ln L up to %.1f" % (np.max(np.abs(_lnl(wrong) - want)), want.max()))
-    assert np.max(np.abs(_lnl(wrong) - want)) > 5 * TOL_LNL
+    assert np.max(np.abs(_lnl(wrong) - want)) > off
 
 
 def test_two_references_in_one_process(stock):
