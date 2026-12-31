@@ -271,6 +271,33 @@ def test_coverage_names_a_missed_region():
     assert np.argmax(share) == 500 and share[500] > inplane.COVER_MAX
 
 
+def test_a_grid_climb_moves_to_the_other_climbs_better_point():
+    """A narrow peak in the mass ratio that only one climb starts near: the climb of another node of the
+    secondary's spin tries that climb's best point with its own node, and goes on from there."""
+    box = _box()
+    c0 = inplane.to_chart(_prior_rows(box, 1, 3))[0]
+    c0[[1, 4, 5, 6, 7]] = 0.6, 0.3, 4.0, 0.45, 1.0
+    ln_l = lambda a: -0.5 * ((inplane.to_chart(a)[:, 1] - 0.6) / 0.02) ** 2
+    far, other = c0.copy(), c0.copy()
+    far[[1, 6, 7]] = 0.2, 0.8, 3.0
+    other[1] = 0.6
+    scale = np.array([1e-3, 0.005, 0.05, 0.05, 0.15, 1.6, 0.4, 1.6])
+    plan = inplane.ClimbPlan(box, [far, other], [[0.8, 3.0], []], scale, 5, axes=[[6, 7], []])
+    past = []
+    for g in range(inplane.GEN_SWAP + 1):
+        a = plan.points(past)
+        past.append((a, ln_l(a)))
+    c = inplane.to_chart(past[-1][0][:inplane.POP])
+    np.testing.assert_allclose(c[0, [6, 7]], [0.8, 3.0], atol=1e-9)           # its own node
+    assert past[-2][1][:inplane.POP].max() < -50 and past[-1][1][0] > -2.0    # the other climb's mass ratio
+    after = plan.points(past)[:inplane.POP]
+    assert np.median(ln_l(after)) > -10.0                                     # the search goes on from there
+    np.testing.assert_allclose(inplane.to_chart(after)[:, [6, 7]], np.tile([0.8, 3.0], (inplane.POP, 1)), atol=1e-9)
+    # when none of them is better the climb stays where it was
+    past[-1] = (past[-1][0], np.where(np.arange(len(past[-1][1])) < inplane.POP, -1e4, past[-1][1]))
+    assert np.median(inplane.to_chart(plan.points(past)[:inplane.POP])[:, 1]) < 0.35
+
+
 def _small(monkeypatch):
     monkeypatch.setattr(inplane, "CLOUD", 2000)
     monkeypatch.setattr(inplane, "NETS", 1)

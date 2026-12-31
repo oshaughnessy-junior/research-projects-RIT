@@ -89,7 +89,7 @@ in-plane components join block A, and the run learns in three stages (`inplane.p
 |---|---|
 | 1 to `climb_after` (4) | as above, with the in-plane spins from the prior |
 | a short `climb` version | no density. CMA-ES climbs of ln L, 12 points a generation, 12 generations. It starts 6 "scouts": the best row, then the best row away from every scout so far, with nothing held |
-| a long `climb` version | up to 33 climbs. For 20 generations each holds some in-plane numbers: the primary's size at 0.15 to 0.85 of `chi_max` (up to 10), the secondary's size and azimuth on a grid of 2 by 6 (up to 12), or both sizes at 0.7 (up to 5); 6 scouts hold nothing. Then they are released. After 32 generations a climb goes on while it gains 0.5 in 12 generations, to at most 120 |
+| a long `climb` version | up to 33 climbs. For 24 generations each holds some in-plane numbers: the primary's size at 0.15 to 0.85 of `chi_max` (up to 10), the secondary's size and azimuth on a grid of 2 by 6 (up to 12), or both sizes at 0.7 (up to 5); 6 scouts hold nothing. At generation 10 each climb on the secondary's grid tries the best points of the other climbs with its own secondary spin, and goes on from one that is better. Then all are released. After 32 generations a climb goes on while it gains 0.5 in 12 generations, to at most 120 |
 | later versions | 20% the block-A mixture times the in-plane prior, 30% a mixture fitted to a particle cloud of a fit to ln L, 20% one that leaves the secondary's in-plane spin at its prior, 15% one fitted to the cloud while still warm, 15% components where ln L is largest; Student-t throughout |
 
 A climb's plan grows one generation at a time, and its `ln_pq` is -inf. A row takes at most 1/16 of
