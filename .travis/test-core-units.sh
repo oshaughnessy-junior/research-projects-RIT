@@ -168,14 +168,14 @@ CORE_UNITS=(
   "$C/test/ledger/test_lean_precompute.py 42 8"
   "$C/test/ledger/test_ledger_adaptive_proposals.py 17 0"
   "$C/test/ledger/test_ledger_eccentric.py 18 0"
-  "$C/test/ledger/test_ledger_inplane.py 17 0"
+  "$C/test/ledger/test_ledger_inplane.py 19 0"
   "$C/test/ledger/test_ledger_osg_extr_tides.py 10 0"
   "$C/test/ledger/test_ledger_ospool.py 11 0"
   # -- ledger runs (RIFT/ledger, bin/rift-run): the controller driven end to end with a
   # known-answer engine and a stand-in ILE on the real AV sampler; no likelihood.  Three files
   # (test_ledger_run, _spool, _ospool) so that --dist loadfile puts them on three workers: as one
   # file they took 486 s on a laptop and set this job's wall time.
-  "$C/test/ledger/test_ledger_run.py 110 0"
+  "$C/test/ledger/test_ledger_run.py 112 0"
   "$C/test/ledger/test_ledger_spin_priors.py 24 0"
   "$C/test/ledger/test_ledger_spool.py 46 0"
   "$C/test/ledger/test_ledger_tidal_block.py 24 0"

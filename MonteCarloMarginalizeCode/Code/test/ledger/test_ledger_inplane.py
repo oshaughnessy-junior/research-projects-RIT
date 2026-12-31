@@ -149,9 +149,10 @@ def test_climb_finds_a_peak_and_resumes_from_its_records():
     assert inplane.GEN_PINNED + inplane.GEN_FREE <= len(past) < inplane.GEN_MAX
     stopped = [~np.isfinite(p[0].reshape(-1, inplane.POP, 8)[:, 0, 0]) for p in past]
     assert not stopped[0].any() and all((b >= a).all() for a, b in zip(stopped, stopped[1:]))      # none comes back
-    pinned = inplane.to_chart(past[3][0])[np.arange(len(past[3][0])), np.repeat(plan.axes, inplane.POP)]
-    np.testing.assert_allclose(pinned, np.repeat(plan.pins, inplane.POP), atol=1e-9)
-    assert set(plan.axes) == {4, 6}
+    held = inplane.to_chart(past[3][0]).reshape(len(plan.starts), inplane.POP, 8)
+    for c, axis, pin in zip(held, plan.axes, plan.pins):                        # 4: primary, 6: secondary
+        np.testing.assert_allclose(c[:, np.atleast_1d(axis)], np.tile(pin, (inplane.POP, 1)), atol=1e-9)
+    assert {tuple(np.atleast_1d(k)) for k in plan.axes} == {(4,), (6,), (4, 6)}
     again = proposal.proposal_from_json(json.loads(json.dumps(plan.to_json())), box)
     np.testing.assert_array_equal(again.points(past[:25]), plan.points(past[:25]))
 
@@ -167,6 +168,7 @@ def test_the_secondary_ladder_finds_a_lobe_at_large_secondary_spin(monkeypatch, 
     """GW241011 has such a lobe.  Climbs that hold only the primary's spin leave no row in this one."""
     if not secondary:
         monkeypatch.setattr(inplane, "PINS_2", ())
+        monkeypatch.setattr(inplane, "PINS_BOTH", ())
     box = _box()
     a = _prior_rows(box, 6000, 4)
     f = lambda a: np.logaddexp(_peak(a), _lobe(a))

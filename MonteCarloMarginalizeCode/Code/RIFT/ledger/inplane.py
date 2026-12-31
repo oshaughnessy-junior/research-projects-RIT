@@ -33,7 +33,7 @@ PINS = (0.15, 0.35, 0.55, 0.70, 0.85)        # of chi_max: the ladder in the pri
 STARTS_PER_PIN = 2                           # apart by START_APART in the pinned spin's in-plane azimuth
 PINS_2 = (0.35, 0.60, 0.85)                  # the same for the secondary, STARTS_PER_PIN_2 climbs each
 STARTS_PER_PIN_2 = 5
-PINS_BOTH, STARTS_PER_PIN_BOTH = ((0.70, 0.70),), 5       # both held
+PINS_BOTH, STARTS_PER_PIN_BOTH = ((0.70, 0.70),), 5       # climbs that hold both; azimuths apart in either
 START_APART = 1.0
 POP, GEN_PINNED, GEN_FREE, GEN_MAX = 12, 20, 12, 120
 STALL_GENS, STALL_GAIN = 12, 0.5             # a free climb that gains less than this over so many generations stops
@@ -252,7 +252,8 @@ class ClimbPlan:
     ecc_prop = None
 
     def __init__(self, box, starts, pins, scale, seed, axes=None):
-        """axes: the chart coordinate each climb's pin holds, 4 (primary in-plane spin) or 6 (secondary)."""
+        """axes: the chart coordinate that each climb's pin holds, 4 (primary in-plane spin), 6 (secondary) or
+        [4, 6]; pins: its value, or both."""
         self.box, self.starts, self.pins = box, np.asarray(starts, dtype=float), list(pins)
         self.axes = [4] * len(self.pins) if axes is None else [k if isinstance(k, int) else [int(j) for j in k] for k in axes]
         self.scale, self.seed = np.asarray(scale, dtype=float), int(seed)
