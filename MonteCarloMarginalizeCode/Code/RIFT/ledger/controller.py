@@ -27,6 +27,7 @@ planned key again.  A tick reads the whole ledger and decides from the files alo
 
 Version 1 is the prior on the box.  No earlier fit and no other run's product enters.
 """
+import errno
 import fcntl
 import glob
 import hashlib
@@ -640,7 +641,15 @@ def _hold_stopped_source(source):
             f = open(path)
             held.append(f)
             try:
-                fcntl.flock(f, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                try:
+                    fcntl.flock(f, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                except OSError as exc:
+                    if exc.errno != errno.EBADF:
+                        raise
+                    # NFS makes flock a byte-range lock, which needs a descriptor open for writing
+                    f = open(path, "r+")
+                    held.append(f)
+                    fcntl.flock(f, fcntl.LOCK_EX | fcntl.LOCK_NB)
             except BlockingIOError:
                 raise SystemExit("rift-run final: %s is running (%s is held); stop it before a refit" % (name, path))
         # A supervisor killed hard releases its lock, but the engines it started may still write

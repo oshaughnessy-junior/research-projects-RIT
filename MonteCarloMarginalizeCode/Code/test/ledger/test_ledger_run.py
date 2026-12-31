@@ -1353,6 +1353,37 @@ def test_a_refit_final_stage_fits_on_a_stopped_stage_and_runs_a_new_frozen_round
     assert status == 1 and res["fits"][-1]["same_bytes"] is False
 
 
+@pytest.mark.parametrize("held", [False, True])
+def test_a_refit_locks_its_source_where_flock_needs_a_writable_file(tmp_path, monkeypatch, held):
+    """NFS refuses an exclusive flock on a file opened read-only (EBADF)."""
+    import errno
+    import fcntl
+    import types
+    (tmp_path / "ctl").mkdir()
+    (tmp_path / "ctl" / "lock").write_text("before")
+    real = fcntl.flock
+
+    def nfs(f, op):
+        if not f.writable():
+            raise OSError(errno.EBADF, "Bad file descriptor")
+        return real(f, op)
+
+    monkeypatch.setattr(controller.fcntl, "flock", nfs)
+    source = types.SimpleNamespace(path=str(tmp_path), p=lambda *x: os.path.join(str(tmp_path), *x), head=lambda: dict(state="DONE"))
+    with open(tmp_path / "ctl" / "lock", "a") as other:
+        if held:
+            real(other, fcntl.LOCK_EX)
+            with pytest.raises(SystemExit, match="is running"):
+                controller._hold_stopped_source(source)
+        else:
+            files = controller._hold_stopped_source(source)
+            with pytest.raises(BlockingIOError):
+                real(other, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            for f in files:
+                f.close()
+    assert (tmp_path / "ctl" / "lock").read_text() == "before"
+
+
 def test_a_run_that_reached_its_draw_limit_is_refitted_and_other_failures_are_refused(tmp_path):
     """Protects: `rift-run final --refit-from RUN --run-dir RUN` starts from a run whose frozen round
     reached its draw limit uncertified, fits one more version on its rows, and certifies a new round
