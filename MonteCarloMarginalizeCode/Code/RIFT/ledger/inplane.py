@@ -7,8 +7,9 @@ learns in three stages (controller.tick):
 
     broad   versions 1 to climb_after: block A's four numbers as adapt.py fits them, the in-plane spins from
             the prior
-    climb   one version of rows that search and carry no weight: CMA-ES climbs of ln L from the best broad
-            rows, first with one or both in-plane spins pinned on a ladder, then free
+    climb   two versions of rows that search and carry no weight: CMA-ES climbs of ln L from the best rows so
+            far.  The first is short, and lets the engine fit its sky proposal near the peak.  In the second
+            most climbs hold in-plane numbers on a ladder or grid, and are then released
             (Paper 3's transverse-spin seed climb; RIFT/integrators/unreliable_oracle/ladder_climber.py)
     shaped  versions whose proposal comes from a fit of ln L to every row so far, the climb's included
 
@@ -34,6 +35,8 @@ STARTS_PER_PIN = 2                           # apart by START_APART in the pinne
 PINS_2, AZIMUTHS_2 = (0.45, 0.80), 6         # a polar grid in the secondary's in-plane spin, one climb a node
 PINS_BOTH, STARTS_PER_PIN_BOTH = ((0.70, 0.70),), 5       # climbs that hold both sizes; azimuths apart in either
 START_APART = 1.0
+GEN_SHORT = 12                               # generations of the first climb version
+NOISE, MAX_SIGMA = 2.0, 0.5                  # climbs rank rows by ln L - NOISE sigma; a fit leaves out rows above MAX_SIGMA
 SCOUTS, SCOUT_APART = 6, 1.0                 # climbs that hold nothing, from rows this far apart (in sd of all rows)
 POP, GEN_PINNED, GEN_FREE, GEN_MAX = 12, 20, 12, 120
 STALL_GENS, STALL_GAIN = 12, 0.5             # a free climb that gains less than this over so many generations stops
@@ -251,17 +254,19 @@ class ClimbPlan:
     family = "transverse-spin climb"
     ecc_prop = None
 
-    def __init__(self, box, starts, pins, scale, seed, axes=None):
+    def __init__(self, box, starts, pins, scale, seed, axes=None, gens=None):
         """axes: the chart coordinate that each climb's pin holds, 4 (primary in-plane spin), 6 (secondary) or
-        [4, 6], [6, 7] for the secondary's size and azimuth, [] for none; pins: the values held."""
+        [4, 6], [6, 7] for the secondary's size and azimuth, [] for none; pins: the values held.  gens: the number of generations when it is fixed."""
         self.box, self.starts, self.pins = box, np.asarray(starts, dtype=float), list(pins)
         self.axes = [4] * len(self.pins) if axes is None else [k if isinstance(k, int) else [int(j) for j in k] for k in axes]
-        self.scale, self.seed = np.asarray(scale, dtype=float), int(seed)
+        self.scale, self.seed, self.gens = np.asarray(scale, dtype=float), int(seed), gens
 
     def climbing(self, past):
         """Which climbs take part in the next generation.  All do until GEN_FREE generations after the pin is
         released; then a climb goes on while it gains.  A climb that has stopped has nan rows and stays stopped."""
         n = len(self.starts)
+        if self.gens is not None:
+            return np.full(n, len(past) < self.gens)
         if len(past) < GEN_PINNED + GEN_FREE:
             return np.ones(n, dtype=bool)
         if len(past) >= GEN_MAX:
@@ -323,8 +328,10 @@ class ClimbPlan:
         grid[ok] = to_grid(full[ok], self.box.draw_B(full[ok], np.empty((int(ok.sum()), 0))))
         return dict(stream=j % n_streams, index=lo + j // n_streams, a=full, grid=grid, ok=ok, ln_pq=np.full(n, -np.inf))
 
-    def past(self, plan, lnl, n_streams):
-        """The complete generations of a recorded plan, for `points`."""
+    def past(self, plan, lnl, sigma, n_streams):
+        """The complete generations of a recorded plan, for `points`.  A climb compares lower bounds of ln L:
+        among rows whose integral has not converged the largest ln L is mostly noise."""
+        lnl = lnl - NOISE * np.where(np.isfinite(sigma), sigma, 0.0)
         per = self.per_stream(n_streams)
         order = np.lexsort((plan["stream"], plan["index"]))
         a, y = plan["a"][order], np.where(np.isfinite(lnl), lnl, -np.inf)[order]
@@ -333,15 +340,16 @@ class ClimbPlan:
 
     def to_json(self):
         return dict(family=self.family, starts=self.starts.tolist(), pins=self.pins, scale=self.scale.tolist(), seed=self.seed,
-                    axes=self.axes)
+                    axes=self.axes, gens=self.gens)
 
     @classmethod
     def from_json(cls, d, box):
-        return cls(box, d["starts"], d["pins"], d["scale"], d["seed"], d.get("axes"))
+        return cls(box, d["starts"], d["pins"], d["scale"], d["seed"], d.get("axes"), d.get("gens"))
 
 
-def plan_climb(a, ln_l, box, seed):
-    """Starts for the climbs from evaluated rows: near each pin the best rows whose azimuths differ."""
+def plan_climb(a, ln_l, box, seed, short=False):
+    """Starts for the climbs from evaluated rows: near each pin the best rows whose azimuths differ.  `short`:
+    the first climb version, scouts alone for GEN_SHORT generations."""
     c = to_chart(a)
     near = np.argsort(-ln_l)[:max(40, int(np.sum(ln_l > ln_l.max() - 8.0)))]
     sd = c[near].std(axis=0)
@@ -351,6 +359,8 @@ def plan_climb(a, ln_l, box, seed):
               + [([6, 7], (f * box.chi_max, 2 * np.pi * (k + 0.5 * (n % 2)) / AZIMUTHS_2), 1)
                  for n, f in enumerate(PINS_2) for k in range(AZIMUTHS_2)]
               + [([4, 6], tuple(np.multiply(f, box.chi_max)), STARTS_PER_PIN_BOTH) for f in PINS_BOTH])
+    if short:
+        ladder = []
     turn = lambda d: np.abs((d + np.pi) % (2 * np.pi) - np.pi)
     for axis, pin, count in ladder:
         held, pin, got = np.atleast_1d(axis), np.atleast_1d(pin), []
@@ -384,7 +394,7 @@ def plan_climb(a, ln_l, box, seed):
     axes += [[]] * len(got)
     if not starts:
         raise ValueError("no row of the learning versions can start a climb")
-    return (ClimbPlan(box, starts, pins, scale, seed, axes),
+    return (ClimbPlan(box, starts, pins, scale, seed, axes, GEN_SHORT if short else None),
             dict(stage="climb", climbs=len(starts), lnL_start=float(ln_l.max())))
 
 

@@ -143,7 +143,8 @@ def test_climb_finds_a_peak_and_resumes_from_its_records():
         whole.append((pl, lnl))
         joined = {k: np.concatenate([w[0][k] for w in whole]) for k in pl}
         shuffled = np.lexsort((joined["index"], joined["stream"]))           # as Run.plan returns it
-        past = plan.past({k: v[shuffled] for k, v in joined.items()}, np.concatenate([w[1] for w in whole])[shuffled], 4)
+        past = plan.past({k: v[shuffled] for k, v in joined.items()}, np.concatenate([w[1] for w in whole])[shuffled],
+                         np.full(len(shuffled), 0.0), 4)
         assert len(past) == g + 1
     assert max(y.max() for _, y in past) > 4.9
     assert inplane.GEN_PINNED + inplane.GEN_FREE <= len(past) < inplane.GEN_MAX
@@ -151,12 +152,48 @@ def test_climb_finds_a_peak_and_resumes_from_its_records():
     assert not stopped[0].any() and all((b >= a).all() for a, b in zip(stopped, stopped[1:]))      # none comes back
     held = inplane.to_chart(past[3][0]).reshape(len(plan.starts), inplane.POP, 8)
     for c, axis, pin in zip(held, plan.axes, plan.pins):                        # 4: primary, 6: secondary
-        np.testing.assert_allclose(c[:, np.atleast_1d(axis)], np.tile(pin, (inplane.POP, 1)), atol=1e-9)
-    assert {tuple(np.atleast_1d(k)) for k in plan.axes} == {(4,), (6,), (4, 6)}
+        np.testing.assert_allclose(c[:, np.atleast_1d(axis).astype(int)], np.tile(pin, (inplane.POP, 1)), atol=1e-9)
+    assert {tuple(np.atleast_1d(k)) for k in plan.axes} == {(4,), (6, 7), (4, 6), ()}
+    assert len({tuple(p) for p, k in zip(plan.pins, plan.axes) if k == [6, 7]}) == 2 * inplane.AZIMUTHS_2
     again = proposal.proposal_from_json(json.loads(json.dumps(plan.to_json())), box)
     np.testing.assert_array_equal(again.points(past[:25]), plan.points(past[:25]))
     old = {k: v for k, v in plan.to_json().items() if k != "axes"}                # a plan made before `axes`
     assert proposal.proposal_from_json(old, box).axes == [4] * len(plan.pins)
+
+
+def test_the_first_climb_is_short_and_noisy_rows_do_not_steer_a_climb():
+    box = _box()
+    a = _prior_rows(box, 1500, 4)
+    plan, info = inplane.plan_climb(a, _peak(a), box, 77, short=True)
+    assert info["climbs"] == inplane.SCOUTS and all(k == [] for k in plan.axes)
+    plan = proposal.proposal_from_json(json.loads(json.dumps(plan.to_json())), box)
+    past = []
+    while plan.climbing(past).any():
+        past.append((plan.points(past), None))
+        past[-1] = (past[-1][0], _peak(past[-1][0]))
+    assert len(past) == inplane.GEN_SHORT and max(y.max() for _, y in past) > _peak(a).max() + 1.0
+    pl = plan.rows(4, [])
+    lnl, sigma = _peak(pl["a"]), np.full(len(pl["ok"]), 0.1)
+    lnl[7], sigma[7] = lnl.max() + 1.0, 1.0                              # one draw carries this row's integral
+    ((_, y),) = plan.past(pl, lnl, sigma, 4)
+    assert np.argmax(lnl) == 7 and np.argmax(y) != 7 and np.isclose(y.max(), np.delete(lnl, 7).max() - 0.2)
+
+
+def test_scouts_start_apart_and_reach_a_second_peak():
+    """Oracle: a peak elsewhere in mass and aligned spin, which the rows have only touched."""
+    box = _box()
+    centre = inplane.to_x(np.array([[28.9, 0.30, -0.35, 0.1, -0.4, 0.3, 0.3, 0.3]]))
+    far = lambda a: 1.0 - 0.5 * np.sum(((inplane.to_x(a) - centre) / [0.01, 0.04, 0.05, 0.15, 0.15, 0.15, 0.2, 0.2]) ** 2, axis=1)
+    f = lambda a: np.logaddexp(_peak(a), far(a))
+    a = _prior_rows(box, 6000, 4)
+    plan, _ = inplane.plan_climb(a, f(a), box, 77)
+    c = plan.starts[[k == [] for k in plan.axes]][:, :4] / inplane.to_chart(a)[:, :4].std(axis=0)
+    assert len(c) == inplane.SCOUTS and min(np.linalg.norm(c[i] - c[j]) for i in range(len(c)) for j in range(i)) > 1.0
+    past = []
+    while len(past) < inplane.GEN_PINNED + inplane.GEN_FREE:
+        x = plan.points(past)
+        past.append((x, f(x)))
+    assert max(far(x).max() for x, _ in past) > 0.0 and max(_peak(x).max() for x, _ in past) > 4.0
 
 
 def _lobe(a):
@@ -309,16 +346,18 @@ def test_run_certifies_a_known_answer(tmp_path, monkeypatch):
             with open(lease["shard"], "a") as f:
                 for (s, i), y, p in zip(keys["keys"], _peak(a), g):
                     bad = climb and i % 2 == 0                   # half of the climb's rows fail: no reason to stop
+                    loose = climb and i % 5 == 1                 # these have not converged, and read high
                     f.write(json.dumps(dict(v=keys["version"], s=s, i=i, status="FAILED" if bad else "OK",
-                                            lnL=None if bad else float(y), sigma=0.01, effsamp=1e4,
+                                            lnL=None if bad else float(y) + 6.0 * loose, sigma=1.0 if loose else 0.01, effsamp=1e4,
                                             ntotal=1, point=p.tolist())) + "\n")
     run = controller.Run(path)
     kinds = [x["kind"] for x in run.artifacts()]
-    assert act["action"] == "done" and kinds.count("climb") == 1 and kinds[3] == "climb" and kinds[-1] == "frozen"
+    assert act["action"] == "done" and kinds.count("climb") == 2 and kinds[3:5] == ["climb"] * 2 and kinds[-1] == "frozen"
     done = controller.load_history(run, run.artifacts(), run.ledger()[0])
     for n, h in enumerate(done):                               # each shaped fit weighed the draws only
         if (h["fit"] or {}).get("stage") == "shaped":
-            got = [int((x["plan"]["ok"] & np.isfinite(x["lnl"])).sum()) for x in done[:n]]
+            got = [int((x["plan"]["ok"] & np.isfinite(x["lnl"]) & ~(x.get("sigma", 0.0) > 0.5)).sum()) for x in done[:n]]
+            assert h["fit"]["rows"] == sum(got) and h["fit"]["lnL_max"] < 5.1            # none of the loose rows
             assert h["fit"]["learn_rows"] == sum(k for k, x in zip(got, done) if x["kind"] != "climb") < sum(got)
     # ln Z: the Gaussian's volume in x times the prior averaged over it
     rng = np.random.default_rng(8)
@@ -334,7 +373,7 @@ def test_run_certifies_a_known_answer(tmp_path, monkeypatch):
     cert = json.load(open(run.p("certificate.json")))["estimate"]
     assert abs(cert["lnZ"] - truth) < 4 * cert["lnZ_err"]
     lease = json.load(open(controller.replay_lease(run, 12)["keys"]))
-    assert len(lease["versions"]) == 12 and 4 not in lease["versions"]       # the climb's rows are not replayed
+    assert len(lease["versions"]) == 12 and not {4, 5} & set(lease["versions"])       # the climb's rows are not replayed
     os.makedirs(run.p("ctl"), exist_ok=True)
     with open(run.p("ctl", "chaos.jsonl"), "w") as f:                         # nor when an engine was killed on them
         f.write("".join(json.dumps(dict(kill="engine", lease="lease-v04-n%04d" % k, in_flight=[0, k])) + "\n" for k in range(12)))

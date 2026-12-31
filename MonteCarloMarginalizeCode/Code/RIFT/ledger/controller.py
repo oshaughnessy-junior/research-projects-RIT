@@ -392,6 +392,11 @@ class Run:
                                  len(void), void[0][0], void[0][1]))
         return rows, stat
 
+    def sigma(self, rows, version, pl):
+        """The rows' error in ln L, aligned with a plan: nan where there is none."""
+        got = [rows.get((version, int(s), int(i)), {}).get("sigma") for s, i in zip(pl["stream"], pl["index"])]
+        return np.array([np.nan if x is None else x for x in got], dtype=float)
+
     def lnl(self, rows, version, pl):
         """ln L minus the offset, aligned with a plan: nan where missing, -inf where failed.
         A row with status OK must carry the point it evaluated, and that point must be
@@ -476,6 +481,8 @@ def load_history(run, arts, rows, head=None):
             run.write_plan(a["version"], 0, prop.per_stream(run.cfg["n_streams"]), prop.rows(run.cfg["n_streams"], []))
         pl = run.plan(a["version"], prop if grow else None, head["per_stream"] if grow else None)
         hist.append(dict(prop=prop, plan=pl, lnl=run.lnl(rows, a["version"], pl), kind=a["kind"], fit=a["fit"]))
+        if a["kind"] == "climb":
+            hist[-1]["sigma"] = run.sigma(rows, a["version"], pl)
     return hist
 
 
@@ -520,12 +527,14 @@ def fit_next(run, hist):
 
 def fit_inplane(run, hist):
     """fit_next with inplane_block "adaptive": the climb's plan after `climb_after` versions, before it a broad
-    version, after it a shaped one (inplane.py).  Only versions that are draws enter psi and the weights."""
+    version, after them a shaped one (inplane.py).  Only versions that are draws enter psi and the weights."""
     from . import inplane
     box, cfg, seed = run.box, run.cfg, run.cfg["seed"] + 1000 * len(hist)
     a, lnl, learn, draws, props = [], [], [], [], []
     for h in hist:
         sel = h["plan"]["ok"] & np.isfinite(h["lnl"])
+        if h["kind"] == "climb":                              # a search picks out the highest noise
+            sel &= ~(h["sigma"] > inplane.MAX_SIGMA)
         a.append(h["plan"]["a"][sel])
         lnl.append(h["lnl"][sel])
         learn.append(np.full(int(sel.sum()), h["kind"] != "climb"))
@@ -534,8 +543,11 @@ def fit_inplane(run, hist):
             draws.append(int((~h["plan"]["ok"]).sum() + (h["plan"]["ok"] & ~np.isnan(h["lnl"])).sum()))
     last_a, last_l = a[-1], lnl[-1]
     a, lnl, learn = np.vstack(a), np.concatenate(lnl), np.concatenate(learn)
-    if len(hist) == cfg["climb_after"]:
-        return inplane.plan_climb(a, lnl, box, seed)
+    # Two climb versions.  The engine fits its sky proposal between versions, at the best rows so far.  In front
+    # of the first climb those lie far below the peak, and rows near the peak may then not converge; the short
+    # climb gives the long one a proposal, and starts, from near the peak.
+    if len(hist) in (cfg["climb_after"], cfg["climb_after"] + 1):
+        return inplane.plan_climb(a, lnl, box, seed, short=len(hist) == cfg["climb_after"])
     counts = draws if any(h["kind"] == "frozen" for h in hist) or int(cfg.get("learn_min_per_stream", 0)) > 0 else None
     ln_psi = adapt.ln_psi(props, a[learn], counts)
     coords = cfg.get("block_a_coords", "mc")
@@ -623,7 +635,7 @@ def tick(run, engines=1, defer=(), busy=(), min_lease_rows=1, hold=False):
     if hold:
         return dict(action="wait", ledger=stat, missing=0)
     if cur["kind"] == "climb":
-        past = cur["prop"].past(cur["plan"], cur["lnl"], cfg["n_streams"])
+        past = cur["prop"].past(cur["plan"], cur["lnl"], cur["sigma"], cfg["n_streams"])
         if cur["prop"].climbing(past).any():
             per = cur["prop"].per_stream(cfg["n_streams"])
             run.write_plan(v, per * len(past), per * (len(past) + 1), cur["prop"].rows(cfg["n_streams"], past))
