@@ -143,11 +143,14 @@ def cupy_settings(meta: dict[str, Any] | None, first_start: bool = False) -> dic
     ``target_ref`` for ``rift-run verify``.  It changes the rows.
 
     precompute: None is RIFT's own row precompute.  "heterodyne" is backends/hetero_precompute.py:
-    Q, U and V from summary data built once around the point hetero_ref_row (m1 m2 s1x s1y s1z
-    s2x s2y s2z, as a grid row) with hetero_n_bins frequency bins (default 5000).  It is an
-    approximation whose error grows away from the reference, covers the aligned-spin (2, +-2)
-    approximants of HETERO_APPROX and drops a row's in-plane spin components.  Tidal rows need
-    IMRPhenomD_NRTidalv2; the reference point has no tides.  It changes the rows.  "lean" is
+    Q, U and V from summary data built around hetero_ref_row (eight numbers m1 m2 s1x s1y s1z s2x
+    s2y s2z, or "version" for opt-in per-version selection from earlier versions) with
+    hetero_n_bins frequency bins (default 5000) and optional hetero_n_refs (1 to 16; omitting
+    hetero_ref_row when hetero_n_refs is set implies hetero_ref_row="version", and >1 builds a
+    deterministic zero-tide medoid bank).  It covers the aligned-spin (2, +-2) approximants of
+    HETERO_APPROX and drops in-plane spins; tidal rows need IMRPhenomD_NRTidalv2.  In per-version
+    mode, version 1 and rows exceeding MAX_NODE_ERROR fall back to RIFT's own aligned precompute.
+    It changes the rows.  "lean" is
     backends/lean_precompute.py: RIFT's own numbers to roundoff, without its repeated work, for
     the approximants SimInspiralChooseFDModes covers; any other configuration is refused.
     "lean-gpu" is the same precompute with its array work on the engine's GPU.
@@ -205,9 +208,12 @@ def cupy_settings(meta: dict[str, Any] | None, first_start: bool = False) -> dic
         raise ValueError(f"precompute must be one of {PRECOMPUTE_CHOICES} or None, got {pre!r} (fail-closed)")
     if pre not in ("heterodyne", "heterodyne-modes") and (ref is not None or nb is not None):
         raise ValueError("hetero_ref_row and hetero_n_bins need precompute 'heterodyne' or 'heterodyne-modes' (fail-closed)")
-    if pre != "heterodyne-modes" and n_refs is not None:
-        raise ValueError("hetero_n_refs needs precompute 'heterodyne-modes' (fail-closed)")
-    per_version = pre == "heterodyne-modes" and ref in (None, "version")
+    if pre not in ("heterodyne", "heterodyne-modes") and n_refs is not None:
+        raise ValueError("hetero_n_refs needs precompute 'heterodyne' or 'heterodyne-modes' (fail-closed)")
+    per_version = (
+        (pre == "heterodyne-modes" and ref in (None, "version"))
+        or (pre == "heterodyne" and (ref == "version" or (ref is None and n_refs is not None)))
+    )
     if per_version:
         ref = "version"
     elif pre in ("heterodyne", "heterodyne-modes"):
@@ -220,16 +226,17 @@ def cupy_settings(meta: dict[str, Any] | None, first_start: bool = False) -> dic
     if pre in ("heterodyne", "heterodyne-modes"):
         if nb is None:
             nb = HETERO_N_BINS_DEFAULT if pre == "heterodyne" else HETERO_MODES_N_BINS_DEFAULT
-        if isinstance(nb, bool) or float(nb) != int(float(nb)) or int(float(nb)) < 16:
+        if isinstance(nb, bool) or not math.isfinite(float(nb)) or float(nb) != int(float(nb)) or int(float(nb)) < 16:
             raise ValueError(f"hetero_n_bins must be an integer of at least 16, got {nb!r} (fail-closed)")
         nb = int(float(nb))
         if pre == "heterodyne-modes" and nb > HETERO_MODES_N_BINS_MAX:
             # memory grows with the bins squared: 3.5 GB per worker at 1000
             raise ValueError(f"--resident-hetero-n-bins (hetero_n_bins) with heterodyne-modes must be at most "
                              f"{HETERO_MODES_N_BINS_MAX}, got {nb} (fail-closed)")
-    if pre == "heterodyne-modes":
+    if pre == "heterodyne-modes" or (pre == "heterodyne" and (per_version or n_refs is not None)):
         n_refs = HETERO_MODES_N_REFS_DEFAULT if n_refs is None else n_refs
-        if isinstance(n_refs, bool) or float(n_refs) != int(float(n_refs)) or not 1 <= int(float(n_refs)) <= HETERO_MODES_N_REFS_MAX:
+        if (isinstance(n_refs, bool) or not math.isfinite(float(n_refs))
+                or float(n_refs) != int(float(n_refs)) or not 1 <= int(float(n_refs)) <= HETERO_MODES_N_REFS_MAX):
             raise ValueError(f"--resident-hetero-n-refs (hetero_n_refs) must be an integer between 1 and "
                              f"{HETERO_MODES_N_REFS_MAX}, got {n_refs!r} (fail-closed)")
         n_refs = int(float(n_refs))
@@ -321,6 +328,8 @@ def _precompute_pool_setup(settings, event_cfg):
         return cfg, {"worker_fn": hetero_modes_precompute.worker, "worker_init_fn": hetero_modes_precompute.worker_init}
     from . import hetero_precompute
 
+    if ref == "version":
+        cfg["hetero_n_refs"] = int(settings.get("hetero_n_refs") or 1)
     hetero_precompute.check_config(cfg)
     return cfg, {"worker_fn": hetero_precompute.worker, "worker_init_fn": hetero_precompute.worker_init}
 
@@ -558,11 +567,11 @@ class CupyNoLoop2DSkyBackend(ResidentBackend):
         self._sky_version: int | None = None                  # sky_refit "version": whose proposal is in use
         self._sky_by_version: dict[int, Defensive2DNetworkSkyProposal] = {}
         self._lease_overrides: dict[str, Any] = {}
+        self._hetero_precompute: str | None = None                    # "heterodyne" or "heterodyne-modes" when per-version
         self._hetero_refs: dict[int, Any] | None = None               # version -> (key, point) or ([(key, point), ...], scales)
         self._hetero_n_refs: int = 1
         self._row_overrides: dict[tuple[float, ...], dict] = {}       # a lease row's own precompute settings
-        self._routes: dict[tuple[float, ...], str] = {}               # the precompute route a fetched row took
-        self._route_ref_idx: dict[tuple[float, ...], int | None] = {} # bank member index that evaluated a fetched row
+        self._routes: dict[tuple[float, ...], deque[tuple[str, int | None]]] = {}  # FIFO (route, ref_idx) per fetched row
         self._row_idx_queue: dict[tuple[float, ...], deque[int]] = {}
         self._pilot_cache: dict[tuple[float, ...], deque[tuple[dict[str, Any], float]]] = {}
         self._cancel_requested: bool = False
@@ -649,7 +658,8 @@ class CupyNoLoop2DSkyBackend(ResidentBackend):
         n_workers = self._meta.get("precompute_workers")
         settings = cupy_settings(self._meta)
         pool_cfg, pool_kw = _precompute_pool_setup(settings, self._event_cfg)
-        if settings["precompute"] == "heterodyne-modes" and settings["hetero_ref_row"] == "version":
+        if settings["precompute"] in ("heterodyne", "heterodyne-modes") and settings["hetero_ref_row"] == "version":
+            self._hetero_precompute = settings["precompute"]
             self._hetero_refs = {}
             self._hetero_n_refs = int(settings["hetero_n_refs"] or 1)
         self._pool = SpawnPrecomputePool(
@@ -1363,7 +1373,7 @@ class CupyNoLoop2DSkyBackend(ResidentBackend):
         if self._hetero_refs is not None:
             over = [self._reference_override(int(v))
                     for v in lease_meta.get("versions") or [lease_meta["version"]] * len(rows)]
-            self._row_overrides, self._routes, self._route_ref_idx = dict(zip(rows, over)), {}, {}
+            self._row_overrides, self._routes = dict(zip(rows, over)), {}
             per_row = {"row_overrides": over}
         self._pool.start_lease(rows, lease_overrides=self._lease_overrides, **per_row)
         for idx, row in enumerate(rows):
@@ -1416,19 +1426,24 @@ class CupyNoLoop2DSkyBackend(ResidentBackend):
                 claim.release()
 
     def _reference_override(self, version: int) -> dict[str, Any]:
-        """The precompute's reference point(s) for rows of ``version`` (heterodyne-modes without a fixed
-        one), read once per version from the run's shards; {} when the run has one reference."""
+        """The precompute's reference point(s) for rows of ``version`` (heterodyne / heterodyne-modes
+        in per-version mode), read once per version from the run's shards; {} for a fixed reference."""
         if self._hetero_refs is None:
             return {}
+        pre = getattr(self, "_hetero_precompute", None) or "heterodyne-modes"
+        if pre == "heterodyne":
+            from RIFT.ledger.backends import hetero_precompute as mod
+            fallback_name = "stock"
+        else:
+            from RIFT.ledger.backends import hetero_modes_precompute as mod
+            fallback_name = "lean"
         if self._hetero_n_refs > 1:
             if version not in self._hetero_refs:
-                from RIFT.ledger.backends.hetero_modes_precompute import version_references
-
-                refs, scales = (version_references(str(self._run_dir), version, self._hetero_n_refs, return_scales=True)
+                refs, scales = (mod.version_references(str(self._run_dir), version, self._hetero_n_refs, return_scales=True)
                                 if self._run_dir else ([], None))
                 self._hetero_refs[version] = (refs, scales) if refs else None
-                print("[heterodyne-modes] version %d: %s" % (
-                    version, "no reference, lean precompute" if not refs else
+                print("[%s] version %d: %s" % (
+                    pre, version, f"no reference, {fallback_name} precompute" if not refs else
                     "bank of %d reference(s) %s" % (len(refs), [k for k, _ in refs])), flush=True)
             entry = self._hetero_refs[version]
             if entry is None:
@@ -1438,12 +1453,10 @@ class CupyNoLoop2DSkyBackend(ResidentBackend):
                     "hetero_ref_scales": None if scales is None else list(scales),
                     "hetero_n_refs": int(self._hetero_n_refs)}
         if version not in self._hetero_refs:
-            from RIFT.ledger.backends.hetero_modes_precompute import version_reference
-
-            ref = version_reference(str(self._run_dir), version) if self._run_dir else None
+            ref = mod.version_reference(str(self._run_dir), version) if self._run_dir else None
             self._hetero_refs[version] = ref
-            print("[heterodyne-modes] version %d: %s" % (version, "no reference, lean precompute" if ref is None else
-                                                         "reference row %s at %s" % ref), flush=True)
+            print("[%s] version %d: %s" % (pre, version, f"no reference, {fallback_name} precompute" if ref is None else
+                                           "reference row %s at %s" % ref), flush=True)
         ref = self._hetero_refs[version]
         return {"hetero_ref_row": None if ref is None else ref[1]}
 
@@ -1504,10 +1517,14 @@ class CupyNoLoop2DSkyBackend(ResidentBackend):
             over = dict(self._lease_overrides, **self._row_overrides.get(row_key, {}))
             out = self._finish_packed(self._pool.precompute_one(row_key, lease_overrides=over))
         if "_route" in out[0]:
-            self._routes[row_key] = out[0]["_route"]
-        if "_hetero_ref_idx" in out[0]:
-            self._route_ref_idx[row_key] = out[0]["_hetero_ref_idx"]
+            self._routes.setdefault(row_key, deque()).append((out[0]["_route"], out[0].get("_hetero_ref_idx")))
         return out
+
+    def _pop_route(self, row_key: tuple[float, ...]) -> tuple[str | None, int | None]:
+        route_q = self._routes.get(row_key)
+        if route_q:
+            return route_q.popleft()
+        return None, None
 
     def integrate_point(
         self,
@@ -1527,6 +1544,7 @@ class CupyNoLoop2DSkyBackend(ResidentBackend):
         if self._sky_proposal_mode == "network-2d":
             self._select_sky_version(int(key[0]))
             self._require_2d_sky("integrate_point")
+        row_key = tuple(float(x) for x in point_row)
         packed, t_pre = ({}, 0.0) if self._fused is not None else self._fetch_packed(point_row)
         if "_error" in packed:
             return _failed_row(point_row, n_tot, t_pre=t_pre, err=str(packed["_error"]))
@@ -1543,6 +1561,7 @@ class CupyNoLoop2DSkyBackend(ResidentBackend):
                     frame = j_frame(point_row, self._event_cfg["reference_freq"])
                 log_integral, neff_val, t_like, ring_info = integrate(self, packed, key_seed, n_tot, frame)
             except ValueError as exc:
+                self._pop_route(row_key)
                 return _failed_row(point_row, n_tot, t_pre=t_pre, t_int=time.monotonic() - t0, err=str(exc))
             sigma_val = math.sqrt(max(0.0, 1.0 / neff_val - 1.0 / n_tot))
         elif self._sky_proposal_mode == "none":
@@ -1563,6 +1582,7 @@ class CupyNoLoop2DSkyBackend(ResidentBackend):
                         lnZ_raw, sigma_val, neff_val, t_like, n_tot, t_pre, err = fused_row.integrate_row(
                             self, key, point_row, key_seed, n_tot, target_sigma_met)
                         if err is not None:
+                            self._pop_route(row_key)
                             return _failed_row(point_row, n_tot, t_pre=t_pre, err=err)
                     else:
                         lnZ_raw, sigma_val, neff_val, t_like, n_tot = self._integrate_2d_sky_tiled(packed, key_seed, n_tot)
@@ -1578,6 +1598,7 @@ class CupyNoLoop2DSkyBackend(ResidentBackend):
         if self._fused is not None:                 # the clock above also holds the wait for precompute
             t_int = float(t_like + ((extr or {}).get("t_s") or 0.0))
 
+        route, ref_idx = self._pop_route(row_key)
         lnZ_val = (log_integral if ring_info is not None else
                    float(lnZ_raw) - float(self._event_cfg["manual_logarithm_offset"]))
         if not (np.isfinite(lnZ_val) and np.isfinite(sigma_val) and np.isfinite(neff_val)):
@@ -1602,9 +1623,6 @@ class CupyNoLoop2DSkyBackend(ResidentBackend):
         }
         if ring_info is not None:
             out["ring_bank"] = ring_info
-        row_key = tuple(float(x) for x in point_row)
-        route = self._routes.pop(row_key, None)
-        ref_idx = self._route_ref_idx.pop(row_key, None)
         if route is not None:
             out["precompute"] = route
             ref = (self._hetero_refs or {}).get(int(key[0]))

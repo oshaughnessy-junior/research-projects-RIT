@@ -156,6 +156,8 @@ CORE_UNITS=(
   # -- the fused integrator's kernel source built for the host.  CPU, no frames.
   # skips: 1 needs a GPU.
   "$C/test/ledger/test_fused_row.py 30 1"
+  # -- per-version auto-ref, multi-reference medoid bank, and error gate for aligned/tidal heterodyne.  CPU, no frames.
+  "$C/test/ledger/test_hetero_aligned_multiref.py 9 0"
   # -- multi-reference medoid bank for heterodyne-modes precompute (IMRPhenomXPHM).  CPU, no frames.
   "$C/test/ledger/test_hetero_modes_multiref.py 9 0"
   # -- the heterodyned row precompute for precessing IMRPhenomXPHM (hetero_modes_precompute.py), and

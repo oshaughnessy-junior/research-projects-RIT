@@ -40,11 +40,18 @@ Limits.  The fast path (ratios_from_sequence) covers aligned-spin approximants w
 truncation is not applied.  The error grows with distance from the reference point.
 
 Use with the resident ledger engine: ``rift-run --resident-precompute heterodyne
---resident-hetero-ref-row ...`` (engine settings precompute, hetero_ref_row, hetero_n_bins).
+--resident-hetero-ref-row ...`` (engine settings precompute, hetero_ref_row, hetero_n_bins,
+hetero_n_refs).  With ``--resident-hetero-ref-row version`` or ``--resident-hetero-n-refs K``
+(opt-in, K in 1..16), each version selects a deterministic medoid bank of up to K zero-tide
+aligned references from earlier versions via farthest-first traversal in standardized
+(mc, eta, chi_eff, delta_chi_a) coordinates (``version_reference``, ``version_references``,
+``AlignedSummaryBank``).  Version 1 and any row exceeding MAX_NODE_ERROR or ReferenceSupportError
+fall back to RIFT's own aligned precompute.
 Measurements: RIFT_roboto_paper analyses/alvey_speedups_20261219.
 """
 import hashlib
 import json
+import math
 import time
 
 import numpy as np
@@ -56,6 +63,14 @@ import RIFT.lalsimutils as lsu
 import RIFT.likelihood.factored_likelihood as fl
 
 GAMMAS = np.array([-5.0 / 3, -2.0 / 3, 1.0, 5.0 / 3, 7.0 / 3])
+
+N_BINS_DEFAULT = 5000
+N_REFS_DEFAULT = 1
+N_REFS_MAX = 16
+DEFAULT_DELTA_LNL = 15.0
+# Relative half-density linear interpolation residual above which an error-gated row falls back
+# to RIFT's own aligned precompute (matches hetero_modes_precompute.MAX_NODE_ERROR).
+MAX_NODE_ERROR = 0.003
 
 
 def phase_bin_edges(fmin, fmax, n_bins, n_dense=200000):
@@ -217,6 +232,33 @@ class HeteroEvent(object):
                     b.k[live] - self.N // 2, I[live], b, b.bin_of_k[live], b.u[live])
             self.U3[det] = self._pair_sums(h0, h0, w)
             self.V3[det] = self._pair_sums(h0c, h0, w)
+        n1 = b.n_nodes // 2
+        f1 = self.f_nodes[n1:]
+        bin_width = b.k_hi[n1 - 1:] - b.k_lo[n1 - 1:]
+        self._bin_interp_mask = (bin_width > 1).astype(np.float64)
+        self._bin_power = {}
+        self._err_power = {}
+        for det in self.detectors:
+            s = self.U3[det].get(((2, -2), (2, -2)))
+            if s is not None:
+                w_bin = np.maximum(0.0, np.real(s[0] + 2.0 * s[1] + s[2])[n1 - 1:])
+                self._bin_power[det] = w_bin
+                self._err_power[det] = w_bin * self._bin_interp_mask
+        if n1 >= 3:
+            self._odd_idx = np.arange(1, n1 - 1, 2)
+            self._odd_alpha = ((f1[self._odd_idx] - f1[self._odd_idx - 1])
+                               / (f1[self._odd_idx + 1] - f1[self._odd_idx - 1]))
+            if n1 % 2 == 0 and n1 >= 4:
+                self._last_even_node = n1 - 2
+                self._last_even_alpha = float((f1[n1 - 2] - f1[n1 - 3]) / (f1[n1 - 1] - f1[n1 - 3]))
+            else:
+                self._last_even_node = None
+                self._last_even_alpha = 0.0
+        else:
+            self._odd_idx = np.empty(0, dtype=np.int64)
+            self._odd_alpha = np.empty(0, dtype=np.float64)
+            self._last_even_node = None
+            self._last_even_alpha = 0.0
 
     def modes_fd(self, P):
         """RIFT's own mode generator on the full grid: the reference, and the test truth."""
@@ -253,6 +295,91 @@ class HeteroEvent(object):
                 rc[m] = np.nan_to_num(hc[m].data.data[self.bins.nodes] * shift / self.h0c_nodes[m], posinf=0, neginf=0)
         return r, rc, (h, hc)
 
+    def _ratio_from_trial(self, trial, generator=None):
+        """Positive-frequency node ratio ``rho`` from a pre-evaluated trial sequence at ``f1``."""
+        assert set(self.modes) == {(2, 2), (2, -2)}, "sequence ratios: aligned-spin (2,+-2) only"
+        gen = generator or lal_sequence_22
+        n1 = self.bins.n_nodes // 2
+        f1 = self.f_nodes[n1:]
+        if not hasattr(self, "_seq0") or getattr(self, "_seq0_gen", None) is not gen:
+            seq0 = gen(self.P_ref, f1)
+            if not np.any(seq0 != 0):
+                raise ValueError("heterodyne reference waveform is zero at every node")
+            self._seq0 = seq0
+            self._seq0_gen = gen
+        live = self._seq0 != 0
+        if np.any(trial[~live] != 0):
+            raise ReferenceSupportError("trial waveform is nonzero above the reference waveform's last frequency")
+        # The reference ends below fMax for a model with a cutoff frequency (IMRPhenomD at
+        # 0.2/M).  The summary data are zero there; nodes above the cutoff take the ratio of
+        # the last node below it, which the bin holding the cutoff interpolates to.
+        rho = np.empty(len(f1), dtype=complex)
+        rho[live] = trial[live] / self._seq0[live]
+        last = np.maximum.accumulate(np.where(live, np.arange(len(f1)), -1))
+        rho[~live] = np.where(last[~live] >= 0, rho[np.maximum(last[~live], 0)], 1.0)
+        return rho
+
+    @staticmethod
+    def _pack_ratio_modes(rho):
+        n1 = len(rho)
+        neg, pos = np.conj(rho[::-1]), rho
+        one = np.ones(n1, dtype=complex)
+        r = {(2, 2): np.concatenate([neg, one]), (2, -2): np.concatenate([one, pos])}
+        rc = {(2, 2): r[(2, -2)], (2, -2): r[(2, 2)]}
+        return r, rc
+
+    def node_error(self, rho):
+        """Worst-detector PSD-weighted relative half-density linear interpolation residual of ``rho``.
+
+        Compares every odd positive-frequency node against the linear interpolant of its even
+        neighbors, weighted by the exact full-grid bin power from U3 on interpolated bins
+        (bins with k_hi - k_lo > 1; width-1 bins have no interior grid points and zero
+        interpolation error).  Returns ``inf`` on non-finite ratios or zero trial power.
+        """
+        n1 = self.bins.n_nodes // 2
+        rho = np.asarray(rho, dtype=np.complex128)
+        if rho.shape != (n1,) or not np.all(np.isfinite(rho)):
+            return float("inf")
+        mag2_mid = 0.5 * (np.abs(rho[:-1]) ** 2 + np.abs(rho[1:]) ** 2)
+        if n1 < 3:
+            exact = not np.any(self._bin_interp_mask)
+            saw_power = False
+            for det in self.detectors:
+                w_bin = self._bin_power.get(det)
+                if w_bin is None or not np.any(w_bin > 0.0):
+                    continue
+                saw_power = True
+                den = float(np.sum(w_bin * mag2_mid))
+                if den <= 0.0 or not math.isfinite(den):
+                    return float("inf")
+            return (0.0 if exact else float("inf")) if saw_power else float("inf")
+        odd = self._odd_idx
+        rho_hat = (1.0 - self._odd_alpha) * rho[odd - 1] + self._odd_alpha * rho[odd + 1]
+        res2 = np.abs(rho[odd] - rho_hat) ** 2
+        res2_last = 0.0
+        if self._last_even_node is not None:
+            k = self._last_even_node
+            hat_last = (1.0 - self._last_even_alpha) * rho[k - 1] + self._last_even_alpha * rho[k + 1]
+            res2_last = float(abs(rho[k] - hat_last) ** 2)
+        worst = 0.0
+        saw_power = False
+        for det in self.detectors:
+            w_bin = self._bin_power.get(det)
+            if w_bin is None or not np.any(w_bin > 0.0):
+                continue
+            saw_power = True
+            den = float(np.sum(w_bin * mag2_mid))
+            if den <= 0.0 or not math.isfinite(den):
+                return float("inf")
+            w_err = self._err_power[det]
+            num = float(np.sum((w_err[odd - 1] + w_err[odd]) * res2))
+            if self._last_even_node is not None:
+                num += float(w_err[n1 - 2] * res2_last)
+            if not math.isfinite(num):
+                return float("inf")
+            worst = max(worst, math.sqrt(max(0.0, num) / den))
+        return worst if saw_power else float("inf")
+
     def ratios_from_sequence(self, P, generator=None):
         """Ratio at the nodes from a waveform evaluated at the node frequencies only.
 
@@ -265,26 +392,9 @@ class HeteroEvent(object):
         gen = generator or lal_sequence_22
         n1 = self.bins.n_nodes // 2
         f1 = self.f_nodes[n1:]
-        if not hasattr(self, "_seq0"):
-            self._seq0 = gen(self.P_ref, f1)
-            if not np.any(self._seq0 != 0):
-                raise ValueError("heterodyne reference waveform is zero at every node")
         trial = gen(P, f1)
-        live = self._seq0 != 0
-        if np.any(trial[~live] != 0):
-            raise ReferenceSupportError("trial waveform is nonzero above the reference waveform's last frequency")
-        # The reference ends below fMax for a model with a cutoff frequency (IMRPhenomD at
-        # 0.2/M).  The summary data are zero there; nodes above the cutoff take the ratio of
-        # the last node below it, which the bin holding the cutoff interpolates to.
-        rho = np.empty(len(f1), dtype=complex)
-        rho[live] = trial[live] / self._seq0[live]
-        last = np.maximum.accumulate(np.where(live, np.arange(len(f1)), -1))
-        rho[~live] = np.where(last[~live] >= 0, rho[np.maximum(last[~live], 0)], 1.0)
-        neg, pos = np.conj(rho[::-1]), rho
-        one = np.ones(n1, dtype=complex)
-        r = {(2, 2): np.concatenate([neg, one]), (2, -2): np.concatenate([one, pos])}
-        rc = {(2, 2): r[(2, -2)], (2, -2): r[(2, 2)]}
-        return r, rc
+        rho = self._ratio_from_trial(trial, generator=gen)
+        return self._pack_ratio_modes(rho)
 
     # ---- evaluation ---------------------------------------------------------------
     def evaluate(self, r, rc):
@@ -357,17 +467,7 @@ def exact_on_reference_grid(ev, hfull, data_dict, psd_dict):
     return Q, U, V
 
 
-# ---- row-precompute worker for the resident ledger engine ---------------------------------
-# Same contract as RIFT.ledger.backends._cpu_precompute._worker_precompute_row:
-# (packed, t_pre) with packed[det] = (q_t, u, v, epoch, lms), or ({"_error": str}, t_pre).
-#
-# The reference point and the bin count are the run's engine settings hetero_ref_row and
-# hetero_n_bins; the backend passes them in the event configuration.  They change the rows.
-# Each worker process builds its own summary data at its first row, in a few seconds.
-
-_EVS = {}       # summary data by waveform-settings key, for the strain and PSDs this process holds
-_CFG = None
-
+# ---- multi-reference medoid bank & per-version selection ----------------------------------
 
 def _aligned(row):
     """The row with in-plane spin components set to zero: the fast path is aligned-spin.
@@ -378,6 +478,362 @@ def _aligned(row):
     return (r[0], r[1], 0.0, 0.0, r[4], 0.0, 0.0, r[7]) + tuple(r[8:])
 
 
+def _aligned_coords(point):
+    """Exchange-symmetric aligned coordinates (mc, eta, chi_eff, delta_chi_a) from an 8- or
+    10-column intrinsic row.  Independent of ignored in-plane spins and tidal deformabilities."""
+    vals = [float(x) for x in point[:8]]
+    if len(vals) < 8 or not all(math.isfinite(x) for x in (vals[0], vals[1], vals[4], vals[7])):
+        raise ValueError(f"invalid aligned intrinsic point {point[:8]!r}")
+    m1, m2, s1z, s2z = vals[0], vals[1], vals[4], vals[7]
+    if m1 < m2:
+        m1, m2 = m2, m1
+        s1z, s2z = s2z, s1z
+    mtot = m1 + m2
+    if mtot <= 0.0 or m1 <= 0.0 or m2 <= 0.0:
+        raise ValueError(f"non-positive masses in intrinsic point {point[:2]!r}")
+    eta = (m1 * m2) / (mtot * mtot)
+    mc = mtot * (eta ** 0.6)
+    chi_eff = (m1 * s1z + m2 * s2z) / mtot
+    delta_chi_a = ((m1 - m2) * (s1z - s2z)) / (2.0 * mtot)
+    return (mc, eta, chi_eff, delta_chi_a)
+
+
+def _canonical_aligned_sig(point):
+    """Canonical (m1, m2, s1z, s2z) signature invariant under component swap, in-plane spin, and tides."""
+    m1, m2, s1z, s2z = float(point[0]), float(point[1]), float(point[4]), float(point[7])
+    if m1 < m2:
+        m1, m2, s1z, s2z = m2, m1, s2z, s1z
+    elif m1 == m2 and s1z < s2z:
+        s1z, s2z = s2z, s1z
+    return (m1, m2, s1z, s2z)
+
+
+def _coord_scales(coords):
+    """Robust per-coordinate scales for (mc, eta, chi_eff, delta_chi_a) with safe positive floors."""
+    arr = np.asarray(coords, dtype=np.float64)
+    if arr.ndim != 2 or arr.shape[1] != 4 or len(arr) == 0:
+        raise ValueError(f"expected non-empty (N, 4) coordinate array, got shape {arr.shape}")
+    med_mc = float(np.median(arr[:, 0]))
+    floors = np.array([max(1e-4 * abs(med_mc), 1e-6), 1e-3, 1e-2, 1e-2], dtype=np.float64)
+    if len(arr) < 2:
+        return floors
+    q75, q25 = np.percentile(arr, [75.0, 25.0], axis=0)
+    iqr_sigma = (q75 - q25) / 1.3489795003921634
+    std = np.std(arr, axis=0)
+    raw = np.where(iqr_sigma > 0.0, iqr_sigma, std)
+    return np.maximum(raw, floors)
+
+
+class AlignedSummaryBank(object):
+    """Multi-reference bank of zero-tide aligned HeteroEvent summaries.
+
+    Each reference has standardized (mc, eta, chi_eff, delta_chi_a) coordinates.  For a trial
+    row, references are ranked by Euclidean distance (deterministic tie-break by reference index)
+    and tried in order until one covers the trial's frequency support and passes MAX_NODE_ERROR.
+    The trial waveform sequence at the positive node frequencies is evaluated once and reused
+    across bank members sharing those nodes.
+    """
+
+    def __init__(self, ref_rows, make_params, data_dict, psd_dict, Lmax, fMax, event_time_geo,
+                 t_window, n_bins=N_BINS_DEFAULT, ignore_threshold=0.0, hlm_kwargs=None,
+                 scales=None, max_tries=None, eager=False):
+        if not ref_rows:
+            raise ValueError("AlignedSummaryBank requires at least one reference row")
+        self.ref_rows = [list(_aligned(r[:8])) for r in ref_rows]
+        self._make_params = make_params
+        self._data_dict = data_dict
+        self._psd_dict = psd_dict
+        self.Lmax = int(Lmax)
+        self.fMax = float(fMax)
+        self.event_time_geo = float(event_time_geo)
+        self.t_window = float(t_window)
+        self.n_bins = int(n_bins)
+        self.ignore_threshold = float(ignore_threshold)
+        self.hlm_kwargs = dict(hlm_kwargs or {})
+        self.ref_coords = np.array([_aligned_coords(r) for r in self.ref_rows], dtype=np.float64)
+        if scales is not None:
+            sc = np.asarray(scales, dtype=np.float64)
+            if sc.shape != (4,) or not np.all(np.isfinite(sc)) or np.any(sc <= 0.0):
+                raise ValueError(f"scales must be 4 positive finite numbers, got {scales!r}")
+            self.scales = sc
+        else:
+            self.scales = _coord_scales(self.ref_coords)
+        self.max_tries = None if max_tries is None else int(max_tries)
+        if self.max_tries is not None and self.max_tries < 1:
+            raise ValueError(f"max_tries must be >= 1 or None, got {max_tries!r}")
+        self._events = [None] * len(self.ref_rows)
+        self._broken = set()
+        self.hits = [0] * len(self.ref_rows)
+        self.fallbacks = 0
+        self.checks = 0
+        if eager:
+            self.build_all()
+
+    def event(self, idx):
+        ev = self._events[idx]
+        if ev is None:
+            P_ref = self._make_params(self.ref_rows[idx])
+            ev = HeteroEvent(P_ref, self._data_dict, self._psd_dict, self.Lmax, self.fMax,
+                             self.event_time_geo, self.t_window, n_bins=self.n_bins,
+                             ignore_threshold=self.ignore_threshold, hlm_kwargs=self.hlm_kwargs)
+            self._events[idx] = ev
+        return ev
+
+    def build_all(self):
+        for idx in range(len(self.ref_rows)):
+            self.event(idx)
+        return self
+
+    def rank_references(self, row):
+        """Reference indices ordered by ascending distance in standardized aligned coordinates,
+        with deterministic tie-breaking by reference index."""
+        c = np.array(_aligned_coords(row), dtype=np.float64)
+        d2 = np.sum(((self.ref_coords - c) / self.scales) ** 2, axis=1)
+        remaining = list(range(len(self.ref_rows)))
+        order = []
+        while remaining:
+            best_d2 = min(float(d2[j]) for j in remaining)
+            tol = 1e-12 * max(1.0, best_d2) + 1e-15
+            pick = next(j for j in remaining if float(d2[j]) <= best_d2 + tol)
+            order.append(pick)
+            remaining.remove(pick)
+        return order
+
+    def evaluate_row(self, row, P, generator=None, max_node_error=MAX_NODE_ERROR):
+        """Try ranked references against ReferenceSupportError and ``max_node_error``.
+
+        Returns ``((rholms, U, V), ev, ref_idx, err)`` on success, or ``(None, None, None, best_err)``
+        if no bank member passes.
+        """
+        gen = generator or lal_sequence_22
+        order = [idx for idx in self.rank_references(row) if idx not in self._broken]
+        if self.max_tries is not None:
+            order = order[:self.max_tries]
+        shared = None
+        best_err = None
+        for idx in order:
+            try:
+                ev = self.event(idx)
+            except (ArithmeticError, LookupError, RuntimeError, ValueError):
+                self._broken.add(idx)
+                continue
+            self.checks += 1
+            if type(ev).ratios_from_sequence is HeteroEvent.ratios_from_sequence:
+                n1 = ev.bins.n_nodes // 2
+                f1 = ev.f_nodes[n1:]
+                if shared is None or not np.array_equal(f1, shared[0]):
+                    shared = (f1, gen(P, f1))
+                try:
+                    rho = ev._ratio_from_trial(shared[1], generator=gen)
+                except ReferenceSupportError:
+                    continue
+                except (ArithmeticError, LookupError, RuntimeError, ValueError):
+                    self._broken.add(idx)
+                    continue
+                err = ev.node_error(rho)
+                if math.isfinite(err) and (best_err is None or err < best_err):
+                    best_err = err
+                if math.isfinite(err) and err <= max_node_error:
+                    r, rc = ev._pack_ratio_modes(rho)
+                    arrays = ev.evaluate(r, rc)
+                    self.hits[idx] += 1
+                    return arrays, ev, idx, err
+            else:
+                try:
+                    r, rc = ev.ratios_from_sequence(P, generator=generator)
+                except ReferenceSupportError:
+                    continue
+                except (ArithmeticError, LookupError, RuntimeError, ValueError):
+                    self._broken.add(idx)
+                    continue
+                n1 = ev.bins.n_nodes // 2
+                err = ev.node_error(r[(2, -2)][n1:])
+                if math.isfinite(err) and (best_err is None or err < best_err):
+                    best_err = err
+                if math.isfinite(err) and err <= max_node_error:
+                    arrays = ev.evaluate(r, rc)
+                    self.hits[idx] += 1
+                    return arrays, ev, idx, err
+        self.fallbacks += 1
+        return None, None, None, best_err
+
+    def stats(self):
+        return {
+            "n_refs": len(self.ref_rows),
+            "built": sum(ev is not None for ev in self._events),
+            "hits": list(self.hits),
+            "fallbacks": int(self.fallbacks),
+            "checks": int(self.checks),
+        }
+
+
+def _earlier_version_rows(run_dir, version):
+    """First-line-per-key rows of versions strictly earlier than ``version``, in shard-name order."""
+    from RIFT.ledger.backends._sky_proposal import _shard_rows
+
+    first = {}
+    for r in _shard_rows(run_dir):
+        if r.get("status") == "INVALID":
+            continue
+        try:
+            key = (int(r["v"]), int(r["s"]), int(r["i"]))
+        except (KeyError, TypeError, ValueError):
+            continue
+        if key[0] < int(version):
+            first.setdefault(key, r)
+    return first.values()
+
+
+def _valid_aligned_ref(point):
+    """Return zero-tide aligned 8-float reference point, or None if invalid."""
+    try:
+        vals = [float(x) for x in point[:8]]
+    except (TypeError, ValueError):
+        return None
+    if len(vals) != 8:
+        return None
+    m1, m2, s1z, s2z = vals[0], vals[1], vals[4], vals[7]
+    if not (math.isfinite(m1) and math.isfinite(m2) and math.isfinite(s1z) and math.isfinite(s2z)):
+        return None
+    if m1 <= 0.0 or m2 <= 0.0:
+        return None
+    return [m1, m2, 0.0, 0.0, s1z, 0.0, 0.0, s2z]
+
+
+def _best_row(rows):
+    """(key, aligned_8col_point) of the OK row with largest finite ln L (lowest key on a tie)."""
+    best = None
+    for r in rows:
+        lnl = r.get("lnL")
+        if r.get("status") != "OK" or lnl is None or not math.isfinite(float(lnl)):
+            continue
+        pt = _valid_aligned_ref(r.get("point"))
+        if pt is None:
+            continue
+        key = tuple(int(r[k]) for k in "vsi")
+        if best is None or (-float(lnl), key) < best[0]:
+            best = (-float(lnl), key), pt
+    return None if best is None else (best[0][1], best[1])
+
+
+def select_references(rows, n_refs=N_REFS_DEFAULT, delta_lnL=DEFAULT_DELTA_LNL, return_scales=False):
+    """Deterministically select up to ``n_refs`` zero-tide aligned references from ``rows``.
+
+    Medoid 0 is the exact ``_best_row`` (largest ln L, lowest (v, s, i) key on a tie; equal-mass
+    rows are kept since aligned-spin (2, +-2) waveforms are smooth at q = 1).  Remaining medoids
+    are chosen by greedy farthest-first traversal in standardized (mc, eta, chi_eff, delta_chi_a)
+    coordinates over top-likelihood candidates (within ``delta_lnL`` of max ln L, falling back to
+    top rows if fewer than ``n_refs`` qualify), deduplicated by canonical aligned waveform
+    signature, with deterministic tie-breaking by (-lnL, key).
+    """
+    if isinstance(n_refs, bool) or not math.isfinite(float(n_refs)) or float(n_refs) != int(float(n_refs)) or int(float(n_refs)) < 1:
+        raise ValueError(f"n_refs must be a positive integer, got {n_refs!r}")
+    n_refs = int(float(n_refs))
+    valid = []
+    for r in rows:
+        lnl = r.get("lnL")
+        if r.get("status") != "OK" or lnl is None or not math.isfinite(float(lnl)):
+            continue
+        pt = _valid_aligned_ref(r.get("point"))
+        if pt is None:
+            continue
+        key = tuple(int(r[k]) for k in "vsi")
+        valid.append(((-float(lnl), key), pt))
+    if not valid:
+        return ([], None) if return_scales else []
+    valid.sort(key=lambda item: item[0])
+    dedup = []
+    seen = set()
+    for item in valid:
+        sig = _canonical_aligned_sig(item[1])
+        if sig not in seen:
+            seen.add(sig)
+            dedup.append(item)
+    valid = dedup
+    if n_refs == 1 or len(valid) == 1:
+        refs = [(valid[0][0][1], valid[0][1])]
+        if return_scales:
+            scales = _coord_scales(np.array([_aligned_coords(valid[0][1])], dtype=np.float64)).tolist()
+            return refs, scales
+        return refs
+    max_lnl = -valid[0][0][0]
+    pool = [item for item in valid if (-item[0][0]) >= max_lnl - float(delta_lnL)]
+    if len(pool) < n_refs:
+        pool = valid[:min(len(valid), n_refs)]
+    coords = np.array([_aligned_coords(pt) for _, pt in pool], dtype=np.float64)
+    scales = _coord_scales(coords)
+    Z = coords / scales
+    target = min(n_refs, len(pool))
+    selected = [0]
+    min_d2 = np.sum((Z - Z[0]) ** 2, axis=1)
+    min_d2[0] = -1.0
+    for _ in range(1, target):
+        max_d2 = float(np.max(min_d2))
+        tol = 1e-12 * max(1.0, max_d2) + 1e-15
+        pick = next(j for j in range(len(pool)) if min_d2[j] >= max_d2 - tol)
+        selected.append(pick)
+        d2_new = np.sum((Z - Z[pick]) ** 2, axis=1)
+        min_d2 = np.minimum(min_d2, d2_new)
+        min_d2[pick] = -1.0
+    refs = [(pool[j][0][1], pool[j][1]) for j in selected]
+    if return_scales:
+        return refs, scales.tolist()
+    return refs
+
+
+def version_reference(run_dir, version):
+    """(key, aligned_8col_point) of the best OK row of versions earlier than ``version``, or None."""
+    return _best_row(_earlier_version_rows(run_dir, version))
+
+
+def version_references(run_dir, version, n_refs=N_REFS_DEFAULT, delta_lnL=DEFAULT_DELTA_LNL, return_scales=False):
+    """Multi-reference counterpart of ``version_reference`` for rows of ``version``."""
+    return select_references(_earlier_version_rows(run_dir, version), n_refs=n_refs,
+                             delta_lnL=delta_lnL, return_scales=return_scales)
+
+
+def verify_references(rows, per_version, n_refs=N_REFS_DEFAULT):
+    """Check each OK row's ``hetero_ref`` against earlier versions and count routes per version."""
+    n_refs = int(n_refs or 1)
+    want, bad, routes = {}, {}, {}
+    for (v, _s, _i), r in rows.items():
+        if r.get("status") != "OK":
+            continue
+        count = routes.setdefault(str(v), {})
+        count[str(r.get("precompute"))] = count.get(str(r.get("precompute")), 0) + 1
+        if per_version:
+            if v not in want:
+                earlier = (x for k, x in rows.items() if k[0] < v)
+                if n_refs > 1:
+                    got = select_references(earlier, n_refs=n_refs)
+                    want[v] = None if not got else [list(k) for k, _ in got]
+                else:
+                    got = _best_row(earlier)
+                    want[v] = None if got is None else list(got[0])
+            rec = r.get("hetero_ref")
+            if n_refs > 1:
+                ok_ref = (rec is None) if want[v] is None else (rec in want[v])
+            else:
+                ok_ref = rec == want[v]
+            if not ok_ref:
+                bad.setdefault(str(v), dict(recorded=rec, want=want[v]))
+    return dict(routes=routes, versions_wrong=bad, ok=not bad)
+
+
+# ---- row-precompute worker for the resident ledger engine ---------------------------------
+# Same contract as RIFT.ledger.backends._cpu_precompute._worker_precompute_row:
+# (packed, t_pre) with packed[det] = (q_t, u, v, epoch, lms), or ({"_error": str}, t_pre).
+#
+# In fixed-ref mode (hetero_ref_row = 8 floats, no hetero_n_refs / hetero_ref_rows), behavior
+# and returned keys are unchanged for backward compatibility.  In per-version / bank mode
+# (hetero_ref_row == "version" or hetero_n_refs set), packed["_route"] is "heterodyne" or
+# "stock", and packed["_hetero_ref_idx"] records the bank member on the "heterodyne" route.
+
+_EVS = {}       # summary data by waveform-settings key, for the strain and PSDs this process holds
+_BANKS = {}     # multi-reference banks by waveform-settings key (keep last two versions)
+_CFG = None
+
+
 def _covers_tides(cfg):
     import lalsimulation as lalsim
     import RIFT.ledger.backends._cpu_precompute as cp_
@@ -385,13 +841,25 @@ def _covers_tides(cfg):
 
 
 def check_config(cfg):
-    """Refuse an event configuration whose approximant the heterodyne was not checked for."""
+    """Refuse an event configuration the heterodyned precompute does not cover."""
     import lalsimulation as lalsim
     import RIFT.ledger.backends._cpu_precompute as cp_
     name = lalsim.GetStringFromApproximant(cp_._resolve_approx(cfg["approx"], lalsim))
     if name not in cp_.HETERO_APPROX:
         raise ValueError("heterodyned precompute supports the approximants %s, not %s"
                          % (", ".join(cp_.HETERO_APPROX), name))
+    if float(cfg.get("inv_spec_trunc_time", 0.0)) != 0.0:
+        raise ValueError("heterodyned precompute does not apply inverse-spectrum truncation")
+    # Conditioning settings (the parser always sets fd_alignment_postevent_time) act on the
+    # full-grid reference only.  Extra LAL dictionary entries would change the model, and the
+    # node-frequency waveform does not take them.
+    if (cfg.get("extra_waveform_kwargs") or {}).get("extra_waveform_args"):
+        raise ValueError("heterodyned precompute does not apply extra LAL waveform arguments")
+    n_refs = cfg.get("hetero_n_refs")
+    if n_refs is not None:
+        if (isinstance(n_refs, bool) or not math.isfinite(float(n_refs))
+                or float(n_refs) != int(float(n_refs)) or not 1 <= int(float(n_refs)) <= N_REFS_MAX):
+            raise ValueError(f"heterodyned precompute needs hetero_n_refs in 1..{N_REFS_MAX}, got {n_refs!r} (fail-closed)")
 
 
 def worker_init(event_cfg):
@@ -402,75 +870,155 @@ def worker_init(event_cfg):
     cp_._worker_init(event_cfg)
     _CFG = dict(event_cfg)
     _EVS.clear()
+    _BANKS.clear()
 
 
 def _event_for(cfg):
     """HeteroEvent for the reference row under cfg (event settings with a lease's overrides)."""
     import RIFT.ledger.backends._cpu_precompute as cp_
     check_config(cfg)
-    if float(cfg.get("inv_spec_trunc_time", 0.0)) != 0.0:
-        raise ValueError("heterodyned precompute does not apply inverse-spectrum truncation")
-    # Conditioning settings (the parser always sets fd_alignment_postevent_time) act on the
-    # full-grid reference only.  Extra LAL dictionary entries would change the model, and the
-    # node-frequency waveform does not take them.
-    if (cfg.get("extra_waveform_kwargs") or {}).get("extra_waveform_args"):
-        raise ValueError("heterodyned precompute does not apply extra LAL waveform arguments")
     ref = _aligned(cfg["hetero_ref_row"][:8])       # no tides
-    n_bins = int(cfg["hetero_n_bins"])
+    n_bins = int(cfg.get("hetero_n_bins", N_BINS_DEFAULT))
     P_ref = cp_._make_waveform_params(ref, dict(cfg, grid_columns=None), cp_._W_DT, cp_._W_DF)
     kw = dict(no_memory=bool(cfg.get("no_memory", False)), skip_interpolation=True,
               extra_waveform_kwargs=dict(cfg.get("extra_waveform_kwargs") or {}))
     args = (P_ref, cp_._W_DATA, cp_._W_PSD, int(cfg["l_max"]), float(cp_._W_FMAX), float(cfg["event_time"]),
             float(cfg["internal_data_storage_window_half"]))
-    sig = (int(P_ref.approx), int(P_ref.ampO), int(P_ref.phaseO), int(P_ref.taper), float(P_ref.fmin), float(P_ref.fref),
-           float(P_ref.deltaT), float(P_ref.deltaF), args[3:], json.dumps(kw, sort_keys=True), n_bins, ref,
-           sorted(cp_._W_DATA), float(cfg["data_start_time"]), float(cfg["data_end_time"]))
+    sig = (id(cp_._W_DATA), id(cp_._W_PSD), int(P_ref.approx), int(P_ref.ampO), int(P_ref.phaseO), int(P_ref.taper),
+           float(P_ref.fmin), float(P_ref.fref), float(P_ref.deltaT), float(P_ref.deltaF), args[3:],
+           json.dumps(kw, sort_keys=True), n_bins, ref, sorted(cp_._W_DATA),
+           float(cfg["data_start_time"]), float(cfg["data_end_time"]))
     key = hashlib.sha256(repr(sig).encode()).hexdigest()[:12]
     if key in _EVS:
         return _EVS[key]
+    while len(_EVS) > 1:
+        del _EVS[next(iter(_EVS))]
     ev = HeteroEvent(*args, n_bins=n_bins, ignore_threshold=0.0, hlm_kwargs=kw)
     _EVS[key] = ev
     return ev
 
 
+def _bank_for(cfg):
+    """AlignedSummaryBank for the version's reference bank under cfg."""
+    import RIFT.ledger.backends._cpu_precompute as cp_
+    check_config(cfg)
+    ref_rows = [list(_aligned(r[:8])) for r in cfg["hetero_ref_rows"]]
+    scales = cfg.get("hetero_ref_scales")
+    if scales is not None:
+        scales = [float(x) for x in scales]
+    n_bins = int(cfg.get("hetero_n_bins", N_BINS_DEFAULT))
+    base_cfg = dict(cfg, grid_columns=None)
+    P0 = cp_._make_waveform_params(ref_rows[0], base_cfg, cp_._W_DT, cp_._W_DF)
+    kw = dict(no_memory=bool(cfg.get("no_memory", False)), skip_interpolation=True,
+              extra_waveform_kwargs=dict(cfg.get("extra_waveform_kwargs") or {}))
+    args = (int(cfg["l_max"]), float(cp_._W_FMAX), float(cfg["event_time"]),
+            float(cfg["internal_data_storage_window_half"]))
+    sig = (id(cp_._W_DATA), id(cp_._W_PSD), int(P0.approx), int(P0.ampO), int(P0.phaseO), int(P0.taper),
+           float(P0.fmin), float(P0.fref), float(P0.deltaT), float(P0.deltaF), args,
+           json.dumps(kw, sort_keys=True), n_bins, tuple(tuple(r) for r in ref_rows),
+           None if scales is None else tuple(scales), sorted(cp_._W_DATA),
+           float(cfg["data_start_time"]), float(cfg["data_end_time"]))
+    key = hashlib.sha256(repr(sig).encode()).hexdigest()[:12]
+    if key in _BANKS:
+        return _BANKS[key]
+    while len(_BANKS) > 1:
+        del _BANKS[next(iter(_BANKS))]
+    make_params = lambda r: cp_._make_waveform_params(r, base_cfg, cp_._W_DT, cp_._W_DF)
+    bank = AlignedSummaryBank(ref_rows, make_params, cp_._W_DATA, cp_._W_PSD, *args,
+                              n_bins=n_bins, ignore_threshold=0.0, hlm_kwargs=kw, scales=scales)
+    _BANKS[key] = bank
+    return bank
+
+
+def _pack_evaluated(rholms, U, V, cfg, detectors):
+    q_factor = int(cfg.get("q_time_pregrid_factor", 1))
+    packed = {}
+    for det in detectors:
+        lk, _, _, u, v, rh, _, ep = fl.PackLikelihoodDataStructuresAsArrays(
+            list(rholms[det].keys()), None, rholms[det], U[det], V[det])
+        rh_arr = np.asarray(rh, dtype=np.complex128)
+        if q_factor > 1:
+            rh_arr, _ = fl.build_reflected_q_pregrid(rh_arr, factor=q_factor, xpy=np)
+        q_t = np.ascontiguousarray(rh_arr.T, dtype=np.complex128)
+        u_arr = np.ascontiguousarray(u, dtype=np.complex128)
+        v_arr = np.ascontiguousarray(v, dtype=np.complex128)
+        if not (np.all(np.isfinite(q_t)) and np.all(np.isfinite(u_arr)) and np.all(np.isfinite(v_arr))):
+            return {"_error": "Non-finite Q/U/V arrays for detector %s" % det}
+        packed[det] = (q_t, u_arr, v_arr, float(ep), [tuple(int(x) for x in pair) for pair in lk])
+    return packed
+
+
 def worker(args):
     import RIFT.ledger.backends._cpu_precompute as cp_
     row, overrides = args
+    if _CFG is None or cp_._W_DATA is None or cp_._W_PSD is None:
+        raise RuntimeError("CPU precompute worker was not initialized with frame/PSD data")
     t0 = time.monotonic()
     try:
         cfg = _CFG
         if overrides:
             cfg = dict(_CFG)
             cfg.update(overrides)
+        check_config(cfg)
         grid_cols = cfg.get("grid_columns")
         if grid_cols is not None and ("eccentricity" in grid_cols or "meanPerAno" in grid_cols):
             raise ValueError("heterodyned precompute does not support eccentric rows (fail-closed)")
         if any(float(x) != 0.0 for x in row[8:]) and not _covers_tides(cfg):
             raise ValueError("heterodyned precompute covers tidal rows for %s only, not %s"
                              % (", ".join(cp_.HETERO_TIDAL_APPROX), cfg["approx"]))
-        ev = _event_for(cfg)
-        P = cp_._make_waveform_params(_aligned(row), cfg, cp_._W_DT, cp_._W_DF)
-        try:
-            r, rc = ev.ratios_from_sequence(P)
-        except ReferenceSupportError:
-            # the reference cannot represent this row: RIFT's own precompute, same aligned row
-            packed, _ = cp_._worker_precompute_row((_aligned(row), overrides))
+        ref = cfg.get("hetero_ref_row")
+        ref_rows = cfg.get("hetero_ref_rows")
+        n_refs = cfg.get("hetero_n_refs")
+        per_version_mode = (
+            (ref_rows is not None)
+            or (n_refs is not None)
+            or (ref in (None, "version"))
+            or (_CFG.get("hetero_ref_row") == "version")
+        )
+        if not per_version_mode:
+            ev = _event_for(cfg)
+            P = cp_._make_waveform_params(_aligned(row), cfg, cp_._W_DT, cp_._W_DF)
+            try:
+                r, rc = ev.ratios_from_sequence(P)
+            except ReferenceSupportError:
+                # the reference cannot represent this row: RIFT's own precompute, same aligned row
+                packed, _ = cp_._worker_precompute_row((_aligned(row), overrides))
+                return packed, float(time.monotonic() - t0)
+            rholms, U, V = ev.evaluate(r, rc)
+            return _pack_evaluated(rholms, U, V, cfg, cp_._W_DATA), float(time.monotonic() - t0)
+
+        if ref == "version" and not ref_rows:
+            raise ValueError("a heterodyne row came without its version's reference (fail-closed)")
+        aligned_row = _aligned(row)
+        P = cp_._make_waveform_params(aligned_row, cfg, cp_._W_DT, cp_._W_DF)
+        res = None
+        ref_idx = None
+        if ref_rows:
+            try:
+                bank = _bank_for(cfg)
+                res, _, ref_idx, _ = bank.evaluate_row(aligned_row, P)
+            except (ArithmeticError, LookupError, RuntimeError, ValueError) as exc:
+                print("[heterodyne] %s: %s; this row takes stock" % (type(exc).__name__, str(exc)[:200]), flush=True)
+        elif ref is not None:
+            try:
+                ev = _event_for(cfg)
+                r, rc = ev.ratios_from_sequence(P)
+                rho = r[(2, -2)][ev.bins.n_nodes // 2:]
+                err = ev.node_error(rho)
+                if math.isfinite(err) and err <= MAX_NODE_ERROR:
+                    res = ev.evaluate(r, rc)
+            except (ReferenceSupportError, ArithmeticError, LookupError, RuntimeError, ValueError) as exc:
+                print("[heterodyne] %s: %s; this row takes stock" % (type(exc).__name__, str(exc)[:200]), flush=True)
+        if res is None:
+            packed, _ = cp_._worker_precompute_row((aligned_row, overrides))
+            return (packed if "_error" in packed else dict(packed, _route="stock")), float(time.monotonic() - t0)
+        rholms, U, V = res
+        packed = _pack_evaluated(rholms, U, V, cfg, cp_._W_DATA)
+        if "_error" in packed:
             return packed, float(time.monotonic() - t0)
-        rholms, U, V = ev.evaluate(r, rc)
-        q_factor = int(cfg.get("q_time_pregrid_factor", 1))
-        packed = {}
-        for det in cp_._W_DATA:
-            lk, _, _, u, v, rh, _, ep = fl.PackLikelihoodDataStructuresAsArrays(
-                list(rholms[det].keys()), None, rholms[det], U[det], V[det])
-            rh_arr = np.asarray(rh, dtype=np.complex128)
-            if q_factor > 1:
-                rh_arr, _ = fl.build_reflected_q_pregrid(rh_arr, factor=q_factor, xpy=np)
-            q_t = np.ascontiguousarray(rh_arr.T, dtype=np.complex128)
-            u_arr = np.ascontiguousarray(u, dtype=np.complex128)
-            v_arr = np.ascontiguousarray(v, dtype=np.complex128)
-            if not (np.all(np.isfinite(q_t)) and np.all(np.isfinite(u_arr)) and np.all(np.isfinite(v_arr))):
-                return {"_error": "Non-finite Q/U/V arrays for detector %s" % det}, float(time.monotonic() - t0)
-            packed[det] = (q_t, u_arr, v_arr, float(ep), [tuple(int(x) for x in pair) for pair in lk])
-        return packed, float(time.monotonic() - t0)
+        out = dict(packed, _route="heterodyne")
+        if ref_idx is not None:
+            out["_hetero_ref_idx"] = int(ref_idx)
+        return out, float(time.monotonic() - t0)
     except Exception as exc:
         return {"_error": "%s: %s" % (type(exc).__name__, str(exc)[:200])}, float(time.monotonic() - t0)
