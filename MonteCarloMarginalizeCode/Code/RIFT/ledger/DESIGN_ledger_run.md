@@ -89,18 +89,20 @@ in-plane components join block A, and the run learns in three stages (`inplane.p
 |---|---|
 | 1 to `climb_after` (4) | as above, with the in-plane spins from the prior |
 | a short `climb` version | no density. CMA-ES climbs of ln L, 12 points a generation, 12 generations. It starts 6 "scouts": the best row, then the best row away from every scout so far, with nothing held |
-| a long `climb` version | up to 33 climbs. For 24 generations each holds some in-plane numbers: the primary's size at 0.15 to 0.85 of `chi_max` (up to 10), the secondary's size and azimuth on a grid of 2 by 6 (up to 12), or both sizes at 0.7 (up to 5); 6 scouts hold nothing. At generation 10 each climb on the secondary's grid tries the best points of the other climbs with its own secondary spin, and goes on from one that is better. Then all are released. After 32 generations a climb goes on while it gains 0.5 in 12 generations, to at most 120 |
+| a long `climb` version | up to 33 climbs. For 24 generations each holds some in-plane numbers: the primary's size at 0.15 to 0.85 of `chi_max` (up to 10), the secondary's size and azimuth on a grid of 2 by 6 (up to 12), or both sizes at 0.7 (up to 5); 6 scouts hold nothing. After 10 generations each climb on the secondary's grid tries the best points of the other climbs with its own secondary spin, and goes on from one that is better. Then all are released. After 32 generations a climb goes on while it gains 0.5 in 12 generations, to at most 120 |
 | later versions | 20% the block-A mixture times the in-plane prior, 30% a mixture fitted to a particle cloud of a fit to ln L, 20% one that leaves the secondary's in-plane spin at its prior, 15% one fitted to the cloud while still warm, 15% components where ln L is largest; Student-t throughout |
 
 A climb's plan grows one generation at a time, and its `ln_pq` is -inf. A row takes at most 1/16 of
 `n_max_samples` draws (at least 16384), and `replay` leaves these rows out.
 
-**Sky proposal and noise.** The engine fits a version's sky proposal at the first 8 rows of its plan. A
+**Sky proposal and noise.** Run with `--resident-sky-refit version`. The engine then fits a version's sky
+proposal at the first 8 rows of its plan; by default it keeps the first version's, and the rest of this paragraph does not apply. A
 climb's plan therefore begins with the starts of its climbs, best first, and takes one point of each
 climb in turn. With 8 points of one poor climb there, one GW241011 seed got the wrong time-delay rings:
 most of its rows near the peak had about one effective sample, and the climbs followed noise. The
 short climb supplies starts from near the peak. Climbs and starts rank rows by ln L - 2 sigma, and
-the fit and the coverage check leave out climb rows with sigma above 0.5.
+the fit and the coverage check leave out climb rows with sigma above 0.5. The fit's record gives their
+number and their largest ln L - 2 sigma (`climb_rows_noisy`, `lnL_noisy`).
 
 **Why a grid in the secondary's spin.** ln L can be nearly flat in its azimuth. Free climbs then all
 end at one azimuth, and the rest of the ridge gets no rows. The fit reads ln L about 10 too low where
@@ -113,7 +115,7 @@ small networks) only shapes a normalized density, so its errors cost efficiency.
 A proposal that misses a region reports a good n_eff, because no draw lands there. The freeze
 therefore needs three evaluated shaped versions and, besides the tail index of the pooled weights and of the newest version's own
 rows, that no known row would hold 25% of a round of `frozen_per_stream` draws under the new
-proposal. The climbs' rows count in that check. The fit adds a component at up to twelve rows that
+proposal. The climbs' rows count in that check, except those with sigma above 0.5. The fit adds a component at up to twelve rows that
 come near the limit.
 
 **Cost.** Use it for signals that fail without it. The climbs take up to 13536 rows, or up to 48384 if they
@@ -123,7 +125,7 @@ ln Z either way, in 824 s instead of 296 s (one GPU, different nodes).
 **Limits.** A region without rows is missed without any sign in the certificate. Compare ln Z between
 seeds. In a test with two separate peaks the second was found in every run when it held 8% or 34% of
 the posterior, and in about half when it held 1%. A single tail draw can still fail a round;
-`--set max_refits=2` lets the run start a new
+`--set max_refits=2 --set max_learn_versions=20` lets the run start a new
 one that has learned from it (above), and `rift-run final --refit-from` does so afterwards. `freeze_check` has no
 effect here: the freeze always tests the newest version's own rows. The mixture weights and
 thresholds were set on one synthetic event. For precessing priors

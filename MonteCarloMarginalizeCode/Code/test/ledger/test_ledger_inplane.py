@@ -373,6 +373,13 @@ def test_configuration():
     controller.configure(box, inplane_block="adaptive")
     with pytest.raises(ValueError, match="climb_after"):
         controller.configure(box, inplane_block="adaptive", climb_after=7)                      # of 12: two climbs, three shaped, a freeze
+    with pytest.raises(ValueError, match="max_refits needs max_learn_versions of at least 13"):
+        controller.configure(box, inplane_block="adaptive", max_refits=1)
+    controller.configure(box, inplane_block="adaptive", max_refits=1, max_learn_versions=13)
+    old = inplane.ClimbPlan(box, [np.zeros(8)], [[]], np.ones(8), 1, axes=[[]]).to_json()
+    del old["layout"]
+    with pytest.raises(ValueError, match="written by other code"):
+        inplane.ClimbPlan.from_json(old, box)
     assert controller.configure(box, inplane_block="adaptive", climb_after=6)["climb_after"] == 6
     for kw in (dict(spin_prior="aligned-uniform"), dict(lambda1_range=(0, 100)), dict(ecc_range=(0.0, 0.2))):
         with pytest.raises(ValueError, match="inplane_block"):
@@ -382,6 +389,7 @@ def test_configuration():
 def test_run_certifies_a_known_answer(tmp_path, monkeypatch):
     """The whole controller loop on a Gaussian in x, with ln Z known; then `verify` rebuilds every fit."""
     monkeypatch.setattr(inplane, "GEN_PINNED", 6)
+    monkeypatch.setattr(inplane, "GEN_SWAP", 3)
     monkeypatch.setattr(inplane, "GEN_FREE", 4)
     monkeypatch.setattr(inplane, "GEN_MAX", 14)
     monkeypatch.setattr(inplane, "CLOUD", 2500)
@@ -420,6 +428,7 @@ def test_run_certifies_a_known_answer(tmp_path, monkeypatch):
         if (h["fit"] or {}).get("stage") == "shaped":
             got = [int((x["plan"]["ok"] & np.isfinite(x["lnl"]) & ~(x.get("sigma", 0.0) > 0.5)).sum()) for x in done[:n]]
             assert h["fit"]["rows"] == sum(got) and h["fit"]["lnL_max"] < 5.1            # none of the loose rows
+            assert h["fit"]["climb_rows_noisy"] > 0 and np.isfinite(h["fit"]["lnL_noisy"])  # but their number is on record
             assert h["fit"]["learn_rows"] == sum(k for k, x in zip(got, done) if x["kind"] != "climb") < sum(got)
     late = done[4]                                             # the recorded search is the one the lower bounds give
     n = late["prop"].per_stream(4) * 4

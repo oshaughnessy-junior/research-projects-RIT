@@ -253,6 +253,7 @@ class ClimbPlan:
     """The climb version's artifact: where each climb starts.  Generation g is a function of the recorded
     points and ln L of the generations before it, so the plan files and the ledger hold the whole search."""
     family = "transverse-spin climb"
+    layout = 2                                               # how `rows` orders a generation, and when climbs exchange
     ecc_prop = None
 
     def __init__(self, box, starts, pins, scale, seed, axes=None, gens=None):
@@ -297,7 +298,7 @@ class ClimbPlan:
     def swaps(self, k):
         """Whether climb k holds the secondary's in-plane spin at a node of the grid.  Such a climb can settle at a
         primary azimuth or a mass ratio that its node does not favour while another climb has found the better one."""
-        return self.gens is None and self.axes[k] == [6, 7]
+        return self.gens is None and GEN_SWAP < GEN_PINNED and self.axes[k] == [6, 7]
 
     def swapped(self, k, past):
         """The best points of the other climbs, best first, with the secondary's in-plane spin of climb k."""
@@ -329,7 +330,7 @@ class ClimbPlan:
                 if better:
                     best = (yy.max(), c[int(np.argmax(yy))])
                 if g == GEN_SWAP and self.swaps(k):          # not draws of this climb: move to a better one or go on
-                    if better:
+                    if better and int(np.argmax(yy)) < len(self.swapped(k, past[:g])):
                         cma = _Cma(best[1], self.scale, cma.free)
                 else:
                     cma.tell(c, yy)
@@ -378,10 +379,13 @@ class ClimbPlan:
 
     def to_json(self):
         return dict(family=self.family, starts=self.starts.tolist(), pins=self.pins, scale=self.scale.tolist(), seed=self.seed,
-                    axes=self.axes, gens=self.gens)
+                    axes=self.axes, gens=self.gens, layout=self.layout)
 
     @classmethod
     def from_json(cls, d, box):
+        if d.get("layout") != cls.layout:
+            raise ValueError("this climb was written by other code (row layout %r, not %r): start a new run"
+                             % (d.get("layout"), cls.layout))
         return cls(box, d["starts"], d["pins"], d["scale"], d["seed"], d.get("axes"), d.get("gens"))
 
 

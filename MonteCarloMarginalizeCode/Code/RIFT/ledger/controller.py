@@ -197,6 +197,10 @@ def configure(box, grid_header=None, **overrides):
     if cfg["inplane_block"] == "adaptive" and not 1 <= cfg["climb_after"] <= cfg["max_learn_versions"] - 6:
         raise ValueError("climb_after must be at least 1 and leave six of the %d learning versions, got %r"
                          % (cfg["max_learn_versions"], cfg["climb_after"]))
+    if (cfg["inplane_block"] == "adaptive" and cfg["max_refits"] > 0
+            and cfg["climb_after"] + 6 + REFIT_ROOM > cfg["max_learn_versions"]):
+        raise ValueError("max_refits needs max_learn_versions of at least %d with climb_after=%d, got %d"
+                         % (cfg["climb_after"] + 6 + REFIT_ROOM, cfg["climb_after"], cfg["max_learn_versions"]))
     learn_min = cfg["learn_min_per_stream"]
     if learn_min < 0:
         raise ValueError("learn_min_per_stream must be >= 0, got %r" % (learn_min,))
@@ -530,11 +534,13 @@ def fit_inplane(run, hist):
     version, after them a shaped one (inplane.py).  Only versions that are draws enter psi and the weights."""
     from . import inplane
     box, cfg, seed = run.box, run.cfg, run.cfg["seed"] + 1000 * len(hist)
-    a, lnl, learn, draws, props, noise = [], [], [], [], [], []
+    a, lnl, learn, draws, props, noise, noisy = [], [], [], [], [], [], []
     for h in hist:
         sel = h["plan"]["ok"] & np.isfinite(h["lnl"])
         if h["kind"] == "climb":                              # a search picks out the highest noise
-            sel &= ~(h["sigma"] > inplane.MAX_SIGMA)
+            out = sel & (h["sigma"] > inplane.MAX_SIGMA)
+            noisy.append((h["lnl"] - inplane.NOISE * h["sigma"])[out])
+            sel &= ~out
         a.append(h["plan"]["a"][sel])
         lnl.append(h["lnl"][sel])
         noise.append(np.where(np.isnan(h["sigma"][sel]), 0.0, h["sigma"][sel]))
@@ -558,6 +564,9 @@ def fit_inplane(run, hist):
         return inplane.InplaneProposal(broad, box, seed=seed), dict(info, stage="broad")
     prop, info = inplane.shaped_version(a, lnl, learn, ln_psi, sum(draws), props, box, seed, coords,
                                         cfg["frozen_per_stream"] * cfg["n_streams"])
+    noisy = np.concatenate(noisy)
+    # rows that neither the fit nor the coverage check has seen
+    info.update(climb_rows_noisy=len(noisy), lnL_noisy=float(noisy.max()) if np.isfinite(noisy).any() else None)
     if (hist[-1]["fit"] or {}).get("stage") == "shaped":
         info.update(adapt.own_tail(last_a, box.ln_prior_A(last_a) + last_l, hist[-1]["prop"]))
     return prop, info
