@@ -1363,6 +1363,9 @@ def test_refit_due_names_the_rounds_that_cannot_pass():
     def due(per, more, hist=one, stop=False):
         return controller.refit_due(R, hist, dict(per_stream=per), dict(stop=stop, forecast_more=more))
     assert due(1000, 10.0) and due(500, 4 * 1501.0)
+    R.cfg["max_learn_versions"] = 4                                # no room for three more versions
+    assert not due(1000, 10.0)
+    R.cfg["max_learn_versions"] = 12
     assert not due(500, 4 * 1499.0) and not due(1000, 0.0, stop=True) and not due(1000, 10.0, two)
     R.cfg = {k: v for k, v in R.cfg.items() if k != "max_refits"}
     assert not due(1000, 10.0)

@@ -175,8 +175,40 @@ def test_the_first_climb_is_short_and_noisy_rows_do_not_steer_a_climb():
     pl = plan.rows(4, [])
     lnl, sigma = _peak(pl["a"]), np.full(len(pl["ok"]), 0.1)
     lnl[7], sigma[7] = lnl.max() + 1.0, 1.0                              # one draw carries this row's integral
-    ((_, y),) = plan.past(pl, lnl, sigma, 4)
-    assert np.argmax(lnl) == 7 and np.argmax(y) != 7 and np.isclose(y.max(), np.delete(lnl, 7).max() - 0.2)
+    ((x, y),) = plan.past(pl, lnl, sigma, 4)
+    assert np.argmax(lnl) == 7 and np.isclose(y.max(), np.delete(lnl, 7).max() - 0.2)
+    np.testing.assert_array_equal(x, plan.points([]))                    # back in the order `points` uses
+    sigma[7] = np.inf
+    assert plan.past(pl, lnl, sigma, 4)[0][1].min() == -np.inf
+
+
+def test_a_climb_versions_first_rows_are_the_best_starts():
+    """The engine fits the sky proposal at the first 8 rows of the plan: they must not come from one climb."""
+    box = _box()
+    a = _prior_rows(box, 6000, 4)
+    y = _peak(a)
+    plan, _ = inplane.plan_climb(a, y, box, 77)
+    pl = plan.rows(4, [])
+    lead = np.lexsort((pl["stream"], pl["index"]))[:8]
+    np.testing.assert_allclose(inplane.to_x(pl["a"][lead]), inplane.to_x(inplane.from_chart(plan.starts[:8], box)), atol=1e-9)
+    np.testing.assert_allclose(inplane.to_x(pl["a"][lead[:1]]), inplane.to_x(a[[np.argmax(y)]]), atol=1e-6)
+    pinned = [k for k in plan.axes]
+    assert len({json.dumps([k, p]) for k, p in zip(pinned[:8], plan.pins[:8])}) > 1
+
+
+def test_climb_starts_ignore_noise_and_the_grid_scales_with_chi_max():
+    box = Box(**dict(BOX, chi_max=0.5), inplane_block="adaptive")
+    a = _prior_rows(box, 3000, 4)
+    plan, _ = inplane.plan_climb(a, _peak(a), box, 5)
+    grid = np.array([p for p, k in zip(plan.pins, plan.axes) if k == [6, 7]])
+    assert len(grid) == 2 * inplane.AZIMUTHS_2 and set(np.round(grid[:, 0], 6)) == {0.225, 0.4}
+    c, i = inplane.to_chart(a), [k for k, x in enumerate(plan.axes) if x == [6, 7]]
+    turn = lambda d: np.abs((d + np.pi) % (2 * np.pi) - np.pi)
+    for k in i:                                           # each node starts from the best row near it, angles on a circle
+        r, f = plan.pins[k]
+        near = (np.abs(c[:, 6] - r) <= 0.1) & (turn(c[:, 7] - f) <= np.pi / 6)
+        best = c[near][np.argmax(_peak(a)[near])]
+        np.testing.assert_allclose(plan.starts[k][:6], best[:6], atol=1e-9)
 
 
 def test_scouts_start_apart_and_reach_a_second_peak():
@@ -313,7 +345,8 @@ def test_configuration():
     assert controller.configure(box)["inplane_block"] == "prior"
     controller.configure(box, inplane_block="adaptive")
     with pytest.raises(ValueError, match="climb_after"):
-        controller.configure(box, inplane_block="adaptive", climb_after=11)
+        controller.configure(box, inplane_block="adaptive", climb_after=7)                      # of 12: two climbs, three shaped, a freeze
+    assert controller.configure(box, inplane_block="adaptive", climb_after=6)["climb_after"] == 6
     for kw in (dict(spin_prior="aligned-uniform"), dict(lambda1_range=(0, 100)), dict(ecc_range=(0.0, 0.2))):
         with pytest.raises(ValueError, match="inplane_block"):
             controller.configure(Box(**BOX, **kw), inplane_block="adaptive")
@@ -352,6 +385,8 @@ def test_run_certifies_a_known_answer(tmp_path, monkeypatch):
                                             ntotal=1, point=p.tolist())) + "\n")
     run = controller.Run(path)
     kinds = [x["kind"] for x in run.artifacts()]
+    first, second = (x["proposal"] for x in run.artifacts()[3:5])
+    assert first["gens"] == inplane.GEN_SHORT and second["gens"] is None
     assert act["action"] == "done" and kinds.count("climb") == 2 and kinds[3:5] == ["climb"] * 2 and kinds[-1] == "frozen"
     done = controller.load_history(run, run.artifacts(), run.ledger()[0])
     for n, h in enumerate(done):                               # each shaped fit weighed the draws only
@@ -359,6 +394,12 @@ def test_run_certifies_a_known_answer(tmp_path, monkeypatch):
             got = [int((x["plan"]["ok"] & np.isfinite(x["lnl"]) & ~(x.get("sigma", 0.0) > 0.5)).sum()) for x in done[:n]]
             assert h["fit"]["rows"] == sum(got) and h["fit"]["lnL_max"] < 5.1            # none of the loose rows
             assert h["fit"]["learn_rows"] == sum(k for k, x in zip(got, done) if x["kind"] != "climb") < sum(got)
+    late = done[4]                                             # the recorded search is the one the lower bounds give
+    n = late["prop"].per_stream(4) * 4
+    for noise, same in ((late["sigma"], True), (0 * late["sigma"], False)):
+        past = late["prop"].past(late["plan"], late["lnl"], noise, 4)
+        again = [late["prop"].points(past[:g]) for g in range(1, len(past))]
+        assert all(np.array_equal(x, p[0], equal_nan=True) for x, p in zip(again, past[1:])) == same
     # ln Z: the Gaussian's volume in x times the prior averaged over it
     rng = np.random.default_rng(8)
     x = inplane.to_x(np.array([[28.4, 0.1, 0.1, 0.1, 0.5, 0.2, -0.2, -0.3]])) + sd * rng.standard_normal((200000, 8))

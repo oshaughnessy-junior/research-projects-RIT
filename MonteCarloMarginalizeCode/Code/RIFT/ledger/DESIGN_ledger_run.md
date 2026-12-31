@@ -62,7 +62,9 @@ density. Draws are deterministic and index-addressable via exact inverse CDF (no
 One heavy draw can put a frozen round out of reach of its target: the proposal draws a region too
 rarely, and that row then holds a large share of the weight. With `--set max_refits=N` the run closes
 such a round and fits a new proposal on all its rows. The new version freezes by the usual rule, or
-learning goes on until one does (at most `max_learn_versions` versions). The next frozen round makes
+learning goes on until one does. `max_learn_versions` counts every version, and a run that reaches it
+without a new freeze ends with no certificate. A round is therefore closed only if three versions are
+left; set the limit to 20 with `max_refits=2`. The next frozen round makes
 its own draws, and only the last round enters the estimate.
 
 A round is closed when it reaches `max_frozen_per_stream` with a check failing, or when its forecast
@@ -93,11 +95,12 @@ in-plane components join block A, and the run learns in three stages (`inplane.p
 A climb's plan grows one generation at a time, and its `ln_pq` is -inf. A row takes at most 1/16 of
 `n_max_samples` draws (at least 16384), and `replay` leaves these rows out.
 
-**Why two climbs.** The engine fits its sky proposal between versions, at the best rows so far. Before
-the first climb those can lie far below the peak. On GW241011 one seed in three then had about one
-effective sample in most rows near the peak, and its climbs followed noise. The short climb gives the
-long one a sky proposal from near the peak. A climb also ranks rows by ln L - 2 sigma, and the fit
-leaves out climb rows with sigma above 0.5.
+**Sky proposal and noise.** The engine fits a version's sky proposal at the first 8 rows of its plan. A
+climb's plan therefore begins with the starts of its climbs, best first, and takes one point of each
+climb in turn. With 8 points of one poor climb there, one GW241011 seed got the wrong time-delay rings:
+most of its rows near the peak had about one effective sample, and the climbs followed noise. The
+short climb supplies starts from near the peak. Climbs and starts rank rows by ln L - 2 sigma, and
+the fit and the coverage check leave out climb rows with sigma above 0.5.
 
 **Why a grid in the secondary's spin.** ln L can be nearly flat in its azimuth. Free climbs then all
 end at one azimuth, and the rest of the ridge gets no rows. The fit reads ln L about 10 too low where
@@ -115,7 +118,7 @@ come near the limit.
 
 **Cost.** Use it for signals that fail without it. The climbs take up to 13536 rows, or up to 48384 if they
 keep gaining, and three shaped versions follow before a freeze. GW150914 certified with the same
-ln Z either way, in 1412 s instead of 296 s.
+ln Z either way, in 824 s instead of 296 s (one GPU, different nodes).
 
 **Limits.** A region without rows is missed without any sign in the certificate. Compare ln Z between
 seeds. In a test with two separate peaks the second was found in every run when it held 8% or 34% of

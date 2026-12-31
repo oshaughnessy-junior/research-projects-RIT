@@ -64,7 +64,7 @@ BLOCK_A_COORDS = ("mc", "mu")
 # proposal on [e_min, e_max] (in e for uniform, ln e for log_uniform) alongside block A.  It needs an
 # eccentric prior in which eccentricity varies.  A run made before the setting existed reads as "prior".
 # inplane_block: "prior" draws the in-plane spins from the prior; "adaptive" learns them with the rest, for loud
-# precessing signals: after `climb_after` learning versions one version searches ln L by hill climbs, and later
+# precessing signals: after `climb_after` learning versions two versions search ln L by hill climbs, and later
 # versions are shaped by a fit of ln L (inplane.py).  A run made before the setting existed reads as "prior".
 # max_refits: how many times a run may close a frozen round that cannot pass, learn from all its rows, and
 # start another with new draws once a version freezes again (refit_due).  Only the last round enters the
@@ -194,8 +194,8 @@ def configure(box, grid_header=None, **overrides):
     full_box = Box.from_json(box.to_json(), tidal_block=cfg["tidal_block"],
                              eccentric_block=cfg["eccentric_block"],
                              inplane_block=cfg["inplane_block"])     # raises where the setting does not fit the prior
-    if cfg["inplane_block"] == "adaptive" and not 1 <= cfg["climb_after"] <= cfg["max_learn_versions"] - 5:
-        raise ValueError("climb_after must be at least 1 and leave five of the %d learning versions, got %r"
+    if cfg["inplane_block"] == "adaptive" and not 1 <= cfg["climb_after"] <= cfg["max_learn_versions"] - 6:
+        raise ValueError("climb_after must be at least 1 and leave six of the %d learning versions, got %r"
                          % (cfg["max_learn_versions"], cfg["climb_after"]))
     learn_min = cfg["learn_min_per_stream"]
     if learn_min < 0:
@@ -481,7 +481,7 @@ def load_history(run, arts, rows, head=None):
             run.write_plan(a["version"], 0, prop.per_stream(run.cfg["n_streams"]), prop.rows(run.cfg["n_streams"], []))
         pl = run.plan(a["version"], prop if grow else None, head["per_stream"] if grow else None)
         hist.append(dict(prop=prop, plan=pl, lnl=run.lnl(rows, a["version"], pl), kind=a["kind"], fit=a["fit"]))
-        if a["kind"] == "climb":
+        if run.box.inplane_block == "adaptive":
             hist[-1]["sigma"] = run.sigma(rows, a["version"], pl)
     return hist
 
@@ -530,13 +530,14 @@ def fit_inplane(run, hist):
     version, after them a shaped one (inplane.py).  Only versions that are draws enter psi and the weights."""
     from . import inplane
     box, cfg, seed = run.box, run.cfg, run.cfg["seed"] + 1000 * len(hist)
-    a, lnl, learn, draws, props = [], [], [], [], []
+    a, lnl, learn, draws, props, noise = [], [], [], [], [], []
     for h in hist:
         sel = h["plan"]["ok"] & np.isfinite(h["lnl"])
         if h["kind"] == "climb":                              # a search picks out the highest noise
             sel &= ~(h["sigma"] > inplane.MAX_SIGMA)
         a.append(h["plan"]["a"][sel])
         lnl.append(h["lnl"][sel])
+        noise.append(np.where(np.isnan(h["sigma"][sel]), 0.0, h["sigma"][sel]))
         learn.append(np.full(int(sel.sum()), h["kind"] != "climb"))
         if h["kind"] != "climb":
             props.append(h["prop"])
@@ -547,7 +548,8 @@ def fit_inplane(run, hist):
     # of the first climb those lie far below the peak, and rows near the peak may then not converge; the short
     # climb gives the long one a proposal, and starts, from near the peak.
     if len(hist) in (cfg["climb_after"], cfg["climb_after"] + 1):
-        return inplane.plan_climb(a, lnl, box, seed, short=len(hist) == cfg["climb_after"])
+        low = np.maximum(lnl - inplane.NOISE * np.concatenate(noise), -1e6)          # as the climbs rank rows
+        return inplane.plan_climb(a, low, box, seed, short=len(hist) == cfg["climb_after"])
     counts = draws if any(h["kind"] == "frozen" for h in hist) or int(cfg.get("learn_min_per_stream", 0)) > 0 else None
     ln_psi = adapt.ln_psi(props, a[learn], counts)
     coords = cfg.get("block_a_coords", "mc")
@@ -566,6 +568,9 @@ def is_frozen(run, history):
         from . import inplane
         return inplane.frozen(history)
     return adapt.frozen(history)
+
+
+REFIT_ROOM = 3          # versions that must be left under max_learn_versions for a round to be closed
 
 
 def publish_next(run, hist):
@@ -588,6 +593,8 @@ def refit_due(run, hist, head, res):
     forecast lies beyond twice the draw limit; at the limit itself any failing check will do."""
     cfg = run.cfg
     if res["stop"] or sum(h["kind"] == "frozen" for h in hist) > int(cfg.get("max_refits", 0)):
+        return False
+    if len(hist) + REFIT_ROOM > cfg["max_learn_versions"]:                 # learning could end with no round to certify
         return False
     need = head["per_stream"] + res["forecast_more"] / cfg["n_streams"]
     return head["per_stream"] >= cfg["max_frozen_per_stream"] or need > 2.0 * cfg["max_frozen_per_stream"]

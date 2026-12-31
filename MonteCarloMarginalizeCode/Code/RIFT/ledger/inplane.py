@@ -313,12 +313,20 @@ class ClimbPlan:
                     sd[cma.free] = cma.sigma * np.sqrt(np.diag(cma.C)) * self.scale[cma.free]
                     cma = _Cma(best[1], np.maximum(sd / 0.3, 0.05 * self.scale), list(range(DIM)))
             out.append(from_chart(cma.ask(np.random.default_rng([self.seed, k, len(past)]), self.valid), self.box))
+            if not past:
+                out[-1][0] = from_chart(x0, self.box)[0]              # the start itself, a point near a good row
         return np.vstack(out)
+
+    def order(self):
+        """A generation's rows in plan order: one of each climb, then the next of each.  The engine fits the
+        version's sky proposal at the plan's first rows (8 by default), which are then the starts of the climbs
+        with the largest ln L, and not eight points of one climb."""
+        return np.arange(len(self.starts) * POP).reshape(len(self.starts), POP).T.ravel()
 
     def rows(self, n_streams, past):
         """The next generation in the layout of proposal.draw_plan.  The rows carry no weight: ln_pq is -inf."""
         from .space import to_grid
-        a, per = self.points(past), self.per_stream(n_streams)
+        a, per = self.points(past)[self.order()], self.per_stream(n_streams)
         lo, n = per * len(past), per * n_streams
         full = np.full((n, DIM), np.nan)
         full[:len(a)] = a                                    # rows past the last climb fill the streams; not ok
@@ -331,12 +339,14 @@ class ClimbPlan:
     def past(self, plan, lnl, sigma, n_streams):
         """The complete generations of a recorded plan, for `points`.  A climb compares lower bounds of ln L:
         among rows whose integral has not converged the largest ln L is mostly noise."""
-        lnl = lnl - NOISE * np.where(np.isfinite(sigma), sigma, 0.0)
+        # nan: the row states no error, and counts as it stands
+        lnl = np.where(np.isnan(lnl), -np.inf, lnl) - NOISE * np.where(np.isnan(sigma), 0.0, sigma)
         per = self.per_stream(n_streams)
         order = np.lexsort((plan["stream"], plan["index"]))
         a, y = plan["a"][order], np.where(np.isfinite(lnl), lnl, -np.inf)[order]
         n, m = per * n_streams, len(self.starts) * POP
-        return [(a[g * n:g * n + m], y[g * n:g * n + m]) for g in range(len(a) // n)]
+        back = np.argsort(self.order())
+        return [(a[g * n:g * n + m][back], y[g * n:g * n + m][back]) for g in range(len(a) // n)]
 
     def to_json(self):
         return dict(family=self.family, starts=self.starts.tolist(), pins=self.pins, scale=self.scale.tolist(), seed=self.seed,
@@ -354,7 +364,7 @@ def plan_climb(a, ln_l, box, seed, short=False):
     near = np.argsort(-ln_l)[:max(40, int(np.sum(ln_l > ln_l.max() - 8.0)))]
     sd = c[near].std(axis=0)
     scale = np.concatenate([np.maximum(sd[:4], 1e-6), [0.15, 1.6, 0.4, 1.6]])
-    starts, pins, axes = [], [], []
+    starts, pins, axes, score = [], [], [], []
     ladder = ([(4, f * box.chi_max, STARTS_PER_PIN) for f in PINS]
               + [([6, 7], (f * box.chi_max, 2 * np.pi * (k + 0.5 * (n % 2)) / AZIMUTHS_2), 1)
                  for n, f in enumerate(PINS_2) for k in range(AZIMUTHS_2)]
@@ -363,7 +373,7 @@ def plan_climb(a, ln_l, box, seed, short=False):
         ladder = []
     turn = lambda d: np.abs((d + np.pi) % (2 * np.pi) - np.pi)
     for axis, pin, count in ladder:
-        held, pin, got = np.atleast_1d(axis), np.atleast_1d(pin), []
+        held, pin, got, src = np.atleast_1d(axis), np.atleast_1d(pin), [], []
         # the best rows near the pin first; few rows are near two sizes at once, so that takes twice the distance
         off = np.column_stack([turn(c[:, k] - p) / (np.pi / AZIMUTHS_2) if k in CHART_ANGLES
                                else np.abs(c[:, k] - p) / (0.1 * box.chi_max * len(held)) for k, p in zip(held, pin)])
@@ -376,11 +386,13 @@ def plan_climb(a, ln_l, box, seed, short=False):
             # a start differs from each other one of its rung in at least one azimuth that is free
             if all(np.any(turn(x[spins] - s[spins]) > START_APART) for s in got):
                 got.append(x)
+                src.append(ln_l[i])
             if len(got) == count:
                 break
         starts += got
         pins += [pin.tolist() if len(pin) > 1 else float(pin[0])] * len(got)
         axes += [axis] * len(got)
+        score += src
     # Scouts: the best row, then the best at a distance from every scout so far.  A second peak that the broad
     # versions have only touched is started from here; the rungs above mostly start near the first peak.
     z, got = c[:, :4] / np.maximum(c[:, :4].std(axis=0), 1e-12), []
@@ -392,6 +404,9 @@ def plan_climb(a, ln_l, box, seed, short=False):
     starts += [c[i].copy() for i in got]
     pins += [[]] * len(got)
     axes += [[]] * len(got)
+    score += [ln_l[i] for i in got]
+    by = np.lexsort(([k != [] for k in axes], -np.array(score)))          # best first, for ClimbPlan.order; of equals the scout
+    starts, pins, axes = [[v[k] for k in by] for v in (starts, pins, axes)]
     if not starts:
         raise ValueError("no row of the learning versions can start a climb")
     return (ClimbPlan(box, starts, pins, scale, seed, axes, GEN_SHORT if short else None),
@@ -518,7 +533,7 @@ def _local(x, ln_l, centres, sd, n_near=60):
 
 
 def coverage(a, ln_pl, prop, ln_z, n_round):
-    """The share of a round of n_round draws of `prop` that each known row would hold.  The rows need not
+    """The share of a round of n_round draws of `prop` that each row given would hold.  The rows need not
     be draws of anything: a row of large ln L where q is small is a region the proposal has missed."""
     return np.exp(np.minimum(ln_pl - prop.ln_q(a) - ln_z - np.log(n_round), 50.0))
 
