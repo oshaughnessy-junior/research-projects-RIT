@@ -155,6 +155,8 @@ def test_climb_finds_a_peak_and_resumes_from_its_records():
     assert {tuple(np.atleast_1d(k)) for k in plan.axes} == {(4,), (6,), (4, 6)}
     again = proposal.proposal_from_json(json.loads(json.dumps(plan.to_json())), box)
     np.testing.assert_array_equal(again.points(past[:25]), plan.points(past[:25]))
+    old = {k: v for k, v in plan.to_json().items() if k != "axes"}                # a plan made before `axes`
+    assert proposal.proposal_from_json(old, box).axes == [4] * len(plan.pins)
 
 
 def _lobe(a):

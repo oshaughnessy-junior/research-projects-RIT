@@ -67,8 +67,8 @@ BLOCK_A_COORDS = ("mc", "mu")
 # precessing signals: after `climb_after` learning versions one version searches ln L by hill climbs, and later
 # versions are shaped by a fit of ln L (inplane.py).  A run made before the setting existed reads as "prior".
 # max_refits: how many times a run may close a frozen round that cannot pass, learn from all its rows, and
-# start another with new draws (refit_due).  Only the last round enters the estimate; the certificate lists
-# the others in `abandoned`.  A run made before the setting existed reads 0.
+# start another with new draws once a version freezes again (refit_due).  Only the last round enters the
+# estimate; the certificate lists the others in `abandoned`.  A run made before the setting existed reads 0.
 # learn_min_per_stream: 0 disables early-wave ramping (every learning version draws learn_per_stream);
 # when > 0 (must be >= 16, < learn_per_stream, and learn_min_per_stream * n_streams >= n_fit), 1-indexed
 # learning version v draws min(learn_per_stream, learn_min_per_stream * 2**(v - 1)) rows per stream.
@@ -556,6 +556,21 @@ def is_frozen(run, history):
     return adapt.frozen(history)
 
 
+def publish_next(run, hist):
+    """Fit the version after `hist`, freeze it when the rule says so, publish it and point HEAD at it."""
+    cfg, v = run.cfg, len(hist) + 1
+    prop, info = fit_next(run, hist)
+    freeze = is_frozen(run, [h["fit"] for h in hist if h["fit"]] + [info])
+    info["frozen"] = bool(freeze)
+    info["fitted_on"] = cpu_model()
+    kind = "frozen" if freeze else "climb" if info.get("stage") == "climb" else "learn"
+    sha = run.publish(v, kind, prop, info)
+    run.set_head(state="FROZEN" if freeze else "LEARN", version=v, proposal_sha=sha,
+                 per_stream=cfg["frozen_per_stream"] if freeze else
+                 prop.per_stream(cfg["n_streams"]) if kind == "climb" else learn_size(cfg, v))
+    return kind, info
+
+
 def refit_due(run, hist, head, res):
     """Whether the frozen round is to be closed and learned from.  One heavy draw can cut n_eff so far that the
     forecast lies beyond twice the draw limit; at the limit itself any failing check will do."""
@@ -631,15 +646,7 @@ def tick(run, engines=1, defer=(), busy=(), min_lease_rows=1, hold=False):
             run.set_head(**dict(head, state="FAILED", reason="%d evaluations are needed for a fit"
                                 % adapt.n_fit(run.box.a_dim)))
             return dict(action="failed")
-        prop, info = fit_next(run, hist)
-        freeze = is_frozen(run, [h["fit"] for h in hist if h["fit"]] + [info])
-        info["frozen"] = bool(freeze)
-        info["fitted_on"] = cpu_model()
-        kind = "frozen" if freeze else "climb" if info.get("stage") == "climb" else "learn"
-        sha = run.publish(v + 1, kind, prop, info)
-        run.set_head(state="FROZEN" if freeze else "LEARN", version=v + 1, proposal_sha=sha,
-                     per_stream=cfg["frozen_per_stream"] if freeze else
-                     prop.per_stream(cfg["n_streams"]) if kind == "climb" else learn_size(cfg, v + 1))
+        kind, info = publish_next(run, hist)
         return dict(action="again", note="published version %d (%s)" % (v + 1, kind), fit=info)
     res = estimator.frozen_estimate(cfg, cur["plan"], cur["lnl"])
     allowed = cfg["max_failed_fraction"] * len(cur["plan"]["ok"])
@@ -656,13 +663,10 @@ def tick(run, engines=1, defer=(), busy=(), min_lease_rows=1, hold=False):
         if lost and coming:                         # a lease still open may be writing them
             return dict(action="wait", ledger=stat, missing=0)
     if not hopeless and not lost and refit_due(run, hist, head, res):
-        prop, info = fit_next(run, hist)
-        info["frozen"] = bool(is_frozen(run, [h["fit"] for h in hist if h["fit"]] + [info]))
-        info["fitted_on"] = cpu_model()
-        sha = run.publish(v + 1, "frozen", prop, info)
-        run.set_head(state="FROZEN", version=v + 1, proposal_sha=sha, per_stream=cfg["frozen_per_stream"])
+        # The next version freezes by the rule every version obeys; until one does, learning versions follow.
+        kind, info = publish_next(run, hist)
         return dict(action="again", note="closed frozen round %d at %d per stream, n_eff %.0f; published version %d "
-                    "(frozen)" % (v, head["per_stream"], res["estimate"]["n_eff"], v + 1), fit=info)
+                    "(%s)" % (v, head["per_stream"], res["estimate"]["n_eff"], v + 1, kind), fit=info)
     if res["stop"] or hopeless or lost or head["per_stream"] >= cfg["max_frozen_per_stream"]:
         res, tables = certificate(run, hist, rows, stat)
         for name, text in tables.items():
@@ -952,13 +956,16 @@ def certificate(run, hist, rows, stat):
                         "ln L is a lower bound, and `collapsed` gives the share of the weight such rows carry.  "
                         "`engine_history` with more than one entry means the engine file changed during the run "
                         "and a start accepted the change as giving the same likelihood."))
-    if int(cfg.get("max_refits", 0)) > 0:
+    if "max_refits" in cfg and any(h["kind"] == "frozen" for h in hist[:-1]):
         res["abandoned"] = []
         for n, h in enumerate(hist[:-1]):
             if h["kind"] == "frozen":
-                old = estimator.frozen_estimate(cfg, h["plan"], h["lnl"])
-                res["abandoned"].append(dict(version=n + 1, draws=int(len(h["plan"]["ok"])), checks=old["checks"],
-                                             **{k: old["estimate"][k] for k in ("lnZ", "lnZ_err", "n_eff", "k_hat")}))
+                old, new = estimator.frozen_estimate(cfg, h["plan"], h["lnl"]), res["estimate"]
+                res["abandoned"].append(dict(
+                    version=n + 1, draws=int(len(h["plan"]["ok"])), checks=old["checks"],
+                    lnZ_gap_sigma=float((new["lnZ"] - old["estimate"]["lnZ"])
+                                        / np.hypot(new["lnZ_err"], old["estimate"]["lnZ_err"])),
+                    **{k: old["estimate"][k] for k in ("lnZ", "lnZ_err", "n_eff", "k_hat")}))
     tables = product_tables(run, cur, rows, v, res)
     # A final stage promises the joint extrinsic posterior: without that table it is not certified.
     res["certified"] = bool(res["stop"] and (not cfg.get("extrinsic_required") or extrinsic.EXTRINSIC_TABLE in tables))
@@ -1061,7 +1068,7 @@ def status(run):
     if os.path.exists(run.p("certificate.json")):
         c = json.load(open(run.p("certificate.json")))
         out["certificate"] = dict(estimate=c["estimate"], checks=c["checks"], group_chi2=c["group_chi2"],
-                                  certified=c["certified"])
+                                  certified=c["certified"], abandoned=len(c.get("abandoned", [])))
     return out
 
 

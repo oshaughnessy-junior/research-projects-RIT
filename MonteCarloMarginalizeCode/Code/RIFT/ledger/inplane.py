@@ -8,7 +8,7 @@ learns in three stages (controller.tick):
     broad   versions 1 to climb_after: block A's four numbers as adapt.py fits them, the in-plane spins from
             the prior
     climb   one version of rows that search and carry no weight: CMA-ES climbs of ln L from the best broad
-            rows, first with the in-plane spin of one black hole pinned on a ladder, then free
+            rows, first with one or both in-plane spins pinned on a ladder, then free
             (Paper 3's transverse-spin seed climb; RIFT/integrators/unreliable_oracle/ladder_climber.py)
     shaped  versions whose proposal comes from a fit of ln L to every row so far, the climb's included
 
@@ -31,10 +31,10 @@ DIM = 8
 FOLD = np.array([1.0, -1.0] + [1.0] * 6)
 PINS = (0.15, 0.35, 0.55, 0.70, 0.85)        # of chi_max: the ladder in the primary in-plane spin
 STARTS_PER_PIN = 2                           # apart by START_APART in the pinned spin's in-plane azimuth
-PINS_2 = (0.35, 0.60, 0.85)                  # the same for the secondary, STARTS_PER_PIN_2 climbs each
-STARTS_PER_PIN_2 = 5
-PINS_BOTH, STARTS_PER_PIN_BOTH = ((0.70, 0.70),), 5       # climbs that hold both; azimuths apart in either
+PINS_2, AZIMUTHS_2 = (0.45, 0.80), 6         # a polar grid in the secondary's in-plane spin, one climb a node
+PINS_BOTH, STARTS_PER_PIN_BOTH = ((0.70, 0.70),), 5       # climbs that hold both sizes; azimuths apart in either
 START_APART = 1.0
+SCOUTS, SCOUT_APART = 6, 1.0                 # climbs that hold nothing, from rows this far apart (in sd of all rows)
 POP, GEN_PINNED, GEN_FREE, GEN_MAX = 12, 20, 12, 120
 STALL_GENS, STALL_GAIN = 12, 0.5             # a free climb that gains less than this over so many generations stops
 STALL_BEHIND = 25.0                          # and so does one this far below the best climb
@@ -253,7 +253,7 @@ class ClimbPlan:
 
     def __init__(self, box, starts, pins, scale, seed, axes=None):
         """axes: the chart coordinate that each climb's pin holds, 4 (primary in-plane spin), 6 (secondary) or
-        [4, 6]; pins: its value, or both."""
+        [4, 6], [6, 7] for the secondary's size and azimuth, [] for none; pins: the values held."""
         self.box, self.starts, self.pins = box, np.asarray(starts, dtype=float), list(pins)
         self.axes = [4] * len(self.pins) if axes is None else [k if isinstance(k, int) else [int(j) for j in k] for k in axes]
         self.scale, self.seed = np.asarray(scale, dtype=float), int(seed)
@@ -347,24 +347,41 @@ def plan_climb(a, ln_l, box, seed):
     sd = c[near].std(axis=0)
     scale = np.concatenate([np.maximum(sd[:4], 1e-6), [0.15, 1.6, 0.4, 1.6]])
     starts, pins, axes = [], [], []
-    ladder = ([(4, f, STARTS_PER_PIN) for f in PINS] + [(6, f, STARTS_PER_PIN_2) for f in PINS_2]
-              + [([4, 6], f, STARTS_PER_PIN_BOTH) for f in PINS_BOTH])
-    for axis, frac, count in ladder:
-        held, pin, got = np.atleast_1d(axis), np.atleast_1d(frac) * box.chi_max, []
-        far = np.any(np.abs(c[:, held] - pin) > 0.1 * box.chi_max * len(held), axis=1)
-        for i in np.argsort(-ln_l + 1e3 * far, kind="stable")[:2000]:
+    ladder = ([(4, f * box.chi_max, STARTS_PER_PIN) for f in PINS]
+              + [([6, 7], (f * box.chi_max, 2 * np.pi * (k + 0.5 * (n % 2)) / AZIMUTHS_2), 1)
+                 for n, f in enumerate(PINS_2) for k in range(AZIMUTHS_2)]
+              + [([4, 6], tuple(np.multiply(f, box.chi_max)), STARTS_PER_PIN_BOTH) for f in PINS_BOTH])
+    turn = lambda d: np.abs((d + np.pi) % (2 * np.pi) - np.pi)
+    for axis, pin, count in ladder:
+        held, pin, got = np.atleast_1d(axis), np.atleast_1d(pin), []
+        # the best rows near the pin first; few rows are near two sizes at once, so that takes twice the distance
+        off = np.column_stack([turn(c[:, k] - p) / (np.pi / AZIMUTHS_2) if k in CHART_ANGLES
+                               else np.abs(c[:, k] - p) / (0.1 * box.chi_max * len(held)) for k, p in zip(held, pin)])
+        spins = [k + 1 for k in held if k not in CHART_ANGLES and k + 1 not in held]          # azimuths left free
+        for i in np.lexsort((-ln_l, np.any(off > 1.0, axis=1)))[:2000]:
             x = c[i].copy()
             x[held] = pin
             if not np.isfinite(ln_prior(box, from_chart(x, box))[0]):     # the pinned spin breaks the bound
                 continue
-            # azimuths of the pinned spins: a start differs from each other one in at least one of them
-            if all(np.any(np.abs((x[held + 1] - s[held + 1] + np.pi) % (2 * np.pi) - np.pi) > START_APART) for s in got):
+            # a start differs from each other one of its rung in at least one azimuth that is free
+            if all(np.any(turn(x[spins] - s[spins]) > START_APART) for s in got):
                 got.append(x)
             if len(got) == count:
                 break
         starts += got
         pins += [pin.tolist() if len(pin) > 1 else float(pin[0])] * len(got)
         axes += [axis] * len(got)
+    # Scouts: the best row, then the best at a distance from every scout so far.  A second peak that the broad
+    # versions have only touched is started from here; the rungs above mostly start near the first peak.
+    z, got = c[:, :4] / np.maximum(c[:, :4].std(axis=0), 1e-12), []
+    left = np.isfinite(ln_l)
+    while len(got) < SCOUTS and left.any():
+        i = int(np.argmax(np.where(left, ln_l, -np.inf)))
+        got.append(i)
+        left &= np.linalg.norm(z - z[i], axis=1) > SCOUT_APART
+    starts += [c[i].copy() for i in got]
+    pins += [[]] * len(got)
+    axes += [[]] * len(got)
     if not starts:
         raise ValueError("no row of the learning versions can start a climb")
     return (ClimbPlan(box, starts, pins, scale, seed, axes),

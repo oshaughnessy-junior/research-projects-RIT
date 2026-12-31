@@ -61,11 +61,20 @@ density. Draws are deterministic and index-addressable via exact inverse CDF (no
 
 One heavy draw can put a frozen round out of reach of its target: the proposal draws a region too
 rarely, and that row then holds a large share of the weight. With `--set max_refits=N` the run closes
-such a round and fits a new proposal on all its rows. The new frozen round makes its own draws. A round is closed when it reaches
-`max_frozen_per_stream` with a check failing, or when its forecast lies beyond twice that limit.
-Only the last round enters the estimate. The certificate lists the closed rounds in `abandoned` with
-their ln Z, n_eff and checks. Trying again favours rounds without a heavy draw, so compare the
-certified ln Z with those.
+such a round and fits a new proposal on all its rows. The new version freezes by the usual rule, or
+learning goes on until one does (at most `max_learn_versions` versions). The next frozen round makes
+its own draws, and only the last round enters the estimate.
+
+A round is closed when it reaches `max_frozen_per_stream` with a check failing, or when its forecast
+lies beyond twice that limit. The rule does not ask why. A target that is out of reach for a healthy
+proposal also closes rounds, so raise `max_frozen_per_stream` first.
+
+The certificate lists the closed rounds in `abandoned`: ln Z, n_eff, checks, and `lnZ_gap_sigma`, the
+certified ln Z minus theirs over the combined error. No check uses it. A round certifies more easily
+when it has drawn nothing from a region its proposal undersamples. Its ln Z is then low and the
+posterior underweights that region. Refits do not make this bias larger, but they turn failed runs
+into certified ones that carry it. The interval in the certificate's `reading` was calibrated on
+single rounds.
 
 ### Loud precessing signals: `inplane_block` "adaptive" (experimental, opt-in)
 
@@ -77,7 +86,7 @@ in-plane components join block A, and the run learns in three stages (`inplane.p
 | Versions | Proposal |
 |---|---|
 | 1 to `climb_after` (4) | as above, with the in-plane spins from the prior |
-| one `climb` version | no density. Up to 30 CMA-ES climbs of ln L from the best rows, 12 points a generation. For 20 generations each holds an in-plane spin fixed: the primary's at 0.15 to 0.85 of `chi_max` (10 climbs), the secondary's at 0.35 to 0.85 (15), or both at 0.7 (5). Then it is released. After 32 generations a climb goes on while it gains 0.5 in 12 generations, to at most 120. Its plan grows one generation at a time, and `ln_pq` is -inf. A row takes at most 1/16 of `n_max_samples` draws (at least 16384), and `replay` leaves these rows out |
+| one `climb` version | no density. Up to 30 CMA-ES climbs of ln L from the best rows, 12 points a generation. For 20 generations each holds an in-plane spin fixed: the primary's at 0.15 to 0.85 of `chi_max` (up to 10 climbs), the secondary's at 0.35 to 0.85 (up to 15), or both at 0.7 (up to 5). Then it is released. After 32 generations a climb goes on while it gains 0.5 in 12 generations, to at most 120. Its plan grows one generation at a time, and `ln_pq` is -inf. A row takes at most 1/16 of `n_max_samples` draws (at least 16384), and `replay` leaves these rows out |
 | later versions | 20% the block-A mixture times the in-plane prior, 30% a mixture fitted to a particle cloud of a fit to ln L, 20% one that leaves the secondary's in-plane spin at its prior, 15% one fitted to the cloud while still warm, 15% components where ln L is largest; Student-t throughout |
 
 The climb is the transverse-spin seed climb of `util_TransverseSeedClimb.py`, with ledger rows as its
@@ -90,7 +99,7 @@ rows, that no known row would hold 25% of a round of `frozen_per_stream` draws u
 proposal. The climb's rows count in that check. The fit adds a component at up to twelve rows that
 come near the limit.
 
-**Cost.** Use it for signals that fail without it. The climb takes 11520 rows, or up to 43200 if it
+**Cost.** Use it for signals that fail without it. The climb takes up to 11520 rows, or up to 43200 if it
 keeps gaining, and three shaped versions follow before a freeze. GW150914 certified with the same
 ln Z either way, in 1412 s instead of 296 s.
 
@@ -98,7 +107,7 @@ ln Z either way, in 1412 s instead of 296 s.
 certificate does not flag it: in a test world of that kind the climbs and the default scheme both
 missed it and certified with ln Z low by up to 0.09. A single tail draw can still fail a round;
 `--set max_refits=2` lets the run start a new
-one that has learned from it (below), and `rift-run final --refit-from` does so afterwards. `freeze_check` has no
+one that has learned from it (above), and `rift-run final --refit-from` does so afterwards. `freeze_check` has no
 effect here: the freeze always tests the newest version's own rows. The mixture weights and
 thresholds were set on one synthetic event. For precessing priors
 without tides or eccentricity only. Each shaped fit takes one to three minutes of one core.
@@ -111,7 +120,7 @@ scikit-learn version as well as the same CPU model, and lists a fit made with an
 | Learning version | `learn_per_stream` draws on each of `n_streams` streams from the current proposal; with `learn_min_per_stream > 0`, 1-indexed learning version `v` draws `min(learn_per_stream, learn_min_per_stream * 2**(v - 1))` per stream and `psi` weights earlier versions by their draw counts |
 | Next proposal | tempered weights against the mean density of all earlier versions (weighted by draw counts when versions differ); a Gaussian mixture of at most four components plus a Student-t (`adapt.py`), plus `EccentricProposal` when `eccentric_block` is "adaptive" |
 | Freeze | the temper reaches 1 on two consecutive fits and the tail index is below 0.7; with `freeze_check` "own", also the tail index of the newest learning version's own rows against that version's density, an out-of-sample check |
-| Frozen round | draws from the frozen proposal only; no row of it enters a fit |
+| Frozen round | draws from the frozen proposal only; no row of it enters a fit, unless the round is closed (`max_refits`) |
 | Stop | n_eff, ln Z error, tail index and stream agreement all pass (`estimator.py`) |
 | Extension | more draws from the measured efficiency, at most `extension_factor` times the round's size per step |
 
@@ -119,8 +128,8 @@ Every draw of the frozen round counts in the estimate. A draw outside the prior
 support, or one whose evaluation failed, has weight zero. Four streams give four
 independent estimates; their chi-squared about the common mean is one of the checks.
 
-A run that cannot freeze by `max_learn_versions` ends with no certificate. A run that
-reaches `max_frozen_per_stream` with a check failing writes a certificate whose
+A run that cannot freeze by `max_learn_versions` ends with no certificate. A run whose last
+round reaches `max_frozen_per_stream` with a check failing writes a certificate whose
 `certified` field is false. Both exit 4, with no looser rule.
 
 The weights are used raw, and a heavy tail makes ln Z read low: n draws from weights of
