@@ -123,6 +123,9 @@ def _load_meta_and_args(run_dir: str, trailing: list[str], backend_name: str, sk
     eng_cfg = json.load(open(eng_path, encoding="utf-8")) if os.path.exists(eng_path) else {}
     cfg = json.load(open(cfg_path, encoding="utf-8")) if os.path.exists(cfg_path) else {}
 
+    if cfg and eng_cfg.get("joint_azimuth"):        # rift-run refuses it at a start; replay and the pilots do not pass there
+        raise ValueError(f"{eng_path} has joint_azimuth {eng_cfg['joint_azimuth']!r}, and no intrinsic block of a run samples the "
+                         "seven numbers such a row depends on (fail-closed)")
     ile_script = None
     if trailing:
         if trailing[0].startswith("--"):

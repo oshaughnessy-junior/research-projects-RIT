@@ -306,6 +306,22 @@ def test_points_that_joint_azimuth_refuses(event):
         assert why in lean.azimuth_worker((point, over))[0]["_error"]
 
 
+def test_a_worker_refuses_it_for_a_run(tmp_path):
+    """Protects: a worker started without rift-run's check (replay, an OSPool pilot, a respawn after engine.json was
+    edited) does not add averaged rows to a run.  Oracle: ValueError; the same record without the setting loads."""
+    import json
+    from RIFT.ledger import resident
+
+    (tmp_path / "config.json").write_text(json.dumps({"seed": 1}))
+    for extra, fails in (({}, False), ({"joint_azimuth": "integrated"}, True)):
+        (tmp_path / "engine.json").write_text(json.dumps(dict(engine_settings("cupy-noloop-2dsky", {}), **extra)))
+        if fails:
+            with pytest.raises(ValueError, match="joint_azimuth"):
+                resident._load_meta_and_args(str(tmp_path), [], "cupy-noloop-2dsky", "network-2d")
+        else:
+            resident._load_meta_and_args(str(tmp_path), [], "cupy-noloop-2dsky", "network-2d")
+
+
 def test_rift_run_refuses_it():
     """Protects: no run starts or resumes with the setting while no intrinsic block samples seven numbers."""
     path = str(Path(lean.__file__).resolve().parents[3] / "bin" / "rift-run")
