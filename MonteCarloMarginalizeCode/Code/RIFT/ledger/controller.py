@@ -65,7 +65,7 @@ BLOCK_A_COORDS = ("mc", "mu")
 # proposal on [e_min, e_max] (in e for uniform, ln e for log_uniform) alongside block A.  It needs an
 # eccentric prior in which eccentricity varies.  A run made before the setting existed reads as "prior".
 # inplane_block: "prior" draws the in-plane spins from the prior; "adaptive" learns them with the rest, for loud
-# precessing signals: after `climb_after` learning versions two versions search ln L by hill climbs, and later
+# precessing signals: after `climb_after` learning versions two versions search ln L, and later
 # versions are shaped by a fit of ln L (inplane.py).  A run made before the setting existed reads as "prior".
 # max_refits: how many times a run may close a frozen round that cannot pass, learn from all its rows, and
 # start another with new draws once a version freezes again (refit_due).  Only the last round enters the
@@ -531,8 +531,8 @@ def fit_next(run, hist):
 
 
 def fit_inplane(run, hist):
-    """fit_next with inplane_block "adaptive": the climb's plan after `climb_after` versions, before it a broad
-    version, after them a shaped one (inplane.py).  Only versions that are draws enter psi and the weights."""
+    """fit_next with inplane_block "adaptive": a climb and a fill after `climb_after` versions, before them a
+    broad version, after them a shaped one (inplane.py).  Only versions that are draws enter psi and the weights."""
     from . import inplane
     box, cfg, seed = run.box, run.cfg, run.cfg["seed"] + 1000 * len(hist)
     a, lnl, learn, draws, props, noise, noisy = [], [], [], [], [], [], []
@@ -551,13 +551,13 @@ def fit_inplane(run, hist):
             draws.append(int((~h["plan"]["ok"]).sum() + (h["plan"]["ok"] & ~np.isnan(h["lnl"])).sum()))
     last_a, last_l = a[-1], lnl[-1]
     a, lnl, learn = np.vstack(a), np.concatenate(lnl), np.concatenate(learn)
-    # Two climb versions.  The engine fits its sky proposal between versions, at the best rows so far.  In front
-    # of the first climb those lie far below the peak, and rows near the peak may then not converge; the short
-    # climb gives the long one a proposal, and starts, from near the peak.
+    # The engine fits its sky proposal between versions, at the best rows so far.  After the broad versions those
+    # may lie far below the peak, and rows near the peak then do not converge.  The short climb
+    # supplies rows near the peak, for the fill's sky proposal and for the fit that it starts from.
     if len(hist) in (cfg["climb_after"], cfg["climb_after"] + 1):
         low = np.maximum(lnl - inplane.NOISE * np.concatenate(noise), -1e6)          # as the climbs rank rows
         if len(hist) == cfg["climb_after"]:
-            return inplane.plan_climb(a, low, box, seed, short=True)
+            return inplane.plan_climb(a, low, box, seed)
         return inplane.plan_fill(a, lnl, box, seed)
     counts = draws if any(h["kind"] == "frozen" for h in hist) or int(cfg.get("learn_min_per_stream", 0)) > 0 else None
     ln_psi = adapt.ln_psi(props, a[learn], counts)
@@ -655,11 +655,11 @@ def tick(run, engines=1, defer=(), busy=(), min_lease_rows=1, hold=False):
         return dict(action="wait", ledger=stat, missing=0)
     if cur["kind"] == "climb":
         past = cur["prop"].past(cur["plan"], cur["lnl"], cur["sigma"], cfg["n_streams"])
-        if cur["prop"].climbing(past).any():
+        if cur["prop"].more(past):
             per = cur["prop"].per_stream(cfg["n_streams"])
             run.write_plan(v, per * len(past), per * (len(past) + 1), cur["prop"].rows(cfg["n_streams"], past))
             run.set_head(**dict(head, per_stream=per * (len(past) + 1)))
-            return dict(action="again", note="climb generation %d, largest ln L %.2f"
+            return dict(action="again", note="search generation %d, largest ln L %.2f"
                         % (len(past) + 1, max(float(np.max(y)) for _, y in past)))
     if cur["kind"] in ("learn", "climb"):
         good = int(np.isfinite(cur["lnl"]).sum())

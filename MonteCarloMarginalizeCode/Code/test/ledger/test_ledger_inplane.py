@@ -128,50 +128,44 @@ def _peak(a):
     return 5.0 - 0.5 * np.sum(((x - c) / [0.02, 0.06, 0.06, 0.2, 0.15, 0.15, 0.3, 0.3]) ** 2, axis=1)
 
 
-def test_climb_finds_a_peak_and_resumes_from_its_records():
-    box = _box()
-    a = _prior_rows(box, 1500, 4)
-    plan, info = inplane.plan_climb(a, _peak(a), box, 77)
-    assert info["climbs"] == len(plan.starts) >= 5
+def _search(plan, f, n_streams=4, stop=None):
+    """Run a search version as the controller does: the plan grows by generations and is read back shuffled."""
     past, whole = [], []
-    while plan.climbing(past).any():
+    while plan.more(past) and len(past) != stop:
         g = len(past)
-        pl = plan.rows(4, past)
-        assert pl["index"].min() == g * plan.per_stream(4) and np.all(pl["ln_pq"] == -np.inf)
+        pl = plan.rows(n_streams, past)
+        assert pl["index"].min() == g * plan.per_stream(n_streams) and np.all(pl["ln_pq"] == -np.inf)
         lnl = np.full(len(pl["ok"]), np.nan)
-        lnl[pl["ok"]] = _peak(pl["a"][pl["ok"]])
+        lnl[pl["ok"]] = f(pl["a"][pl["ok"]])
         whole.append((pl, lnl))
         joined = {k: np.concatenate([w[0][k] for w in whole]) for k in pl}
         shuffled = np.lexsort((joined["index"], joined["stream"]))           # as Run.plan returns it
         past = plan.past({k: v[shuffled] for k, v in joined.items()}, np.concatenate([w[1] for w in whole])[shuffled],
-                         np.full(len(shuffled), 0.0), 4)
+                         np.zeros(len(shuffled)), n_streams)
         assert len(past) == g + 1
-    assert max(y.max() for _, y in past) > 4.9
-    assert inplane.GEN_PINNED + inplane.GEN_FREE <= len(past) < inplane.GEN_MAX
-    stopped = [~np.isfinite(p[0].reshape(-1, inplane.POP, 8)[:, 0, 0]) for p in past]
-    assert not stopped[0].any() and all((b >= a).all() for a, b in zip(stopped, stopped[1:]))      # none comes back
-    held = inplane.to_chart(past[3][0]).reshape(len(plan.starts), inplane.POP, 8)
-    for c, axis, pin in zip(held, plan.axes, plan.pins):                        # 4: primary, 6: secondary
-        np.testing.assert_allclose(c[:, np.atleast_1d(axis).astype(int)], np.tile(pin, (inplane.POP, 1)), atol=1e-9)
-    assert {tuple(np.atleast_1d(k)) for k in plan.axes} == {(4,), (6, 7), (4, 6), ()}
-    assert len({tuple(p) for p, k in zip(plan.pins, plan.axes) if k == [6, 7]}) == 2 * inplane.AZIMUTHS_2
-    again = proposal.proposal_from_json(json.loads(json.dumps(plan.to_json())), box)
-    np.testing.assert_array_equal(again.points(past[:25]), plan.points(past[:25]))
-    old = {k: v for k, v in plan.to_json().items() if k != "axes"}                # a plan made before `axes`
-    assert proposal.proposal_from_json(old, box).axes == [4] * len(plan.pins)
+    return past
 
 
-def test_the_first_climb_is_short_and_noisy_rows_do_not_steer_a_climb():
+def _reread(plan, box):
+    return proposal.proposal_from_json(json.loads(json.dumps(plan.to_json())), box)
+
+
+def test_climb_finds_a_peak_and_resumes_from_its_records():
     box = _box()
     a = _prior_rows(box, 1500, 4)
-    plan, info = inplane.plan_climb(a, _peak(a), box, 77, short=True)
-    assert info["climbs"] == inplane.SCOUTS and all(k == [] for k in plan.axes)
-    plan = proposal.proposal_from_json(json.loads(json.dumps(plan.to_json())), box)
-    past = []
-    while plan.climbing(past).any():
-        past.append((plan.points(past), None))
-        past[-1] = (past[-1][0], _peak(past[-1][0]))
-    assert len(past) == inplane.GEN_SHORT and max(y.max() for _, y in past) > _peak(a).max() + 1.0
+    plan, info = inplane.plan_climb(a, _peak(a), box, 77)
+    assert info["climbs"] == len(plan.starts) == inplane.SCOUTS
+    past = _search(plan, _peak)
+    assert len(past) == inplane.GENERATIONS and max(y.max() for _, y in past) > _peak(a).max() + 1.0
+    again = _reread(plan, box)
+    for g in range(len(past)):
+        np.testing.assert_array_equal(again.points(past[:g]), past[g][0])
+
+
+def test_noisy_rows_do_not_steer_a_climb():
+    box = _box()
+    a = _prior_rows(box, 1500, 4)
+    plan, _ = inplane.plan_climb(a, _peak(a), box, 77)
     pl = plan.rows(4, [])
     lnl, sigma = _peak(pl["a"]), np.full(len(pl["ok"]), 0.1)
     lnl[7], sigma[7] = lnl.max() + 1.0, 1.0                              # one draw carries this row's integral
@@ -182,73 +176,18 @@ def test_the_first_climb_is_short_and_noisy_rows_do_not_steer_a_climb():
     assert plan.past(pl, lnl, sigma, 4)[0][1].min() == -np.inf
 
 
-def test_a_climb_versions_first_rows_are_the_best_starts():
+def test_scouts_start_apart_and_in_plan_order():
     """The engine fits the sky proposal at the first 8 rows of the plan: they must not come from one climb."""
     box = _box()
     a = _prior_rows(box, 6000, 4)
     y = _peak(a)
     plan, _ = inplane.plan_climb(a, y, box, 77)
-    pl = plan.rows(4, [])
-    lead = np.lexsort((pl["stream"], pl["index"]))[:8]
-    np.testing.assert_allclose(inplane.to_x(pl["a"][lead]), inplane.to_x(inplane.from_chart(plan.starts[:8], box)), atol=1e-9)
+    pl, n = plan.rows(4, []), inplane.SCOUTS
+    lead = np.lexsort((pl["stream"], pl["index"]))[:n]
+    np.testing.assert_allclose(inplane.to_x(pl["a"][lead]), inplane.to_x(inplane.from_chart(plan.starts, box)), atol=1e-9)
     np.testing.assert_allclose(inplane.to_x(pl["a"][lead[:1]]), inplane.to_x(a[[np.argmax(y)]]), atol=1e-6)
-    pinned = [k for k in plan.axes]
-    assert len({json.dumps([k, p]) for k, p in zip(pinned[:8], plan.pins[:8])}) > 1
-
-
-def test_the_grid_scales_with_chi_max_and_starts_from_the_best_row_near_each_node():
-    box = Box(**dict(BOX, chi_max=0.5), inplane_block="adaptive")
-    a = _prior_rows(box, 3000, 4)
-    plan, _ = inplane.plan_climb(a, _peak(a), box, 5)
-    grid = np.array([p for p, k in zip(plan.pins, plan.axes) if k == [6, 7]])
-    assert len(grid) == 2 * inplane.AZIMUTHS_2 and set(np.round(grid[:, 0], 6)) == {0.225, 0.4}
-    c, i = inplane.to_chart(a), [k for k, x in enumerate(plan.axes) if x == [6, 7]]
-    turn = lambda d: np.abs((d + np.pi) % (2 * np.pi) - np.pi)
-    for k in i:                                           # each node starts from the best row near it, angles on a circle
-        r, f = plan.pins[k]
-        near = (np.abs(c[:, 6] - r) <= 0.1) & (turn(c[:, 7] - f) <= np.pi / 6) & (c[:, 3] ** 2 + r ** 2 < 0.25)
-        best = c[near][np.argmax(_peak(a)[near])]
-        np.testing.assert_allclose(plan.starts[k][:6], best[:6], atol=1e-9)
-
-
-def test_scouts_start_apart_and_reach_a_second_peak():
-    """Oracle: a peak elsewhere in mass and aligned spin, which the rows have only touched."""
-    box = _box()
-    centre = inplane.to_x(np.array([[28.9, 0.30, -0.35, 0.1, -0.4, 0.3, 0.3, 0.3]]))
-    far = lambda a: 1.0 - 0.5 * np.sum(((inplane.to_x(a) - centre) / [0.01, 0.04, 0.05, 0.15, 0.15, 0.15, 0.2, 0.2]) ** 2, axis=1)
-    f = lambda a: np.logaddexp(_peak(a), far(a))
-    a = _prior_rows(box, 6000, 4)
-    plan, _ = inplane.plan_climb(a, f(a), box, 77)
-    c = plan.starts[[k == [] for k in plan.axes]][:, :4] / inplane.to_chart(a)[:, :4].std(axis=0)
-    assert len(c) == inplane.SCOUTS and min(np.linalg.norm(c[i] - c[j]) for i in range(len(c)) for j in range(i)) > 1.0
-    past = []
-    while len(past) < inplane.GEN_PINNED + inplane.GEN_FREE:
-        x = plan.points(past)
-        past.append((x, f(x)))
-    assert max(far(x).max() for x, _ in past) > 0.0 and max(_peak(x).max() for x, _ in past) > 4.0
-
-
-def _lobe(a):
-    """A lobe at large in-plane spin of the secondary, apart from the main peak; its own height is 3."""
-    c = inplane.to_x(np.array([[28.4, 0.22, 0.05, 0.3, 0.35, -0.1, 0.1, 0.8]]))
-    return 3.0 - 0.5 * np.sum(((inplane.to_x(a) - c) / [0.02, 0.05, 0.06, 0.15, 0.15, 0.15, 0.15, 0.10]) ** 2, axis=1)
-
-
-@pytest.mark.parametrize("secondary", [True, False])
-def test_the_secondary_ladder_finds_a_lobe_at_large_secondary_spin(monkeypatch, secondary):
-    """GW241011 has such a lobe.  Climbs that hold only the primary's spin leave no row in this one."""
-    if not secondary:
-        monkeypatch.setattr(inplane, "PINS_2", ())
-        monkeypatch.setattr(inplane, "PINS_BOTH", ())
-    box = _box()
-    a = _prior_rows(box, 6000, 4)
-    f = lambda a: np.logaddexp(_peak(a), _lobe(a))
-    plan, _ = inplane.plan_climb(a, f(a), box, 77)
-    past = []
-    while len(past) < inplane.GEN_PINNED:
-        x = plan.points(past)
-        past.append((x, f(x)))
-    assert (max(_lobe(x).max() for x, _ in past) > 0.0) == secondary
+    c = plan.starts[:, :4] / inplane.to_chart(a)[:, :4].std(axis=0)
+    assert min(np.linalg.norm(c[i] - c[j]) for i in range(n) for j in range(i)) > inplane.SCOUT_APART
 
 
 def test_climb_survives_failed_rows():
@@ -260,6 +199,59 @@ def test_climb_survives_failed_rows():
     assert np.isfinite(inplane.ln_prior(box, second)).all()
 
 
+def _ridge(a):
+    """ln L of a ridge in the secondary's in-plane azimuth, flat over the whole circle at a size of 0.5."""
+    x = inplane.to_x(a)
+    c = inplane.to_x(np.array([[28.4, 0.1, 0.1, 0.1, 0.5, 0.2, 0.0, 0.0]]))
+    main = -0.5 * np.sum(((x - c)[:, :6] / [0.02, 0.06, 0.06, 0.2, 0.15, 0.15]) ** 2, axis=1)
+    return main - 0.5 * ((np.hypot(x[:, 6], x[:, 7]) - 0.5) / 0.08) ** 2
+
+
+def _fill_start(box):
+    """Rows of the prior, and a cluster on one side of the ridge such as a climb leaves."""
+    rng = np.random.default_rng(9)
+    x = inplane.to_x(np.array([[28.4, 0.1, 0.1, 0.1, 0.5, 0.2, 0.0, 0.0]])) + rng.standard_normal((1500, 8)) * (
+        np.array([0.02, 0.06, 0.06, 0.2, 0.15, 0.15, 0.0, 0.0]))
+    t = rng.normal(0.0, 0.5, 1500)
+    x[:, 1], x[:, 6], x[:, 7] = np.abs(x[:, 1]), 0.5 * np.cos(t), 0.5 * np.sin(t)
+    a = np.vstack([_prior_rows(box, 1500, 4), inplane.from_x(x, box)])
+    return a[np.isfinite(inplane.ln_prior(box, a))]
+
+
+def test_fill_follows_a_ridge_past_its_evaluated_part(monkeypatch):
+    monkeypatch.setattr(inplane, "NETS", 1)
+    box = _box()
+    a = _fill_start(box)
+    far = lambda a: (np.abs(np.arctan2(a[:, 7], a[:, 6])) > 2.3) & (_ridge(a) > -6.0)
+    assert far(a).sum() == 0
+    plan, info = inplane.plan_fill(a, _ridge(a), box, 3)
+    assert info["stage"] == "climb"
+    past = _search(plan, _ridge, stop=6)
+    assert sum(far(p).sum() for p, _ in past) >= 10
+    again = _reread(plan, box)
+    np.testing.assert_array_equal(again.points(past[:2]), past[2][0])                  # from the files alone
+    x = inplane.to_x(past[2][0])                                                       # rows of a batch stay apart
+    assert min(np.linalg.norm(x[i] - x[:i], axis=1).min() for i in range(1, 100)) > 1e-3
+
+
+def test_fill_begins_with_rows_near_the_peak_and_leaves_out_noise(monkeypatch):
+    monkeypatch.setattr(inplane, "NETS", 1)
+    box = _box()
+    a = _fill_start(box)
+    y = _ridge(a)
+    plan, _ = inplane.plan_fill(a, y, box, 3)
+    pl = plan.rows(4, [])
+    lead = np.lexsort((pl["stream"], pl["index"]))[:8]                       # where the engine fits the sky proposal
+    assert _ridge(pl["a"][lead]).min() > y.max() - 6.0 and np.array_equal(pl["a"][lead[0]], a[np.argmax(y)])
+    lnl, sigma = _ridge(pl["a"]), np.full(len(pl["ok"]), 0.1)
+    lnl[lead[3]], sigma[lead[3]] = 50.0, 0.6
+    ((_, got),) = plan.past(pl, lnl, sigma, 4)
+    assert got[3] == -np.inf and np.isfinite(np.delete(got, 3)).all()
+    assert len(plan.rows(3, [])["ok"]) == 3 * plan.per_stream(3) >= inplane.FILL_ROWS        # streams that do not divide
+    none = plan.points([(pl["a"], np.full(len(pl["a"]), -np.inf))])                   # a batch that failed throughout
+    assert np.isfinite(inplane.ln_prior(box, none[np.isfinite(none[:, 0])])).all()
+
+
 def test_coverage_names_a_missed_region():
     """A row in a region of high ln L where q is small holds a large share, though it is not a draw."""
     box = _box()
@@ -269,33 +261,6 @@ def test_coverage_names_a_missed_region():
     ln_pl = box.ln_prior_A(rows) + np.append(np.full(500, -30.0), 8.0)
     share = inplane.coverage(rows, ln_pl, prop, ln_z=-6.0, n_round=1500)
     assert np.argmax(share) == 500 and share[500] > inplane.COVER_MAX
-
-
-def test_a_grid_climb_moves_to_the_other_climbs_better_point():
-    """A narrow peak in the mass ratio that only one climb starts near: the climb of another node of the
-    secondary's spin tries that climb's best point with its own node, and goes on from there."""
-    box = _box()
-    c0 = inplane.to_chart(_prior_rows(box, 1, 3))[0]
-    c0[[1, 4, 5, 6, 7]] = 0.6, 0.3, 4.0, 0.45, 1.0
-    ln_l = lambda a: -0.5 * ((inplane.to_chart(a)[:, 1] - 0.6) / 0.02) ** 2
-    far, other = c0.copy(), c0.copy()
-    far[[1, 6, 7]] = 0.2, 0.8, 3.0
-    other[1] = 0.6
-    scale = np.array([1e-3, 0.005, 0.05, 0.05, 0.15, 1.6, 0.4, 1.6])
-    plan = inplane.ClimbPlan(box, [far, other], [[0.8, 3.0], []], scale, 5, axes=[[6, 7], []])
-    past = []
-    for g in range(inplane.GEN_SWAP + 1):
-        a = plan.points(past)
-        past.append((a, ln_l(a)))
-    c = inplane.to_chart(past[-1][0][:inplane.POP])
-    np.testing.assert_allclose(c[0, [6, 7]], [0.8, 3.0], atol=1e-9)           # its own node
-    assert past[-2][1][:inplane.POP].max() < -50 and past[-1][1][0] > -2.0    # the other climb's mass ratio
-    after = plan.points(past)[:inplane.POP]
-    assert np.median(ln_l(after)) > -10.0                                     # the search goes on from there
-    np.testing.assert_allclose(inplane.to_chart(after)[:, [6, 7]], np.tile([0.8, 3.0], (inplane.POP, 1)), atol=1e-9)
-    # when none of them is better the climb stays where it was
-    past[-1] = (past[-1][0], np.where(np.arange(len(past[-1][1])) < inplane.POP, -1e4, past[-1][1]))
-    assert np.median(inplane.to_chart(plan.points(past)[:inplane.POP])[:, 1]) < 0.35
 
 
 def _small(monkeypatch):
@@ -372,14 +337,15 @@ def test_configuration():
     assert controller.configure(box)["inplane_block"] == "prior"
     controller.configure(box, inplane_block="adaptive")
     with pytest.raises(ValueError, match="climb_after"):
-        controller.configure(box, inplane_block="adaptive", climb_after=7)                      # of 12: two climbs, three shaped, a freeze
+        controller.configure(box, inplane_block="adaptive", climb_after=7)                      # of 12: climb, fill, three shaped, a freeze
     with pytest.raises(ValueError, match="max_refits needs max_learn_versions of at least 13"):
         controller.configure(box, inplane_block="adaptive", max_refits=1)
     controller.configure(box, inplane_block="adaptive", max_refits=1, max_learn_versions=13)
-    old = inplane.ClimbPlan(box, [np.zeros(8)], [[]], np.ones(8), 1, axes=[[]]).to_json()
-    del old["layout"]
-    with pytest.raises(ValueError, match="written by other code"):
-        inplane.ClimbPlan.from_json(old, box)
+    for plan in (inplane.ClimbPlan(box, [np.zeros(8)], np.ones(8), 1), inplane.FillPlan(box, np.zeros((1, 8)), [0.0], 1)):
+        old = plan.to_json()
+        del old["layout"]
+        with pytest.raises(ValueError, match="written by other code"):
+            type(plan).from_json(old, box)
     assert controller.configure(box, inplane_block="adaptive", climb_after=6)["climb_after"] == 6
     for kw in (dict(spin_prior="aligned-uniform"), dict(lambda1_range=(0, 100)), dict(ecc_range=(0.0, 0.2))):
         with pytest.raises(ValueError, match="inplane_block"):
@@ -388,10 +354,8 @@ def test_configuration():
 
 def test_run_certifies_a_known_answer(tmp_path, monkeypatch):
     """The whole controller loop on a Gaussian in x, with ln Z known; then `verify` rebuilds every fit."""
-    monkeypatch.setattr(inplane, "GEN_PINNED", 6)
-    monkeypatch.setattr(inplane, "GEN_SWAP", 3)
-    monkeypatch.setattr(inplane, "GEN_FREE", 4)
-    monkeypatch.setattr(inplane, "GEN_MAX", 14)
+    monkeypatch.setattr(inplane, "FILL_BATCHES", 4)
+    monkeypatch.setattr(inplane, "FILL_ROWS", 400)
     monkeypatch.setattr(inplane, "CLOUD", 2500)
     monkeypatch.setattr(inplane, "NETS", 1)
     monkeypatch.setattr(inplane, "MIN_SHAPED", 1)
@@ -421,7 +385,7 @@ def test_run_certifies_a_known_answer(tmp_path, monkeypatch):
     run = controller.Run(path)
     kinds = [x["kind"] for x in run.artifacts()]
     first, second = (x["proposal"] for x in run.artifacts()[3:5])
-    assert first["gens"] == inplane.GEN_SHORT and second["gens"] is None
+    assert first["family"] == inplane.ClimbPlan.family and second["family"] == inplane.FillPlan.family
     assert act["action"] == "done" and kinds.count("climb") == 2 and kinds[3:5] == ["climb"] * 2 and kinds[-1] == "frozen"
     done = controller.load_history(run, run.artifacts(), run.ledger()[0])
     for n, h in enumerate(done):                               # each shaped fit weighed the draws only
