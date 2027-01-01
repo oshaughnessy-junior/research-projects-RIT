@@ -1003,7 +1003,9 @@ def certificate(run, hist, rows, stat):
                         "A collapsed row is one whose extrinsic integral the sampler reported as collapsed: its "
                         "ln L is a lower bound, and `collapsed` gives the share of the weight such rows carry.  "
                         "`engine_history` with more than one entry means the engine file changed during the run "
-                        "and a start accepted the change as giving the same likelihood."))
+                        "and a start accepted the change as giving the same likelihood.  All of this describes the "
+                       "region that the proposal covers: runs that missed 2 to 7% of the posterior have been certified.  "
+                       "`rift-run compare` tests for that with a run of another seed."))
     if "max_refits" in cfg and any(h["kind"] == "frozen" for h in hist[:-1]):
         res["abandoned"] = []
         for n, h in enumerate(hist[:-1]):

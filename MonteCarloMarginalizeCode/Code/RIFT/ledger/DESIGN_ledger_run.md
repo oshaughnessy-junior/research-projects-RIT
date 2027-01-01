@@ -127,8 +127,8 @@ come near the limit.
 **Cost.** Use it for signals that fail without it. The two versions take up to 8864 rows, the fill's fits take
 about three minutes of one core, and three shaped versions follow before a freeze.
 
-**Limits.** A region without rows is missed without any sign in the certificate. Compare ln Z between
-seeds. In a test with two separate peaks, made with the long climb that the fill replaced, the second was found in every run when it held 8% or 34% of
+**Limits.** A region without rows is missed without any sign in the certificate. Run two seeds and
+`rift-run compare` them (below). In a test with two separate peaks, made with the long climb that the fill replaced, the second was found in every run when it held 8% or 34% of
 the posterior, and in about half when it held 1%. A single tail draw can still fail a round;
 `--set max_refits=2 --set max_learn_versions=20` lets the run start a new
 one that has learned from it (above), and `rift-run final --refit-from` does so afterwards. `freeze_check` has no
@@ -163,6 +163,36 @@ the largest weights. Read a certificate as ln Z within [-2 err, +2 err + 3 `lnZ_
 of its value; in simulation that interval missed the truth in at most 4% of certified
 rounds for tail indices up to 0.6, and in about 5% at 0.65. `lnZ_tail` is reported and is not a check: in simulation, stopping on it selected the
 rounds without a heavy draw and made the certified ln Z worse.
+
+### Two seeds against each other: `rift-run compare`
+
+`rift-run compare --run-dir A --other B` weighs the frozen rows of each run under the other's proposal. Where
+p L / (Z q) of a row exceeds 300, the other run undersamples that place 300 times. The weight of such
+rows estimates the posterior it has missed; above 1.5% the verdict is "missed mass". The command also gives
+ln Z from both rounds as draws of their mixture. It evaluates no likelihood and changes neither run.
+
+**Why a certificate is not enough.** Of 17 runs with at least 2% of the posterior in such a region, the 10
+certified ones had drawn no row there. The other 7 had drawn one or two, and those rows failed their checks.
+
+**Measured** on pairs of old and new runs (two events, GW241011 in two precession versions and a synthetic
+one). The holes come from five combinations of seed and event, so the rates are rough. The limit was
+chosen on some of these runs. All counts are ordered pairs at a limit of 1.43%.
+
+| Event | Hole of 2% or more, flagged | Flagged without a hole |
+|---|---|---|
+| GW241011, SpinTaylor | 130 of 154 | 8 of 715 |
+| GW241011, MSA | 8 of 9 | 5 of 93 |
+| Synthetic, SNR 60 | 67 of 100 | 2 of 86 |
+
+Comparing ln Z at 1% false alarms finds 32%, 0% and 6% of the same holes.
+
+**What agreement means.** Two runs that miss the same region agree. If a run finds a region with
+probability f, both miss it with probability (1 - f)^2, so only regions with f above 0.78 are excluded at
+95%. In pairs where both runs had a hole, 4 of 16 (GW241011) and 15 of 30 (synthetic) were flagged. A third
+seed helps. The command compares the likelihood's arguments, not the files they name.
+
+**After "missed mass"** neither run is the answer alone. The pooled ln Z is the better estimate: over
+such GW241011 pairs its rms error was 0.026, against 0.061 for one run.
 
 ## Run directory
 
