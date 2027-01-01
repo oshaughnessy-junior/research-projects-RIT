@@ -224,7 +224,7 @@ def test_fill_follows_a_ridge_past_its_evaluated_part(monkeypatch):
     a = _fill_start(box)
     far = lambda a: (np.abs(np.arctan2(a[:, 7], a[:, 6])) > 2.3) & (_ridge(a) > -6.0)
     assert far(a).sum() == 0
-    plan, info = inplane.plan_fill(a, _ridge(a), box, 3)
+    plan, info = inplane.plan_fill(a, _ridge(a), np.zeros(len(a)), box, 3)
     assert info["stage"] == "climb"
     past = _search(plan, _ridge, stop=6)
     assert sum(far(p).sum() for p, _ in past) >= 10
@@ -239,7 +239,7 @@ def test_fill_begins_with_rows_near_the_peak_and_leaves_out_noise(monkeypatch):
     box = _box()
     a = _fill_start(box)
     y = _ridge(a)
-    plan, _ = inplane.plan_fill(a, y, box, 3)
+    plan, _ = inplane.plan_fill(a, y, np.zeros(len(a)), box, 3)
     pl = plan.rows(4, [])
     lead = np.lexsort((pl["stream"], pl["index"]))[:8]                       # where the engine fits the sky proposal
     assert _ridge(pl["a"][lead]).min() > y.max() - 6.0 and np.array_equal(pl["a"][lead[0]], a[np.argmax(y)])
@@ -250,6 +250,46 @@ def test_fill_begins_with_rows_near_the_peak_and_leaves_out_noise(monkeypatch):
     assert len(plan.rows(3, [])["ok"]) == 3 * plan.per_stream(3) >= inplane.FILL_ROWS        # streams that do not divide
     none = plan.points([(pl["a"], np.full(len(pl["a"]), -np.inf))])                   # a batch that failed throughout
     assert np.isfinite(inplane.ln_prior(box, none[np.isfinite(none[:, 0])])).all()
+
+
+def test_one_wrong_row_does_not_switch_the_fill_off(monkeypatch):
+    """A row that reads 40 too high and has not converged, from any version, is no level for the others."""
+    monkeypatch.setattr(inplane, "NETS", 1)
+    box = _box()
+    a = _fill_start(box)
+    y, sigma = _ridge(a), np.full(len(a), 0.1)
+    y[5], sigma[5] = 40.0, 3.0
+    plan, info = inplane.plan_fill(a, y, sigma, box, 3)
+    assert info["lnL_start"] < 1.0 and np.array_equal(plan.lost, a[[5]])
+    b = plan.points([])
+    assert np.isfinite(b).all() and np.median(_ridge(b)) > -40.0
+    with pytest.raises(ValueError, match="converged"):
+        inplane.plan_fill(a, y, np.full(len(a), 3.0), box, 3)
+    none = (np.full((inplane.FILL_ROWS, 8), np.nan), np.full(inplane.FILL_ROWS, -np.inf))
+    assert plan.more([(b, _ridge(b))]) and not plan.more([(b, _ridge(b)), none])        # no candidate left: the end
+
+
+def plan_without(plan, first, y):
+    """The second batch of a plan that has not heard of the first's failures."""
+    return inplane.spread(plan.a, plan.ln_l, plan.box, plan.seed + 1, inplane.FILL_ROWS)
+
+
+def test_fill_keeps_away_from_points_that_failed(monkeypatch):
+    monkeypatch.setattr(inplane, "NETS", 1)
+    box = _box()
+    a = _fill_start(box)
+    y = _ridge(a)
+    plan, _ = inplane.plan_fill(a, y, np.zeros(len(a)), box, 3)
+    first = plan.points([])
+    second = plan.points([(first, np.where(np.arange(len(first)) < 8, _ridge(first), -np.inf))])
+    w = np.exp(0.25 * (y - y.max()))
+    x = inplane.to_x(a)
+    sd = np.maximum(np.sqrt(w / w.sum() @ (x - w / w.sum() @ x) ** 2), 1e-9)
+    z, far = inplane.to_x(second) / sd, inplane.to_x(first[8:]) / sd
+    gap = np.array([np.linalg.norm(far - q, axis=1).min() for q in z])
+    # the closest pair of a batch that keeps clear of them is far wider than chance would leave it
+    chance = np.array([np.linalg.norm(far - q, axis=1).min() for q in inplane.to_x(plan_without(plan, first, y)) / sd])
+    assert gap.min() > 2.0 * chance.min()
 
 
 def test_coverage_names_a_missed_region():
@@ -392,6 +432,7 @@ def test_run_certifies_a_known_answer(tmp_path, monkeypatch):
         if (h["fit"] or {}).get("stage") == "shaped":
             got = [int((x["plan"]["ok"] & np.isfinite(x["lnl"]) & ~(x.get("sigma", 0.0) > 0.5)).sum()) for x in done[:n]]
             assert h["fit"]["rows"] == sum(got) and h["fit"]["lnL_max"] < 5.1            # none of the loose rows
+            assert h["fit"]["search_rows"] == sum(k for k, x in zip(got, done) if x["kind"] == "climb")
             assert h["fit"]["climb_rows_noisy"] > 0 and np.isfinite(h["fit"]["lnL_noisy"])  # but their number is on record
             assert h["fit"]["learn_rows"] == sum(k for k, x in zip(got, done) if x["kind"] != "climb") < sum(got)
     late = done[4]                                             # the recorded search is the one the lower bounds give

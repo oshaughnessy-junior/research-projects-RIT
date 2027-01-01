@@ -89,7 +89,7 @@ in-plane components join block A, and the run learns in three stages (`inplane.p
 |---|---|
 | 1 to `climb_after` (4) | as above, with the in-plane spins from the prior |
 | a `climb` version | no density. CMA-ES climbs of ln L, 12 points a generation, 12 generations, from 6 starts: the best row, then the best row away from every start so far |
-| a `fill` version (kind `climb` in the files) | no density. 16 batches of 500 rows. Before each, ln L is fitted to all rows so far. The batch takes candidates whose fitted ln L is within 12 of the largest, each in turn the one farthest from every row. Candidates are differences of good rows added to a good row, so they follow a ridge past its evaluated part |
+| a `fill` version (kind `climb` in the files) | no density. 16 batches of 500 rows. Before each, ln L is fitted to all rows so far. The batch takes candidates whose fitted ln L is within 12 of the largest, each in turn the one farthest from every row with ln L less than 22 below the largest, and from every point that failed or did not converge. Candidates are differences of good rows added to a good row, so they follow a ridge past its evaluated part |
 | later versions | 20% the block-A mixture times the in-plane prior, 30% a mixture fitted to a particle cloud of a fit to ln L, 20% one that leaves the secondary's in-plane spin at its prior, 15% one fitted to the cloud while still warm, 15% components where ln L is largest; Student-t throughout |
 
 The plan of these two grows one generation or batch at a time, and its `ln_pq` is -inf. A row takes at
@@ -102,7 +102,9 @@ sentences do not apply. The climb's plan begins with its starts, and the fill's 
 apart from each other. With 8 points of one poor climb there, one GW241011 seed got the wrong time-delay
 rings, and most of its rows near the peak had about one effective sample. Climbs rank rows by
 ln L - 2 sigma. The fits and the coverage check leave out climb and fill rows with sigma above 0.5; the
-fit's record gives their number and their largest ln L - 2 sigma (`climb_rows_noisy`, `lnL_noisy`).
+fit's record gives their number and their largest ln L - 2 sigma (`climb_rows_noisy`, `lnL_noisy`), and the
+number it used (`search_rows`). The fill also leaves out such rows of the broad versions: one that reads
+high would set the level for all others.
 
 **Why a fill.** The fit reads ln L about 10 too low where it has no rows. The proposal then avoids that
 region, and the certificate cannot tell. GW241011 has a second maximum of ln L, as high as the first,
@@ -124,7 +126,7 @@ come near the limit.
 about three minutes of one core, and three shaped versions follow before a freeze.
 
 **Limits.** A region without rows is missed without any sign in the certificate. Compare ln Z between
-seeds. In a test with two separate peaks the second was found in every run when it held 8% or 34% of
+seeds. In a test with two separate peaks, made with the long climb that the fill replaced, the second was found in every run when it held 8% or 34% of
 the posterior, and in about half when it held 1%. A single tail draw can still fail a round;
 `--set max_refits=2 --set max_learn_versions=20` lets the run start a new
 one that has learned from it (above), and `rift-run final --refit-from` does so afterwards. `freeze_check` has no

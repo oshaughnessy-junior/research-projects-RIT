@@ -535,13 +535,14 @@ def fit_inplane(run, hist):
     broad version, after them a shaped one (inplane.py).  Only versions that are draws enter psi and the weights."""
     from . import inplane
     box, cfg, seed = run.box, run.cfg, run.cfg["seed"] + 1000 * len(hist)
-    a, lnl, learn, draws, props, noise, noisy = [], [], [], [], [], [], []
+    a, lnl, learn, draws, props, noise, noisy, lost = [], [], [], [], [], [], [], []
     for h in hist:
         sel = h["plan"]["ok"] & np.isfinite(h["lnl"])
         if h["kind"] == "climb":                              # a search picks out the highest noise
             out = sel & (h["sigma"] > inplane.MAX_SIGMA)
             noisy.append((h["lnl"] - inplane.NOISE * h["sigma"])[out])
             sel &= ~out
+        lost.append(h["plan"]["a"][h["plan"]["ok"] & ~sel])
         a.append(h["plan"]["a"][sel])
         lnl.append(h["lnl"][sel])
         noise.append(np.where(np.isnan(h["sigma"][sel]), 0.0, h["sigma"][sel]))
@@ -552,13 +553,13 @@ def fit_inplane(run, hist):
     last_a, last_l = a[-1], lnl[-1]
     a, lnl, learn = np.vstack(a), np.concatenate(lnl), np.concatenate(learn)
     # The engine fits its sky proposal between versions, at the best rows so far.  After the broad versions those
-    # may lie far below the peak, and rows near the peak then do not converge.  The short climb
+    # may lie far below the peak, and rows near the peak then do not converge.  The climb
     # supplies rows near the peak, for the fill's sky proposal and for the fit that it starts from.
     if len(hist) in (cfg["climb_after"], cfg["climb_after"] + 1):
         low = np.maximum(lnl - inplane.NOISE * np.concatenate(noise), -1e6)          # as the climbs rank rows
         if len(hist) == cfg["climb_after"]:
             return inplane.plan_climb(a, low, box, seed)
-        return inplane.plan_fill(a, lnl, box, seed)
+        return inplane.plan_fill(a, lnl, np.concatenate(noise), box, seed, np.vstack(lost))
     counts = draws if any(h["kind"] == "frozen" for h in hist) or int(cfg.get("learn_min_per_stream", 0)) > 0 else None
     ln_psi = adapt.ln_psi(props, a[learn], counts)
     coords = cfg.get("block_a_coords", "mc")
@@ -569,7 +570,7 @@ def fit_inplane(run, hist):
                                         cfg["frozen_per_stream"] * cfg["n_streams"])
     noisy = np.concatenate(noisy)
     # rows that neither the fit nor the coverage check has seen
-    info.update(climb_rows_noisy=len(noisy), lnL_noisy=float(noisy.max()) if np.isfinite(noisy).any() else None)
+    info.update(search_rows=int((~learn).sum()), climb_rows_noisy=len(noisy), lnL_noisy=float(noisy.max()) if np.isfinite(noisy).any() else None)
     if (hist[-1]["fit"] or {}).get("stage") == "shaped":
         info.update(adapt.own_tail(last_a, box.ln_prior_A(last_a) + last_l, hist[-1]["prop"]))
     return prop, info
@@ -655,7 +656,8 @@ def tick(run, engines=1, defer=(), busy=(), min_lease_rows=1, hold=False):
         return dict(action="wait", ledger=stat, missing=0)
     if cur["kind"] == "climb":
         past = cur["prop"].past(cur["plan"], cur["lnl"], cur["sigma"], cfg["n_streams"])
-        if cur["prop"].more(past):
+        tried, lost = int(cur["plan"]["ok"].sum()), int((cur["plan"]["ok"] & ~np.isfinite(cur["lnl"])).sum())
+        if cur["prop"].more(past) and not (tried >= 500 and lost > 0.9 * tried):           # that many fail: below
             per = cur["prop"].per_stream(cfg["n_streams"])
             run.write_plan(v, per * len(past), per * (len(past) + 1), cur["prop"].rows(cfg["n_streams"], past))
             run.set_head(**dict(head, per_stream=per * (len(past) + 1)))
