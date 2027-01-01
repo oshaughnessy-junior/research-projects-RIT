@@ -1353,6 +1353,76 @@ def test_a_refit_final_stage_fits_on_a_stopped_stage_and_runs_a_new_frozen_round
     assert status == 1 and res["fits"][-1]["same_bytes"] is False
 
 
+def test_refit_due_names_the_rounds_that_cannot_pass():
+    """Protects: a frozen round is closed at its limit, or when its forecast lies beyond twice the limit, only
+    while `max_refits` allows another, never when it passes; and never in a run made before the setting."""
+    class R:
+        cfg = dict(controller.DEFAULTS, max_refits=1, max_frozen_per_stream=1000, n_streams=4)
+    one, two = [dict(kind="learn"), dict(kind="frozen")], [dict(kind="frozen"), dict(kind="frozen")]
+
+    def due(per, more, hist=one, stop=False):
+        return controller.refit_due(R, hist, dict(per_stream=per), dict(stop=stop, forecast_more=more))
+    assert due(1000, 10.0) and due(500, 4 * 1501.0)
+    R.cfg["max_learn_versions"] = 4                                # no room for three more versions
+    assert not due(1000, 10.0)
+    R.cfg["max_learn_versions"] = 12
+    assert not due(500, 4 * 1499.0) and not due(1000, 0.0, stop=True) and not due(1000, 10.0, two)
+    R.cfg = {k: v for k, v in R.cfg.items() if k != "max_refits"}
+    assert not due(1000, 10.0)
+    with pytest.raises(ValueError, match="max_refits"):
+        controller.configure(controller.Box(**fake_engine.BOX), max_refits=-1)
+
+
+def test_a_run_closes_a_frozen_round_and_starts_another(tmp_path):
+    """Protects: with `max_refits` a round that cannot pass becomes learning rows of a new frozen version, whose own
+    draws alone make the estimate; the certificate lists the closed round, `verify` agrees, and a round after
+    the last refit ends the run.  Oracle: differential, against the same run without refits."""
+    plain, run = str(tmp_path / "plain"), str(tmp_path / "run")
+    extra = ["--set", "target_n_eff=1500", "--set", "max_frozen_per_stream=300"]
+    for d, more in ((plain, []), (run, ["--set", "max_refits=1"])):
+        cmd, env = _command(d, extra + more)
+        assert run_bounded(cmd, env=env).returncode == inproc.EXIT_FAILED
+    old, new = (json.load(open(os.path.join(d, "certificate.json"))) for d in (plain, run))
+    assert "abandoned" not in old and new["version"] == old["version"] + 1 and not new["certified"]
+    (gone,) = new["abandoned"]
+    # the forecast lay beyond twice the limit after the first 250 draws per stream: the round went no further
+    assert gone["version"] == old["version"] and gone["draws"] == 1000 < old["draws"] and not gone["checks"]["n_eff"]
+    assert abs(gone["lnZ"]) < 4 * gone["lnZ_err"]
+    assert new["draws"] == 1200 and abs(new["estimate"]["lnZ"]) < 4 * new["estimate"]["lnZ_err"]
+    weighted = np.genfromtxt(os.path.join(run, "posterior_weighted.dat"), skip_header=1, names=True)
+    assert len(weighted) == new["draws"] - new["outside_support"]
+    assert verify_as(run, "cli")[0] == 0
+    r = controller.Run(run)
+    assert controller.make_final(run, str(tmp_path / "made"), 3000.0, {}, refit_from=run)["max_refits"] == 0
+    assert [a["kind"] for a in r.artifacts()][-2:] == ["frozen", "frozen"]
+    assert controller.status(r)["certificate"]["abandoned"] == 1 and np.isfinite(gone["lnZ_gap_sigma"])
+
+
+def test_a_closed_round_obeys_the_freeze_rule_and_a_hopeless_one_is_not_closed(tmp_path, monkeypatch):
+    """Protects: the version after a closed round is a learning version when the freeze rule says no, and a round
+    with too many failed rows ends the run although a refit is left.  Oracle: the tick's own state."""
+    done = str(tmp_path / "done")
+    cmd, env = _command(done, ["--set", "target_n_eff=1500", "--set", "max_frozen_per_stream=300"])
+    assert run_bounded(cmd, env=env).returncode == inproc.EXIT_FAILED
+    os.remove(os.path.join(done, "certificate.json"))
+    cfg = dict(json.load(open(os.path.join(done, "config.json"))), max_refits=1)
+    open(os.path.join(done, "config.json"), "w").write(json.dumps(cfg))
+    open(os.path.join(done, "config.sha256"), "w").write(controller.sha256_file(os.path.join(done, "config.json")) + "\n")
+    r = controller.Run(done)
+    n = len(r.artifacts())
+    r.set_head(**dict({k: v for k, v in r.head().items() if k != "reason"}, state="FROZEN"))
+    ill = str(tmp_path / "ill")
+    shutil.copytree(done, ill)
+    with monkeypatch.context() as m:
+        m.setattr(controller, "is_frozen", lambda *a: False)
+        assert controller.tick(r)["action"] == "again"
+        assert [a["kind"] for a in r.artifacts()][n - 1:] == ["frozen", "learn"] and r.head()["state"] == "LEARN"
+    real = controller.estimator.frozen_estimate
+    monkeypatch.setattr(controller.estimator, "frozen_estimate", lambda *a: dict(real(*a), failed_rows=500))
+    r = controller.Run(ill)
+    assert controller.tick(r)["action"] == "failed" and len(r.artifacts()) == n and r.head()["state"] == "FAILED"
+
+
 @pytest.mark.parametrize("held", [False, True])
 def test_a_refit_locks_its_source_where_flock_needs_a_writable_file(tmp_path, monkeypatch, held):
     """NFS refuses an exclusive flock on a file opened read-only (EBADF)."""
