@@ -9,8 +9,8 @@ undersamples that place by as much, and the share of the weight of such rows est
 posterior it has missed.
 
 What agreement means.  Seeds fail independently, given the data and the code.  If one run finds a
-region with probability f, both miss it with probability (1 - f)^2.  Regions with f above
-1 - sqrt(0.05) = 0.78 are then excluded at 95%.  A region that the search seldom finds is not.
+region with probability f, both miss it with probability (1 - f)^2, and then they agree.  So agreement
+speaks against regions that the search usually finds, and says nothing of one that it seldom finds.
 """
 import json
 import os
@@ -23,23 +23,30 @@ from . import controller
 RATIO = 300.0                # a row is missed where the other run undersamples its place by more than this
 LIMIT = 0.015                # of the posterior.  Set on old runs of GW241011; see DESIGN_ledger_run.md
 MIN_N_EFF = 600.0            # below this a round is too small a sample to find a region that holds LIMIT
+MAX_GAP = 6.0                # ln Z of two rounds that agree cannot differ by so many of their errors
 FORMAT = "ledger-compare-1"
 # settings that two runs may differ in and still have one posterior and one parameter space
 FREE = {"seed", "n_streams", "learn_per_stream", "learn_min_per_stream", "frozen_per_stream", "max_learn_versions",
         "target_n_eff", "lnz_tol", "k_max", "chi2_max", "max_frozen_per_stream", "min_extension", "extension_margin",
         "extension_factor", "lnl_offset", "max_failed_fraction", "max_failed_fraction_learn", "freeze_check",
         "block_a_coords", "min_bin_n_eff", "extrinsic_required", "climb_after", "max_refits",
-        "n_max_samples", "final_of"}
-ENGINE_PATHS = {"cwd", "command", "resident_command", "cleanup"}
+        "n_max_samples", "final_of", "refit_of"}
+# engine settings that change how a row's integral is drawn and not its value; any other difference is refused
+ENGINE_FREE = {"protocol_version", "sky_proposal", "sky_components", "sky_refit", "pilot_draws", "pilot_points",
+               "pilot_stages", "pilot_resample", "cupy_tile", "target_sigma", "target_min_draws", "target_depth",
+               "target_unreferenced", "extrinsic_draws", "extrinsic_method", "integrator", "fused_rows",
+               "angle_proposal", "xla_gpu_autotune_level"}
+ENGINE_PATHS = {"cwd", "command", "resident_command", "cleanup", "ile_args"}
+ARGS_FREE = ("--seed", "--manual-logarithm-offset")           # the offset is added back to ln L
 
 
 def _ile_args(engine):
-    """The likelihood's arguments without what may differ: the seed, and the directories of files."""
+    """The likelihood's arguments without what may differ: ARGS_FREE, and the directories of files."""
     out, tokens = [], iter(engine.get("ile_args") or [])
     for t in tokens:
-        if t == "--seed":
+        if t in ARGS_FREE:
             next(tokens, None)
-        elif not t.startswith("--seed="):
+        elif t.split("=", 1)[0] not in ARGS_FREE:
             key, eq, val = t.rpartition("=")
             out.append(key + eq + os.path.basename(val))
     return out
@@ -47,7 +54,11 @@ def _ile_args(engine):
 
 def load(path):
     """A run's frozen round: points, ln p L (with the run's offset), draws, density and settings."""
+    if not os.path.exists(os.path.join(path, "config.json")):
+        raise ValueError("%s is not a run directory" % path)
     run = controller.Run(os.path.abspath(path))
+    if controller.off_noloop(run.head()):
+        raise ValueError("%s was stopped: %s" % (path, controller.OFF_REASON))
     cert = run.p("certificate.json")
     if not os.path.exists(cert):
         raise ValueError("%s has no certificate.json: the run is not over" % path)
@@ -61,7 +72,7 @@ def load(path):
     ok = cur["plan"]["ok"] & np.isfinite(cur["lnl"])
     engine = json.load(open(run.p("engine.json"))) if os.path.exists(run.p("engine.json")) else {}
     a = cur["plan"]["a"][ok]
-    return dict(path=run.path, cfg=run.cfg, box=run.box, engine=engine, prop=cur["prop"], a=a,
+    return dict(path=run.path, cfg=dict(controller.DEFAULTS, **run.cfg), box=run.box, engine=engine, prop=cur["prop"], a=a,
                 ln_pl=run.box.ln_prior_A(a) + cur["lnl"][ok] + run.cfg["lnl_offset"], draws=len(ok),
                 ln_pq=cur["plan"]["ln_pq"][ok] + cur["lnl"][ok] + run.cfg["lnl_offset"],
                 certified=bool(cert["certified"]), sha256=controller.sha256_file(run.p("certificate.json")))
@@ -75,9 +86,12 @@ def differences(a, b):
         no.append("the same seed, %d" % a["cfg"]["seed"])
     if _ile_args(a["engine"]) != _ile_args(b["engine"]):
         no.append("the likelihood's arguments (ile_args)")
+    if not (a["engine"].get("ile_args") or b["engine"].get("ile_args")) and a["engine"].get("command") != b["engine"].get("command"):
+        no.append("the engine's command")
     e = sorted(k for k in set(a["engine"]) | set(b["engine"])
-               if k not in ENGINE_PATHS | {"ile_args"} and a["engine"].get(k) != b["engine"].get(k))
-    return no, e
+               if k not in ENGINE_PATHS and a["engine"].get(k) != b["engine"].get(k))
+    no += ["engine %s: %s and %s" % (k, a["engine"].get(k), b["engine"].get(k)) for k in e if k not in ENGINE_FREE]
+    return no, [k for k in e if k in ENGINE_FREE]
 
 
 def missed(by, seen):
@@ -88,7 +102,9 @@ def missed(by, seen):
     with np.errstate(divide="ignore"):
         hit = seen["ln_pl"] - ln_z - by["prop"].ln_q(seen["a"]) > np.log(RATIO)
     mass = float(w[hit].sum())
-    out = dict(mass=mass, error=float(np.sqrt(np.sum(w ** 2 * (hit - mass) ** 2))), rows=int(hit.sum()))
+    error = float(np.sqrt(np.sum(w ** 2 * (hit - mass) ** 2)))
+    # with no such row the error is 0; n_eff rows that all miss a region leave it up to 3 / n_eff at 95%
+    out = dict(mass=mass, error=error, rows=int(hit.sum()), at_most=float(min(1.0, max(mass + 2.0 * error, 3.0 * np.sum(w ** 2)))))
     if mass > 0:
         out["where"] = {c: float(w[hit] @ seen["a"][hit, k] / mass) for k, c in enumerate(seen["box"].a_columns)}
     return out
@@ -123,16 +139,20 @@ def compare(path_a, path_b):
     out["runs"][0]["missed"], out["runs"][1]["missed"] = missed(a, b), missed(b, a)
     out["lnZ_gap_sigma"] = float((each[0]["lnZ"] - each[1]["lnZ"]) / np.hypot(each[0]["lnZ_err"], each[1]["lnZ_err"]))
     out["pooled"] = pooled(a, b)
-    out["found_rate_excluded"] = float(1.0 - np.sqrt(0.05))
     out["reading"] = (
-        "`missed` of a run is the posterior mass, seen by the other run, where this one undersamples by more than "
-        "`ratio`.  With `verdict` agree, neither holds more than `limit`.  A region that one run of this design finds "
-        "with probability above `found_rate_excluded` is then excluded at 95%.  A region that the search seldom finds, "
-        "or an error that both runs share, is not.")
-    if max(r["missed"]["mass"] for r in out["runs"]) > LIMIT:
-        out["verdict"] = "missed mass"
+        "`missed` of a run estimates, from the other run's rows, the posterior mass where this one undersamples by more "
+        "than `ratio`; `at_most` allows for the number of those rows.  `verdict` is missed mass when an estimate is above "
+        "`limit`, and no power when a round has fewer than %d effective rows.  Two runs that both miss a region agree, "
+        "so agreement says nothing of a region that the search seldom finds, or of an error that both runs share."
+        % MIN_N_EFF)
+    if min(e["n_eff"] for e in each) < MIN_N_EFF:
+        out["verdict"] = "no power"
     else:
-        out["verdict"] = "agree" if min(e["n_eff"] for e in each) >= MIN_N_EFF else "no power"
+        out["verdict"] = "missed mass" if max(r["missed"]["mass"] for r in out["runs"]) > LIMIT else "agree"
+    if out["verdict"] == "agree" and abs(out["lnZ_gap_sigma"]) > MAX_GAP:
+        out["not_comparable"] = ["ln Z differs by %.1f sigma and neither run has missed mass: the likelihoods or the data differ"
+                                 % out["lnZ_gap_sigma"]]
+        out["verdict"] = "not comparable"
     return out
 
 

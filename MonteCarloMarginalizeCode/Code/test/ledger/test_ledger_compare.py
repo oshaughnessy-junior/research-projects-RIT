@@ -10,7 +10,7 @@ import numpy as np
 import pytest
 from scipy.stats import norm
 
-from ledger_common import RIFT_RUN, _command, run_bounded
+from ledger_common import RIFT_RUN, _command, controller, run_bounded
 from RIFT.ledger import compare
 
 
@@ -18,6 +18,15 @@ from RIFT.ledger import compare
 def other_run(tmp_path_factory):
     run_dir = str(tmp_path_factory.mktemp("ledger") / "other")
     cmd, env = _command(run_dir, ["--set", "seed=8"])
+    assert run_bounded(cmd, env=env).returncode == 0
+    return run_dir
+
+
+@pytest.fixture(scope="module")
+def offset_run(tmp_path_factory):
+    """A third seed whose ln L are all 3 higher, which its weights cannot tell."""
+    run_dir = str(tmp_path_factory.mktemp("ledger") / "offset")
+    cmd, env = _command(run_dir, ["--set", "seed=9", "--set", "lnl_offset=3"])
     assert run_bounded(cmd, env=env).returncode == 0
     return run_dir
 
@@ -43,7 +52,7 @@ def test_two_good_runs_agree_and_keep_their_files(clean_run, other_run, tmp_path
     for r, path in zip(out["runs"], (clean_run, other_run)):
         cert = json.load(open(os.path.join(path, "certificate.json")))["estimate"]
         assert np.isclose(r["lnZ"], cert["lnZ"], atol=1e-9) and np.isclose(r["n_eff"], cert["n_eff"], rtol=1e-9)
-        assert r["missed"]["mass"] < compare.LIMIT
+        assert r["missed"]["mass"] < compare.LIMIT and r["missed"]["at_most"] >= 2.9 / out["runs"][0]["n_eff"] > 0
     assert out["pooled"]["n_eff"] > 1.5 * min(n_eff)
     assert abs(out["pooled"]["lnZ"]) < 4 * out["pooled"]["lnZ_err"]                       # ln Z is 0 here
     monkeypatch.setattr(compare, "MIN_N_EFF", 100.0)
@@ -51,8 +60,21 @@ def test_two_good_runs_agree_and_keep_their_files(clean_run, other_run, tmp_path
     assert out["verdict"] == "agree" and compare.status(out) == 0
 
 
-def test_a_region_that_one_run_avoids_is_named(clean_run, other_run, monkeypatch):
-    """The first run's density is cut by 1000 in the upper part of delta: the second run's rows there say so."""
+def test_offsets_are_added_and_a_gap_in_ln_z_is_no_agreement(clean_run, offset_run, monkeypatch):
+    run = compare.load(offset_run)                        # p L and p L / q of one row differ by its own density
+    np.testing.assert_allclose(run["ln_pl"] - run["ln_pq"], run["prop"].ln_q(run["a"]), atol=1e-9)
+    monkeypatch.setattr(compare, "MIN_N_EFF", 100.0)
+    out = compare.compare(clean_run, offset_run)
+    assert abs(out["runs"][1]["lnZ"] - 3.0) < 0.3 and all(r["missed"]["mass"] < compare.LIMIT for r in out["runs"])
+    assert out["verdict"] == "not comparable" and "ln Z differs" in out["not_comparable"][0]
+
+
+@pytest.mark.parametrize("cut_first", [True, False])
+def test_a_region_that_one_run_avoids_is_named(clean_run, other_run, monkeypatch, cut_first):
+    """One run's density is cut by 1000 in the upper part of delta: the other run's rows there say so."""
+    if not cut_first:
+        clean_run, other_run = other_run, clean_run
+    monkeypatch.setattr(compare, "MIN_N_EFF", 100.0)
     load, good = compare.load, compare.load(other_run)
     edge = np.median(good["a"][:, 1])
 
@@ -60,20 +82,28 @@ def test_a_region_that_one_run_avoids_is_named(clean_run, other_run, monkeypatch
         run = load(path)
         if path == clean_run:
             ln_q = run["prop"].ln_q
-            run["prop"] = SimpleNamespace(ln_q=lambda a: ln_q(a) - np.log(1000.0) * (a[:, 1] > edge))
+            run["prop"] = SimpleNamespace(ln_q=lambda a: ln_q(a) - np.log(depth) * (a[:, 1] > edge))
         return run
 
     monkeypatch.setattr(compare, "load", cut)
-    out = compare.compare(clean_run, other_run)
+    depth = 50.0                                                # not deep enough to count
+    assert compare.compare(clean_run, other_run)["verdict"] == "agree"
+    depth = 1000.0
+    a, b = (clean_run, other_run) if cut_first else (other_run, clean_run)
+    out = compare.compare(a, b)
+    if not cut_first:
+        out["runs"].reverse()
     w = np.exp(good["ln_pq"] - good["ln_pq"].max())
     share = w[good["a"][:, 1] > edge].sum() / w.sum()
     hole = out["runs"][0]["missed"]
     assert abs(hole["mass"] - share) < 0.1 and hole["where"]["delta"] > edge and hole["error"] < 0.1
     assert out["runs"][1]["missed"]["mass"] < compare.LIMIT
     assert out["verdict"] == "missed mass" and compare.status(out) == 1
+    monkeypatch.setattr(compare, "MIN_N_EFF", 1e9)
+    assert compare.compare(a, b)["verdict"] == "no power"
 
 
-def test_runs_that_do_not_share_a_posterior_are_refused(clean_run, other_run, tmp_path):
+def test_runs_that_do_not_share_a_posterior_are_refused(clean_run, other_run, tmp_path, monkeypatch):
     out = compare.compare(clean_run, clean_run)
     assert out["verdict"] == "not comparable" and "same seed" in out["not_comparable"][0] and compare.status(out) == 2
     a, b = compare.load(clean_run), compare.load(other_run)
@@ -81,17 +111,30 @@ def test_runs_that_do_not_share_a_posterior_are_refused(clean_run, other_run, tm
     for key, val in (("box", dict(a["cfg"]["box"], chi_max=0.5)), ("inplane_block", "adaptive")):
         no, _ = compare.differences(a, dict(b, cfg=dict(b["cfg"], **{key: val})))
         assert len(no) == 1 and no[0].startswith(key)
-    args = ["X", "--seed", "1", "--psd-file", "H1=/a/H1-psd.xml.gz", "--cache=/a/x.cache", "--approx", "IMRPhenomXPHM"]
-    same = ["X", "--seed=5", "--psd-file", "H1=/b/H1-psd.xml.gz", "--cache=/b/x.cache", "--approx", "IMRPhenomXPHM"]
-    a["engine"] = dict(ile_args=args, cwd="/a", cupy_tile=2048)
-    assert compare.differences(a, dict(b, engine=dict(ile_args=same, cwd="/b", cupy_tile=8192))) == ([], ["cupy_tile"])
-    for bad in (same[:-1] + ["IMRPhenomXP"], same[:3] + ["H1=/b/other.xml.gz"] + same[4:]):
-        assert "ile_args" in compare.differences(a, dict(b, engine=dict(ile_args=bad)))[0][0]
+    assert compare.differences(dict(a, engine={}), dict(b, engine=dict(command="other")))[0] == ["the engine's command"]
+    args = ["X", "--seed", "1", "--psd-file", "H1=/a/H1-psd.xml.gz", "--cache=/a/x.cache", "--approx", "IMRPhenomXPHM",
+            "--manual-logarithm-offset", "620"]
+    same = ["X", "--seed=5", "--psd-file", "H1=/b/H1-psd.xml.gz", "--cache=/b/x.cache", "--approx", "IMRPhenomXPHM",
+            "--manual-logarithm-offset=600"]
+    from RIFT.ledger.backends import engine_settings
+    gpu = dict(engine_settings("cupy-noloop-2dsky", environ={}), backend="cupy-noloop-2dsky", protocol_version=1)
+    first = dict(a, engine=dict(gpu, ile_args=args, cwd="/a", command="x /a/run"))
+    second = dict(gpu, ile_args=same, cwd="/b", command="x /b/run")
+    assert compare.differences(first, dict(b, engine=second)) == ([], [])
+    assert compare.differences(first, dict(b, engine=dict(second, cupy_tile=77))) == ([], ["cupy_tile"])
+    for key in ("precompute", "time_quadrature", "backend"):
+        assert compare.differences(first, dict(b, engine=dict(second, **{key: "other"})))[0][0].startswith("engine " + key)
+    for bad in (same[:6] + ["IMRPhenomXP"] + same[7:], same[:3] + ["H1=/b/other.xml.gz"] + same[4:]):
+        assert "ile_args" in compare.differences(first, dict(b, engine=dict(second, ile_args=bad)))[0][0]
     part = str(tmp_path / "part")
     shutil.copytree(clean_run, part)
     os.remove(os.path.join(part, "certificate.json"))
     got = _cli(part, other_run)
-    assert got.returncode == 1 and "the run is not over" in got.stderr
+    assert got.returncode == 2 and "the run is not over" in got.stderr
+    assert _cli(str(tmp_path / "none"), other_run).returncode == 2
+    monkeypatch.setattr(controller, "off_noloop", lambda head: True)
+    with pytest.raises(ValueError, match="NoLoop"):
+        compare.load(clean_run)
 
 
 def _mock(rng, mean, n, weights=(0.9, 0.1)):

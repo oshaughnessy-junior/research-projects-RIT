@@ -716,12 +716,13 @@ def main():
                           engine_idle=opts.engine_idle, **extra)
     if opts.command == "compare":
         from RIFT.ledger import compare
-        if not opts.other:
-            raise SystemExit("rift-run: compare needs --other")
         try:
+            if not opts.other:
+                raise ValueError("compare needs --other")
             out = compare.compare(opts.run_dir, opts.other)
         except ValueError as exc:
-            raise SystemExit("rift-run: %s" % exc)
+            print("rift-run: %s" % exc, file=sys.stderr)
+            return 2
         text = json.dumps(out, indent=1)
         if opts.out:
             controller.write_atomic(opts.out, text + "\n")

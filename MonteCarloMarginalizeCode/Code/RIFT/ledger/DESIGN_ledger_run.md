@@ -174,22 +174,32 @@ ln Z from both rounds as draws of their mixture. It evaluates no likelihood and 
 **Why a certificate is not enough.** Of 17 runs with at least 2% of the posterior in such a region, the 10
 certified ones had drawn no row there. The other 7 had drawn one or two, and those rows failed their checks.
 
-**Measured** on pairs of old and new runs (two events, GW241011 in two precession versions and a synthetic
-one). The holes come from five combinations of seed and event, so the rates are rough. The limit was
-chosen on some of these runs. All counts are ordered pairs at a limit of 1.43%.
+**Measured** on pairs of runs with different seeds, old and new designs: GW241011 in two precession
+versions and a synthetic event. A pair counts as flagged if either run is. A "hole" is posterior mass
+that the run undersamples more than 300 times, measured with the runs of all other seeds.
 
-| Event | Hole of 2% or more, flagged | Flagged without a hole |
-|---|---|---|
-| GW241011, SpinTaylor | 130 of 154 | 8 of 715 |
-| GW241011, MSA | 8 of 9 | 5 of 93 |
-| Synthetic, SNR 60 | 67 of 100 | 2 of 86 |
+| Event | One run with a hole of 2% or more, the other under 1%: flagged | Both under 1%: flagged | Both 2% or more: flagged |
+|---|---|---|---|
+| GW241011, SpinTaylor | 120 of 130 | 7 of 272 | 4 of 8 |
+| GW241011, MSA | 6 of 7 | 4 of 33 | no such pair |
+| Synthetic, SNR 60 | 29 of 37 | 0 of 17 | 13 of 15 |
 
-Comparing ln Z at 1% false alarms finds 32%, 0% and 6% of the same holes.
+- The rates are rough: the holes come from five combinations of seed and event, and the limit was chosen on
+  some of these runs.
+- Pairs with a hole between 1 and 2% are flagged about half the time or less (15 of 50, 12 of 26, 23 of 53 among
+  all pairs not in the table).
+- The newest design has left no hole of 2%, so the test is unproven on it.
+- Comparing ln Z at 1% false alarms finds 32%, 0% and 6% of the holes.
 
-**What agreement means.** Two runs that miss the same region agree. If a run finds a region with
-probability f, both miss it with probability (1 - f)^2, so only regions with f above 0.78 are excluded at
-95%. In pairs where both runs had a hole, 4 of 16 (GW241011) and 15 of 30 (synthetic) were flagged. A third
-seed helps. The command compares the likelihood's arguments, not the files they name.
+**What agreement means.** If a run finds a region with probability f, both miss it with probability
+(1 - f)^2, and two runs that miss the same region agree. A sound partner flags a hole in 78 to 92% of pairs,
+not always. So agreement speaks against a region that the search usually finds, and says nothing of one
+that it seldom finds. A third seed helps.
+
+**What it compares.** Settings that change the posterior or the value of ln L must be the same, or it refuses:
+prior, blocks, likelihood arguments, backend, precompute, distance grid and time quadrature. Files are compared
+by name only, but if ln Z differs by more than 6 sigma and neither run has missed mass, it refuses too. A round with fewer than 600 effective rows gives "no power". `pseudo_pipe --use-osg` refuses
+`--set seed=`, so that route cannot make a second seed yet.
 
 **After "missed mass"** neither run is the answer alone. The pooled ln Z is the better estimate: over
 such GW241011 pairs its rms error was 0.026, against 0.061 for one run.

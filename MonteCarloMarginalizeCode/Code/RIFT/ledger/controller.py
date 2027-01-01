@@ -106,7 +106,7 @@ def off_noloop(head):
 
 # The certificate's format.  Raise it when a field is added or a fixed text changes: `verify`
 # compares a certificate of another format on the fields it holds, and not on its texts.
-CERT_FORMAT = 4
+CERT_FORMAT = 5
 CERT_TEXTS = ("reading", "note")
 TOKEN = os.urandom(3).hex()                        # of this process, for the names of its temporary files
 
