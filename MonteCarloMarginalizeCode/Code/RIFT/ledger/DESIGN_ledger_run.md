@@ -598,12 +598,12 @@ moves its modes by 2e-6 of their norm at the median. The two XPHM routes can dif
 similar amount at such points. Measurements: RIFT_roboto_paper
 `analyses/ledger_speed_20261221/lean`.
 
-### Joint azimuth of the in-plane spins (engine part only, opt-in)
+### Joint azimuth of the in-plane spins (experimental, opt-in)
 
 The engine setting `joint_azimuth` = "integrated" makes a row the average of the likelihood over
 the extrinsic parameters and the common azimuth $\varphi$ of both in-plane spins about $L$.
-**`rift-run` refuses it for runs**, as does a resume of a record that holds it: such a row is a function of seven
-intrinsic numbers, and no intrinsic block samples those yet. All spins are given at `--reference-freq` in the
+Such a row is a function of seven intrinsic numbers, which the run samples with `inplane_block` "adaptive-azimuth"
+(next section). All spins are given at `--reference-freq` in the
 frame of $L$, so the ILE line needs `--internal-waveform-fd-L-frame`.
 
 For the IMRPhenomX precessing models the turn only shifts the orbital phase against the spins.
@@ -649,6 +649,52 @@ kernel's inclination weights use every second sample about that peak (`k += 2` i
 peak narrower than a sample at an odd offset is missed. Searching every sample makes this rarer and does not remove
 it. At SNR 60 and 2048 Hz the lowest of 16 azimuths had 78 effective draws of 768 and the median 400,
 against 7 and 57 on the 1 ms grid; at 4096 Hz, 22 and 518 against 12 and 458.
+
+#### The matching block: `inplane_block` "adaptive-azimuth"
+
+    rift-run ... --resident-backend cupy-noloop-2dsky --resident-sky-refit version \
+      --resident-integrator fused --resident-angle-proposal ridge --resident-precompute lean \
+      --resident-joint-azimuth integrated \
+      --set inplane_block=adaptive-azimuth --set block_a_coords=mu
+
+`rift-run` takes the block and the engine setting only together, at the first start and whenever it opens a started
+run, and so does each worker. The ledger refuses an averaged row in any other run, and a row that was not averaged
+in this one.
+
+**Coordinates.** Block A is (mc, $\delta$, $s_{1z}$, $s_{2z}$, $s_{1p}$, $s_{2x}$, $s_{2y}$): the primary's in-plane size, and
+the secondary's in-plane spin along and across it. The last two are its size and the azimuth between the spins in
+Cartesian form, which has no edge at $2\pi$ and no singular point at zero size. The eight-number prior $p_8$ does not
+depend on the common azimuth, so
+
+$$p_7 = 2\pi s_{1p}\, p_8(\ldots, s_{1p}, 0, s_{2x}, s_{2y}).$$
+
+The climb, the fill, the fit of ln L, the shaped versions, the coverage check, the freeze and the estimate are those of
+"adaptive" in seven dimensions. Plans, leases and the points of ledger rows hold `a1y` = 0 and `a1x` > 0, the
+reference value. It is no posterior draw.
+
+**Posterior.** The engine also draws one of its azimuths with probability $\hat L_k/\sum\hat L$, and the row records it
+(`azimuth`) with the spins turned to it (`turned`). The offset of the azimuths is uniform, so the weight times that
+probability has expectation $p_8 L(\varphi)/q$, at any number of azimuths. `posterior_weighted.dat` and
+`posterior_samples.dat` hold the turned spins, and a comment line says so; their `lnL` is the averaged one.
+No extrinsic draw is kept: `extrinsic_required`, `--resident-extrinsic-draws` and `rift-run final` are refused.
+
+**Certificate.** `joint_azimuth` says that the azimuth was averaged, and gives the number and weight of the rows whose
+likelihood covers fewer than two of the engine's 32 azimuths (`azimuths_occupied` in a row). Such rows have an
+error that their sigma leaves out.
+
+| Check (Gaussian in the eight numbers; its average is a Bessel function) | ln Z | known |
+|---|---|---|
+| prior only, 8 / 7 numbers | -0.011 ± 0.013 / 0.001 ± 0.013 | 0 |
+| Gaussian, fixed proposal, 8 / 7 numbers | -6.257 ± 0.037 / -6.324 ± 0.032 | -6.297 ± 0.009 |
+| Gaussian, whole run, 7 numbers | -6.279 ± 0.019 | -6.297 ± 0.009 |
+| its frozen proposal, 64000 new draws | -6.300 ± 0.003 | -6.297 ± 0.009 |
+
+No run has used the block with the engine yet.
+
+**Time rule.** Use `--resident-time-quadrature peak-local` for loud signals. On the SNR 60 signal at 2048 Hz, whose peak
+lies on a sample, Simpson's rule reads ln Z 0.9 higher than `peak-local` and `bandlimited`. Averaging over the azimuth
+does not cause that: 32 turned waveforms with ordinary rows give 1769.68 with Simpson's rule and 1768.78 ± 0.015 with
+`peak-local`, and two azimuth rows 1769.67 and 1768.76 ± 0.01.
 
 ## Transport
 

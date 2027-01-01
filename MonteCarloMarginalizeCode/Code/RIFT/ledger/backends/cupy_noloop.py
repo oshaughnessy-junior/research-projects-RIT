@@ -40,6 +40,7 @@ from RIFT.ledger.backends import fused_row
 from RIFT.ledger.backends.base import ResidentBackend, block_gpu_stacks, lease_rows_from_meta
 from RIFT.ledger import extrinsic_batch
 from RIFT.ledger.extrinsic import distance_log_density, draw_distance, draw_time, reservoir_step, validate_draws
+from RIFT.ledger.space import turn_grid
 
 # Stream of the extrinsic draws' own uniforms, apart from the row's (extrinsic.reservoir_step).
 _EXTR_STREAM = 0x45585452
@@ -174,7 +175,8 @@ def cupy_settings(meta: dict[str, Any] | None, first_start: bool = False) -> dic
     joint_azimuth: None keeps the in-plane spins of each row's point.  "integrated" averages the likelihood over their
     common azimuth about L as well, all spins given at --reference-freq in the frame of L (fused_row.integrate_azimuths;
     integrator "fused" and precompute "lean", and the approximants of lean_precompute.AZIMUTH_APPROXIMANTS).  A row is then
-    a function of seven intrinsic numbers.  No intrinsic block of a run samples those yet, so rift-run refuses it."""
+    a function of seven intrinsic numbers, which the run's inplane_block "adaptive-azimuth" samples; rift-run and the worker
+    refuse one without the other."""
     meta = meta or {}
     val = meta.get("cupy_tile") if meta.get("cupy_tile") is not None else CUPY_DEFAULTS["cupy_tile"]
     if isinstance(val, bool) or float(val) != int(float(val)) or int(float(val)) <= 0:
@@ -586,6 +588,7 @@ class CupyNoLoop2DSkyBackend(ResidentBackend):
         self._ln_dprior = None
         self._row_uploaded = None
         self._row_extr: dict | None = None                    # a fused row's finished draws, made with its batch
+        self._row_azimuth: dict | None = None                 # of a joint_azimuth row: fused_row.integrate_azimuths's details
         self._sky_version: int | None = None                  # sky_refit "version": whose proposal is in use
         self._sky_by_version: dict[int, Defensive2DNetworkSkyProposal] = {}
         self._lease_overrides: dict[str, Any] = {}
@@ -1678,6 +1681,10 @@ class CupyNoLoop2DSkyBackend(ResidentBackend):
                     out["hetero_ref"] = list(ref[0])
         if extr is not None:
             out["extrinsic"] = dict(extr, tref=float(self._tref))
+        if getattr(self._fused, "_joint_azimuth", None):
+            phi = self._row_azimuth["azimuth"]
+            out.update(azimuth=phi, azimuths_occupied=self._row_azimuth["occupied"],
+                       turned=turn_grid(point_row, phi)[0, (2, 3, 5, 6)].tolist())
         return out
 
     def _depth_rule_on(self) -> bool:

@@ -22,6 +22,7 @@ from .backends import OPTIONAL_ENGINE_SETTINGS, assert_single_gpu_stack, engine_
 from .backends.base import LEASE_PATH_KEY, read_lease
 from .engine import check_ile_arguments, derive_key_seed
 from .extrinsic import sidecar_path
+from .space import check_joint_azimuth
 
 
 def _allowed_gpu_stack(backend_name: str) -> str:
@@ -123,9 +124,8 @@ def _load_meta_and_args(run_dir: str, trailing: list[str], backend_name: str, sk
     eng_cfg = json.load(open(eng_path, encoding="utf-8")) if os.path.exists(eng_path) else {}
     cfg = json.load(open(cfg_path, encoding="utf-8")) if os.path.exists(cfg_path) else {}
 
-    if cfg and eng_cfg.get("joint_azimuth"):        # rift-run refuses it at a start; replay and the pilots do not pass there
-        raise ValueError(f"{eng_path} has joint_azimuth {eng_cfg['joint_azimuth']!r}, and no intrinsic block of a run samples the "
-                         "seven numbers such a row depends on (fail-closed)")
+    if cfg:                               # rift-run checks this too; a worker may be started without it
+        check_joint_azimuth(cfg.get("inplane_block", "prior"), eng_cfg.get("joint_azimuth"))
     ile_script = None
     if trailing:
         if trailing[0].startswith("--"):
@@ -252,6 +252,9 @@ def execute_lease(
                 row["lnL"] = float(lnl)
                 row["sigma"] = None if sigma is None else float(sigma)
                 row["effsamp"] = None if effsamp is None else float(effsamp)
+                if res.get("azimuth") is not None:        # a row averaged over the in-plane spins' azimuth, and one draw of it
+                    row.update(azimuth=float(res["azimuth"]), turned=[float(x) for x in res["turned"]],
+                               azimuths_occupied=float(res["azimuths_occupied"]))
                 if "ring_bank" in res:
                     row["ring_bank"] = res["ring_bank"]
                 if res.get("collapsed"):

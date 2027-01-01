@@ -1,11 +1,8 @@
 """Tests of the engine setting joint_azimuth: split filters (lean_precompute.split_row) and the row averaged over the common
 azimuth of the in-plane spins (fused_row.integrate_azimuths).  Zero-noise signals in two detectors, real LAL waveforms,
 the kernels built for the host.  CPU, no frames.  RIFT_FUSED_ROW_TEST_GPU=1 runs the same checks with cupy."""
-import importlib.util
 import math
 import os
-from importlib.machinery import SourceFileLoader
-from pathlib import Path
 from types import SimpleNamespace
 
 import numpy as np
@@ -241,6 +238,12 @@ def test_row_with_its_pilot_and_sky(event, table):
     finally:
         fused_row.MIX_BYTES = old
     assert (again[:3], again[4]) == (a[:3], a[4]) and a[0] != b[0] and a[4] == 6144 and len(calls) == 3
+    be._sky_proposal_mode, be._pool, be._row_azimuth = "network-2d", object(), None
+    be._cp, be._tref = T._NumpyAsCupy() if xp is np else xp, T0
+    be._event_cfg = dict(cfg, manual_logarithm_offset=0.0)
+    full = be.integrate_point(list(row), (1, 0, 0), 5, 6144)
+    assert (full["status"], full["lnL"], full["point"]) == ("OK", a[0], list(row)) and 1 <= full["azimuths_occupied"] <= 32
+    np.testing.assert_allclose(np.array(full["turned"]), np.array(_turned(row, full["azimuth"]))[[2, 3, 5, 6]], atol=1e-14)
 
     plain = _rows(table, joint=None, half=0.02)
     plain.set_sky(be._sky_prop, be._R_net, be._gmst)
@@ -304,36 +307,3 @@ def test_points_that_joint_azimuth_refuses(event):
     for point, over, why in ((row + (300.0, 400.0), None, "tides"), (row + (0.1,), ecc, "eccentric"), (aligned, None, "in-plane spin"),
                              (row, {"approx": "IMRPhenomXPNR"}, "started for another"), (row, {"approx": "IMRPhenomXHM"}, "covers")):
         assert why in lean.azimuth_worker((point, over))[0]["_error"]
-
-
-def test_a_worker_refuses_it_for_a_run(tmp_path):
-    """Protects: a worker started without rift-run's check (replay, an OSPool pilot, a respawn after engine.json was
-    edited) does not add averaged rows to a run.  Oracle: ValueError; the same record without the setting loads."""
-    import json
-    from RIFT.ledger import resident
-
-    (tmp_path / "config.json").write_text(json.dumps({"seed": 1}))
-    for extra, fails in (({}, False), ({"joint_azimuth": "integrated"}, True)):
-        (tmp_path / "engine.json").write_text(json.dumps(dict(engine_settings("cupy-noloop-2dsky", {}), **extra)))
-        if fails:
-            with pytest.raises(ValueError, match="joint_azimuth"):
-                resident._load_meta_and_args(str(tmp_path), [], "cupy-noloop-2dsky", "network-2d")
-        else:
-            resident._load_meta_and_args(str(tmp_path), [], "cupy-noloop-2dsky", "network-2d")
-
-
-def test_rift_run_refuses_it():
-    """Protects: no run starts or resumes with the setting while no intrinsic block samples seven numbers."""
-    path = str(Path(lean.__file__).resolve().parents[3] / "bin" / "rift-run")
-    spec = importlib.util.spec_from_loader("rift_run_azimuth", SourceFileLoader("rift_run_azimuth", path))
-    cli = importlib.util.module_from_spec(spec)
-    spec.loader.exec_module(cli)
-    none = SimpleNamespace(**{flag[2:].replace("-", "_"): None for flag in cli._SETTING_OPTION.values()}, resident_sky_proposal=None,
-                           run_dir="x", resident_backend="cupy-noloop-2dsky")
-    asked = SimpleNamespace(**dict(vars(none), resident_joint_azimuth="integrated"))
-    record = {"mode": "resident"}
-    cli.check_resident_settings(none, record)
-    for call in (lambda: cli.first_start(asked), lambda: cli.check_resident_settings(asked, record),
-                 lambda: cli.check_resident_settings(none, dict(record, joint_azimuth="integrated"))):
-        with pytest.raises(SystemExit, match="seven intrinsic numbers"):
-            call()

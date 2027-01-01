@@ -383,7 +383,7 @@ FITTED = {("mc", "prior"): BlockProposal, ("mu", "prior"): MuBlockProposal,     
 def proposal_from_json(d, box):
     if d["family"] == PriorProposal.family:
         return PriorProposal(box, d["seed"])
-    if box.inplane_block == "adaptive":
+    if box.learns_inplane:
         from . import inplane
         for cls in (inplane.InplaneProposal, inplane.ClimbPlan, inplane.FillPlan):
             if d["family"] == cls.family:

@@ -20,6 +20,11 @@ the climb's included, under the proposal, and the run does not freeze while one 
 large share of a round.
 
 Proposals are fitted and drawn in x = (mu1, delta, mu2, s2z, s1x, s1y, s2x, s2y) (mu_coords.py).
+
+With inplane_block "adaptive-azimuth" the engine's rows are averaged over the common azimuth of the in-plane spins
+(joint_azimuth), and the same code works on seven numbers, x = (mu1, delta, mu2, s2z, s1p, s2x, s2y): the
+primary's in-plane size, and the secondary's in-plane spin along and across it (space.py).  The two cases are told
+apart by the number of columns.
 """
 import numpy as np
 from scipy import linalg, special
@@ -28,8 +33,7 @@ from . import adapt, mu_coords
 from .proposal import BlockProposal, MuBlockProposal, ln_normal, ln_student
 from .space import A_DIM
 
-DIM = 8
-FOLD = np.array([1.0, -1.0] + [1.0] * 6)
+FOLD = np.array([1.0, -1.0] + [1.0] * 6)     # its first seven for seven numbers
 NOISE, MAX_SIGMA = 2.0, 0.5                  # climbs rank rows by ln L - NOISE sigma; a fit leaves out rows above MAX_SIGMA
 SCOUTS, SCOUT_APART = 6, 1.0                 # climbs, from rows this far apart (in sd of all rows)
 POP, GENERATIONS = 12, 12
@@ -73,7 +77,7 @@ class InplaneProposal:
     """w_broad q4(mc, delta, s1z, s2z) p(in-plane | s1z, s2z) + (1 - w_broad) J(a) [h(x) + h(fold x)].
 
     q4 is a block-A proposal of proposal.py.  h is a mixture of Gaussian (df 0) and Student-t components
-    in x.  A component marked in `free2` acts on the first six numbers, and the secondary's in-plane spin
+    in x.  A component marked in `free2` acts on all but the last two numbers, and the secondary's in-plane spin
     then follows its conditional prior: an unequal binary hardly constrains it.  The first term holds the prior's own shape in the in-plane spins, so a weight is at most
     1 / w_broad times what the broad scheme gives."""
     family = "inplane mixture"
@@ -83,9 +87,9 @@ class InplaneProposal:
                  free2=None):
         self.broad, self.box, self.w_broad, self.seed = broad, box, float(w_broad), int(seed)
         self.weights = np.asarray(weights, dtype=float)
-        n = len(self.weights)
-        self.means = np.asarray(means, dtype=float).reshape(n, DIM)
-        self.chols = np.asarray(chols, dtype=float).reshape(n, DIM, DIM)
+        n, dim = len(self.weights), box.a_dim
+        self.means = np.asarray(means, dtype=float).reshape(n, dim)
+        self.chols = np.asarray(chols, dtype=float).reshape(n, dim, dim)
         self.dfs = np.asarray(dfs, dtype=float).reshape(n)
         self.free2 = np.zeros(n, dtype=bool) if free2 is None else np.asarray(free2, dtype=bool).reshape(n)
         if not 0.0 < self.w_broad <= 1.0 or (n == 0) != (self.w_broad == 1.0):
@@ -101,7 +105,7 @@ class InplaneProposal:
         rest = self.box.ln_prior_inplane(x, spins=(1,)) if self.free2.any() else 0.0      # x[3] is s2z, as in a
         parts = []
         for w, m, c, df, free in zip(lw, self.means, self.chols, self.dfs, self.free2):
-            d = 6 if free else DIM
+            d = x.shape[1] - 2 if free else x.shape[1]
             y = ln_student(x[:, :d], m[:d], c[:d, :d], df) if df > 0 else ln_normal(x[:, :d], m[:d], c[:d, :d])
             parts.append(w + y + (rest if free else 0.0))
         return special.logsumexp(parts, axis=0)
@@ -114,29 +118,30 @@ class InplaneProposal:
         out = np.log(self.w_broad) + self.ln_broad(a)
         if len(self.weights):
             x = to_x(a)
-            joint = np.logaddexp(self.ln_h(x), self.ln_h(x * FOLD)) + mu_coords.ln_jacobian(a[:, :A_DIM])
+            joint = np.logaddexp(self.ln_h(x), self.ln_h(x * FOLD[:x.shape[1]])) + mu_coords.ln_jacobian(a[:, :A_DIM])
             out = np.logaddexp(out, np.log1p(-self.w_broad) + joint)
         return out
 
     def draw(self, stream, index, b_uniforms=0):
-        rng = np.random.default_rng([self.seed, int(stream), int(index), DIM])
-        u, z = rng.random(2), rng.standard_normal(DIM)
+        dim = self.box.a_dim
+        rng = np.random.default_rng([self.seed, int(stream), int(index), dim])
+        u, z = rng.random(2), rng.standard_normal(dim)
         none = np.empty(0)
         if u[0] < self.w_broad:
             a4, ub = self.broad.draw(stream, index, b_uniforms=self.box.four.b_uniforms)
             if not np.isfinite(ln_prior(self.box.four, a4)[0]):
-                return np.full(DIM, np.nan), none
+                return np.full(dim, np.nan), none
             return self.box.add_inplane(a4, ub), none
         k = min(int(np.searchsorted(self._cum, u[1], side="right")), len(self.weights) - 1)
         df = self.dfs[k]
         scale = np.sqrt(df / rng.chisquare(df)) if df > 0 else 1.0
         x = self.means[k] + np.array([sum(float(self.chols[k][i][j]) * float(z[j]) for j in range(i + 1))
-                                      for i in range(DIM)]) * scale
+                                      for i in range(dim)]) * scale
         x[1] = abs(x[1])
         if self.free2[k]:
             if not 0.0 < abs(x[3]) < self.box.chi_max:
-                return np.full(DIM, np.nan), none
-            x[6:] = self.box.add_inplane(np.array([0.0, 0.0, x[3], x[3]]), rng.random(self.box.four.b_uniforms))[6:]
+                return np.full(dim, np.nan), none
+            x[-2:] = self.box.add_inplane(np.array([0.0, 0.0, x[3], x[3]]), rng.random(self.box.four.b_uniforms))[-2:]
         return np.append(mu_coords.from_u(x[:A_DIM]), x[A_DIM:]), none
 
     def to_json(self):
@@ -169,18 +174,23 @@ def broad_fit(a, ln_pl, ln_psi, last_a, seed, coords):
 
 # ---- the climb -----------------------------------------------------------------
 
-CHART_ANGLES = (5, 7)                                    # periodic coordinates of the climb's chart
+CHART_ANGLES = {8: (5, 7), 7: (6,)}                      # periodic coordinates of the climb's chart
 
 
 def to_chart(a):
-    """(mu1, delta, mu2, s2z, chi1p, phi1, chi2p, phi2)."""
+    """(mu1, delta, mu2, s2z, chi1p, phi1, chi2p, phi2), or (..., chi1p, chi2p, phi2 - phi1) of seven numbers."""
     x = to_x(a)
+    if x.shape[1] == 7:
+        return np.column_stack([x[:, :5], np.hypot(x[:, 5], x[:, 6]), np.arctan2(x[:, 6], x[:, 5]) % (2 * np.pi)])
     return np.column_stack([x[:, :4], np.hypot(x[:, 4], x[:, 5]), np.arctan2(x[:, 5], x[:, 4]) % (2 * np.pi),
                             np.hypot(x[:, 6], x[:, 7]), np.arctan2(x[:, 7], x[:, 6]) % (2 * np.pi)])
 
 
 def from_chart(c, box):
     c = np.array(np.atleast_2d(c), dtype=float)
+    if c.shape[1] == 7:
+        c[:, (1, 4, 5)] = np.abs(c[:, (1, 4, 5)])
+        return from_x(np.column_stack([c[:, :5], c[:, 5] * np.cos(c[:, 6]), c[:, 5] * np.sin(c[:, 6])]), box)
     c[:, (1, 4, 6)] = np.abs(c[:, (1, 4, 6)])
     return from_x(np.column_stack([c[:, :4], c[:, 4] * np.cos(c[:, 5]), c[:, 4] * np.sin(c[:, 5]),
                                    c[:, 6] * np.cos(c[:, 7]), c[:, 6] * np.sin(c[:, 7])]), box)
@@ -193,7 +203,7 @@ class _Cma:
 
     def __init__(self, x0, scale, sigma=0.3):
         self.x0, self.scale = np.array(x0, dtype=float), np.array(scale, dtype=float)
-        n = self.n = DIM
+        n = self.n = len(self.x0)
         w = np.log(POP // 2 + 0.5) - np.log(np.arange(1, POP // 2 + 1))
         self.w = w / w.sum()
         mueff = self.mueff = 1.0 / np.sum(self.w ** 2)
@@ -221,7 +231,7 @@ class _Cma:
     def tell(self, c, y):
         z = np.array(c, dtype=float) - self.x0
         mean = self.m * self.scale
-        for k in CHART_ANGLES:                               # the branch of the angle nearest the mean
+        for k in CHART_ANGLES[self.n]:                               # the branch of the angle nearest the mean
             z[:, k] = mean[k] + (z[:, k] - mean[k] + np.pi) % (2 * np.pi) - np.pi
         z = z / self.scale
         order = np.argsort(-np.where(np.isfinite(y), y, -np.inf), kind="stable")[:POP // 2]
@@ -298,7 +308,7 @@ class ClimbPlan:
         from .space import to_grid
         per = self.per_stream(n_streams)
         lo, n = per * g, per * n_streams
-        full = np.full((n, DIM), np.nan)
+        full = np.full((n, a.shape[1]), np.nan)
         full[:len(a)] = a                                    # rows past the last climb fill the streams; not ok
         j = np.arange(n)
         ok = np.isfinite(ln_prior(self.box, full))
@@ -335,7 +345,7 @@ def plan_climb(a, ln_l, box, seed):
     peak that the broad versions have only touched is started from here."""
     c = to_chart(a)
     near = np.argsort(-ln_l)[:max(40, int(np.sum(ln_l > ln_l.max() - 8.0)))]
-    scale = np.concatenate([np.maximum(c[near].std(axis=0)[:4], 1e-6), [0.15, 1.6, 0.4, 1.6]])
+    scale = np.concatenate([np.maximum(c[near].std(axis=0)[:4], 1e-6), [0.15, 0.4, 1.6] if box.no_azimuth else [0.15, 1.6, 0.4, 1.6]])
     z, got = c[:, :4] / np.maximum(c[:, :4].std(axis=0), 1e-12), []
     left = np.isfinite(ln_l)
     while len(got) < SCOUTS and left.any():
@@ -355,7 +365,7 @@ class FillPlan(ClimbPlan):
 
     def __init__(self, box, a, ln_l, seed, lost=()):
         self.box, self.a, self.ln_l, self.seed = box, np.asarray(a, dtype=float), np.asarray(ln_l, dtype=float), int(seed)
-        self.lost = np.asarray(lost, dtype=float).reshape(-1, DIM)
+        self.lost = np.asarray(lost, dtype=float).reshape(-1, self.a.shape[1])
 
     def more(self, past):
         # two batches in a row without a candidate: the fits see nothing left to fill
@@ -374,7 +384,7 @@ class FillPlan(ClimbPlan):
         y = np.concatenate([self.ln_l] + [p[1] for p in past])
         ok = np.isfinite(y)
         lost = np.vstack([self.lost, a[~ok & np.isfinite(a).all(axis=1)]])
-        out, got = np.full((FILL_ROWS, DIM), np.nan), []
+        out, got = np.full((FILL_ROWS, self.a.shape[1]), np.nan), []
         if not past:                       # the engine fits its sky proposal at the first 8 rows of a version
             x = to_x(a[ok])
             sd = np.maximum(x[y[ok] > y[ok].max() - 6.0].std(axis=0), 1e-9)
@@ -418,7 +428,7 @@ def plan_fill(a, ln_l, sigma, box, seed, lost=()):
     sure = ~(sigma > MAX_SIGMA)
     if not sure.any():
         raise ValueError("no row of the learning versions has converged to sigma %g" % MAX_SIGMA)
-    lost = np.vstack([np.reshape(lost, (-1, DIM)), a[~sure]])
+    lost = np.vstack([np.reshape(lost, (-1, a.shape[1])), a[~sure]])
     a, ln_l = a[sure], ln_l[sure]
     keep = ln_l >= min(ln_l.max() - FIT_RANGE, np.sort(ln_l)[-min(FIT_ROWS, len(ln_l))])
     return (FillPlan(box, a[keep], ln_l[keep], seed, lost),
@@ -431,13 +441,17 @@ def plan_fill(a, ln_l, sigma, box, seed, lost=()):
 def features(a):
     """Inputs of the ln L fit: x, spin products, and Paper 3's chart of the total in-plane spin."""
     x = to_x(a)
-    d, x1, y1, x2, y2 = x[:, 1], x[:, 4], x[:, 5], x[:, 6], x[:, 7]
+    seven = x.shape[1] == 7
+    d, x1, y1, x2, y2 = x[:, 1], x[:, 4], np.zeros(len(x)) if seven else x[:, 5], x[:, -2], x[:, -1]
     p, s = (0.5 * (1 + d)) ** 2, (0.5 * (1 - d)) ** 2
     h = np.hypot(p, s)
     tx, ty = p * x1 + s * x2, p * y1 + s * y2
     r = np.hypot(tx, ty)
     ex, ey = tx / np.maximum(r, 1e-12), ty / np.maximum(r, 1e-12)
     rx, ry = (p * x2 - s * x1) / h, (p * y2 - s * y1) / h
+    if seven:                                              # the others repeat these where y1 = 0
+        return np.column_stack([x, a[:, 0], a[:, 2], d * d, np.hypot(x2, y2), x1 * x2, x1 * y2, r, rx * ex + ry * ey,
+                                ry * ex - rx * ey])
     return np.column_stack([x, a[:, 0], a[:, 2], d * d, np.hypot(x1, y1), np.hypot(x2, y2), x1 * x2 + y1 * y2,
                             x1 * y2 - y1 * x2, x1 * x1 - y1 * y1, 2 * x1 * y1, r, rx * ex + ry * ey, ry * ex - rx * ey])
 
@@ -548,19 +562,20 @@ def spread(a, ln_l, box, seed, n, lost=()):
     return b[got]
 
 
-def _whitened_gmm(x, k, seed, dim=DIM):
+def _whitened_gmm(x, k, seed, dim=None):
     """k Gaussians on the first `dim` numbers of x, folded copies included; in x's own size, the rest unused."""
     from sklearn.mixture import GaussianMixture
-    rng = np.random.default_rng([int(seed), 6])
-    x = (x * np.where(rng.random(len(x)) < 0.5, 1.0, -1.0)[:, None] ** (FOLD < 0))[:, :dim]
+    rng, whole = np.random.default_rng([int(seed), 6]), x.shape[1]
+    dim = dim or whole
+    x = (x * np.where(rng.random(len(x)) < 0.5, 1.0, -1.0)[:, None] ** (FOLD[:whole] < 0))[:, :dim]
     c, L = x.mean(axis=0), np.linalg.cholesky(np.cov(x.T))
     y = linalg.solve_triangular(L, (x - c).T, lower=True).T
     g = GaussianMixture(min(k, len(x) // 100), covariance_type="full", reg_covar=1e-4, max_iter=200,
                         random_state=int(seed) % 2 ** 31).fit(y)
-    means, chols = np.zeros((len(g.weights_), DIM)), []
+    means, chols = np.zeros((len(g.weights_), whole)), []
     means[:, :dim] = c + g.means_ @ L.T
     for v in g.covariances_:
-        full = np.eye(DIM)
+        full = np.eye(whole)
         full[:dim, :dim] = np.tril(L @ np.linalg.cholesky(v))
         chols.append(full)
     return g.weights_, means, chols
@@ -573,7 +588,7 @@ def _local(x, ln_l, centres, sd, n_near=60):
     x = x[good]
     for c in centres:
         near = x[np.argsort(np.sum(((x - c) / sd) ** 2, axis=1))[:n_near]]
-        v = np.cov(near.T) if len(near) > DIM else np.diag(sd ** 2)
+        v = np.cov(near.T) if len(near) > x.shape[1] else np.diag(sd ** 2)
         means.append(c)
         chols.append(np.linalg.cholesky(2.0 * v + np.diag((0.02 * sd) ** 2)))
     return means, chols
@@ -615,7 +630,7 @@ def _shaped_version(a, ln_l, learn, ln_psi, n_draws, props, box, seed, coords, n
     wide = InplaneProposal(start, box, 0.7, np.ones(len(means)), means, chols, np.full(len(means), LOCAL_DF), seed + 500)
     cold, warm = cloud(fit, wide, box, seed)
     parts = [_whitened_gmm(cold, CLOUD_COMPONENTS, seed), _whitened_gmm(warm, WARM_COMPONENTS, seed + 1),
-             _whitened_gmm(cold, FREE2_COMPONENTS, seed + 2, 6)]
+             _whitened_gmm(cold, FREE2_COMPONENTS, seed + 2, x.shape[1] - 2)]
     rest = 1.0 - W_BROAD - W_LOCAL - W_WARM - W_FREE2
     w = np.concatenate([share * p[0] for share, p in zip((rest, W_WARM, W_FREE2), parts)])
     m, c = np.vstack([p[1] for p in parts]), sum((p[2] for p in parts), [])

@@ -466,12 +466,14 @@ class FusedRows:
         AZIMUTH_BLOCK further draws it gets, in proportion to its share of the error; they enter nothing else, so the
         blocks' averages have no bias from the choice.  sigma adds the azimuths' own errors in quadrature.  It has no term for
         the sum over azimuths itself, whose error is negligible while the likelihood covers two or more of them: details
-        "occupied" is (sum L)^2 / sum L^2 over the azimuths."""
+        "occupied" is (sum L)^2 / sum L^2 over the azimuths, and "azimuth" one of them drawn with probability
+        L / sum L.  As their offset is uniform, exp(ln Z) times that probability is unbiased for the likelihood at a given
+        azimuth, and a weighted row with its drawn azimuth is a weighted draw of both."""
         K, n0, B = AZIMUTHS, AZIMUTH_PILOT, AZIMUTH_BLOCK
         if n_tot < AZIMUTH_MIN_DRAWS:
             raise ValueError("joint_azimuth needs at least %d draws a row, got %d (fail-closed)" % (AZIMUTH_MIN_DRAWS, n_tot))
         nblk = (n_tot - K * n0) // B
-        words = azimuth_words(seed, 1 + K + nblk)
+        words = azimuth_words(seed, 2 + K + nblk)          # the offset, the pilots, the blocks, the drawn azimuth
         phis = 2.0 * math.pi * (np.arange(K) + float(words[0] >> np.uint64(11)) * 2.0 ** -53) / K
         up = self.at_azimuths(pk, phis)
         floors = None if min_refine_lnL is None else [min_refine_lnL]
@@ -495,8 +497,10 @@ class FusedRows:
             wk = w[rows == k].ravel()
             L[k], var[k] = np.mean(wk), np.var(wk, ddof=1) / len(wk)
         sigma = math.sqrt(float(np.sum(var))) / float(np.sum(L))
+        cum = np.cumsum(L)
+        drawn = min(K - 1, int(np.searchsorted(cum, float(words[-1] >> np.uint64(11)) * 2.0 ** -53 * cum[-1], side="right")))
         return (top + math.log(float(np.mean(L))), sigma, 1.0 / (sigma * sigma + 1.0 / n), n,
-                dict(occupied=float(np.sum(L) ** 2 / np.sum(L * L))))
+                dict(occupied=float(np.sum(L) ** 2 / np.sum(L * L)), azimuth=float(phis[drawn])))
 
     def eval_given(self, pk, ra, dec, phi, incl, psi):
         """ln L of given extrinsic points (device arrays) of one row, as a device array."""
@@ -736,7 +740,7 @@ def _integrate_azimuth_row(be, key, point_row, seed, n_max):
     if "_error" in pk:
         return None, None, None, 0.0, n_max, t_pre, str(pk["_error"])
     t0 = time.monotonic()
-    lnZ, sigma, neff, n, _ = fr.integrate_azimuths(pk, int(seed), int(n_max), _row_prune_floor(be, fr, key))
+    lnZ, sigma, neff, n, be._row_azimuth = fr.integrate_azimuths(pk, int(seed), int(n_max), _row_prune_floor(be, fr, key))
     return lnZ, sigma, neff, time.monotonic() - t0, n, t_pre, None
 
 
