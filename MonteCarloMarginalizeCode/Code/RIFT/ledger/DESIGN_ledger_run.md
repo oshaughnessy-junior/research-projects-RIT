@@ -383,10 +383,11 @@ reference's (0.002), and leakage in the reference (0.005). The tapers move some 
 fmin to higher frequencies. A reference whose signal ends just above fmin has little else there, and
 a lighter row multiplies it by a large ratio. Before the third limit a reference of 1177 solar masses
 passed rows of GW200220_061928 (4 s, 20 Hz) that were off by up to 1.14 nat
-(RIFT_roboto_paper `analyses/ledger_speed_20261221/multiref`). On 25 public events, with references up to
-five times heavier than the rows, the 3767 rows measured that pass all three were within 0.1 nat. 28 were
-off by more than 0.05 nat, 26 of them on GW200224 (SNR 20), where a reference of 349 solar masses moved
-its rows by +0.08 nat. The third limit costs 2 in 13854 rows of a best-row reference (`leakfix` beside it).
+(RIFT_roboto_paper `analyses/ledger_speed_20261221/multiref`). On 25 public events, 3767 pairs of row and reference
+pass all three, and none is off by more than 0.1 nat. 28 are off by more than 0.05 nat. 26 of those are among
+the 184 pairs whose reference is at least three times heavier than the row, 25 on GW200224 (SNR 20), where a
+reference of 349 solar masses moved its rows by +0.08 nat. The third limit costs 2 in 13854 rows of a best-row
+reference (`leakfix` beside it). The aligned-spin `heterodyne` route has no leakage limit.
 
 Limits of heterodyne-modes:
 
