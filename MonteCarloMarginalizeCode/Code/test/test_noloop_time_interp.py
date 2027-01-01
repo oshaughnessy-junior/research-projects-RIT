@@ -290,3 +290,20 @@ def test_fused_calmarg_numpy_matches_brute_force_at_block_edges(monkeypatch):
                 total += w_t[t] * np.exp((kappa * invDist[e]).real - 0.5 * rho_sq[e, t])
         ref[e] = np.log(total) - np.log(n_cal)
     assert np.allclose(got, ref, rtol=0, atol=1e-12)
+
+
+def test_contiguous_q_windows_match_zero_padded_buffer():
+    """Cross both ends of a noncontiguous buffer, including empty overlaps."""
+    from RIFT.likelihood.factored_likelihood import _q_window_numpy_interp
+    rng = np.random.default_rng(932)
+    starts = np.array([-64, -7, 0, 13, 24, 28, 65])
+    fractions = np.linspace(0., .91, len(starts))
+    for dtype in (np.complex64, np.complex128):
+        q = (rng.normal(size=(25, 6)) + 1j * rng.normal(size=(25, 6)))
+        q = q.astype(dtype)[::-1, ::2]
+        padded = np.pad(q, ((128, 128), (0, 0)))
+        for stencil in ('nearest', 'cubic', 'sinc'):
+            actual = _q_window_numpy_interp(q, starts, fractions, 19, stencil)
+            expected = _q_window_numpy_interp(
+                padded, starts + 128, fractions, 19, stencil)
+            np.testing.assert_array_equal(actual, expected)
