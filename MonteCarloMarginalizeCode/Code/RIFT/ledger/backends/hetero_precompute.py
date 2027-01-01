@@ -21,8 +21,12 @@ Conventions are RIFT's: two-sided arrays packed [-N/2 df, ..., (N/2-1) df], inne
 
 Arrival times.  RIFT's epoch places each waveform's amplitude peak at t = 0 to the nearest
 sample.  Here a row made from summary data keeps the reference's epoch, so its Q(t) can sit a whole number of
-samples from RIFT's: 0 to 4 for rows near the best ones, more than 20 far away.  An integral over
-time does not depend on that where the time grid resolves the peak.  On the default 1/srate grid
+samples from RIFT's.  In synthetic signals of 50 to 700 solar masses the median offset was 6 to 18 ms for
+IMRPhenomD, whose own time origin is not at its peak, with one row in ten above 22 to 56 ms; for
+IMRPhenomXAS it was mostly under 1 ms.  For IMRPhenomD rows above about 200 solar masses it can exceed
+75 ms, the default half-window, and it reached 290 ms at 640.  The peak then leaves the integration window
+and ln L can be wrong by tens of nat or more; no check here sees that.  Within the window an integral over
+time does not depend on the offset where the time grid resolves the peak.  On the default 1/srate grid
 Simpson's weights alternate by a factor of two, and an odd offset moves ln L by up to ln 2 when the
 peak is narrower than a sample; use time_quadrature "peak-local" or "bandlimited".  Kept geocentre
 times move by the offset.  For the XAS tidal models the offset has a fraction of a sample, and the (2, 2)
@@ -73,9 +77,9 @@ DEFAULT_DELTA_LNL = 15.0
 # Relative half-density linear interpolation residual above which an error-gated row falls back
 # to RIFT's own aligned precompute (matches hetero_modes_precompute.MAX_NODE_ERROR).
 MAX_NODE_ERROR = 0.003
-# Limit on leak_error, in every mode (that of hetero_modes_precompute).  The tapers near fmin alone give
-# 0.0002 to 0.002, and up to 0.003 for neutron stars with a band that ends at Nyquist.  An error e moves
-# ln L by about e times the SNR: below this limit, about 0.1 nat at SNR 50.
+# Limit on leak_error, in every mode.  The tapers near fmin alone give 0.0002 to 0.003.  A reference whose
+# inspiral from fmin barely fits before the event, or does not fit, gives 0.005 to 0.2: its start is cut off.
+# An error e moves ln L by about e times the SNR, 0.25 nat at SNR 50; rows near the limit reached 0.5 there.
 MAX_LEAK_ERROR = 0.005
 
 
@@ -436,7 +440,8 @@ class HeteroEvent(object):
             own = self.leak_error(np.ones(self.bins.n_nodes // 2), gen)
             if not own <= MAX_LEAK_ERROR:
                 print("[heterodyne] the reference's own taper leakage is %.1e, above %g: rows near it take RIFT's "
-                      "own precompute.  A band that ends at Nyquist can cause this; try a lower fmax."
+                      "own precompute, which is slower.  If its inspiral from fmin does not fit in the segment, or "
+                      "barely fits, raise fmin or use a longer segment.  If its band ends at Nyquist, try a lower fmax."
                       % (own, MAX_LEAK_ERROR), flush=True)
         a, c = rho[:-1], rho[1:]
         worst = 0.0
