@@ -598,6 +598,58 @@ moves its modes by 2e-6 of their norm at the median. The two XPHM routes can dif
 similar amount at such points. Measurements: RIFT_roboto_paper
 `analyses/ledger_speed_20261221/lean`.
 
+### Joint azimuth of the in-plane spins (engine part only, opt-in)
+
+The engine setting `joint_azimuth` = "integrated" makes a row the average of the likelihood over
+the extrinsic parameters and the common azimuth $\varphi$ of both in-plane spins about $L$.
+**`rift-run` refuses it for runs**, as does a resume of a record that holds it: such a row is a function of seven
+intrinsic numbers, and no intrinsic block samples those yet. All spins are given at `--reference-freq` in the
+frame of $L$, so the ILE line needs `--internal-waveform-fd-L-frame`.
+
+For the IMRPhenomX precessing models the turn only shifts the orbital phase against the spins.
+With $g_{\ell mm'}$ the part of $h_{\ell m}(f>0)$ from co-precessing order $m'$,
+
+$$h_{\ell m}(f>0;\varphi) = e^{-im\varphi}\sum_{m'} e^{-im'\varphi}\, g_{\ell mm'}(f).$$
+
+Each $\ell$ has one even and at most one odd $m'$, so the waveforms at 0 and $\pi$ separate them: 33
+filters at `l_max` 4. `split_row` in `lean_precompute.py` takes them from those two calls, or from one
+call through the twist where XPHM has MSA angles. `at_azimuths` in `fused_row.py` combines them into the
+ordinary Q, U and V at any azimuth, and the kernels are unchanged.
+
+A row (`integrate_azimuths`) uses 32 equally spaced azimuths whose offset its key seed fixes. A pilot of 64 draws at
+each azimuth only sets how many blocks of 64 further draws the azimuth gets. ln Z is the log of the mean over
+azimuths and sigma is stratified. Sigma has no term for the sum over azimuths, whose error for a Gaussian
+of width $s$ at spacing $h$ is at most $2e^{-2\pi^2 s^2/h^2}$: 0.4% when two azimuths carry the likelihood, and
+6% at 1.5. Signals louder than those tested may need more azimuths. The sky pilot deals its
+draws over the same number of azimuths.
+
+| Check (host build, zero-noise XPHM, 2048 Hz) | SNR 36, 16 s | SNR 60, 4 s |
+|---|---|---|
+| ln L per draw against the turned waveform, MSA or NNLO | 2e-12 | 3e-12 |
+| the same, SpinTaylor angles / XPNR / XO4a | | 7e-3 / 1.3e-2 / 4e-12 |
+| ln Z, 64 or 32 turned waveforms (brute force) | 614.748 ± 0.007 | 1769.681 ± 0.007 |
+| ln Z, mean of 20 rows of 8192 draws | 614.732 ± 0.003 | 1769.676 ± 0.004 |
+| scatter of one row / its own sigma | 0.013 / 0.012 | 0.018 / 0.015 |
+
+Those rows held the sky at its true position. At SNR 36 the means differ by 2.3 standard errors; a longer run at 32 fixed
+azimuths gave 614.737 ± 0.002, within 1.4 of the rows. With a sampled sky the check was at SNR 9 only. No GPU has run these rows.
+
+The property depends on the model. In a test outside this repository it failed for SEOBNRv5PHM with antisymmetric
+modes. So each engine start compares a third waveform, turned by 1 radian, with its prediction for two
+binaries, and stops above 1e-3 of its norm. The three models give 1e-5 or less. A residual $r$ costs about
+$r^2\mathrm{SNR}^2/2$ in ln L at the peak.
+
+Refused: approximants other than IMRPhenomXPHM, XPNR and XO4a; modes not in the frame of $L$; the
+tiled integrator; any precompute but `lean`; ring-bank; calibration marginalization; kept extrinsic draws;
+`target_sigma`; `--internal-precompute-ignore-threshold`; fewer than 6144 draws a row. A tidal, eccentric or
+aligned-spin point fails its row.
+
+With the ridge proposal these rows look for the peak time at every sample, not on the 1 ms grid. The
+kernel's inclination weights use every second sample about that peak (`k += 2` in `cuda_ledger_row.cu`), so a
+peak narrower than a sample at an odd offset is missed. Searching every sample makes this rarer and does not remove
+it. At SNR 60 and 2048 Hz the lowest of 16 azimuths had 78 effective draws of 768 and the median 400,
+against 7 and 57 on the 1 ms grid; at 4096 Hz, 22 and 518 against 12 and 458.
+
 ## Transport
 
 `inproc.py` is the one-host transport: a supervisor on one host that alternates a tick

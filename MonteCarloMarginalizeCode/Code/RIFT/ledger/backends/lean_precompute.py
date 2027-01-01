@@ -32,6 +32,7 @@ the twist, the transforms and the overlaps in the engine's process and leaves Q 
 """
 from __future__ import annotations
 
+import copy
 import json
 import math
 import os
@@ -162,6 +163,15 @@ def xphm_modes(P, l_max, f_low, f_nyq):
     where = {lm: i for i, lm in enumerate(lms)}
     X = np.zeros((len(lms), N), dtype=np.complex128)
     mirror = slice(N - a, N - b, -1)
+    for l, m, mp, h in _twist_terms(parts):
+        X[where[l, m], a:b] += h
+        X[where[l, -m], mirror] += (-1) ** (l + m + mp) * np.conj(h)
+    return lms, X
+
+
+def _twist_terms(parts):
+    """(l, m, m', term m' of h_lm(f > 0)) of ``xphm_modes``, on the bins of ``parts["band"]``."""
+    C = parts["C"]
     for mp, (alpha, gamma, cosbeta) in parts["angles"].items():
         c = np.sqrt(np.abs(1.0 + cosbeta) / 2.0)
         s = np.sqrt(np.abs(1.0 - cosbeta) / 2.0)
@@ -174,11 +184,8 @@ def xphm_modes(P, l_max, f_low, f_nyq):
         for l in ls:
             A = C[l, mp] * phase * np.conj(z) ** l
             for m in range(-l, l + 1):
-                h = A * sum(k * cp[p] * sp[2 * l - p] for k, p in _wigner_terms(l, m, -mp))
-                X[where[l, m], a:b] += h
-                X[where[l, -m], mirror] += (-1) ** (l + m + mp) * np.conj(h)
+                yield l, m, mp, A * sum(k * cp[p] * sp[2 * l - p] for k, p in _wigner_terms(l, m, -mp))
                 A = A * z
-    return lms, X
 
 
 def _twist_tables(C):
@@ -287,6 +294,118 @@ def row_waveform(P, name, l_max, kwargs, cache, split=False):
             return dict(row, parts=parts, D=D)
     live = np.flatnonzero(X.any(axis=1))                  # modes the model leaves empty
     return dict(row, X=X[live], D=D[:, live])
+
+
+# ---- the joint azimuth of the in-plane spins ---------------------------------------------------
+# Turn both in-plane spins about L by phi, all spins given at f_ref in the frame of L.  For these models that
+# only shifts the orbital phase against the spins, so with g_lmm' the part of h_lm(f > 0) from
+# co-precessing order m',
+#     h_lm(f > 0; phi) = e^{-i m phi} sum_m' e^{-i m' phi} g_lmm'(f),
+#     h_lm(f < 0; phi) = sum_m' (-1)^(l+m+m') conj[term m' of h_l,-m(-f; phi)].
+# Each l has one even and at most one odd m', so the waveforms at phi = 0 and pi separate them.
+
+AZIMUTH_APPROXIMANTS = ("IMRPhenomXPHM", "IMRPhenomXPNR", "IMRPhenomXO4a")
+AZIMUTH_CHECK_ANGLE, AZIMUTH_CHECK_MAX = 1.0, 1e-3       # of azimuth_check: radians, relative residual
+_AZIMUTH_ORDERS = {2: (2, 1), 3: (2, 3), 4: (4,)}        # even m' first
+
+
+def check_azimuth_config(cfg: dict[str, Any]) -> str:
+    """check_config for a row whose filters are split by m'."""
+    name = check_config(cfg)
+    if name not in AZIMUTH_APPROXIMANTS:
+        raise ValueError(f"joint_azimuth covers {AZIMUTH_APPROXIMANTS}, not {name} (fail-closed)")
+    if not (cfg.get("extra_waveform_kwargs") or {}).get("fd_L_frame"):
+        raise ValueError("joint_azimuth needs the modes in the frame of L at f_ref: give --internal-waveform-fd-L-frame (fail-closed)")
+    if not float(cfg["reference_freq"]) > 0.0:
+        raise ValueError("joint_azimuth needs a positive --reference-freq, where the spins are given (fail-closed)")
+    if cfg.get("ignore_threshold") is not None:
+        raise ValueError("joint_azimuth keeps every mode: remove --internal-precompute-ignore-threshold (fail-closed)")
+    if not 2 <= int(cfg["l_max"]) <= 4:
+        raise ValueError("joint_azimuth needs l_max from 2 to 4 (fail-closed)")
+    return name
+
+
+def turn_spins(P, phi):
+    """A copy of ``P`` with both in-plane spins turned by ``phi`` about L."""
+    out, c, s = copy.copy(P), math.cos(phi), math.sin(phi)
+    out.s1x, out.s1y = c * P.s1x - s * P.s1y, s * P.s1x + c * P.s1y
+    out.s2x, out.s2y = c * P.s2x - s * P.s2y, s * P.s2x + c * P.s2y
+    return out
+
+
+def split_row(P, name, l_max, kwargs, cache):
+    """row_waveform with each mode's positive frequencies split by m': "lms" holds (l, m, m') and X is zero at
+    f < 0.  33 filters at l_max 4.  IMRPhenomXPHM with MSA angles takes them from one call, the twist; any other
+    row from two, at phi = 0 and pi."""
+    if P.s1x**2 + P.s1y**2 + P.s2x**2 + P.s2y**2 < 1e-20:
+        raise ValueError("joint_azimuth: a row without in-plane spin has no azimuth (fail-closed)")
+    wf = row_waveform(P, name, l_max, kwargs, cache, split=True)
+    lms, hp = wf["lms"], wf.pop("highpass")
+    J = [(l, m, q) for l in range(2, max(l for l, _ in lms) + 1) for q in _AZIMUTH_ORDERS[l] for m in range(-l, l + 1)]
+    at = {j: i for i, j in enumerate(J)}
+    if "parts" in wf:
+        parts, D = wf.pop("parts"), wf["D"]
+        N, (a, b) = parts["N"], parts["band"]
+        X = np.zeros((len(J), N), dtype=np.complex128)
+        for l, m, q, h in _twist_terms(parts):
+            X[at[l, m, q], a:b] = h if hp is None else h * hp[a:b]
+        # the J-to-L rotation mixes m at one (l, m'); row_waveform lists the modes in the same order on both sides
+        where = {lm: i for i, lm in enumerate(lms)}
+        D = np.array([[D[where[l, m], where[k, n]] if (l, q) == (k, r) else 0.0 for k, n, r in J] for l, m, q in J])
+        return dict(wf, lms=J, X=X, D=D)
+    turned = row_waveform(turn_spins(P, math.pi), name, l_max, kwargs, cache)     # has the high-pass
+    H = [wf["D"] @ (wf["X"] if hp is None else wf["X"] * hp), turned["D"] @ turned["X"]]
+    if turned["lms"] != lms:
+        raise ValueError("joint_azimuth: the two waveform calls return different modes (fail-closed)")
+    half = H[0].shape[1] // 2
+    X, lost, size = np.zeros((len(J), 2 * half), dtype=np.complex128), 0.0, 0.0
+    for i, (l, m) in enumerate(lms):
+        h0, h1 = H[0][i, :half], (-1) ** m * H[1][i, :half]
+        even, odd = 0.5 * (h0 + h1), 0.5 * (h0 - h1)
+        X[at[l, m, _AZIMUTH_ORDERS[l][0]], :half] = even
+        if len(_AZIMUTH_ORDERS[l]) > 1:
+            X[at[l, m, _AZIMUTH_ORDERS[l][1]], :half] = odd
+        else:                                              # no odd m' at l = 4: what is there is an error
+            lost, size = lost + np.vdot(odd, odd).real, size + np.vdot(even, even).real
+    if lost > AZIMUTH_CHECK_MAX**2 * size:
+        raise ValueError("joint_azimuth: the waveforms at azimuth 0 and pi do not share one set of angles: l = 4 "
+                         "leaves %.1e (fail-closed)" % math.sqrt(lost / size))
+    return dict(wf, lms=J, X=X, D=np.eye(len(J), dtype=np.complex128))
+
+
+def azimuth_maps(J, phi):
+    """(modes, T, S) with h_lm = T g + S conj(g) in the time domain for the row turned by ``phi``, g the split
+    filters ``J``."""
+    lms = [(l, m) for l in range(2, max(l for l, _, _ in J) + 1) for m in range(-l, l + 1)]
+    at = {j: i for i, j in enumerate(J)}
+    T, S = np.zeros((2, len(lms), len(J)), dtype=np.complex128)
+    for i, (l, m) in enumerate(lms):
+        for q in _AZIMUTH_ORDERS[l]:
+            T[i, at[l, m, q]] = np.exp(-1j * (m + q) * phi)
+            S[i, at[l, -m, q]] = (-1) ** (l + m + q) * np.exp(1j * (q - m) * phi)
+    return lms, T, S
+
+
+def azimuth_residual(ev, cache, P, name, l_max, kwargs, phi=AZIMUTH_CHECK_ANGLE):
+    """Relative distance, in the first detector's noise norm over all modes, between the waveform turned by ``phi`` and
+    its prediction from split_row at azimuth 0."""
+    import scipy.fft
+
+    def spectra(wf):
+        return [wf["D"] @ G for G in ev.spectra(wf["X"], wf["window"], wf["n_roll"], scipy.fft)]
+
+    def conj_side(wf):                                     # conj(g)(f) = conj(G(-f)): D acts on g before the conjugate
+        return [np.conj(G) for G in spectra(wf)[::-1]]
+
+    split, want = split_row(P, name, l_max, kwargs, cache), row_waveform(turn_spins(P, phi), name, l_max, kwargs, cache)
+    lms, T, S = azimuth_maps(split["lms"], phi)
+    if lms != want["lms"]:
+        raise ValueError("joint_azimuth: unexpected mode list (fail-closed)")
+    diff, size = 0.0, 0.0
+    for g, gc, h in zip(spectra(split), conj_side(split), spectra(want)):
+        diff += np.sum(np.abs((T @ g + S @ gc - h) * ev.root_w[0]) ** 2)
+        size += np.sum(np.abs(h * ev.root_w[0]) ** 2)
+    return float(math.sqrt(diff / size))
 
 
 # ---- event side: weights and weighted data, once per configuration ---------------------------
@@ -463,6 +582,60 @@ def worker(args):
         return packed, float(time.monotonic() - t0)
     except Exception as exc:
         return {"_error": f"{type(exc).__name__}: {str(exc)[:200]}"}, float(time.monotonic() - t0)
+
+
+def azimuth_worker(args):
+    """``worker`` for joint_azimuth: each detector's entry has the split filters, their (l, m, m') in place of the modes.
+    FusedRows makes the rows at its azimuths from them."""
+    import scipy.fft
+    import RIFT.ledger.backends._cpu_precompute as cp_
+    import RIFT.likelihood.factored_likelihood as fl
+
+    _require_event(cp_)
+    t0 = time.monotonic()
+    try:
+        cfg, P, name = _checked_row(args)
+        check_azimuth_config(cfg)
+        if name != check_config(cp_._W_CFG):               # azimuth_check saw the engine's own approximant only
+            raise ValueError(f"joint_azimuth: the lease asks for {name}, the engine was started for another (fail-closed)")
+        ev, cache = _event_for(cp_, cfg, P)
+        wf = split_row(P, name, int(cfg["l_max"]), cfg["extra_waveform_kwargs"], cache)
+        q_factor, packed = int(cfg.get("q_time_pregrid_factor", 1)), {}
+        for det, (Q, U, V), (_, epoch) in zip(ev.detectors, precompute_arrays(ev, wf, scipy.fft), ev.placement(wf["epoch"])):
+            if q_factor > 1:
+                Q, _ = fl.build_reflected_q_pregrid(Q, factor=q_factor, xpy=np)
+            q_t, u, v = (np.ascontiguousarray(a, dtype=np.complex128) for a in (Q.T, U, V))
+            if not (np.all(np.isfinite(q_t)) and np.all(np.isfinite(u)) and np.all(np.isfinite(v))):
+                return {"_error": f"Non-finite Q/U/V arrays for detector {det}"}, float(time.monotonic() - t0)
+            packed[det] = (q_t, u, v, epoch, wf["lms"])
+        return packed, float(time.monotonic() - t0)
+    except Exception as exc:
+        return {"_error": f"{type(exc).__name__}: {str(exc)[:200]}"}, float(time.monotonic() - t0)
+
+
+def azimuth_check(_arg=None):
+    """Run in the pool at each engine start: the largest azimuth_residual over two precessing binaries whose inspiral from
+    fmin takes about two fifths of the segment.  ValueError above AZIMUTH_CHECK_MAX."""
+    import lal
+    import RIFT.ledger.backends._cpu_precompute as cp_
+
+    _require_event(cp_)
+    cfg = cp_._W_CFG
+    name = check_azimuth_config(cfg)
+    f, T = float(cfg["fmin_template"]), 0.4 / cp_._W_DF
+    mc = (5.0 / 256.0 * (math.pi * f) ** (-8.0 / 3.0) / T) ** 0.6 / lal.MTSUN_SI
+    worst = 0.0
+    for q, spins in ((0.7, (0.34, 0.1, 0.1, 0.05, 0.2, 0.1)), (0.43, (0.6, 0.1, 0.4, -0.3, 0.5, 0.1))):
+        m1 = mc * (1.0 + q) ** 0.2 / q**0.6
+        P = cp_._make_waveform_params((m1, q * m1) + spins, {k: v for k, v in cfg.items() if k != "grid_columns"},
+                                      cp_._W_DT, cp_._W_DF)
+        ev, cache = _event_for(cp_, cfg, P)
+        worst = max(worst, azimuth_residual(ev, cache, P, name, int(cfg["l_max"]), cfg["extra_waveform_kwargs"]))
+    if not worst <= AZIMUTH_CHECK_MAX:
+        raise ValueError("joint_azimuth: %s turned by %g rad about L differs from its prediction by %.1e of its norm, above %g: "
+                         "two waveform calls do not give every azimuth of this model here (fail-closed)"
+                         % (name, AZIMUTH_CHECK_ANGLE, worst, AZIMUTH_CHECK_MAX))
+    return worst
 
 
 # ---- the same split between the pool and the engine's GPU --------------------------------------

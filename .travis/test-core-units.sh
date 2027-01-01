@@ -168,6 +168,9 @@ CORE_UNITS=(
   # -- heterodyned row precompute (RIFT/ledger/backends/hetero_precompute.py) against RIFT's own
   # worker on an 8 s synthetic signal held in memory.  CPU, no frames.  14 s on SPORC.
   "$C/test/ledger/test_hetero_precompute.py 22 0"
+  # -- joint_azimuth: split filters and the row averaged over the in-plane spins' common azimuth, on real LAL
+  # modes with the kernels built for the host.  CPU, no frames.  90 s on one core.
+  "$C/test/ledger/test_joint_azimuth.py 17 0"
   # -- the lean row precompute against RIFT's own worker on real LAL modes.  CPU, no frames.
   "$C/test/ledger/test_lean_precompute.py 42 8"
   "$C/test/ledger/test_ledger_adaptive_proposals.py 17 0"
