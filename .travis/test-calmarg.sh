@@ -80,7 +80,8 @@ fi
     test_calmarg_ile_waveform_alignment.py )
 
 # Postprocessor workers, saved-time alignment, and adaptive merge.
-( cd "$CODE/test" && "$PY" -m pytest -q test_adaptive_calibration_postprocess.py test_adaptive_calibration_osg.py )
+( cd "$CODE/test" && "$PY" -m pytest -q test_adaptive_calibration_postprocess.py \
+    test_adaptive_calibration_osg.py test_calibration_operating_profile.py )
 
 # GWSignal backend-option transport: ILE/calmarg option assembly, the three GWSignal entry
 # points, Asimov rendering, BasicIteration and the Condor/Glue/Slurm argument encoders.  Each
