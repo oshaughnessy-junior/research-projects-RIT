@@ -556,7 +556,9 @@ def fit_inplane(run, hist):
     # climb gives the long one a proposal, and starts, from near the peak.
     if len(hist) in (cfg["climb_after"], cfg["climb_after"] + 1):
         low = np.maximum(lnl - inplane.NOISE * np.concatenate(noise), -1e6)          # as the climbs rank rows
-        return inplane.plan_climb(a, low, box, seed, short=len(hist) == cfg["climb_after"])
+        if len(hist) == cfg["climb_after"]:
+            return inplane.plan_climb(a, low, box, seed, short=True)
+        return inplane.plan_fill(a, lnl, box, seed)
     counts = draws if any(h["kind"] == "frozen" for h in hist) or int(cfg.get("learn_min_per_stream", 0)) > 0 else None
     ln_psi = adapt.ln_psi(props, a[learn], counts)
     coords = cfg.get("block_a_coords", "mc")

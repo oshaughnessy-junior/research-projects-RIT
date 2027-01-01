@@ -42,6 +42,8 @@ POP, GEN_PINNED, GEN_FREE, GEN_MAX = 12, 24, 8, 120
 GEN_SWAP = 10                                # at this generation a grid climb tries the other climbs' best points
 STALL_GENS, STALL_GAIN = 12, 0.5             # a free climb that gains less than this over so many generations stops
 STALL_BEHIND = 25.0                          # and so does one this far below the best climb
+FILL_BATCHES, FILL_ROWS = 8, 500              # the fill version: batches, each with a new fit to all rows so far
+FILL_RANGE, FILL_CANDIDATES = 12.0, 32000   # a fill row lies where the fit is within this of the largest ln L
 MAX_ADDED = 12                               # components a fit may add on rows the cloud has missed
 W_BROAD, W_LOCAL, W_FREE2 = 0.20, 0.15, 0.20      # mixture weights of a shaped proposal; the rest is the cloud's
 COVER_MAX = 0.25                             # largest share of one round that a known row may hold
@@ -354,9 +356,12 @@ class ClimbPlan:
 
     def rows(self, n_streams, past):
         """The next generation in the layout of proposal.draw_plan.  The rows carry no weight: ln_pq is -inf."""
+        return self._layout(self.points(past)[self.order()], n_streams, len(past))
+
+    def _layout(self, a, n_streams, g):
         from .space import to_grid
-        a, per = self.points(past)[self.order()], self.per_stream(n_streams)
-        lo, n = per * len(past), per * n_streams
+        per = self.per_stream(n_streams)
+        lo, n = per * g, per * n_streams
         full = np.full((n, DIM), np.nan)
         full[:len(a)] = a                                    # rows past the last climb fill the streams; not ok
         j = np.arange(n)
@@ -445,6 +450,74 @@ def plan_climb(a, ln_l, box, seed, short=False):
             dict(stage="climb", climbs=len(starts), lnL_start=float(ln_l.max())))
 
 
+class FillPlan(ClimbPlan):
+    """The fill version's artifact: the rows of the versions before it.  A batch is a function of those and of the
+    recorded batches before it (`spread`), so like a climb's generations it can be drawn again from the files."""
+    family = "transverse-spin fill"
+    layout = 1
+
+    def __init__(self, box, a, ln_l, seed):
+        self.box, self.a, self.ln_l, self.seed = box, np.asarray(a, dtype=float), np.asarray(ln_l, dtype=float), int(seed)
+
+    def climbing(self, past):
+        return np.array([len(past) < FILL_BATCHES])
+
+    def per_stream(self, n_streams):
+        return -(-FILL_ROWS // n_streams)
+
+    def order(self):
+        return np.arange(FILL_ROWS)
+
+    def points(self, past):
+        """The next batch.  A row whose lower bound of ln L lies far under its value has not converged: left out."""
+        from threadpoolctl import threadpool_limits
+        a = np.vstack([self.a] + [p[0] for p in past])
+        y = np.concatenate([self.ln_l] + [p[1] for p in past])
+        ok = np.isfinite(y)
+        out = np.full((FILL_ROWS, DIM), np.nan)
+        with threadpool_limits(1):
+            b = spread(a[ok], y[ok], self.box, self.seed + len(past), FILL_ROWS)
+        out[:len(b)] = b
+        if not past:                       # the engine fits its sky proposal at the first 8 rows of a version
+            x, got = to_x(a[ok]), []
+            sd = np.maximum(x[y[ok] > y[ok].max() - 6.0].std(axis=0), 1e-9)
+            for i in np.argsort(-y[ok], kind="stable")[:400]:
+                if all(np.linalg.norm((x[i] - x[j]) / sd) > 1.0 for j in got):
+                    got.append(i)
+                if len(got) == 8:
+                    break
+            out[:len(got)] = a[ok][got]
+        return out
+
+    def rows(self, n_streams, past):
+        return self._layout(self.points(past), n_streams, len(past))
+
+    def past(self, plan, lnl, sigma, n_streams):
+        """The complete batches of a recorded plan; rows that have not converged count as failed."""
+        lnl = np.where(np.isnan(lnl) | (np.nan_to_num(sigma) > MAX_SIGMA), -np.inf, lnl)
+        per = self.per_stream(n_streams)
+        order = np.lexsort((plan["stream"], plan["index"]))
+        a, y, n = plan["a"][order], lnl[order], per * n_streams
+        return [(a[g * n:g * n + FILL_ROWS], y[g * n:g * n + FILL_ROWS]) for g in range(len(a) // n)]
+
+    def to_json(self):
+        return dict(family=self.family, layout=self.layout, seed=self.seed, a=self.a.tolist(), ln_l=self.ln_l.tolist())
+
+    @classmethod
+    def from_json(cls, d, box):
+        if d.get("layout") != cls.layout:
+            raise ValueError("this fill was written by other code (layout %r, not %r): start a new run"
+                             % (d.get("layout"), cls.layout))
+        return cls(box, d["a"], d["ln_l"], d["seed"])
+
+
+def plan_fill(a, ln_l, box, seed):
+    """The fill version from every evaluated row that the fit of ln L would use."""
+    keep = ln_l > ln_l.max() - FIT_RANGE
+    return (FillPlan(box, a[keep], ln_l[keep], seed),
+            dict(stage="climb", fill_rows=FILL_BATCHES * FILL_ROWS, lnL_start=float(ln_l.max())))
+
+
 # ---- the shaped proposal ---------------------------------------------------------
 
 
@@ -531,6 +604,37 @@ def cloud(fit, start, box, seed, n=CLOUD, moves=14, keep=0.6):
         if warm is None and beta >= WARM_BETA:
             warm = x.copy()
     return x, warm
+
+
+def spread(a, ln_l, box, seed, n):
+    """`n` rows where ln L may be within FILL_RANGE of its maximum and no row has been evaluated: each in turn the
+    candidate farthest from every row and from those already taken.  Candidates are differences of good rows added to
+    a good row, so they follow a ridge past its evaluated part.  A climb ends at a peak; these cover what is around it."""
+    from scipy.spatial import cKDTree
+    rng, x = np.random.default_rng([int(seed), 7]), to_x(a)
+    near = ln_l > ln_l.max() - FILL_RANGE
+    if near.sum() < 50:
+        near = np.argsort(-ln_l)[:50]
+    good = x[near]
+    w = np.exp(0.25 * (ln_l - ln_l.max()))                   # widths of a tempered posterior, as distance units
+    w /= w.sum()
+    sd = np.maximum(np.sqrt(w @ (x - w @ x) ** 2), 1e-9)
+    i, j, k = rng.integers(0, len(good), (3, FILL_CANDIDATES))
+    c = good[i] + rng.choice([0.4, 0.8, 1.2], FILL_CANDIDATES)[:, None] * (good[j] - good[k])
+    c[:, 1] = np.abs(c[:, 1])
+    b = from_x(c, box)
+    ok = np.isfinite(ln_prior(box, b))
+    b, c = b[ok], c[ok] / sd
+    ln_fit = LnLFit(a, ln_l, seed)(b)
+    keep = ln_fit > ln_l.max() - FILL_RANGE
+    b, c = b[keep], c[keep]
+    far = cKDTree(x[ln_l > ln_l.max() - FILL_RANGE - 10.0] / sd).query(c)[0]
+    got = []
+    for _ in range(min(n, len(b))):
+        q = int(np.argmax(far))
+        got.append(q)
+        far = np.minimum(far, np.sqrt(((c - c[q]) ** 2).sum(axis=1)))
+    return b[got]
 
 
 def _whitened_gmm(x, k, seed, dim=DIM):

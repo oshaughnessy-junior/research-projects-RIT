@@ -385,7 +385,7 @@ def proposal_from_json(d, box):
         return PriorProposal(box, d["seed"])
     if box.inplane_block == "adaptive":
         from . import inplane
-        for cls in (inplane.InplaneProposal, inplane.ClimbPlan):
+        for cls in (inplane.InplaneProposal, inplane.ClimbPlan, inplane.FillPlan):
             if d["family"] == cls.family:
                 return cls.from_json(d, box)
     for cls in FITTED.values():
