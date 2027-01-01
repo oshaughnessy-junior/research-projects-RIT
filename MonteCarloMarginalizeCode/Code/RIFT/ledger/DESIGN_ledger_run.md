@@ -352,9 +352,17 @@ sample, and `rift-run` warns.
 Tidal priors are supported for IMRPhenomD_NRTidalv2. A tidal waveform is tapered to zero
 at its merger frequency, which falls as the deformability rises, so the reference is the
 same model at zero deformability and the ratio carries the tidal phase, amplitude and
-taper. The reference point keeps its eight numbers. Rows with power above the reference's
-last frequency use RIFT's own precompute.
+taper. The reference point keeps its eight numbers. Rows with power above the last frequency of
+the reference's node waveform use RIFT's own precompute. IMRPhenomD's has no last frequency.
 `rift-run` refuses a tidal prior with any other approximant.
+
+In every mode a row also takes RIFT's own precompute when the reference's leakage exceeds 0.005 of it
+(`MAX_LEAK_ERROR`). The time tapers move some of the reference's power to other frequencies, including
+those above its last frequency, where the ratio of a lighter row is huge. Before this limit an
+IMRPhenomD reference of 260 solar masses passed a row of 150 that was off by 400 to 1700 nat. The
+estimate looks at the reference only, not at leakage in the row's own waveform. A reference with much
+power at Nyquist can exceed the limit by itself; the worker then prints a warning, and a lower
+`--fmax` helps.
 
 With `--resident-hetero-ref-row version` or `--resident-hetero-n-refs K` (opt-in, 1 to 16;
 omitting `--resident-hetero-ref-row` when `--resident-hetero-n-refs` is given implies
@@ -366,7 +374,7 @@ traversal in standardized chirp mass, symmetric mass ratio, effective aligned sp
 exchange-symmetric antisymmetric spin `(m1 - m2)(s1z - s2z) / (2 M)`). Version 1 has no
 earlier reference and runs on RIFT's own aligned precompute (`stock`). Each trial row in
 later versions ranks the bank in those coordinates, evaluates its node-frequency waveform
-sequence once, and accepts the first reference passing both frequency support and
+sequence once, and accepts the first reference passing frequency support, `MAX_LEAK_ERROR` and
 `MAX_NODE_ERROR` (PSD-weighted half-density linear interpolation residual); rows failing
 every bank member fall back to `stock`. Each row records `precompute` (`heterodyne` or
 `stock`) and `hetero_ref`; `rift-run verify` checks the references.

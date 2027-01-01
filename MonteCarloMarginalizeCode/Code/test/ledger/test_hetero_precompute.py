@@ -169,6 +169,15 @@ def test_tidal_rows_track_stock_worker(tidal_workers, monkeypatch, tides):
         assert _worst_relative_error(truth, stock((TIDAL_ROW[:8], {}))[0]) > 100 * TOL_TIDAL
 
 
+def test_xas_tidal_rows_keep_the_fast_route(tidal_workers):
+    """Protects: the leakage limit does not reject every row of the XAS tidal models.  Oracle: metamorphic.
+
+    Their node-frequency waveform arrives a fraction of a sample away from RIFT's full-grid one, which
+    is a delay and not leakage."""
+    over = dict(approx="IMRPhenomXAS_NRTidalv3", hetero_n_refs=1)
+    assert tidal_workers[1]((TIDAL_ROW[:8], over))[0]["_route"] == "heterodyne"
+
+
 def test_tidal_rows_need_a_tidal_approximant(tidal_workers):
     _, het = tidal_workers
     assert "tidal rows for" in het((TIDAL_ROW, {"approx": "IMRPhenomD"}))[0]["_error"]
@@ -207,6 +216,31 @@ def test_node_sums_match_a_direct_sum_for_an_arbitrary_ratio(workers, event):
             err = np.max(np.abs(rho[det][m].data.data[j] - direct)) / np.max(np.abs(direct))
             print("node sums against direct sum %s %s %.3e" % (det, m, err))
             assert err < TOL_REFERENCE
+
+
+@pytest.mark.parametrize("power", [-3, 2])      # weight near fmin, where most leaks, and in the wide bins
+def test_leak_error_matches_a_direct_sum(workers, event, power):
+    """Protects: the leakage estimate of a ratio.  Oracle: reference (a sum over the full grid, whole-sample delay)."""
+    ev = hetero._event_for(CFG)
+    half, nodes = ev.N // 2, ev.bins.nodes[ev.bins.n_nodes // 2:] - ev.N // 2
+    rho = (nodes / nodes[0]) ** float(power) * np.exp(1j * np.random.default_rng(6).normal(size=len(nodes)))
+    k = np.arange(nodes[0], nodes[-1] + 1)
+    r = np.interp(k, nodes, rho.real) + 1j * np.interp(k, nodes, rho.imag)
+    h0 = ev.modes_fd(ev.P_ref)[0][(2, -2)].data.data[half + k]
+    w = [lsu.ComplexIP(ev.fmin, ev.fMax, ev.fNyq, ev.deltaF, event[1][det], False, False, 0.0).weights2side[half + k]
+         for det in ev.detectors]
+    seq = hetero.lal_sequence_22(ev.P_ref, k * ev.deltaF)
+    fits = []
+    for n in range(ev.N):
+        c = np.vdot(seq, h0 * np.exp(2j * np.pi * ((k * n) % ev.N) / ev.N) * sum(w))
+        fits.append((abs(c), n, c / np.sum(np.abs(seq) ** 2 * sum(w))))
+    _, n, c = max(fits, key=lambda x: x[0])
+    clean = c * seq * np.exp(-2j * np.pi * ((k * n) % ev.N) / ev.N)
+    want = [np.sqrt(np.sum(np.abs(r * (h0 - clean)) ** 2 * x) / np.sum(np.abs(r * clean) ** 2 * x)) for x in w]
+    print("leakage by detector", want, "estimate", ev.leak_error(rho))
+    if power < 0:
+        assert max(want) > 1.02 * sorted(want)[-2]      # or the choice of detector is not tested
+    assert abs(ev.leak_error(rho) / max(want) - 1) < 1e-3
 
 
 def test_band_reaching_nyquist(workers, monkeypatch):
@@ -255,6 +289,55 @@ def test_reference_that_ends_below_fmax(workers, monkeypatch):
     monkeypatch.setattr(hetero, "lal_sequence_22", _cut_generator)
     in_plane = (lighter[0], lighter[1], 0.3, -0.2, lighter[4], 0.1, 0.4, lighter[7])
     assert _worst_relative_error(stock((lighter, {}))[0], het((in_plane, {}))[0]) == 0.0
+
+
+HEAVY_SIGNAL = (90.0, 60.0, 0.0, 0.0, 0.05, 0.0, 0.0, -0.03)
+HEAVY_REF, NEAR_REF = [156.0, 104.0] + [0.0] * 6, [99.0, 66.0] + [0.0] * 6
+LIGHT_ROW = (90.0, 60.0, 0.0, 0.0, 0.07, 0.0, 0.0, -0.02)
+
+
+@pytest.fixture(scope="module")
+def heavy_event():
+    with pytest.MonkeyPatch.context() as m:
+        m.setitem(globals(), "SEGLEN", 4.0)
+        return _event(HEAVY_SIGNAL, 20.0)
+
+
+@pytest.mark.parametrize("row, modes, route, member", [
+    (LIGHT_ROW, dict(hetero_ref_row=HEAVY_REF), None, None),
+    (LIGHT_ROW, dict(hetero_ref_row=HEAVY_REF, hetero_n_refs=1), "stock", None),
+    (LIGHT_ROW, dict(hetero_ref_row="version", hetero_ref_rows=[HEAVY_REF]), "stock", None),
+    (LIGHT_ROW, dict(hetero_ref_row="version", hetero_ref_rows=[HEAVY_REF, NEAR_REF], hetero_n_refs=2,
+                     hetero_ref_scales=[1e9, 1.0, 1.0, 1.0]), "heterodyne", 1),     # a tie: the heavy one is tried first
+    ((120.0, 80.0, 0.0, 0.0, 0.05, 0.0, 0.0, -0.1),
+     dict(hetero_ref_row="version", hetero_ref_rows=[HEAVY_REF]), "heterodyne", 0),
+    # either side of the limit: leakage 0.0037 and 0.0081
+    (LIGHT_ROW, dict(hetero_ref_row="version", hetero_ref_rows=[[133.2, 88.8] + [0.0] * 6]), "heterodyne", 0),
+    (LIGHT_ROW, dict(hetero_ref_row="version", hetero_ref_rows=[[135.0, 90.0] + [0.0] * 6]), "stock", None),
+])
+def test_reference_heavier_than_the_row(heavy_event, monkeypatch, row, modes, route, member):
+    """Protects: Q, U, V of IMRPhenomD rows lighter than the reference.  Oracle: reference (RIFT's own precompute).
+
+    RIFT's reference of 260 solar masses ends at 156 Hz but for what the time tapers moved.  The ratio of
+    a row of 150 multiplied that into ln L errors of 400 to 1700 nat.  A row of 200 is accurate, and keeps
+    the fast route although it too has power above 156 Hz.
+    """
+    cfg = dict(CFG, fmin_template=20.0, reference_freq=20.0, data_start_time=EVENT_TIME - 2.0, hetero_n_bins=5000, **modes)
+    for name, val in (("_W_CFG", cfg), ("_W_DATA", heavy_event[0]), ("_W_PSD", heavy_event[1]), ("_W_DT", 1.0 / SRATE),
+                      ("_W_DF", 0.25), ("_W_FMAX", FMAX)):
+        monkeypatch.setattr(cpre, name, val)
+    for name, val in (("_CFG", dict(cfg)), ("_EVS", {}), ("_BANKS", {})):
+        monkeypatch.setattr(hetero, name, val)
+    packed = hetero.worker((row, {}))[0]
+    assert (packed.pop("_route", None), packed.pop("_hetero_ref_idx", None)) == (route, member)
+    stock = cpre._worker_precompute_row((row, {}))[0]
+    if route != "heterodyne":
+        assert _worst_relative_error(stock, packed) == 0.0
+        return
+    # U and V do not depend on the arrival time, which the two routes round differently
+    for det in stock:
+        for a, b in zip(stock[det][1:3], packed[det][1:3]):
+            assert np.max(np.abs(np.abs(a) - np.abs(b))) < 2e-4 * np.max(np.abs(a))
 
 
 @pytest.mark.parametrize("over", [{"reference_freq": 100.0}, {"fmin_template": 45.0}, {"q_time_pregrid_factor": 4}])

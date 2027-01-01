@@ -149,8 +149,8 @@ def cupy_settings(meta: dict[str, Any] | None, first_start: bool = False) -> dic
     hetero_ref_row when hetero_n_refs is set implies hetero_ref_row="version", and >1 builds a
     deterministic zero-tide medoid bank).  It covers the aligned-spin (2, +-2) approximants of
     HETERO_APPROX and drops in-plane spins; tidal rows need IMRPhenomD_NRTidalv2.  In per-version
-    mode, version 1 and rows exceeding MAX_NODE_ERROR fall back to RIFT's own aligned precompute.
-    It changes the rows.  "lean" is
+    mode, version 1 and rows exceeding MAX_NODE_ERROR fall back to RIFT's own aligned precompute;
+    in every mode so do rows exceeding MAX_LEAK_ERROR.  It changes the rows.  "lean" is
     backends/lean_precompute.py: RIFT's own numbers to roundoff, without its repeated work, for
     the approximants SimInspiralChooseFDModes covers; any other configuration is refused.
     "lean-gpu" is the same precompute with its array work on the engine's GPU.
