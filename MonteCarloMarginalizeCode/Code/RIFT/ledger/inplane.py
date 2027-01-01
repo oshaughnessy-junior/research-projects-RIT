@@ -358,8 +358,8 @@ class FillPlan(ClimbPlan):
         self.lost = np.asarray(lost, dtype=float).reshape(-1, DIM)
 
     def more(self, past):
-        # a batch without a row says that the fit has no candidate left, and so would the next
-        return len(past) < FILL_BATCHES and not (past and np.isnan(past[-1][0]).all())
+        # two batches in a row without a candidate: the fits see nothing left to fill
+        return len(past) < FILL_BATCHES and not (len(past) > 1 and all(np.isnan(p[0]).all() for p in past[-2:]))
 
     def per_stream(self, n_streams):
         return -(-FILL_ROWS // n_streams)
@@ -646,11 +646,11 @@ def _shaped_version(a, ln_l, learn, ln_psi, n_draws, props, box, seed, coords, n
 def frozen(history):
     """Freeze when MIN_SHAPED shaped versions have been evaluated, the newest one's own rows passed under
     its own density, the pooled weights have no heavy tail, and no known row would hold a large share of a
-    round of the new proposal.  A closed round (controller.refit_due) was drawn from a proposal with a heavy
-    tail, and its many rows then set the pooled tail whatever is fitted next: after one the newest version's
-    own rows decide."""
+    round of the new proposal.  The many rows of a closed round (controller.refit_due) can set the
+    pooled tail whatever is fitted next.  Once a learning version has followed such a round, its own rows decide.
+    Straight after the round the own tail is that of the closed proposal, and the pooled one is asked for."""
     last = history[-1]
-    closed = any(h.get("frozen") for h in history[:-1])
+    closed = any(h.get("frozen") for h in history[:-2]) and not history[-2].get("frozen")
     if sum(h.get("stage") == "shaped" for h in history[:-1]) < MIN_SHAPED:
         return False
     return bool(last.get("stage") == "shaped" and "k_hat_own" in last

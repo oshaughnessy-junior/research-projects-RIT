@@ -266,12 +266,21 @@ def test_one_wrong_row_does_not_switch_the_fill_off(monkeypatch):
     with pytest.raises(ValueError, match="converged"):
         inplane.plan_fill(a, y, np.full(len(a), 3.0), box, 3)
     none = (np.full((inplane.FILL_ROWS, 8), np.nan), np.full(inplane.FILL_ROWS, -np.inf))
-    assert plan.more([(b, _ridge(b))]) and not plan.more([(b, _ridge(b)), none])        # no candidate left: the end
+    assert plan.more([(b, _ridge(b))]) and plan.more([(b, _ridge(b)), none])
+    assert not plan.more([(b, _ridge(b)), none, none])                                  # no candidate left: the end
 
 
 def plan_without(plan, first, y):
     """The second batch of a plan that has not heard of the first's failures."""
     return inplane.spread(plan.a, plan.ln_l, plan.box, plan.seed + 1, inplane.FILL_ROWS)
+
+
+def test_fit_keeps_enough_rows_when_one_stands_far_above():
+    box = _box()
+    a = _fill_start(box)
+    y = _ridge(a)
+    y[0] = y.max() + 400.0
+    assert np.isfinite(inplane.LnLFit(a, y, 1)(a[:5])).all()
 
 
 def test_fill_keeps_away_from_points_that_failed(monkeypatch):
@@ -367,7 +376,11 @@ def test_frozen_needs_a_tested_shape_and_coverage():
     assert inplane.frozen(done + [ok]) and not inplane.frozen(done[1:] + [ok])
     for bad in (dict(cover=0.5), dict(k_hat_own=0.8), dict(k_hat_all=0.9), dict(beta=0.5), dict(stage="broad")):
         assert not inplane.frozen(done + [dict(ok, **bad)])
-    after = done + [dict(stage="shaped", frozen=True)]                       # a closed round: its rows set the pooled tail
+    shut = dict(stage="shaped", frozen=True)                                 # a closed round: its rows set the pooled tail
+    heavy = dict(ok, k_hat_all=0.9)
+    assert inplane.frozen(done + [shut, ok]) and not inplane.frozen(done + [shut, heavy])      # nothing new tested yet
+    assert not inplane.frozen(done + [shut, dict(stage="shaped"), shut, heavy])
+    after = done + [shut, dict(stage="shaped")]
     assert inplane.frozen(after + [dict(ok, k_hat_all=0.9)])
     for bad in (dict(cover=0.5), dict(k_hat_own=0.8), dict(beta=0.5)):
         assert not inplane.frozen(after + [dict(ok, **bad)])
@@ -396,18 +409,8 @@ def test_configuration():
             controller.configure(Box(**BOX, **kw), inplane_block="adaptive")
 
 
-def test_run_certifies_a_known_answer(tmp_path, monkeypatch):
-    """The whole controller loop on a Gaussian in x, with ln Z known; then `verify` rebuilds every fit."""
-    monkeypatch.setattr(inplane, "FILL_BATCHES", 4)
-    monkeypatch.setattr(inplane, "FILL_ROWS", 400)
-    monkeypatch.setattr(inplane, "CLOUD", 2500)
-    monkeypatch.setattr(inplane, "NETS", 1)
-    monkeypatch.setattr(inplane, "MIN_SHAPED", 1)
-    box, sd = _box(), np.array([0.02, 0.06, 0.06, 0.2, 0.15, 0.15, 0.3, 0.3])
-    path = str(tmp_path / "run")
-    controller.init(path, Box(**BOX), inplane_block="adaptive", climb_after=3, block_a_coords="mu", target_n_eff=400,
-                    lnz_tol=0.1, min_bin_n_eff=3)
-    kinds = []
+def _drive(path, fate):
+    """Tick a run to its end with `_peak` as ln L.  fate(version, whether it searches, index): (fails, has not converged)."""
     for _ in range(80):
         act = controller.tick(controller.Run(path))
         if act["action"] in ("done", "failed"):
@@ -421,11 +424,41 @@ def test_run_certifies_a_known_answer(tmp_path, monkeypatch):
                                  g[:, 4], g[:, 7], g[:, 2], g[:, 3], g[:, 5], g[:, 6]])
             with open(lease["shard"], "a") as f:
                 for (s, i), y, p in zip(keys["keys"], _peak(a), g):
-                    bad = climb and i % 2 == 0                   # half of the climb's rows fail: no reason to stop
-                    loose = climb and i % 5 == 1                 # these have not converged, and read high
+                    bad, loose = fate(keys["version"], climb, i)
                     f.write(json.dumps(dict(v=keys["version"], s=s, i=i, status="FAILED" if bad else "OK",
                                             lnL=None if bad else float(y) + 6.0 * loose, sigma=1.0 if loose else 0.01, effsamp=1e4,
                                             ntotal=1, point=p.tolist())) + "\n")
+    return act
+
+
+@pytest.mark.parametrize("fate, reason, batches", [
+    (lambda v, climb, i: (v == 3, False), "version 3: ", 2),                  # a fill whose rows all fail stops early
+    (lambda v, climb, i: (False, True), "converged evaluations are needed", 0)])
+def test_a_search_that_cannot_go_on_fails_with_a_reason(tmp_path, monkeypatch, fate, reason, batches):
+    monkeypatch.setattr(inplane, "FILL_ROWS", 400)
+    monkeypatch.setattr(inplane, "NETS", 1)
+    path = str(tmp_path / "run")
+    controller.init(path, Box(**BOX), inplane_block="adaptive", climb_after=1, block_a_coords="mu")
+    assert _drive(path, fate)["action"] == "failed"
+    head = controller.Run(path).head()
+    assert head["state"] == "FAILED" and reason in head["reason"]
+    if batches:
+        assert head["per_stream"] == batches * 100                            # of 16
+
+
+def test_run_certifies_a_known_answer(tmp_path, monkeypatch):
+    """The whole controller loop on a Gaussian in x, with ln Z known; then `verify` rebuilds every fit."""
+    monkeypatch.setattr(inplane, "FILL_BATCHES", 4)
+    monkeypatch.setattr(inplane, "FILL_ROWS", 400)
+    monkeypatch.setattr(inplane, "CLOUD", 2500)
+    monkeypatch.setattr(inplane, "NETS", 1)
+    monkeypatch.setattr(inplane, "MIN_SHAPED", 1)
+    box, sd = _box(), np.array([0.02, 0.06, 0.06, 0.2, 0.15, 0.15, 0.3, 0.3])
+    path = str(tmp_path / "run")
+    controller.init(path, Box(**BOX), inplane_block="adaptive", climb_after=3, block_a_coords="mu", target_n_eff=400,
+                    lnz_tol=0.1, min_bin_n_eff=3)
+    # of the climb's and the fill's rows half fail, which is no reason to stop, and a fifth have not converged and read high
+    act = _drive(path, lambda v, climb, i: (climb and i % 2 == 0, climb and i % 5 == 1))
     run = controller.Run(path)
     kinds = [x["kind"] for x in run.artifacts()]
     first, second = (x["proposal"] for x in run.artifacts()[3:5])
@@ -439,6 +472,8 @@ def test_run_certifies_a_known_answer(tmp_path, monkeypatch):
             assert h["fit"]["search_rows"] == sum(k for k, x in zip(got, done) if x["kind"] == "climb")
             assert h["fit"]["climb_rows_noisy"] > 0 and np.isfinite(h["fit"]["lnL_noisy"])  # but their number is on record
             assert h["fit"]["learn_rows"] == sum(k for k, x in zip(got, done) if x["kind"] != "climb") < sum(got)
+    used = lambda x: np.isfinite(x["lnl"]) & ~(x["sigma"] > 0.5)
+    assert len(second["lost"]) == sum(int((x["plan"]["ok"] & ~used(x)).sum()) for x in done[:4]) > 0      # marked as taken
     late = done[4]                                             # the recorded search is the one the lower bounds give
     n = late["prop"].per_stream(4) * 4
     for noise, same in ((late["sigma"], True), (0 * late["sigma"], False)):

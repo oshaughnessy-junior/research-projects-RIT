@@ -61,7 +61,7 @@ density. Draws are deterministic and index-addressable via exact inverse CDF (no
 
 One heavy draw can put a frozen round out of reach of its target: the proposal draws a region too
 rarely, and that row then holds a large share of the weight. With `--set max_refits=N` the run closes
-such a round and fits a new proposal on all its rows. The new version freezes by the usual rule, or
+such a round and fits a new proposal on all its rows. The new version freezes by the usual rule (with `inplane_block` "adaptive", see there), or
 learning goes on until one does. `max_learn_versions` counts every version, and a run that reaches it
 without a new freeze ends with no certificate. A round is therefore closed only if three versions are
 left; set the limit to 20 with `max_refits=2`. The next frozen round makes
@@ -119,11 +119,12 @@ small networks) only shapes a normalized density, so its errors cost efficiency.
 A proposal that misses a region reports a good n_eff, because no draw lands there. The freeze
 therefore needs three evaluated shaped versions and, besides the tail index of the pooled weights and of the newest version's own
 rows, that no known row would hold 25% of a round of `frozen_per_stream` draws under the new
-proposal. The climb's and fill's rows count in that check, except those with sigma above 0.5. After a closed round (`max_refits`)
-the pooled tail index is not asked for: the many rows of the old proposal set it whatever is fitted next. The fit adds a component at up to twelve rows that
+proposal. The climb's and fill's rows count in that check, except those with sigma above 0.5. Once a learning version
+has followed a closed round (`max_refits`), the pooled tail index is not asked for: the many rows of the closed
+round can set it whatever is fitted next. The fit adds a component at up to twelve rows that
 come near the limit.
 
-**Cost.** Use it for signals that fail without it. The two versions take 8864 rows, the fill's fits take
+**Cost.** Use it for signals that fail without it. The two versions take up to 8864 rows, the fill's fits take
 about three minutes of one core, and three shaped versions follow before a freeze.
 
 **Limits.** A region without rows is missed without any sign in the certificate. Compare ln Z between

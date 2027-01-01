@@ -679,6 +679,13 @@ def tick(run, engines=1, defer=(), busy=(), min_lease_rows=1, hold=False):
             run.set_head(**dict(head, state="FAILED", reason="%d evaluations are needed for a fit"
                                 % adapt.n_fit(run.box.a_dim)))
             return dict(action="failed")
+        if run.box.inplane_block == "adaptive" and len(hist) > cfg["climb_after"]:
+            from . import inplane
+            sure = sum(int((np.isfinite(h["lnl"]) & ~(h["sigma"] > inplane.MAX_SIGMA)).sum()) for h in hist)
+            if sure < adapt.n_fit(run.box.a_dim):
+                run.set_head(**dict(head, state="FAILED", reason="%d converged evaluations are needed for a fit of ln L, %d are"
+                                    % (adapt.n_fit(run.box.a_dim), sure)))
+                return dict(action="failed")
         kind, info = publish_next(run, hist)
         return dict(action="again", note="published version %d (%s)" % (v + 1, kind), fit=info)
     res = estimator.frozen_estimate(cfg, cur["plan"], cur["lnl"])
