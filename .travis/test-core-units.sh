@@ -171,9 +171,9 @@ CORE_UNITS=(
   # -- the lean row precompute against RIFT's own worker on real LAL modes.  CPU, no frames.
   "$C/test/ledger/test_lean_precompute.py 42 8"
   "$C/test/ledger/test_ledger_adaptive_proposals.py 17 0"
+  "$C/test/ledger/test_ledger_compare.py 6 0"
   "$C/test/ledger/test_ledger_eccentric.py 18 0"
   "$C/test/ledger/test_ledger_inplane.py 26 0"
-  "$C/test/ledger/test_ledger_compare.py 6 0"
   "$C/test/ledger/test_ledger_osg_extr_tides.py 10 0"
   "$C/test/ledger/test_ledger_ospool.py 11 0"
   # -- ledger runs (RIFT/ledger, bin/rift-run): the controller driven end to end with a
