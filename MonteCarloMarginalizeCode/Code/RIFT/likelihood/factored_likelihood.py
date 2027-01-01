@@ -2841,10 +2841,13 @@ def _cubic_Q_window_numpy(Q_block, start_indices, fractional_offsets, npts,
     npts_extrinsic = len(start_indices)
     n_lms_det = Q_block.shape[1]
     Qlms = np.zeros((npts_extrinsic, npts, n_lms_det), dtype=np.complex128)
-    tgrid = np.arange(npts)
+    stride = int(time_stride)
+    tgrid = np.arange(npts) if stride != 1 else None
     n_time = Q_block.shape[0]
     for i in range(npts_extrinsic):
-        idxs = int(start_indices[i]) + tgrid*int(time_stride)
+        start = int(start_indices[i])
+        if stride != 1:
+            idxs = start + tgrid * stride
         u = float(fractional_offsets[i])
         u2 = u*u
         u3 = u2*u
@@ -2855,10 +2858,18 @@ def _cubic_Q_window_numpy(Q_block, start_indices, fractional_offsets, npts,
             (u + 1.0) * u * (u - 1.0) / 6.0,
         )
         for offset, weight in zip((-1, 0, 1, 2), weights):
-            idxs_here = idxs + offset
-            valid = (idxs_here >= 0) & (idxs_here < n_time)
-            if np.any(valid):
-                Qlms[i, valid] += weight * Q_block[idxs_here[valid]]
+            if stride != 1:
+                idxs_here = idxs + offset
+                valid = (idxs_here >= 0) & (idxs_here < n_time)
+                if np.any(valid):
+                    Qlms[i, valid] += weight * Q_block[idxs_here[valid]]
+                continue
+            # A unit-stride window intersects the buffer in one contiguous
+            # slice. Leave the out-of-bounds samples zero and preserve tap order.
+            first = start + int(offset)
+            lo, hi = max(0, -first), min(npts, n_time - first)
+            if lo < hi:
+                Qlms[i, lo:hi] += weight * Q_block[first + lo:first + hi]
     return Qlms
 
 
@@ -2968,7 +2979,7 @@ def _sinc_Q_window_numpy(Q_block, start_indices, fractional_offsets, npts,
     npts_extrinsic = len(start_indices)
     n_lms_det = Q_block.shape[1]
     Qlms = np.zeros((npts_extrinsic, npts, n_lms_det), dtype=np.complex128)
-    tgrid = np.arange(npts)
+
     n_time = Q_block.shape[0]
     # All 2a weights for all samples in one shot -- the same call the GPU wrapper makes.  The
     # per-sample scalar wrapper costs ~0.4 s at n_extrinsic=8000 against ~7 ms vectorized; in
@@ -2984,15 +2995,17 @@ def _sinc_Q_window_numpy(Q_block, start_indices, fractional_offsets, npts,
     # (n,2a) sum); it does not.
     offsets, weight_matrix = _sinc_lanczos_weight_matrix(fractional_offsets, a)
     for i in range(npts_extrinsic):
-        idxs = int(start_indices[i]) + tgrid
+        start = int(start_indices[i])
         weights = weight_matrix[i]
         for offset, weight in zip(offsets, weights):
             if weight == 0.0:
                 continue
-            idxs_here = idxs + offset
-            valid = (idxs_here >= 0) & (idxs_here < n_time)
-            if np.any(valid):
-                Qlms[i, valid] += weight * Q_block[idxs_here[valid]]
+            # A unit-stride window intersects the buffer in one contiguous
+            # slice. Leave the out-of-bounds samples zero and preserve tap order.
+            first = start + int(offset)
+            lo, hi = max(0, -first), min(npts, n_time - first)
+            if lo < hi:
+                Qlms[i, lo:hi] += weight * Q_block[first + lo:first + hi]
     return Qlms
 
 
@@ -3151,10 +3164,17 @@ def _nearest_Q_window_numpy(Q_block, start_indices, npts, xpy=np, time_stride=1)
     npts_extrinsic = len(start_indices)
     n_lms_det = Q_block.shape[1]
     Qlms = xpy.zeros((npts_extrinsic, npts, n_lms_det), dtype=np.complex128)
-    tgrid = np.arange(npts)
+    stride = int(time_stride)
+    tgrid = np.arange(npts) if stride != 1 else None
     n_time = Q_block.shape[0]
     for i in range(npts_extrinsic):
-        idxs = int(start_indices[i]) + tgrid*int(time_stride)
+        start = int(start_indices[i])
+        if stride == 1:
+            lo, hi = max(0, -start), min(npts, n_time - start)
+            if lo < hi:
+                Qlms[i, lo:hi] = Q_block[start + lo:start + hi]
+            continue
+        idxs = start + tgrid * stride
         valid = (idxs >= 0) & (idxs < n_time)
         Qlms[i, valid] = Q_block[idxs[valid]]
     return Qlms
