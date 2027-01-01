@@ -180,14 +180,13 @@ that the run undersamples more than 300 times, measured with the runs of all oth
 
 | Event | One run with a hole of 2% or more, the other under 1%: flagged | Both under 1%: flagged | Both 2% or more: flagged |
 |---|---|---|---|
-| GW241011, SpinTaylor | 120 of 130 | 7 of 272 | 4 of 8 |
+| GW241011, SpinTaylor | 120 of 130 | 7 of 272 | 2 of 8 |
 | GW241011, MSA | 6 of 7 | 4 of 33 | no such pair |
-| Synthetic, SNR 60 | 29 of 37 | 0 of 17 | 13 of 15 |
+| Synthetic, SNR 60 | 29 of 37 | 0 of 17 | 10 of 15 |
 
 - The rates are rough: the holes come from five combinations of seed and event, and the limit was chosen on
   some of these runs.
-- Pairs with a hole between 1 and 2% are flagged about half the time or less (15 of 50, 12 of 26, 23 of 53 among
-  all pairs not in the table).
+- Pairs whose larger hole is 1 to 2% are mostly not flagged: 9 of 42, 8 of 24 and 2 of 20 are.
 - The newest design has left no hole of 2%, so the test is unproven on it.
 - Comparing ln Z at 1% false alarms finds 32%, 0% and 6% of the holes.
 
@@ -197,8 +196,10 @@ not always. So agreement speaks against a region that the search usually finds, 
 that it seldom finds. A third seed helps.
 
 **What it compares.** Settings that change the posterior or the value of ln L must be the same, or it refuses:
-prior, blocks, likelihood arguments, backend, precompute, distance grid and time quadrature. Files are compared
-by name only, but if ln Z differs by more than 6 sigma and neither run has missed mass, it refuses too. A round with fewer than 600 effective rows gives "no power". `pseudo_pipe --use-osg` refuses
+prior, blocks, likelihood arguments, backend, precompute (the lean ones count as equal), distance grid and time
+quadrature. Files are compared
+by name only, but if ln Z differs by more than 6 sigma and neither run has missed mass, it refuses too. A round with fewer than 600
+effective rows cannot accuse the other run; if the other direction is clean too, the verdict is "no power". `pseudo_pipe --use-osg` refuses
 `--set seed=`, so that route cannot make a second seed yet.
 
 **After "missed mass"** neither run is the answer alone. The pooled ln Z is the better estimate: over

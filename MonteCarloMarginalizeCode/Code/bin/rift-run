@@ -720,12 +720,12 @@ def main():
             if not opts.other:
                 raise ValueError("compare needs --other")
             out = compare.compare(opts.run_dir, opts.other)
-        except ValueError as exc:
-            print("rift-run: %s" % exc, file=sys.stderr)
+            text = json.dumps(out, indent=1)
+            if opts.out:
+                controller.write_atomic(opts.out, text + "\n")
+        except (ValueError, KeyError, OSError, SystemExit) as exc:     # status 1 says "missed mass" only
+            print("rift-run: compare: %s" % exc, file=sys.stderr)
             return 2
-        text = json.dumps(out, indent=1)
-        if opts.out:
-            controller.write_atomic(opts.out, text + "\n")
         print(text)
         return compare.status(out)
     run = controller.Run(os.path.abspath(opts.run_dir))

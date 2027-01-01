@@ -35,9 +35,10 @@ FREE = {"seed", "n_streams", "learn_per_stream", "learn_min_per_stream", "frozen
 ENGINE_FREE = {"protocol_version", "sky_proposal", "sky_components", "sky_refit", "pilot_draws", "pilot_points",
                "pilot_stages", "pilot_resample", "cupy_tile", "target_sigma", "target_min_draws", "target_depth",
                "target_unreferenced", "extrinsic_draws", "extrinsic_method", "integrator", "fused_rows",
-               "angle_proposal", "xla_gpu_autotune_level"}
+               "angle_proposal", "xla_gpu_autotune_level", "bandlimited_prune_nats"}
+SAME_PRECOMPUTE = (None, "lean", "lean-gpu")                  # equal to roundoff (test_lean_precompute.py)
 ENGINE_PATHS = {"cwd", "command", "resident_command", "cleanup", "ile_args"}
-ARGS_FREE = ("--seed", "--manual-logarithm-offset")           # the offset is added back to ln L
+ARGS_FREE = ("--seed", "--n-chunk", "--manual-logarithm-offset")      # the offset is added back to ln L
 
 
 def _ile_args(engine):
@@ -90,8 +91,10 @@ def differences(a, b):
         no.append("the engine's command")
     e = sorted(k for k in set(a["engine"]) | set(b["engine"])
                if k not in ENGINE_PATHS and a["engine"].get(k) != b["engine"].get(k))
-    no += ["engine %s: %s and %s" % (k, a["engine"].get(k), b["engine"].get(k)) for k in e if k not in ENGINE_FREE]
-    return no, [k for k in e if k in ENGINE_FREE]
+    free = ENGINE_FREE | ({"precompute"} if {a["engine"].get("precompute"), b["engine"].get("precompute")} <= set(SAME_PRECOMPUTE)
+                          else set())
+    no += ["engine %s: %s and %s" % (k, a["engine"].get(k), b["engine"].get(k)) for k in e if k not in free]
+    return no, [k for k in e if k in free]
 
 
 def missed(by, seen):
@@ -103,8 +106,8 @@ def missed(by, seen):
         hit = seen["ln_pl"] - ln_z - by["prop"].ln_q(seen["a"]) > np.log(RATIO)
     mass = float(w[hit].sum())
     error = float(np.sqrt(np.sum(w ** 2 * (hit - mass) ** 2)))
-    # with no such row the error is 0; n_eff rows that all miss a region leave it up to 3 / n_eff at 95%
-    out = dict(mass=mass, error=error, rows=int(hit.sum()), at_most=float(min(1.0, max(mass + 2.0 * error, 3.0 * np.sum(w ** 2)))))
+    # 3 / n_eff: what a region may hold at 95% when none of n_eff rows lies in it, where the error is 0
+    out = dict(mass=mass, error=error, rows=int(hit.sum()), at_most=float(min(1.0, mass + 2.0 * error + 3.0 * np.sum(w ** 2))))
     if mass > 0:
         out["where"] = {c: float(w[hit] @ seen["a"][hit, k] / mass) for k, c in enumerate(seen["box"].a_columns)}
     return out
@@ -141,16 +144,18 @@ def compare(path_a, path_b):
     out["pooled"] = pooled(a, b)
     out["reading"] = (
         "`missed` of a run estimates, from the other run's rows, the posterior mass where this one undersamples by more "
-        "than `ratio`; `at_most` allows for the number of those rows.  `verdict` is missed mass when an estimate is above "
-        "`limit`, and no power when a round has fewer than %d effective rows.  Two runs that both miss a region agree, "
+        "than `ratio`; `at_most` allows for the number of those rows.  `verdict` is missed mass when such an estimate from "
+        "at least %d effective rows is above `limit`, and no power when none is but a round has fewer.  Two runs that both miss a region agree, "
         "so agreement says nothing of a region that the search seldom finds, or of an error that both runs share."
         % MIN_N_EFF)
-    if min(e["n_eff"] for e in each) < MIN_N_EFF:
-        out["verdict"] = "no power"
+    enough = [e["n_eff"] >= MIN_N_EFF for e in each]
+    if any(ok and r["missed"]["mass"] > LIMIT for ok, r in zip(enough[::-1], out["runs"])):         # the other run's rows tell
+        out["verdict"] = "missed mass"
     else:
-        out["verdict"] = "missed mass" if max(r["missed"]["mass"] for r in out["runs"]) > LIMIT else "agree"
+        out["verdict"] = "agree" if all(enough) else "no power"
     if out["verdict"] == "agree" and abs(out["lnZ_gap_sigma"]) > MAX_GAP:
-        out["not_comparable"] = ["ln Z differs by %.1f sigma and neither run has missed mass: the likelihoods or the data differ"
+        out["not_comparable"] = ["ln Z differs by %.1f sigma and neither run has missed mass: the likelihoods or "
+                                 "the data differ, or a run undersamples a region by less than `ratio`"
                                  % out["lnZ_gap_sigma"]]
         out["verdict"] = "not comparable"
     return out

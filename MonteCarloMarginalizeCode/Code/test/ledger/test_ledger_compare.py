@@ -52,7 +52,7 @@ def test_two_good_runs_agree_and_keep_their_files(clean_run, other_run, tmp_path
     for r, path in zip(out["runs"], (clean_run, other_run)):
         cert = json.load(open(os.path.join(path, "certificate.json")))["estimate"]
         assert np.isclose(r["lnZ"], cert["lnZ"], atol=1e-9) and np.isclose(r["n_eff"], cert["n_eff"], rtol=1e-9)
-        assert r["missed"]["mass"] < compare.LIMIT and r["missed"]["at_most"] >= 2.9 / out["runs"][0]["n_eff"] > 0
+        assert r["missed"]["mass"] < compare.LIMIT and r["missed"]["at_most"] > 2.9 / max(n_eff)
     assert out["pooled"]["n_eff"] > 1.5 * min(n_eff)
     assert abs(out["pooled"]["lnZ"]) < 4 * out["pooled"]["lnZ_err"]                       # ln Z is 0 here
     monkeypatch.setattr(compare, "MIN_N_EFF", 100.0)
@@ -99,7 +99,11 @@ def test_a_region_that_one_run_avoids_is_named(clean_run, other_run, monkeypatch
     assert abs(hole["mass"] - share) < 0.1 and hole["where"]["delta"] > edge and hole["error"] < 0.1
     assert out["runs"][1]["missed"]["mass"] < compare.LIMIT
     assert out["verdict"] == "missed mass" and compare.status(out) == 1
-    monkeypatch.setattr(compare, "MIN_N_EFF", 1e9)
+    sizes = {r["path"]: r["n_eff"] for r in out["runs"]}                # one direction needs only the other run's rows
+    seen_n = sizes[os.path.abspath(other_run)]
+    monkeypatch.setattr(compare, "MIN_N_EFF", seen_n)
+    assert compare.compare(a, b)["verdict"] == "missed mass"
+    monkeypatch.setattr(compare, "MIN_N_EFF", seen_n + 1)
     assert compare.compare(a, b)["verdict"] == "no power"
 
 
@@ -122,6 +126,7 @@ def test_runs_that_do_not_share_a_posterior_are_refused(clean_run, other_run, tm
     second = dict(gpu, ile_args=same, cwd="/b", command="x /b/run")
     assert compare.differences(first, dict(b, engine=second)) == ([], [])
     assert compare.differences(first, dict(b, engine=dict(second, cupy_tile=77))) == ([], ["cupy_tile"])
+    assert compare.differences(first, dict(b, engine=dict(second, precompute="lean-gpu"))) == ([], ["precompute"])
     for key in ("precompute", "time_quadrature", "backend"):
         assert compare.differences(first, dict(b, engine=dict(second, **{key: "other"})))[0][0].startswith("engine " + key)
     for bad in (same[:6] + ["IMRPhenomXP"] + same[7:], same[:3] + ["H1=/b/other.xml.gz"] + same[4:]):
@@ -132,6 +137,10 @@ def test_runs_that_do_not_share_a_posterior_are_refused(clean_run, other_run, tm
     got = _cli(part, other_run)
     assert got.returncode == 2 and "the run is not over" in got.stderr
     assert _cli(str(tmp_path / "none"), other_run).returncode == 2
+    assert _cli(clean_run, other_run, "--out", str(tmp_path / "none" / "x.json")).returncode == 2
+    with open(os.path.join(part, "config.json"), "a") as f:                     # a damaged run: SystemExit from Run
+        f.write(" ")
+    assert _cli(part, other_run).returncode == 2
     monkeypatch.setattr(controller, "off_noloop", lambda head: True)
     with pytest.raises(ValueError, match="NoLoop"):
         compare.load(clean_run)
