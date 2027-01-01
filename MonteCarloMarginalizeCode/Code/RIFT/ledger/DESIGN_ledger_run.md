@@ -119,7 +119,8 @@ small networks) only shapes a normalized density, so its errors cost efficiency.
 A proposal that misses a region reports a good n_eff, because no draw lands there. The freeze
 therefore needs three evaluated shaped versions and, besides the tail index of the pooled weights and of the newest version's own
 rows, that no known row would hold 25% of a round of `frozen_per_stream` draws under the new
-proposal. The climb's and fill's rows count in that check, except those with sigma above 0.5. The fit adds a component at up to twelve rows that
+proposal. The climb's and fill's rows count in that check, except those with sigma above 0.5. After a closed round (`max_refits`)
+the pooled tail index is not asked for: the many rows of the old proposal set it whatever is fitted next. The fit adds a component at up to twelve rows that
 come near the limit.
 
 **Cost.** Use it for signals that fail without it. The two versions take 8864 rows, the fill's fits take

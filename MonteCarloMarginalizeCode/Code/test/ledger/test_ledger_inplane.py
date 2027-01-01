@@ -367,6 +367,10 @@ def test_frozen_needs_a_tested_shape_and_coverage():
     assert inplane.frozen(done + [ok]) and not inplane.frozen(done[1:] + [ok])
     for bad in (dict(cover=0.5), dict(k_hat_own=0.8), dict(k_hat_all=0.9), dict(beta=0.5), dict(stage="broad")):
         assert not inplane.frozen(done + [dict(ok, **bad)])
+    after = done + [dict(stage="shaped", frozen=True)]                       # a closed round: its rows set the pooled tail
+    assert inplane.frozen(after + [dict(ok, k_hat_all=0.9)])
+    for bad in (dict(cover=0.5), dict(k_hat_own=0.8), dict(beta=0.5)):
+        assert not inplane.frozen(after + [dict(ok, **bad)])
     untested = dict(ok)
     del untested["k_hat_own"]
     assert not inplane.frozen(done + [untested])

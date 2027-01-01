@@ -646,10 +646,13 @@ def _shaped_version(a, ln_l, learn, ln_psi, n_draws, props, box, seed, coords, n
 def frozen(history):
     """Freeze when MIN_SHAPED shaped versions have been evaluated, the newest one's own rows passed under
     its own density, the pooled weights have no heavy tail, and no known row would hold a large share of a
-    round of the new proposal."""
+    round of the new proposal.  A closed round (controller.refit_due) was drawn from a proposal with a heavy
+    tail, and its many rows then set the pooled tail whatever is fitted next: after one the newest version's
+    own rows decide."""
     last = history[-1]
+    closed = any(h.get("frozen") for h in history[:-1])
     if sum(h.get("stage") == "shaped" for h in history[:-1]) < MIN_SHAPED:
         return False
     return bool(last.get("stage") == "shaped" and "k_hat_own" in last
-                and last["k_hat_own"] < adapt.K_FREEZE and last["k_hat_all"] < adapt.K_FREEZE
+                and last["k_hat_own"] < adapt.K_FREEZE and (closed or last["k_hat_all"] < adapt.K_FREEZE)
                 and last["beta"] == 1.0 and last["cover"] < COVER_MAX)
