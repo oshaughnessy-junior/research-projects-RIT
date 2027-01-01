@@ -122,8 +122,8 @@ def test_runs_that_do_not_share_a_posterior_are_refused(clean_run, other_run, tm
             "--manual-logarithm-offset=600"]
     from RIFT.ledger.backends import engine_settings
     gpu = dict(engine_settings("cupy-noloop-2dsky", environ={}), backend="cupy-noloop-2dsky", protocol_version=1)
-    first = dict(a, engine=dict(gpu, ile_args=args, cwd="/a", command="x /a/run"))
-    second = dict(gpu, ile_args=same, cwd="/b", command="x /b/run")
+    first = dict(a, engine=dict(gpu, ile_args=args, cwd="/a", command="x /a/run", resident_command="y /a/run"))
+    second = dict(gpu, ile_args=same, cwd="/b", command="x /b/run", resident_command="y /b/run")
     assert compare.differences(first, dict(b, engine=second)) == ([], [])
     assert compare.differences(first, dict(b, engine=dict(second, cupy_tile=77))) == ([], ["cupy_tile"])
     assert compare.differences(first, dict(b, engine=dict(second, precompute="lean-gpu"))) == ([], ["precompute"])
@@ -131,6 +131,12 @@ def test_runs_that_do_not_share_a_posterior_are_refused(clean_run, other_run, tm
         assert compare.differences(first, dict(b, engine=dict(second, **{key: "other"})))[0][0].startswith("engine " + key)
     for bad in (same[:6] + ["IMRPhenomXP"] + same[7:], same[:3] + ["H1=/b/other.xml.gz"] + same[4:]):
         assert "ile_args" in compare.differences(first, dict(b, engine=dict(second, ile_args=bad)))[0][0]
+    def stock(exe, run, tokens):                        # an engine.json as rift-run writes it without a resident backend
+        return dict(ile_args=tokens, cwd=run, command=" ".join(
+            ["py", "-m", "RIFT.ledger.engine", "--lease-keys", "{keys}", "--", exe] + tokens + ["--output-file=%s/{base}" % run]))
+    one = dict(a, engine=stock("/v1/ile", "/a", args))
+    assert compare.differences(one, dict(b, engine=stock("/v1/ile", "/b", same))) == ([], [])
+    assert compare.differences(one, dict(b, engine=stock("/v2/ile", "/b", same)))[0] == ["the ILE executable (command)"]
     part = str(tmp_path / "part")
     shutil.copytree(clean_run, part)
     os.remove(os.path.join(part, "certificate.json"))

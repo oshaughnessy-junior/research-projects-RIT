@@ -14,6 +14,7 @@ speaks against regions that the search usually finds, and says nothing of one th
 """
 import json
 import os
+import shlex
 
 import numpy as np
 from scipy.special import logsumexp
@@ -53,6 +54,15 @@ def _ile_args(engine):
     return out
 
 
+def _program(engine):
+    """Of a run without a resident backend: the interpreter, the wrapper and the ILE executable, by full path, as given
+    in its command up to the ILE arguments.  None for a resident run, whose likelihood is named by its settings."""
+    if engine.get("resident_command") or not engine.get("ile_args"):
+        return None
+    words = shlex.split(engine.get("command") or "")
+    return words[:words.index("--") + 2] if "--" in words else words
+
+
 def load(path):
     """A run's frozen round: points, ln p L (with the run's offset), draws, density and settings."""
     if not os.path.exists(os.path.join(path, "config.json")):
@@ -87,6 +97,8 @@ def differences(a, b):
         no.append("the same seed, %d" % a["cfg"]["seed"])
     if _ile_args(a["engine"]) != _ile_args(b["engine"]):
         no.append("the likelihood's arguments (ile_args)")
+    if _program(a["engine"]) != _program(b["engine"]):
+        no.append("the ILE executable (command)")
     if not (a["engine"].get("ile_args") or b["engine"].get("ile_args")) and a["engine"].get("command") != b["engine"].get("command"):
         no.append("the engine's command")
     e = sorted(k for k in set(a["engine"]) | set(b["engine"])
