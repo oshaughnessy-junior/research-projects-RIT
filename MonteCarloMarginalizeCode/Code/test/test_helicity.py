@@ -3,10 +3,52 @@ import lal
 import lalsimulation as ls
 import numpy as np
 import pytest
+from types import SimpleNamespace
 
 from RIFT import lalsimutils as lsu
 from RIFT.likelihood import factored_likelihood as fl
 from RIFT.likelihood import helicity
+
+
+def test_window_shift_matches_ordinary_precompute(monkeypatch):
+    """The projected Q uses detector arrival time, not an absolute epoch ratio."""
+    monkeypatch.setattr(
+        helicity.fl, "ComputeArrivalTimeAtDetector",
+        lambda det, phi, theta, event_time: event_time + 3.0)
+    params = SimpleNamespace(phi=.2, theta=.4, deltaT=.25)
+    data = SimpleNamespace(epoch=100.0)
+    mode = SimpleNamespace(epoch=90.0)
+    assert helicity._window_shift(100.0, 2.0, params, data, "H1", mode) == 364
+
+
+def test_precompute_uses_waveform_epoch_not_rholm_epoch(monkeypatch):
+    """The overlap wrapper must derive rho_epoch from the projected waveform."""
+    calls = []
+    waveform = SimpleNamespace(data=SimpleNamespace(length=16), epoch=90.0,
+                               f0=0., deltaF=.25, sampleUnits=None, name="h")
+    rholm = SimpleNamespace(data=SimpleNamespace(length=16), epoch=10.0)
+    data = SimpleNamespace(epoch=100.0, deltaF=.25)
+    params = SimpleNamespace(fmin=20., deltaF=.25, deltaT=.25,
+                             phi=.2, theta=.4)
+    params.copy = lambda: SimpleNamespace(fmin=params.fmin, deltaF=params.deltaF,
+                                          deltaT=params.deltaT, phi=params.phi,
+                                          theta=params.theta)
+    monkeypatch.setattr(helicity, "_project", lambda bank, sign: bank)
+    monkeypatch.setattr(helicity.fl, "ComputeArrivalTimeAtDetector",
+                        lambda det, phi, theta, event_time: event_time + 3.0)
+    monkeypatch.setattr(helicity.fl, "ComputeModeCrossTermIP",
+                        lambda *args, **kwargs: {((2, 2), (2, 2)): 1.})
+    def fake_q(*args, **kwargs):
+        calls.append((args[-2], args[-1]))
+        return {(2, 2): rholm}
+    monkeypatch.setattr(helicity.fl, "ComputeModeIPTimeSeries", fake_q)
+    def fake_full(*args, **kwargs):
+        kwargs["hlm_transform"]({(2, 2): waveform}, {(2, 2): waveform}, params)
+        return (None, {((2, 2), (2, 2)): 1.},
+                {((2, 2), (2, 2)): 1.}, {"H1": {(2, 2): rholm}}, None, None)
+    monkeypatch.setattr(helicity.fl, "PrecomputeLikelihoodTerms", fake_full)
+    helicity.precompute(100., 2., params, {"H1": data}, {"H1": object()}, 2, 800.)
+    assert calls == [(364, 16), (364, 16)]
 
 
 def test_frequency_sign_and_conjugate():
@@ -115,3 +157,13 @@ def test_signed_power_against_lal_polarizations():
             # The direct sequence and conditioned FD modes use different tapers.
             np.testing.assert_allclose((y.conj() @ u["H1"] @ y).real,
                                        2*p.deltaF * np.sum(weights*power), rtol=.01, atol=0.)
+
+
+def test_precompute_rejects_unvalidated_engine_routes():
+    """Unsupported resident/TD and custom-IP routes fail before any engine work."""
+    params = SimpleNamespace(fmin=20., deltaF=.25, deltaT=.25)
+    params.copy = lambda: params
+    for name in ("IP_factory", "td_gs_contexts"):
+        with pytest.raises(ValueError, match=name):
+            helicity.precompute(
+                100., 2., params, {}, {}, 2, 800., **{name: object()})
