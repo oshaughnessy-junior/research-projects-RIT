@@ -501,7 +501,7 @@ passed rows of GW200220_061928 (4 s, 20 Hz) that were off by up to 1.14 nat
 pass all three, and none is off by more than 0.1 nat. 28 are off by more than 0.05 nat. 26 of those are among
 the 184 pairs whose reference is at least three times heavier than the row, 25 on GW200224 (SNR 20), where a
 reference of 349 solar masses moved its rows by +0.08 nat. The third limit costs 2 in 13854 rows of a best-row
-reference (`leakfix` beside it). The aligned-spin `heterodyne` route has no leakage limit.
+reference (`leakfix` beside it).
 
 Limits of heterodyne-modes:
 
