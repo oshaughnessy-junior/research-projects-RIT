@@ -425,10 +425,12 @@ jobs:
     # the same counts as serial.  One test there took 201 s, so it sets the floor.
     # Raised from 20 min in 2026-12: 2274 cases take 14 to 20 min by runner speed, and 6 of
     # the last 25 runs were cancelled at the old limit.
+    # Raised from 30 min in 2027-01: about 2700 cases take 19 to 29 min, and three runs of PR #663
+    # were cancelled at 30 min with no failure, the two with progress lines at 90% or more.
     # NOTE FOR ANYONE ADDING A SUBPROCESS TEST: keep its subprocess `timeout=` BELOW this cap.
-    # A timeout above 1800 s can never fire -- the job is cancelled first, and you get no test
+    # A timeout above 2700 s can never fire -- the job is cancelled first, and you get no test
     # diagnostic at all.
-    timeout-minutes: 30
+    timeout-minutes: 45
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-python@v5
