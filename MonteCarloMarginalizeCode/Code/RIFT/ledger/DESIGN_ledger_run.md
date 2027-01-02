@@ -127,8 +127,8 @@ come near the limit.
 **Cost.** Use it for signals that fail without it. The two versions take up to 8864 rows, the fill's fits take
 about three minutes of one core, and three shaped versions follow before a freeze.
 
-**Limits.** A region without rows is missed without any sign in the certificate. Compare ln Z between
-seeds. In a test with two separate peaks, made with the long climb that the fill replaced, the second was found in every run when it held 8% or 34% of
+**Limits.** A region without rows is missed without any sign in the certificate. Run two seeds and
+`rift-run compare` them (below). In a test with two separate peaks, made with the long climb that the fill replaced, the second was found in every run when it held 8% or 34% of
 the posterior, and in about half when it held 1%. A single tail draw can still fail a round;
 `--set max_refits=2 --set max_learn_versions=20` lets the run start a new
 one that has learned from it (above), and `rift-run final --refit-from` does so afterwards. `freeze_check` has no
@@ -163,6 +163,47 @@ the largest weights. Read a certificate as ln Z within [-2 err, +2 err + 3 `lnZ_
 of its value; in simulation that interval missed the truth in at most 4% of certified
 rounds for tail indices up to 0.6, and in about 5% at 0.65. `lnZ_tail` is reported and is not a check: in simulation, stopping on it selected the
 rounds without a heavy draw and made the certified ln Z worse.
+
+### Two seeds against each other: `rift-run compare`
+
+`rift-run compare --run-dir A --other B` weighs the frozen rows of each run under the other's proposal. Where
+p L / (Z q) of a row exceeds 300, the other run undersamples that place 300 times. The weight of such
+rows estimates the posterior it has missed; above 1.5% the verdict is "missed mass". The command also gives
+ln Z from both rounds as draws of their mixture. It evaluates no likelihood and changes neither run.
+
+**Why a certificate is not enough.** Of 17 runs with at least 2% of the posterior in such a region, the 10
+certified ones had drawn no row there. The other 7 had drawn one or two, and those rows failed their checks.
+
+**Measured** on pairs of runs with different seeds, old and new designs: GW241011 in two precession
+versions and a synthetic event. A pair counts as flagged if either run is. A "hole" is posterior mass
+that the run undersamples more than 300 times, measured with the runs of all other seeds.
+
+| Event | One run with a hole of 2% or more, the other under 1%: flagged | Both under 1%: flagged | Both 2% or more: flagged |
+|---|---|---|---|
+| GW241011, SpinTaylor | 120 of 130 | 7 of 272 | 2 of 8 |
+| GW241011, MSA | 6 of 7 | 4 of 33 | no such pair |
+| Synthetic, SNR 60 | 29 of 37 | 0 of 17 | 10 of 15 |
+
+- The rates are rough: the holes come from five combinations of seed and event, and the limit was chosen on
+  some of these runs.
+- Pairs whose larger hole is 1 to 2% are mostly not flagged: 9 of 42, 8 of 24 and 2 of 20 are.
+- The newest design has left no hole of 2%, so the test is unproven on it.
+- Comparing ln Z at 1% false alarms finds 32%, 0% and 6% of the holes.
+
+**What agreement means.** If a run finds a region with probability f, both miss it with probability
+(1 - f)^2, and two runs that miss the same region agree. A sound partner flags a hole in 78 to 92% of pairs,
+not always. So agreement speaks against a region that the search usually finds, and says nothing of one
+that it seldom finds. A third seed helps.
+
+**What it compares.** Settings that change the posterior or the value of ln L must be the same, or it refuses:
+prior, blocks, likelihood arguments, backend, precompute (the lean ones count as equal), distance grid and time
+quadrature. Files are compared
+by name only, but if ln Z differs by more than 6 sigma and neither run has missed mass, it refuses too. A round with fewer than 600
+effective rows cannot accuse the other run; if the other direction is clean too, the verdict is "no power". `pseudo_pipe --use-osg` refuses
+`--set seed=`, so that route cannot make a second seed yet.
+
+**After "missed mass"** neither run is the answer alone. The pooled ln Z is the better estimate: over
+such GW241011 pairs its rms error was 0.026, against 0.061 for one run.
 
 ## Run directory
 
