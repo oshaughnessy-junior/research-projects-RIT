@@ -41,19 +41,24 @@ import numpy as np
 
 from . import adapt, estimator, extrinsic
 from .proposal import PriorProposal, draw_plan, proposal_from_json
-from .space import A_COLUMNS, GRID_COLUMNS, PARAMS, Box, from_grid
+from .space import A_COLUMNS, GRID_COLUMNS, PARAMS, Box, from_grid, turn_grid
 
 DEFAULTS = dict(seed=20261119, n_streams=4, learn_per_stream=375, learn_min_per_stream=0, frozen_per_stream=375,
                 max_learn_versions=12, target_n_eff=1000.0, lnz_tol=0.05, k_max=0.7, chi2_max=11.3,
                 max_frozen_per_stream=2000, min_extension=64, extension_margin=1.1, extension_factor=1.5,
                 lnl_offset=0.0, n_max_samples=400000, max_failed_fraction=0.002, max_failed_fraction_learn=0.2,
                 freeze_check="psi", block_a_coords="mc", tidal_block="prior", eccentric_block="prior",
-                min_bin_n_eff=10.0, extrinsic_required=False, inplane_block="prior", climb_after=4, max_refits=0)
+                min_bin_n_eff=10.0, extrinsic_required=False, inplane_block="prior", climb_after=4, max_refits=0,
+                inplane_freeze="pooled")
 # freeze_check: "psi" freezes on the tail index of p Lhat / psi over every learning row (adapt.frozen).
 # "own" also requires the newest learning version's own rows to pass against that version's density,
 # an out-of-sample test of the proposal the fits have converged to.  A run made before the setting
 # existed reads as "psi".
 FREEZE_CHECKS = ("psi", "own")
+# inplane_freeze, of a run that learns the in-plane spins: "pooled" also asks for the tail index of the pooled weights;
+# "own-twice" freezes without it when two versions in a row pass on their own rows (inplane.frozen).  A run made before
+# the setting existed reads as "pooled".
+INPLANE_FREEZES = ("pooled", "own-twice")
 # block_a_coords: the coordinates the block-A mixture is fitted and drawn in, "mc" (mc, delta, s1z,
 # s2z) or "mu" (mu1, delta, mu2, s2z: ledger.mu_coords, for low-mass binaries).  A run made before
 # the setting existed reads as "mc".
@@ -66,7 +71,9 @@ BLOCK_A_COORDS = ("mc", "mu")
 # eccentric prior in which eccentricity varies.  A run made before the setting existed reads as "prior".
 # inplane_block: "prior" draws the in-plane spins from the prior; "adaptive" learns them with the rest, for loud
 # precessing signals: after `climb_after` learning versions two versions search ln L, and later
-# versions are shaped by a fit of ln L (inplane.py).  A run made before the setting existed reads as "prior".
+# versions are shaped by a fit of ln L (inplane.py).  "adaptive-azimuth" does the same for an engine that averages its
+# rows over the common azimuth of the in-plane spins (joint_azimuth), which then is no coordinate of the proposal.
+# A run made before the setting existed reads as "prior".
 # max_refits: how many times a run may close a frozen round that cannot pass, learn from all its rows, and
 # start another with new draws once a version freezes again (refit_due).  Only the last round enters the
 # estimate; the certificate lists the others in `abandoned`.  A run made before the setting existed reads 0.
@@ -186,6 +193,8 @@ def configure(box, grid_header=None, **overrides):
     cfg.update({k: _coerce_cfg(DEFAULTS[k], v) for k, v in overrides.items()})
     if cfg["freeze_check"] not in FREEZE_CHECKS:
         raise ValueError("freeze_check must be one of %s, got %r" % (FREEZE_CHECKS, cfg["freeze_check"]))
+    if cfg["inplane_freeze"] not in INPLANE_FREEZES:
+        raise ValueError("inplane_freeze must be one of %s, got %r" % (INPLANE_FREEZES, cfg["inplane_freeze"]))
     if cfg["block_a_coords"] not in BLOCK_A_COORDS:
         raise ValueError("block_a_coords must be one of %s, got %r" % (BLOCK_A_COORDS, cfg["block_a_coords"]))
     if cfg["min_extension"] < 1:
@@ -195,13 +204,17 @@ def configure(box, grid_header=None, **overrides):
     full_box = Box.from_json(box.to_json(), tidal_block=cfg["tidal_block"],
                              eccentric_block=cfg["eccentric_block"],
                              inplane_block=cfg["inplane_block"])     # raises where the setting does not fit the prior
-    if cfg["inplane_block"] == "adaptive" and not 1 <= cfg["climb_after"] <= cfg["max_learn_versions"] - 6:
+    if full_box.learns_inplane and not 1 <= cfg["climb_after"] <= cfg["max_learn_versions"] - 6:
         raise ValueError("climb_after must be at least 1 and leave six of the %d learning versions, got %r"
                          % (cfg["max_learn_versions"], cfg["climb_after"]))
-    if (cfg["inplane_block"] == "adaptive" and cfg["max_refits"] > 0
+    if (full_box.learns_inplane and cfg["max_refits"] > 0
             and cfg["climb_after"] + 6 + REFIT_ROOM > cfg["max_learn_versions"]):
         raise ValueError("max_refits needs max_learn_versions of at least %d with climb_after=%d, got %d"
                          % (cfg["climb_after"] + 6 + REFIT_ROOM, cfg["climb_after"], cfg["max_learn_versions"]))
+    if cfg["inplane_freeze"] != "pooled" and not full_box.learns_inplane:
+        raise ValueError("inplane_freeze needs an inplane_block that is learned")
+    if full_box.no_azimuth and cfg["extrinsic_required"]:
+        raise ValueError("inplane_block 'adaptive-azimuth' keeps no extrinsic draws, so extrinsic_required cannot be met")
     learn_min = cfg["learn_min_per_stream"]
     if learn_min < 0:
         raise ValueError("learn_min_per_stream must be >= 0, got %r" % (learn_min,))
@@ -405,7 +418,8 @@ class Run:
     def lnl(self, rows, version, pl):
         """ln L minus the offset, aligned with a plan: nan where missing, -inf where failed.
         A row with status OK must carry the point it evaluated, and that point must be
-        its key's: masses to 1e-9 relative, spins to 1e-9."""
+        its key's: masses to 1e-9 relative, spins to 1e-9.  It must also say that it was averaged over the azimuth
+        of the in-plane spins exactly where the run's block leaves that azimuth out."""
         out = np.full(len(pl["ok"]), np.nan)
         for j in np.flatnonzero(pl["ok"]):
             r = rows.get((version, int(pl["stream"][j]), int(pl["index"][j])))
@@ -423,6 +437,12 @@ class Run:
                 bad_pt = bool(np.any(np.abs(pt[8:] - g[8:]) > 1e-9 + 1e-9 * np.abs(g[8:])))
             if bad_pt:
                 raise SystemExit("row %s does not carry its key's point %s" % (r, list(g)))
+            if self.box.no_azimuth != ("azimuth" in r):
+                raise SystemExit("row %s %s averaged over the common azimuth of the in-plane spins, and inplane_block is %r: "
+                                 "the engine and the run do not belong together" % (
+                                     r, "was" if "azimuth" in r else "was not", self.box.inplane_block))
+            if self.box.no_azimuth and not np.allclose(turn_grid(g, r["azimuth"])[0, (2, 3, 5, 6)], r["turned"], rtol=0, atol=1e-9):
+                raise SystemExit("row %s: its turned spins are not its point's at that azimuth" % (r,))
             out[j] = val
         return out
 
@@ -486,7 +506,7 @@ def load_history(run, arts, rows, head=None):
             run.write_plan(a["version"], 0, prop.per_stream(run.cfg["n_streams"]), prop.rows(run.cfg["n_streams"], []))
         pl = run.plan(a["version"], prop if grow else None, head["per_stream"] if grow else None)
         hist.append(dict(prop=prop, plan=pl, lnl=run.lnl(rows, a["version"], pl), kind=a["kind"], fit=a["fit"]))
-        if run.box.inplane_block == "adaptive":
+        if run.box.learns_inplane:
             hist[-1]["sigma"] = run.sigma(rows, a["version"], pl)
     return hist
 
@@ -500,7 +520,7 @@ def fit_next(run, hist):
     order, which is by position except for keys deferred after an engine death; and draws outside
     the support in a range no lease reached are still counted.  Both shift the counts slightly
     when the source has missing rows."""
-    if run.box.inplane_block == "adaptive":
+    if run.box.learns_inplane:
         return fit_inplane(run, hist)
     adapt_ecc = run.box.eccentric_block == "adaptive"
     a, ln_pl, seen, ecc = [], [], [], []
@@ -531,7 +551,7 @@ def fit_next(run, hist):
 
 
 def fit_inplane(run, hist):
-    """fit_next with inplane_block "adaptive": a climb and a fill after `climb_after` versions, before them a
+    """fit_next where the in-plane spins are learned: a climb and a fill after `climb_after` versions, before them a
     broad version, after them a shaped one (inplane.py).  Only versions that are draws enter psi and the weights."""
     from . import inplane
     box, cfg, seed = run.box, run.cfg, run.cfg["seed"] + 1000 * len(hist)
@@ -577,9 +597,9 @@ def fit_inplane(run, hist):
 
 
 def is_frozen(run, history):
-    if run.box.inplane_block == "adaptive":
+    if run.box.learns_inplane:
         from . import inplane
-        return inplane.frozen(history)
+        return inplane.frozen(history, run.cfg.get("inplane_freeze", "pooled"))
     return adapt.frozen(history)
 
 
@@ -679,7 +699,7 @@ def tick(run, engines=1, defer=(), busy=(), min_lease_rows=1, hold=False):
             run.set_head(**dict(head, state="FAILED", reason="%d evaluations are needed for a fit"
                                 % adapt.n_fit(run.box.a_dim)))
             return dict(action="failed")
-        if run.box.inplane_block == "adaptive" and len(hist) > cfg["climb_after"]:
+        if run.box.learns_inplane and len(hist) > cfg["climb_after"]:
             from . import inplane
             sure = sum(int((np.isfinite(h["lnl"]) & ~(h["sigma"] > inplane.MAX_SIGMA)).sum()) for h in hist)
             if sure < adapt.n_fit(run.box.a_dim):
@@ -889,6 +909,10 @@ def make_final(parent, child, target_n_eff, overrides=None, engine_update=None, 
                              "with --refit-from %s" % (parent, parent))
     if os.path.exists(os.path.join(child, "config.json")):
         raise FileExistsError("config.json exists in %s" % child)
+    if prun.box.no_azimuth:
+        raise SystemExit("rift-run final: %s averages its rows over the common azimuth of the in-plane spins "
+                         "(inplane_block 'adaptive-azimuth'), and its engine keeps no extrinsic draws.  A final stage could "
+                         "not write its extrinsic posterior" % parent)
     cfg = dict(prun.cfg)
     cfg.pop("refit_of", None)                        # a stage made from this one refits only if asked
     if "max_refits" in cfg:
@@ -1016,6 +1040,9 @@ def certificate(run, hist, rows, stat):
                     lnZ_gap_sigma=float((new["lnZ"] - old["estimate"]["lnZ"])
                                         / np.hypot(new["lnZ_err"], old["estimate"]["lnZ_err"])),
                     **{k: old["estimate"][k] for k in ("lnZ", "lnZ_err", "n_eff", "k_hat")}))
+    if run.box.no_azimuth:
+        res["joint_azimuth"] = azimuth_record(cur, _rows_of(rows, v, cur["plan"], np.flatnonzero(
+            cur["plan"]["ok"] & np.isfinite(cur["lnl"]))))
     tables = product_tables(run, cur, rows, v, res)
     # A final stage promises the joint extrinsic posterior: without that table it is not certified.
     res["certified"] = bool(res["stop"] and (not cfg.get("extrinsic_required") or extrinsic.EXTRINSIC_TABLE in tables))
@@ -1026,10 +1053,36 @@ def _rows_of(rows, version, pl, sel):
     return [rows[(version, int(pl["stream"][j]), int(pl["index"][j]))] for j in sel]
 
 
+AZIMUTH_TABLE_LINE = ("# lnL is averaged over the common azimuth of both in-plane spins about L; a1x a1y a2x a2y are at one "
+                      "azimuth drawn from its distribution given the rest of the row")
+
+
+def azimuth_record(cur, mine):
+    """What the certificate of an "adaptive-azimuth" run says about the azimuth.  `mine`: the ledger lines of the rows
+    with a finite ln L."""
+    ok = cur["plan"]["ok"] & np.isfinite(cur["lnl"])
+    few = np.array([not r.get("azimuths_occupied", 0.0) >= 2.0 for r in mine], dtype=bool)
+    ln_w = cur["lnl"][ok] + cur["plan"]["ln_pq"][ok]
+    w = np.exp(ln_w - ln_w.max()) if len(ln_w) else np.zeros(0)
+    return dict(averaged=True, proposal_dimension=int(cur["plan"]["a"].shape[1]),
+                few_azimuths=dict(rows=int(few.sum()), weight_share=float(w[few].sum() / w.sum()) if len(w) else 0.0),
+                note=("Every ln L is averaged over the common azimuth of both in-plane spins about L, uniform in the prior, so "
+                      "the proposal has no such coordinate.  Plans, leases and the points of ledger rows hold the reference "
+                      "value a1y = 0, a1x >= 0, which is no posterior draw.  The posterior tables hold spins turned to an "
+                      "azimuth that the engine drew in proportion to the row's likelihood at it.  `few_azimuths` counts the "
+                      "rows whose likelihood covers fewer than two of the engine's azimuths: there the sum over azimuths has an "
+                      "error that sigma does not include."))
+
+
 def product_tables(run, cur, rows, version, res):
     """The frozen round as tables in the hyperpipeline grid format: every weighted row,
     and equal-weight draws from them.  Returns {file name: text}; counts, hashes and the
-    collapsed rows' share of the weight go into `res`."""
+    collapsed rows' share of the weight go into `res`.
+
+    Where the engine averaged over the azimuth of the in-plane spins, a row's spins are those it recorded
+    at an azimuth drawn with probability L(azimuth) / sum L.  The average is over equally spaced azimuths with a uniform
+    random offset, so weight times that probability has the expectation p L(azimuth) / q: weighted draws of all
+    eight numbers."""
     pl, lnl = cur["plan"], cur["lnl"]
     sel = np.flatnonzero(pl["ok"] & np.isfinite(lnl))
     res["collapsed"] = dict(rows=0, weight_share=0.0)
@@ -1039,11 +1092,14 @@ def product_tables(run, cur, rows, version, res):
     ln_w = lnl[sel] + pl["ln_pq"][sel]
     mine = _rows_of(rows, version, pl, sel)
     sigma = np.array([r.get("sigma") or 0.0 for r in mine])
-    table = np.column_stack([lnl[sel] + run.cfg["lnl_offset"], sigma, pl["grid"][sel]])
-    head = run.cfg["grid_header"]
+    grid = pl["grid"][sel]
+    if run.box.no_azimuth:
+        grid[:, (2, 3, 5, 6)] = [r["turned"] for r in mine]
+    table = np.column_stack([lnl[sel] + run.cfg["lnl_offset"], sigma, grid])
+    head, tail = run.cfg["grid_header"], [AZIMUTH_TABLE_LINE] if run.box.no_azimuth else []
 
     def text(body, extra=""):
-        return "\n".join(head[:-1] + [head[-1] + extra]) + "\n" + "".join(
+        return "\n".join(head[:-1] + [head[-1] + extra] + tail) + "\n" + "".join(
             " ".join("%.18e" % v for v in row) + "\n" for row in body)
 
     w = np.exp(ln_w - ln_w.max())
@@ -1334,7 +1390,7 @@ def replay_lease(run, n):
 def replay_check(run):
     rows = run.ledger()[0]
     again = [json.loads(x) for x in open(run.p("replay", "rows.jsonl")) if x.strip()]
-    fields = ("status", "lnL", "sigma", "ntotal", "point", "key_seed", "collapsed")
+    fields = ("status", "lnL", "sigma", "ntotal", "point", "key_seed", "collapsed", "azimuth", "turned")
     same = [all(rows[(r["v"], r["s"], r["i"])].get(f) == r.get(f) for f in fields) for r in again]
     diff = [abs(rows[(r["v"], r["s"], r["i"])]["lnL"] - r["lnL"]) for r in again if r["lnL"] is not None]
     out = dict(keys=len(again), identical=int(sum(same)), largest_difference=float(max(diff)) if diff else None,

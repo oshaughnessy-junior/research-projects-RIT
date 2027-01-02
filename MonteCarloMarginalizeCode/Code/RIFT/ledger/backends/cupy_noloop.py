@@ -40,6 +40,7 @@ from RIFT.ledger.backends import fused_row
 from RIFT.ledger.backends.base import ResidentBackend, block_gpu_stacks, lease_rows_from_meta
 from RIFT.ledger import extrinsic_batch
 from RIFT.ledger.extrinsic import distance_log_density, draw_distance, draw_time, reservoir_step, validate_draws
+from RIFT.ledger.space import turn_grid
 
 # Stream of the extrinsic draws' own uniforms, apart from the row's (extrinsic.reservoir_step).
 _EXTR_STREAM = 0x45585452
@@ -54,7 +55,7 @@ CUPY_DEFAULTS = {"cupy_tile": 4096, "sky_refit": "once", "target_sigma": None, "
                  "time_quadrature": None, "bandlimited_prune_nats": None, "precompute": None,
                  "hetero_ref_row": None, "hetero_n_bins": None, "hetero_n_refs": None,
                  "extrinsic_method": None, "integrator": None, "fused_rows": None,
-                 "angle_proposal": None}
+                 "angle_proposal": None, "joint_azimuth": None}
 BANDLIMITED_PRUNE_NATS_MIN = 20.0
 # Replacements for RIFT's row precompute (None: RIFT's own, PrecomputeLikelihoodTerms).
 PRECOMPUTE_CHOICES = ("heterodyne", "lean", "lean-gpu", "heterodyne-modes")
@@ -169,7 +170,13 @@ def cupy_settings(meta: dict[str, Any] | None, first_start: bool = False) -> dic
     angle_proposal: None draws inclination, orbital phase and polarization from their prior.  "ridge"
     (integrator "fused" only) draws them near the likelihood's peak at each draw's sky position, with
     10% prior draws, and corrects by the density; the sky proposal's pilot does the same.  It changes the
-    rows."""
+    rows.
+
+    joint_azimuth: None keeps the in-plane spins of each row's point.  "integrated" averages the likelihood over their
+    common azimuth about L as well, all spins given at --reference-freq in the frame of L (fused_row.integrate_azimuths;
+    integrator "fused" and precompute "lean", and the approximants of lean_precompute.AZIMUTH_APPROXIMANTS).  A row is then
+    a function of seven intrinsic numbers, which the run's inplane_block "adaptive-azimuth" samples; rift-run and the worker
+    refuse one without the other."""
     meta = meta or {}
     val = meta.get("cupy_tile") if meta.get("cupy_tile") is not None else CUPY_DEFAULTS["cupy_tile"]
     if isinstance(val, bool) or float(val) != int(float(val)) or int(float(val)) <= 0:
@@ -258,9 +265,21 @@ def cupy_settings(meta: dict[str, Any] | None, first_start: bool = False) -> dic
         raise ValueError(f"angle_proposal must be one of {fused_row.ANGLE_PROPOSALS} or None, got {angle!r} (fail-closed)")
     if angle is not None and integ is None:
         raise ValueError("angle_proposal needs integrator 'fused' (fail-closed)")
+    azimuth = meta.get("joint_azimuth")
+    if azimuth is not None:
+        if azimuth not in fused_row.JOINT_AZIMUTHS:
+            raise ValueError(f"joint_azimuth must be one of {fused_row.JOINT_AZIMUTHS} or None, got {azimuth!r} (fail-closed)")
+        if meta.get("sky_proposal") not in (None, "network-2d"):
+            raise ValueError("joint_azimuth needs sky_proposal 'network-2d' (fail-closed)")
+        for key, need in (("integrator", "fused"), ("precompute", "lean")):
+            if meta.get(key) != need:
+                raise ValueError(f"joint_azimuth needs {key} {need!r}, got {meta.get(key)!r} (fail-closed)")
+        for key in ("extrinsic_draws", "target_sigma"):    # no kept draw carries its azimuth; no stop rule for such a row
+            if meta.get(key) is not None:
+                raise ValueError(f"joint_azimuth does not support {key} (fail-closed)")
     tq = _validate_time_quadrature(meta.get("time_quadrature"))
     prune_nats = _validate_bandlimited_prune_nats(meta.get("bandlimited_prune_nats"), integ, tq)
-    return {"integrator": integ, "fused_rows": n_rows, "angle_proposal": angle, "precompute": pre,
+    return {"integrator": integ, "fused_rows": n_rows, "angle_proposal": angle, "joint_azimuth": azimuth, "precompute": pre,
             "hetero_ref_row": ref, "hetero_n_bins": nb,
             "hetero_n_refs": n_refs, "cupy_tile": int(float(val)), "sky_refit": str(refit),
             "target_sigma": None if tgt is None else float(tgt), "target_min_draws": mind,
@@ -315,6 +334,9 @@ def _precompute_pool_setup(settings, event_cfg):
     if settings["precompute"] in ("lean", "lean-gpu"):
         from . import lean_precompute
 
+        if settings.get("joint_azimuth"):
+            lean_precompute.check_azimuth_config(event_cfg)
+            return event_cfg, {"worker_fn": lean_precompute.azimuth_worker, "worker_init_fn": lean_precompute.worker_init}
         lean_precompute.check_config(event_cfg)
         fn = lean_precompute.worker if settings["precompute"] == "lean" else lean_precompute.device_worker
         return event_cfg, {"worker_fn": fn, "worker_init_fn": lean_precompute.worker_init}
@@ -566,6 +588,7 @@ class CupyNoLoop2DSkyBackend(ResidentBackend):
         self._ln_dprior = None
         self._row_uploaded = None
         self._row_extr: dict | None = None                    # a fused row's finished draws, made with its batch
+        self._row_azimuth: dict | None = None                 # of a joint_azimuth row: fused_row.integrate_azimuths's details
         self._sky_version: int | None = None                  # sky_refit "version": whose proposal is in use
         self._sky_by_version: dict[int, Defensive2DNetworkSkyProposal] = {}
         self._lease_overrides: dict[str, Any] = {}
@@ -669,6 +692,8 @@ class CupyNoLoop2DSkyBackend(ResidentBackend):
             n_workers=int(n_workers) if n_workers is not None else None,
             **pool_kw,
         )
+        if settings["joint_azimuth"]:
+            self._check_joint_azimuth()
 
         if gpu is not None:
             os.environ["CUDA_VISIBLE_DEVICES"] = str(gpu)
@@ -713,7 +738,7 @@ class CupyNoLoop2DSkyBackend(ResidentBackend):
             self._fused = fused_row.for_backend(
                 self, lut, _cs["fused_rows"],
                 bandlimited_prune_nats=_cs["bandlimited_prune_nats"],
-                angle_proposal=_cs["angle_proposal"])
+                angle_proposal=_cs["angle_proposal"], joint_azimuth=_cs["joint_azimuth"])
 
         if self._sky_proposal_mode == "none":
             import RIFT.integrators.mcsamplerAdaptiveVolume as mcsamplerAV
@@ -742,6 +767,7 @@ class CupyNoLoop2DSkyBackend(ResidentBackend):
             "precompute": cupy_settings(self._meta)["precompute"],
             "integrator": cupy_settings(self._meta)["integrator"],
             "angle_proposal": cupy_settings(self._meta)["angle_proposal"],
+            "joint_azimuth": cupy_settings(self._meta)["joint_azimuth"],
             "pilot": dict(self._pilot),
             "run_seed": int(self._run_seed),
             "phase_marginalization": bool(self._phase_marginalization),
@@ -749,6 +775,22 @@ class CupyNoLoop2DSkyBackend(ResidentBackend):
             "q_time_pregrid_factor": int(q_factor),
             "n_workers": self._pool.n_workers,
         }
+
+    def _check_joint_azimuth(self) -> None:
+        """Stop the engine where the run's model does not have the property joint_azimuth rests on, or its rows are too
+        short."""
+        from . import lean_precompute
+
+        try:
+            n_max = self._meta.get("n_max_samples", (self._meta.get("config") or {}).get("n_max_samples"))
+            if n_max is not None and int(n_max) < fused_row.AZIMUTH_MIN_DRAWS:
+                raise ValueError(f"joint_azimuth needs n_max_samples of at least {fused_row.AZIMUTH_MIN_DRAWS}, got {n_max} (fail-closed)")
+            res = self._pool.call(lean_precompute.azimuth_check, None)
+        except BaseException:
+            self.close()
+            raise
+        print("[joint azimuth] %s: two waveform calls give a third, %g rad away, to %.1e of its norm" % (
+            self._event_cfg["approx"], lean_precompute.AZIMUTH_CHECK_ANGLE, res), flush=True)
 
     def _artifact_proposal_path(self) -> str | None:
         if not self._run_dir:
@@ -768,6 +810,8 @@ class CupyNoLoop2DSkyBackend(ResidentBackend):
             out.update(sky_refit=self._sky_refit, version=self._sky_version)
         if self._pilot_angles():
             out.update(angle_proposal=self._pilot_angles())
+        if getattr(self._fused, "_joint_azimuth", None):   # its pilot averages over the azimuth too
+            out.update(joint_azimuth=self._fused._joint_azimuth)
         return out
 
     def _pilot_angles(self) -> str | None:
@@ -1637,6 +1681,10 @@ class CupyNoLoop2DSkyBackend(ResidentBackend):
                     out["hetero_ref"] = list(ref[0])
         if extr is not None:
             out["extrinsic"] = dict(extr, tref=float(self._tref))
+        if getattr(self._fused, "_joint_azimuth", None):
+            phi = self._row_azimuth["azimuth"]
+            out.update(azimuth=phi, azimuths_occupied=self._row_azimuth["occupied"],
+                       turned=turn_grid(point_row, phi)[0, (2, 3, 5, 6)].tolist())
         return out
 
     def _depth_rule_on(self) -> bool:

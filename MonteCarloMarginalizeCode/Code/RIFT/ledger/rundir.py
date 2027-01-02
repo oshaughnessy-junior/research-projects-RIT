@@ -289,6 +289,9 @@ def resolve_ledger_run_args(raw_args="", add_extrinsic=False, use_osg=False, pil
         if sky_prop == "none":
             raise SystemExit(
                 "pseudo_pipe: --ledger-run with --add-extrinsic cannot use --resident-sky-proposal none")
+        if "--resident-joint-azimuth" in parsed:
+            raise SystemExit("pseudo_pipe: --ledger-run with --add-extrinsic cannot use --resident-joint-azimuth, whose "
+                             "rows keep no extrinsic draws")
         if backend is None:
             tokens = ["--resident-backend", "cupy-noloop-2dsky"] + tokens
             backend = "cupy-noloop-2dsky"

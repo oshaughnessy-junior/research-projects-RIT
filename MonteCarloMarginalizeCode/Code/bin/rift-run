@@ -274,6 +274,11 @@ def parse():
                     help="EXPERIMENTAL, with --resident-integrator fused: 'ridge' draws inclination, orbital phase and "
                          "polarization near the likelihood's peak at each draw's sky position, not from the prior: the "
                          "same integral from fewer draws, so it changes the rows (default: from the prior)")
+    ap.add_argument("--resident-joint-azimuth", choices=["integrated"],
+                    help="EXPERIMENTAL, with --set inplane_block=adaptive-azimuth, --resident-integrator fused and "
+                         "--resident-precompute lean: average each row over the common azimuth of the in-plane spins about L, "
+                         "so that the run samples seven intrinsic numbers, not eight.  IMRPhenomXPHM, XPNR and XO4a in the "
+                         "frame of L only; no extrinsic draws (default: off)")
     ap.add_argument("--replay-keys", type=int, default=64)
     ap.add_argument("--other", help="compare: the second run's directory")
     ap.add_argument("--out", help="compare: also write the result to this file")
@@ -300,7 +305,7 @@ _SETTING_OPTION = {
     "hetero_ref_row": "--resident-hetero-ref-row", "hetero_n_bins": "--resident-hetero-n-bins",
     "hetero_n_refs": "--resident-hetero-n-refs", "extrinsic_method": "--resident-extrinsic-method",
     "integrator": "--resident-integrator", "fused_rows": "--resident-fused-rows",
-    "angle_proposal": "--resident-angle-proposal",
+    "angle_proposal": "--resident-angle-proposal", "joint_azimuth": "--resident-joint-azimuth",
 }
 
 
@@ -331,6 +336,20 @@ def check_resident_settings(opts, engine):
     if differ:
         raise SystemExit("rift-run: %s differ from %s; a run's engine settings are fixed at its first start"
                          % (differ, os.path.join(opts.run_dir, "engine.json")))
+
+
+def check_azimuth(config, engine, where=""):
+    """A run's intrinsic block and its engine must agree on who covers the in-plane spins' common azimuth."""
+    from RIFT.ledger.space import check_joint_azimuth
+    try:
+        check_joint_azimuth(config.get("inplane_block", "prior"), engine.get("joint_azimuth"))
+        if engine.get("joint_azimuth"):
+            from RIFT.ledger.backends.fused_row import AZIMUTH_MIN_DRAWS
+            if config["n_max_samples"] < AZIMUTH_MIN_DRAWS:
+                raise ValueError("joint_azimuth needs n_max_samples of at least %d, got %d" % (
+                    AZIMUTH_MIN_DRAWS, config["n_max_samples"]))
+    except ValueError as exc:
+        raise SystemExit("rift-run: %s%s" % (where, exc))
 
 
 def first_start(opts, fence=None):
@@ -368,6 +387,7 @@ def first_start(opts, fence=None):
         raise SystemExit("rift-run: --resident-precompute %s does not support eccentric priors"
                          % opts.resident_precompute)
     header = rundir.grid_header(opts.grid_template, box=box)
+    given = resident_setting_opts(opts)
     try:
         config = controller.configure(box, header, **overrides)  # before anything is written
         if opts.resident_sky_proposal == "ring-bank":
@@ -377,6 +397,7 @@ def first_start(opts, fence=None):
                 raise ValueError("ring-bank does not export extrinsic draws")
     except ValueError as exc:
         raise SystemExit("rift-run: %s" % exc)
+    check_azimuth(config, given)
     if opts.resident_backend != "none":
         if opts.engine_command:
             raise SystemExit("rift-run: cannot combine --engine-command with --resident-backend")
@@ -397,7 +418,6 @@ def first_start(opts, fence=None):
             raise SystemExit("rift-run: ring-bank requires cupy-noloop-2dsky")
         engine["protocol_version"] = 1
         engine["ile_args"] = tokens
-        given = resident_setting_opts(opts)
         if opts.resident_backend == "fake":
             if given:
                 raise SystemExit("rift-run: %s apply to the GPU backends only" % sorted(_SETTING_OPTION[k] for k in given))
@@ -515,6 +535,10 @@ def load_engine(run_dir):
     if not os.path.isdir(engine["cwd"]):
         raise SystemExit("rift-run: the engine's working directory %s is gone.  A run records absolute "
                          "paths and cannot be moved; edit %s if it was." % (engine["cwd"], path))
+    cfg_path = os.path.join(run_dir, "config.json")
+    if os.path.exists(cfg_path):                        # every way into a started run comes through here
+        with open(cfg_path) as f:
+            check_azimuth(json.load(f), engine, "%s: " % run_dir)
     return engine
 
 

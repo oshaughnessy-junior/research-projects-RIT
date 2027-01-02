@@ -121,7 +121,12 @@ therefore needs three evaluated shaped versions and, besides the tail index of t
 rows, that no known row would hold 25% of a round of `frozen_per_stream` draws under the new
 proposal. The climb's and fill's rows count in that check, except those with sigma above 0.5. Once a learning version
 has followed a closed round (`max_refits`), the pooled tail index is not asked for: the many rows of the closed
-round can set it whatever is fitted next. The fit adds a component at up to twelve rows that
+round can set it whatever is fitted next. With `--set inplane_freeze=own-twice` it is not asked
+for either once two shaped versions in a row pass on their own rows: a few heavy rows of early versions can hold it
+above the limit for many versions. On 16 finished runs over eight numbers that changes no freeze. Three runs over
+seven numbers at SNR 60, frozen at 19, 16 and 16, would have frozen at 15, 12 and 12, one of them on a proposal whose
+next rows gave 0.73. That one, rerun with the setting, froze at 12 and certified at ln Z 1739.246 ± 0.021 (1739.22 pooled).
+The certificate's own checks are the same under either rule. The fit adds a component at up to twelve rows that
 come near the limit.
 
 **Cost.** Use it for signals that fail without it. The two versions take up to 8864 rows, the fill's fits take
@@ -597,6 +602,120 @@ LAL's precession angles are ill-conditioned: moving a mass by one unit in the la
 moves its modes by 2e-6 of their norm at the median. The two XPHM routes can differ by a
 similar amount at such points. Measurements: RIFT_roboto_paper
 `analyses/ledger_speed_20261221/lean`.
+
+### Joint azimuth of the in-plane spins (experimental, opt-in)
+
+The engine setting `joint_azimuth` = "integrated" makes a row the average of the likelihood over
+the extrinsic parameters and the common azimuth $\varphi$ of both in-plane spins about $L$.
+Such a row is a function of seven intrinsic numbers, which the run samples with `inplane_block` "adaptive-azimuth"
+(next section). All spins are given at `--reference-freq` in the
+frame of $L$, so the ILE line needs `--internal-waveform-fd-L-frame`.
+
+For the IMRPhenomX precessing models the turn only shifts the orbital phase against the spins.
+With $g_{\ell mm'}$ the part of $h_{\ell m}(f>0)$ from co-precessing order $m'$,
+
+$$h_{\ell m}(f>0;\varphi) = e^{-im\varphi}\sum_{m'} e^{-im'\varphi}\, g_{\ell mm'}(f).$$
+
+Each $\ell$ has one even and at most one odd $m'$, so the waveforms at 0 and $\pi$ separate them: 33
+filters at `l_max` 4. `split_row` in `lean_precompute.py` takes them from those two calls, or from one
+call through the twist where XPHM has MSA angles. `at_azimuths` in `fused_row.py` combines them into the
+ordinary Q, U and V at any azimuth, and the kernels are unchanged.
+
+A row (`integrate_azimuths`) uses 32 equally spaced azimuths whose offset its key seed fixes. A pilot of 64 draws at
+each azimuth only sets how many blocks of 64 further draws the azimuth gets. ln Z is the log of the mean over
+azimuths and sigma is stratified. Sigma has no term for the sum over azimuths, whose error for a Gaussian
+of width $s$ at spacing $h$ is at most $2e^{-2\pi^2 s^2/h^2}$: 0.4% when two azimuths carry the likelihood, and
+6% at 1.5. Signals louder than those tested may need more azimuths. The sky pilot deals its
+draws over the same number of azimuths.
+
+| Check (host build, zero-noise XPHM, 2048 Hz) | SNR 36, 16 s | SNR 60, 4 s |
+|---|---|---|
+| ln L per draw against the turned waveform, MSA or NNLO | 2e-12 | 3e-12 |
+| the same, SpinTaylor angles / XPNR / XO4a | | 7e-3 / 1.3e-2 / 4e-12 |
+| ln Z, 64 or 32 turned waveforms (brute force) | 614.748 ± 0.007 | 1769.681 ± 0.007 |
+| ln Z, mean of 20 rows of 8192 draws | 614.732 ± 0.003 | 1769.676 ± 0.004 |
+| scatter of one row / its own sigma | 0.013 / 0.012 | 0.018 / 0.015 |
+
+Those rows held the sky at its true position. At SNR 36 the means differ by 2.3 standard errors; a longer run at 32 fixed
+azimuths gave 614.737 ± 0.002, within 1.4 of the rows. With a sampled sky the check was at SNR 9 only.
+
+The property depends on the model. In a test outside this repository it failed for SEOBNRv5PHM with antisymmetric
+modes. So each engine start compares a third waveform, turned by 1 radian, with its prediction for two
+binaries, and stops above 1e-3 of its norm. The three models give 1e-5 or less. A residual $r$ costs about
+$r^2\mathrm{SNR}^2/2$ in ln L at the peak.
+
+Refused: approximants other than IMRPhenomXPHM, XPNR and XO4a; modes not in the frame of $L$; the
+tiled integrator; any precompute but `lean`; ring-bank; calibration marginalization; kept extrinsic draws;
+`target_sigma`; `--internal-precompute-ignore-threshold`; fewer than 6144 draws a row. A tidal, eccentric or
+aligned-spin point fails its row.
+
+With the ridge proposal these rows look for the peak time at every sample, not on the 1 ms grid. The
+kernel's inclination weights use every second sample about that peak (`k += 2` in `cuda_ledger_row.cu`), so a
+peak narrower than a sample at an odd offset is missed. Searching every sample makes this rarer and does not remove
+it. At SNR 60 and 2048 Hz the lowest of 16 azimuths had 78 effective draws of 768 and the median 400,
+against 7 and 57 on the 1 ms grid; at 4096 Hz, 22 and 518 against 12 and 458.
+
+#### The matching block: `inplane_block` "adaptive-azimuth"
+
+    rift-run ... --resident-backend cupy-noloop-2dsky --resident-sky-refit version \
+      --resident-integrator fused --resident-angle-proposal ridge --resident-precompute lean \
+      --resident-joint-azimuth integrated \
+      --set inplane_block=adaptive-azimuth --set block_a_coords=mu
+
+`rift-run` takes the block and the engine setting only together, at the first start and whenever it opens a started
+run, and so does each worker. The ledger refuses an averaged row in any other run, and a row that was not averaged
+in this one.
+
+**Coordinates.** Block A is (mc, $\delta$, $s_{1z}$, $s_{2z}$, $s_{1p}$, $s_{2x}$, $s_{2y}$): the primary's in-plane size, and
+the secondary's in-plane spin along and across it. The last two are its size and the azimuth between the spins in
+Cartesian form, which has no edge at $2\pi$ and no singular point at zero size. The eight-number prior $p_8$ does not
+depend on the common azimuth, so
+
+$$p_7 = 2\pi s_{1p}\, p_8(\ldots, s_{1p}, 0, s_{2x}, s_{2y}).$$
+
+The climb, the fill, the fit of ln L, the shaped versions, the coverage check, the freeze and the estimate are those of
+"adaptive" in seven dimensions. Plans, leases and the points of ledger rows hold `a1y` = 0 and `a1x` > 0, the
+reference value. It is no posterior draw.
+
+**Posterior.** The engine also draws one of its azimuths with probability $\hat L_k/\sum\hat L$, and the row records it
+(`azimuth`) with the spins turned to it (`turned`). The offset of the azimuths is uniform, so the weight times that
+probability has expectation $p_8 L(\varphi)/q$, at any number of azimuths. `posterior_weighted.dat` and
+`posterior_samples.dat` hold the turned spins, and a comment line says so; their `lnL` is the averaged one.
+No extrinsic draw is kept: `extrinsic_required`, `--resident-extrinsic-draws` and `rift-run final` are refused.
+
+**Certificate.** `joint_azimuth` says that the azimuth was averaged, and gives the number and weight of the rows whose
+likelihood covers fewer than two of the engine's 32 azimuths (`azimuths_occupied` in a row). Such rows have an
+error that their sigma leaves out.
+
+| Check (Gaussian in the eight numbers; its average is a Bessel function) | ln Z | known |
+|---|---|---|
+| prior only, 8 / 7 numbers | -0.011 ± 0.013 / 0.001 ± 0.013 | 0 |
+| Gaussian, fixed proposal, 8 / 7 numbers | -6.257 ± 0.037 / -6.324 ± 0.032 | -6.297 ± 0.009 |
+| Gaussian, whole run, 7 numbers | -6.279 ± 0.019 | -6.297 ± 0.009 |
+| its frozen proposal, 64000 new draws | -6.300 ± 0.003 | -6.297 ± 0.009 |
+
+**Measured** at CIT (RTX PRO 4000, 4096 Hz, 16384 draws a row), three seeds each: a synthetic signal of SNR 60 (MSA angles)
+and GW241011 (SpinTaylor angles). Efficiency and the undersampled posterior are of the frozen proposals, or for SNR 60 of
+all from version 10, under the pooled rows of two to four runs of the same design.
+
+| | SNR 60, 7 numbers | 8 numbers | GW241011, 7 numbers | 8 numbers |
+|---|---|---|---|---|
+| Certified ln Z | 1739.247, 1739.218, 1739.232 (each ± 0.02) | 1739.22 (pooled) | 587.435, 587.432, 587.440 (± 0.025) | 587.415 (pooled) |
+| Efficiency | 0.13 to 0.19 | 0.02 to 0.09 | 0.35, 0.36 | 0.18, 0.19 |
+| Undersampled more than 300 times | 0 to 0.13% | 0.25 to 1.9% | 0 | 0 to 0.01% |
+| Wall time, s | 8500 to 13000 | 6800 (one run) | 7600 to 12500 | 4300 to 6300 |
+
+The rows of the learning versions dominate the wall time, and each needs two waveforms; the block does not save time yet.
+The one-dimensional posteriors of GW241011 agree between the blocks.
+A fill of 4 batches instead of 16 certified in the three runs that have ended, with the same ln Z. It saved 14 and 18% of the time on GW241011 and
+nothing at SNR 60, at a lower efficiency (0.27 and 0.29 against 0.31 and 0.37), so the fill is unchanged.
+With lalsimulation 6.2.0 and 6.2.1 (LALSuite 7.26.16) the engine refuses XPNR and XO4a at its start check (13% residual); with
+7.0.1 they pass. XPHM passes with both.
+
+**Time rule.** Use `--resident-time-quadrature peak-local` for loud signals. On the SNR 60 signal at 2048 Hz, whose peak
+lies on a sample, Simpson's rule reads ln Z 0.9 higher than `peak-local` and `bandlimited`. Averaging over the azimuth
+does not cause that: 32 turned waveforms with ordinary rows give 1769.68 with Simpson's rule and 1768.78 ± 0.015 with
+`peak-local`, and two azimuth rows 1769.67 and 1768.76 ± 0.01.
 
 ## Transport
 

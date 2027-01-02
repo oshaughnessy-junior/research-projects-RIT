@@ -35,7 +35,15 @@ mixture on `[e_min, e_max]` (in `e` for uniform, in `ln e` for log_uniform).
 
 With `inplane_block` "adaptive" the four in-plane spin components join block A as Cartesian
 columns s1x, s1y, s2x, s2y, and block B is empty (inplane.py).  For precessing priors without
-tides or eccentricity.
+tides or eccentricity.  "adaptive-azimuth" is the same for a likelihood already averaged over the common
+azimuth of both in-plane spins about L (engine setting joint_azimuth): block A has seven columns, with s1p the
+size of the primary's in-plane spin and (s2x, s2y) the secondary's along and across it, that is its size and
+the azimuth between the two.  For p8 the prior density of the eight Cartesian numbers, which does not depend on
+the common azimuth, the seven have
+
+    p7 = 2 pi s1p p8(..., s1p, 0, s2x, s2y).
+
+A grid row of such a point has the primary's in-plane spin along +x: a1y = 0.
 
 Grid rows are `m1 m2 a1x a1y a1z a2x a2y a2z`,
 masses in solar masses, as in a hyperpipeline grid.
@@ -47,8 +55,8 @@ GRID_COLUMNS = ("m1", "m2", "a1x", "a1y", "a1z", "a2x", "a2y", "a2z")
 ECC_COLUMNS = ("eccentricity",)
 ECC_MPA_COLUMNS = ("eccentricity", "meanPerAno")
 ECC_PRIORS = ("uniform", "log_uniform")
-INPLANE_BLOCKS = ("prior", "adaptive")        # whether in-plane spins are drawn from the prior or adapted
-INPLANE_COLUMNS = ("s1x", "s1y", "s2x", "s2y")
+INPLANE_BLOCKS = ("prior", "adaptive", "adaptive-azimuth")      # in-plane spins from the prior; adapted; adapted less their common azimuth
+INPLANE_COLUMNS = {"adaptive": ("s1x", "s1y", "s2x", "s2y"), "adaptive-azimuth": ("s1p", "s2x", "s2y")}
 ECCENTRIC_BLOCKS = ("prior", "adaptive")      # whether eccentricity is drawn from the prior or adapted
 TIDAL_COLUMNS = ("lambda1", "lambda2")
 TIDAL_GRID_COLUMNS = GRID_COLUMNS + TIDAL_COLUMNS
@@ -163,11 +171,12 @@ class Box:
         if inplane_block not in INPLANE_BLOCKS:
             raise ValueError("inplane_block must be one of %s, got %r" % (INPLANE_BLOCKS, inplane_block))
         self.inplane_block, self.four = inplane_block, None
-        if inplane_block == "adaptive":
+        self.learns_inplane, self.no_azimuth = inplane_block != "prior", inplane_block == "adaptive-azimuth"
+        if self.learns_inplane:
             if self.is_aligned or self.has_tides or self.has_eccentricity:
-                raise ValueError("inplane_block 'adaptive' needs a precessing prior without tides or eccentricity")
+                raise ValueError("inplane_block %r needs a precessing prior without tides or eccentricity" % inplane_block)
             self.four = Box(mc_range, eta_range, chi_max, spin_prior=spin_prior)     # the same prior in two blocks
-            self.a_columns = A_COLUMNS + INPLANE_COLUMNS
+            self.a_columns = A_COLUMNS + INPLANE_COLUMNS[inplane_block]
             self.a_uniforms, self.b_uniforms = self.four.a_uniforms + self.four.b_uniforms, 0
         self.a_dim = len(self.a_columns)
         # pseudo_pipe ends the eta range just below 0.25, so delta starts just above zero
@@ -206,9 +215,15 @@ class Box:
 
     def ln_prior_inplane(self, a, spins=(0, 1)):
         """ln p(s1x, s1y, s2x, s2y | s1z, s2z), a density in the Cartesian components, for rows with the
-        eight columns of an adaptive in-plane block; -inf outside the spin bounds.  `spins`: the factors taken."""
+        eight columns of an adaptive in-plane block; -inf outside the spin bounds.  `spins`: the factors taken.
+        With "adaptive-azimuth", rows of its seven columns and the density of (s1p, s2x, s2y)."""
         a = np.atleast_2d(np.asarray(a, dtype=float))
         out, R = np.zeros(len(a)), self.chi_max
+        if self.no_azimuth:
+            if 0 in spins:                                 # the circle of radius s1p that the azimuth runs over
+                with np.errstate(divide="ignore", invalid="ignore"):
+                    out += np.where(a[:, 4] > 0, np.log(2.0 * np.pi * a[:, 4]), -np.inf)
+            a = with_reference_azimuth(a)
         with np.errstate(divide="ignore", invalid="ignore"):
             for z, x, y in [((2, 4, 5), (3, 6, 7))[k] for k in spins]:
                 sz, r2 = np.abs(a[:, z]), np.sum(a[:, (z, x, y)] ** 2, axis=1)
@@ -312,6 +327,8 @@ class Box:
     def add_inplane(self, a4, u):
         """One row (mc, delta, s1z, s2z) with in-plane spins drawn from their conditional prior by 4 uniforms."""
         s1p, f1, s2p, f2 = self.four.draw_B(a4, u)[0]
+        if self.no_azimuth:
+            return np.append(a4, [s1p, s2p * np.cos(f2 - f1), s2p * np.sin(f2 - f1)])
         return np.append(a4, [s1p * np.cos(f1), s1p * np.sin(f1), s2p * np.cos(f2), s2p * np.sin(f2)])
 
     def draw_B(self, a, u, ecc=None):
@@ -321,6 +338,8 @@ class Box:
         while `meanPerAno`, spins and tides still draw from the conditional prior."""
         a, u = np.atleast_2d(a), np.atleast_2d(u)
         if self.four is not None:                  # nothing left to draw: block A holds the in-plane spins
+            if self.no_azimuth:
+                a = with_reference_azimuth(a)
             return np.column_stack([np.hypot(a[:, 4], a[:, 5]), np.arctan2(a[:, 5], a[:, 4]),
                                     np.hypot(a[:, 6], a[:, 7]), np.arctan2(a[:, 7], a[:, 6])])
         n_extra = len(self.grid_columns) - len(GRID_COLUMNS)
@@ -368,6 +387,31 @@ class Box:
             out[:, col] = lo1 + u[:, ui] * (hi1 - lo1)
             out[:, col + 1] = lo2 + u[:, ui + 1] * (hi2 - lo2)
         return out
+
+
+def with_reference_azimuth(a):
+    """Rows of the seven columns of "adaptive-azimuth" as rows of the eight of "adaptive", the primary's in-plane spin
+    along +x."""
+    return np.insert(np.atleast_2d(a), 5, 0.0, axis=1)
+
+
+def turn_grid(g, phi):
+    """Grid rows with both in-plane spins turned by `phi` (one angle per row) about L, from +x to +y."""
+    out, c, s = np.array(np.atleast_2d(g), dtype=float), np.cos(phi), np.sin(phi)
+    for x, y in ((2, 3), (5, 6)):
+        out[:, x], out[:, y] = c * out[:, x] - s * out[:, y], s * out[:, x] + c * out[:, y]
+    return out
+
+
+def check_joint_azimuth(inplane_block, joint_azimuth):
+    """ValueError unless a run's intrinsic block and its engine agree on who covers the common azimuth of the in-plane
+    spins.  Both would weigh a sampled angle that the likelihood no longer depends on; neither would leave it at the
+    reference value."""
+    if (inplane_block == "adaptive-azimuth") != bool(joint_azimuth):
+        raise ValueError("inplane_block 'adaptive-azimuth' and the engine setting joint_azimuth (--resident-joint-azimuth "
+                         "integrated) go together: a row averaged over the common azimuth of the in-plane spins is a function "
+                         "of the seven numbers that block samples.  This run has inplane_block %r and joint_azimuth %r"
+                         % (inplane_block, joint_azimuth))
 
 
 def to_grid(a, b):

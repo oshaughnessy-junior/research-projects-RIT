@@ -22,6 +22,11 @@ the NoLoop adaptive quadrature with a fused lookup kernel on both coarse and ref
 With ``angle_proposal`` "ridge" (opt-in) a fourth kernel draws inclination, orbital phase and polarization
 given each draw's sky, from the peak of its own mode sums, instead of from the prior.  The other
 kernels then score the draw as before, and the weight carries the prior-to-proposal ratio.
+
+With ``joint_azimuth`` "integrated" (opt-in) a row is the average of the likelihood over the common azimuth of
+both in-plane spins about L as well.  Its precompute holds filters split by co-precessing order
+(lean_precompute.split_row), which combine linearly into an ordinary row's Q, U and V at any azimuth, so the kernels
+see AZIMUTHS points in place of one.  See FusedRows.integrate_azimuths.
 """
 from __future__ import annotations
 
@@ -38,6 +43,14 @@ from RIFT.ledger.extrinsic import reservoir_step
 
 INTEGRATORS = ("fused",)
 ANGLE_PROPOSALS = ("ridge",)
+JOINT_AZIMUTHS = ("integrated",)
+# Of a joint_azimuth row; all three change it.  The offset of its equally spaced azimuths and the seeds of its draws
+# come from the row's key seed.
+AZIMUTHS = 32
+AZIMUTH_PILOT = 64                 # draws at each azimuth that only decide where the others go
+AZIMUTH_BLOCK = 64                 # draws of one block: an azimuth gets one or more of them
+AZIMUTH_MIN_DRAWS = AZIMUTHS * (AZIMUTH_PILOT + 2 * AZIMUTH_BLOCK)
+_AZIMUTH_STREAM = 0x415A494D
 ANGLE_NODES, ANGLE_TIMES, ANGLE_UNIFORM = 64, 16, 0.1      # of the "ridge" proposal; they change the rows
 ANGLE_SCAN_S = 1e-3                # spacing of its search for the peak time
 _ANGLE_THREADS = 64
@@ -81,6 +94,27 @@ def ylm_table(modes: Sequence[tuple[int, int]]) -> tuple[np.ndarray, np.ndarray,
     for j, r in enumerate(rows):
         tab[j, :len(r)] = r
     return (np.array([len(r) for r in rows], dtype=np.int32), np.array([m for _, m in modes], dtype=np.int32), tab, nterm)
+
+
+def azimuth_words(seed, n: int) -> np.ndarray:
+    """``n`` 64-bit words fixed by a row's key seed (or a pilot point's): the azimuths' offset and the draws' seeds."""
+    return np.random.SeedSequence([int(seed), _AZIMUTH_STREAM]).generate_state(int(n), np.uint64)
+
+
+def azimuth_blocks(x: np.ndarray, nblk: int) -> np.ndarray:
+    """Blocks for each azimuth, ``nblk`` in all and at least one each, from the pilot's log weights x[azimuth, draw]: nine
+    tenths in proportion to the azimuth's standard deviation, a tenth evenly."""
+    K, top = len(x), np.max(x)
+    share = np.full(K, 1.0 / K)
+    if np.isfinite(top):
+        w = np.exp(x - top)
+        m, v = np.mean(w, axis=1), np.var(w, axis=1)
+        need = np.sqrt(np.maximum(v, 0.5 * m * m))         # a pilot of equal weights does not mean no variance
+        share = 0.9 * need / np.sum(need) + 0.1 / K
+    want = share * (nblk - K)
+    n = np.floor(want).astype(int)
+    n[np.argsort(n - want, kind="stable")[:nblk - K - int(np.sum(n))]] += 1       # the largest remainders
+    return n + 1
 
 
 def sky_table(prop) -> tuple[np.ndarray, dict[str, Any]]:
@@ -163,10 +197,17 @@ class FusedRows:
 
     def __init__(self, kernels, detectors, geometry, event_cfg, lut, tref, gmst_like, tvals, deltaT, q_dt, time_weights,
                  dist_mpc_ref, sinc_halfwidth, rows_per_call=FUSED_ROWS_DEFAULT, bandlimited=False,
-                 bandlimited_prune_nats=None, angle_proposal=None, time_quadrature=None):
+                 bandlimited_prune_nats=None, angle_proposal=None, time_quadrature=None, joint_azimuth=None):
         if angle_proposal not in (None,) + ANGLE_PROPOSALS:
             raise ValueError(f"unknown angle_proposal {angle_proposal!r} (fail-closed)")
         self._angle_proposal = angle_proposal
+        if joint_azimuth not in (None,) + JOINT_AZIMUTHS:
+            raise ValueError(f"unknown joint_azimuth {joint_azimuth!r} (fail-closed)")
+        self._joint_azimuth = joint_azimuth
+        # Time samples between the ridge proposal's trial peak times.  Its weights for the inclination use every second
+        # sample about the peak it found, so on the 1 ms grid it can miss a peak narrower than a sample.  Trying every
+        # sample makes that rarer, not impossible; the azimuths of one row would differ widely in efficiency without it.
+        self._angle_scan = 1 if joint_azimuth else max(1, int(round(ANGLE_SCAN_S / float(deltaT))))
         if time_quadrature is not None:
             if time_quadrature not in ("simpson", "trapezoid", "bandlimited", "peak-local"):
                 raise ValueError(f"integrator 'fused' has no time_quadrature {time_quadrature!r} (fail-closed)")
@@ -249,18 +290,23 @@ class FusedRows:
     def upload(self, packs):
         """The rows' Q, U, V and epochs as the kernels take them.  Every row and detector must have
         the same modes and Q length."""
+        if self._joint_azimuth:
+            raise ValueError("joint_azimuth rows go through at_azimuths (fail-closed)")
         modes = [tuple(tuple(int(x) for x in lm) for lm in pk[d][4]) for pk in packs for d in self.detectors]
         nq = {int(pk[d][0].shape[0]) for pk in packs for d in self.detectors}
         if len(set(modes)) != 1 or len(nq) != 1:
             raise ValueError("integrator 'fused': detectors or rows with different modes or Q lengths (fail-closed)")
-        if modes[0] not in self._ylm:
-            cnt, m, tab, nterm = ylm_table(modes[0])
-            if len(cnt) > 80 or max(l for l, _ in modes[0]) > 8:
-                raise ValueError("integrator 'fused' takes at most 80 modes, up to l = 8 (fail-closed)")
-            self._ylm[modes[0]] = (tuple(self.xp.asarray(x) for x in (cnt, m, tab)), len(cnt), nterm)
+        self._load_ylm(modes[0])
         dt = np.array([[self.tref - float(pk[d][3]) for d in self.detectors] for pk in packs], dtype=np.float64)
         return dict(nrow=len(packs), nq=nq.pop(), modes=modes[0], Q=self._stack(packs, 0), U=self._stack(packs, 1),
                     V=self._stack(packs, 2), dt=self.xp.asarray(dt))
+
+    def _load_ylm(self, modes):
+        if modes not in self._ylm:
+            cnt, m, tab, nterm = ylm_table(modes)
+            if len(cnt) > 80 or max(l for l, _ in modes) > 8:
+                raise ValueError("integrator 'fused' takes at most 80 modes, up to l = 8 (fail-closed)")
+            self._ylm[modes] = (tuple(self.xp.asarray(x) for x in (cnt, m, tab)), len(cnt), nterm)
 
     def evaluate(self, up, seeds, i0, n, angles=None, want_kappa=False, min_refine_lnLs=None):
         """(ln L, log p/q of the angles, angles) of draws i0 .. i0 + n - 1 of each row, or of the given
@@ -316,11 +362,10 @@ class FusedRows:
         ylm, nlm, _ = self._ylm[up["modes"]]
         mmax = max(abs(m) for _, m in up["modes"])
         nd = len(self.detectors)
-        scan = max(1, int(round(ANGLE_SCAN_S / self._deltaT)))
         opt = self.xp.asarray(np.array([ANGLE_UNIFORM, 0.5 if self._bandlimited else 0.1]))
         self.k.angles(tot, P, np.int32(up["nrow"]), np.int32(n), np.int32(i0), keys, self._det, up["dt"], *ylm, up["U"],
                       up["V"], up["Q"], np.int32(up["nq"]), np.int32(mmax), np.int32(ANGLE_NODES), np.int32(ANGLE_TIMES),
-                      np.int32(scan), opt, ang, lpq, shared_floats=angle_shared(nlm, nd, mmax))
+                      np.int32(self._angle_scan), opt, ang, lpq, shared_floats=angle_shared(nlm, nd, mmax))
 
     def _integrate_time(self, P, kappa, buf, n, min_refine_lnLs=None):
         from RIFT.likelihood import factored_likelihood as fl
@@ -369,10 +414,103 @@ class FusedRows:
                 phase_marginalization=False, simps=simps, xpy=xp,
                 min_refine_lnL=floor)
 
+    # -- joint azimuth of the in-plane spins -----------------------------------------------------
+    def at_azimuths(self, pk, phis):
+        """``upload`` of ordinary rows: the point of the split filters ``pk`` with both in-plane spins turned by each of ``phis``."""
+        from .lean_precompute import azimuth_maps
+
+        xp, K, nd = self.xp, len(phis), len(self.detectors)
+        J = [tuple(int(x) for x in j) for j in pk[self.detectors[0]][4]]
+        if len(J[0]) != 3 or any([tuple(j) for j in pk[d][4]] != J or pk[d][0].shape != pk[self.detectors[0]][0].shape
+                                 for d in self.detectors):
+            raise ValueError("joint_azimuth: not split filters, or detectors with different ones (fail-closed)")
+        maps = [azimuth_maps(J, float(phi)) for phi in phis]
+        modes, T, S = tuple(maps[0][0]), np.array([m[1] for m in maps]), np.array([m[2] for m in maps])
+        self._load_ylm(modes)
+        n, nq = len(modes), pk[self.detectors[0]][0].shape[0]
+        Q = xp.empty((K, nd, nq, n), dtype=np.complex128)
+        U, V = np.empty((2, K, nd, n, n), dtype=np.complex128)
+        Tc, Sc = np.conj(T), np.conj(S)
+        Tt, St = np.swapaxes(T, 1, 2), np.swapaxes(S, 1, 2)
+        for d, det in enumerate(self.detectors):
+            q, u, v = xp.asarray(pk[det][0]), np.asarray(pk[det][1]), np.asarray(pk[det][2])
+            # h = T g + S g*, Q = <h|d>, U = <h|h>, V = <h*|h>, and <g*|g*> = U*, <g|g*> = V*
+            Q[:, d] = q @ xp.asarray(np.swapaxes(Tc, 1, 2)) + xp.conj(q) @ xp.asarray(np.swapaxes(Sc, 1, 2))
+            U[:, d] = Tc @ u @ Tt + Sc @ u.conj() @ St + Sc @ v @ Tt + Tc @ v.conj() @ St
+            V[:, d] = S @ u @ Tt + T @ u.conj() @ St + T @ v @ Tt + S @ v.conj() @ St
+        dt = np.tile(np.array([self.tref - float(pk[d][3]) for d in self.detectors], dtype=np.float64), (K, 1))
+        return dict(nrow=K, nq=nq, modes=modes, Q=Q.reshape(K * nd, nq, n), U=xp.asarray(U.reshape(K * nd, n, n)),
+                    V=xp.asarray(V.reshape(K * nd, n, n)), dt=xp.asarray(dt))
+
+    def _take(self, up, rows):
+        """The rows numbered ``rows`` (repeats allowed) of an upload."""
+        nd = len(self.detectors)
+        at = self.xp.asarray((np.asarray(rows)[:, None] * nd + np.arange(nd)).ravel())
+        return dict(up, nrow=len(rows), dt=up["dt"][self.xp.asarray(np.asarray(rows))], **{k: up[k][at] for k in "QUV"})
+
+    def _spread(self, pk, n):
+        """Draws 0 .. n - 1 dealt in turn to AZIMUTHS equally spaced azimuths, so a sky pilot over them sees the average
+        over the azimuth: (upload of one row, its number, its draws) for each, in pieces a call can hold."""
+        up = self.at_azimuths(pk, 2.0 * math.pi * (np.arange(AZIMUTHS) + 0.5) / AZIMUTHS)
+        step = BANDLIMITED_DRAWS if self._adaptive_time else MAX_DRAWS_PER_CALL
+        if n > step * AZIMUTHS:
+            raise ValueError("joint_azimuth: at most %d pilot draws per point (fail-closed)" % (step * AZIMUTHS))
+        for k in range(min(AZIMUTHS, n)):
+            yield self._take(up, [k]), k, np.arange(k, n, AZIMUTHS)
+
+    def integrate_azimuths(self, pk, seed, n_tot, min_refine_lnL=None):
+        """(ln Z, sigma, n_eff, draws made, details) of a joint_azimuth row, ``pk`` its split filters.
+
+        The likelihood averaged over the extrinsic prior is found at AZIMUTHS equally spaced azimuths whose offset the key
+        seed fixes, and ln Z is the log of their mean.  AZIMUTH_PILOT draws at each azimuth decide how many blocks of
+        AZIMUTH_BLOCK further draws it gets, in proportion to its share of the error; they enter nothing else, so the
+        blocks' averages have no bias from the choice.  sigma adds the azimuths' own errors in quadrature.  It has no term for
+        the sum over azimuths itself, whose error is negligible while the likelihood covers two or more of them: details
+        "occupied" is (sum L)^2 / sum L^2 over the azimuths, and "azimuth" one of them drawn with probability
+        L / sum L.  As their offset is uniform, exp(ln Z) times that probability is unbiased for the likelihood at a given
+        azimuth, and a weighted row with its drawn azimuth is a weighted draw of both."""
+        K, n0, B = AZIMUTHS, AZIMUTH_PILOT, AZIMUTH_BLOCK
+        if n_tot < AZIMUTH_MIN_DRAWS:
+            raise ValueError("joint_azimuth needs at least %d draws a row, got %d (fail-closed)" % (AZIMUTH_MIN_DRAWS, n_tot))
+        nblk = (n_tot - K * n0) // B
+        words = azimuth_words(seed, 2 + K + nblk)          # the offset, the pilots, the blocks, the drawn azimuth
+        phis = 2.0 * math.pi * (np.arange(K) + float(words[0] >> np.uint64(11)) * 2.0 ** -53) / K
+        up = self.at_azimuths(pk, phis)
+        floors = None if min_refine_lnL is None else [min_refine_lnL]
+
+        def log_weights(up, seeds, n):
+            lnL, lpq, _ = self.evaluate(up, seeds, 0, n, min_refine_lnLs=None if floors is None else floors * len(seeds))
+            x = lnL + lpq
+            return np.where(np.isfinite(x), x, -np.inf)
+
+        count = azimuth_blocks(log_weights(up, words[1:K + 1], n0), nblk)
+        rows = np.repeat(np.arange(K), count)
+        step = max(1, min(MAX_DRAWS_PER_CALL // B, MIX_BYTES // max(1, up["Q"].nbytes // K)))
+        x = np.concatenate([log_weights(self._take(up, rows[s:s + step]), words[1 + K + s:1 + K + min(s + step, nblk)], B)
+                            for s in range(0, nblk, step)])
+        n, top = K * n0 + nblk * B, float(np.max(x))
+        if not np.isfinite(top):
+            return -math.inf, math.inf, 0.0, n, dict(occupied=0.0)
+        w = np.exp(x - top)
+        L, var = np.empty(K), np.empty(K)
+        for k in range(K):
+            wk = w[rows == k].ravel()
+            L[k], var[k] = np.mean(wk), np.var(wk, ddof=1) / len(wk)
+        sigma = math.sqrt(float(np.sum(var))) / float(np.sum(L))
+        cum = np.cumsum(L)
+        drawn = min(K - 1, int(np.searchsorted(cum, float(words[-1] >> np.uint64(11)) * 2.0 ** -53 * cum[-1], side="right")))
+        return (top + math.log(float(np.mean(L))), sigma, 1.0 / (sigma * sigma + 1.0 / n), n,
+                dict(occupied=float(np.sum(L) ** 2 / np.sum(L * L)), azimuth=float(phis[drawn])))
+
     def eval_given(self, pk, ra, dec, phi, incl, psi):
         """ln L of given extrinsic points (device arrays) of one row, as a device array."""
-        xp, up, n = self.xp, self.upload([pk]), len(ra)
+        xp, n = self.xp, len(ra)
         ang, out = xp.stack([ra, dec, phi, incl, psi], axis=1), np.empty(n)
+        if self._joint_azimuth:
+            for up, _, idx in self._spread(pk, n):
+                out[idx] = self.evaluate(up, [0], 0, len(idx), angles=ang[xp.asarray(idx)])[0][0]
+            return xp.asarray(out)
+        up = self.upload([pk])
         step = BANDLIMITED_DRAWS if self._adaptive_time else MAX_DRAWS_PER_CALL
         for s0 in range(0, n, step):
             s1 = min(n, s0 + step)
@@ -385,9 +523,20 @@ class FusedRows:
         proposal's pilot.  Draw i is a function of ``seed``, i and its sky position."""
         if not self._angle_proposal:
             raise ValueError("eval_oriented needs an angle_proposal (fail-closed)")
-        xp, up, n = self.xp, self.upload([pk]), len(ra)
+        xp, n = self.xp, len(ra)
         zero, keys = xp.zeros(n), np.asarray([seed], dtype=np.uint64)
         ang, lpq, out = xp.stack([ra, dec, zero, zero, zero], axis=1), xp.zeros(n), np.empty(n)
+        if self._joint_azimuth:
+            words = azimuth_words(seed, AZIMUTHS)
+            for up, k, idx in self._spread(pk, n):
+                sel, m = xp.asarray(idx), len(idx)
+                self._set(nlm=self._ylm[up["modes"]][1], nterm=self._ylm[up["modes"]][2])
+                a, lw = xp.ascontiguousarray(ang[sel]), xp.zeros(m)
+                self._draw_angles(xp.asarray(self.run.view(np.uint8)), up, xp.asarray(words[k:k + 1]), m, m, 0, a, lw)
+                out[idx] = self.evaluate(up, [0], 0, m, angles=a)[0][0]
+                ang[sel], lpq[sel] = a, lw
+            return out, self.k.host(lpq), ang
+        up = self.upload([pk])
         self._set(nlm=self._ylm[up["modes"]][1], nterm=self._ylm[up["modes"]][2])
         P = xp.asarray(self.run.view(np.uint8))
         for s0 in range(0, n, MAX_DRAWS_PER_CALL):
@@ -527,7 +676,7 @@ class FusedRows:
         return out
 
 
-def for_backend(be, lut, rows_per_call, bandlimited_prune_nats=None, angle_proposal=None):
+def for_backend(be, lut, rows_per_call, bandlimited_prune_nats=None, angle_proposal=None, joint_azimuth=None):
     """The FusedRows of an initialized CupyNoLoop2DSkyBackend."""
     import lal
 
@@ -542,7 +691,8 @@ def for_backend(be, lut, rows_per_call, bandlimited_prune_nats=None, angle_propo
                      lut, be._tref, lal.GreenwichMeanSiderealTime(be._tref), tvals, be._deltaT, be._q_delta_t,
                      fl._simps_weights(rule, len(tvals), be._deltaT, np), fl.distMpcRef, fl.SINC_HALFWIDTH_DEFAULT,
                      rows_per_call=rows_per_call, time_quadrature=be._time_quadrature,
-                     bandlimited_prune_nats=bandlimited_prune_nats, angle_proposal=angle_proposal)
+                     bandlimited_prune_nats=bandlimited_prune_nats, angle_proposal=angle_proposal,
+                     joint_azimuth=joint_azimuth)
 
 
 def integrate_row(be, key, point_row, seed, n_max, stop_rule):
@@ -552,6 +702,8 @@ def integrate_row(be, key, point_row, seed, n_max, stop_rule):
     are left where _extrinsic_draws looks for them, or, with extrinsic_method "batched", the finished
     draws in ``_row_extr``."""
     fr, key = be._fused, tuple(int(k) for k in key)
+    if fr._joint_azimuth:
+        return _integrate_azimuth_row(be, key, point_row, seed, n_max)
     name = (key, int(seed), int(n_max))
     if name not in fr._ahead:
         items, failed = fr.batch(key, point_row, seed), False
@@ -578,6 +730,18 @@ def integrate_row(be, key, point_row, seed, n_max, stop_rule):
         be._extr_slots, be._extr_rng, be._row_uploaded = res["kept"], res["rng"], res["up"]
     be._row_extr = res.get("extr")
     return res["row"]
+
+
+def _integrate_azimuth_row(be, key, point_row, seed, n_max):
+    """integrate_row for joint_azimuth: each row on its own, for ``fused_rows`` of any value."""
+    fr = be._fused
+    fr.set_sky(be._sky_prop, be._R_net, be._gmst)
+    pk, t_pre = be._fetch_packed(point_row)
+    if "_error" in pk:
+        return None, None, None, 0.0, n_max, t_pre, str(pk["_error"])
+    t0 = time.monotonic()
+    lnZ, sigma, neff, n, be._row_azimuth = fr.integrate_azimuths(pk, int(seed), int(n_max), _row_prune_floor(be, fr, key))
+    return lnZ, sigma, neff, time.monotonic() - t0, n, t_pre, None
 
 
 def _row_prune_floor(be, fr, key):
