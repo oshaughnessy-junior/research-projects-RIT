@@ -709,7 +709,8 @@ The rows of the learning versions dominate the wall time, and each needs two wav
 The one-dimensional posteriors of GW241011 agree between the blocks.
 A fill of 4 batches instead of 16 certified in the three runs that have ended, with the same ln Z. It saved 14 and 18% of the time on GW241011 and
 nothing at SNR 60, at a lower efficiency (0.27 and 0.29 against 0.31 and 0.37), so the fill is unchanged.
-With lalsimulation 6.2.0 the engine refuses XPNR and XO4a at its start check (13% residual); 7.0.1 passes.
+With lalsimulation 6.2.0 and 6.2.1 (LALSuite 7.26.16) the engine refuses XPNR and XO4a at its start check (13% residual); with
+7.0.1 they pass. XPHM passes with both.
 
 **Time rule.** Use `--resident-time-quadrature peak-local` for loud signals. On the SNR 60 signal at 2048 Hz, whose peak
 lies on a sample, Simpson's rule reads ln Z 0.9 higher than `peak-local` and `bandlimited`. Averaging over the azimuth

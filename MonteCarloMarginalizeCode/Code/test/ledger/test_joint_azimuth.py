@@ -80,6 +80,18 @@ def event(monkeypatch):
     return make
 
 
+def _refused_here(approx):
+    """Whether the engine's own start check refuses this model with the LALSuite at hand, as with lalsimulation 6.2 for
+    XPNR and XO4a.  XPHM must hold everywhere."""
+    try:
+        lean.azimuth_check()
+    except ValueError as exc:
+        assert approx != "IMRPhenomXPHM" and "two waveform calls do not give" in str(exc), exc
+        print("%s is refused with this LALSuite: %s" % (approx, exc))
+        return True
+    return False
+
+
 def _pack(worker, row, over=None):
     got = worker((row, over))[0]
     assert "_error" not in got, got
@@ -135,8 +147,11 @@ def _lnmean(x):
 def test_split_filters_give_the_row_at_any_azimuth(event, table, name, approx, extra, tol):
     """Protects: the row made from the split filters at an azimuth is the row of the turned spins, by the twist (no extra
     arguments) and by two waveform calls.  Oracle: reference (the lean precompute of the turned point) at three angles and
-    400 draws, half of them near the signal's own; in ln L at SNR 36 and 60."""
+    400 draws, half of them near the signal's own; in ln L at SNR 36 and 60.  A model that the start check refuses with the
+    LALSuite at hand has no such rows."""
     row = event(name, approx, extra)
+    if _refused_here(approx):
+        return
     split, fr, plain = _pack(lean.azimuth_worker, row), _rows(table), _rows(table, joint=None)
     assert {d: len(split[d][4]) for d in DETS} == dict.fromkeys(DETS, 33)
     rng = np.random.default_rng(3)
@@ -169,12 +184,17 @@ def _broken(monkeypatch, size):
 
 @pytest.mark.parametrize("approx", lean.AZIMUTH_APPROXIMANTS)
 def test_an_engine_stops_where_two_calls_do_not_give_a_third(event, monkeypatch, approx):
-    """Protects: the check at engine start passes the three models and stops the engine, its pool closed, for a model whose
+    """Protects: the check at engine start passes the models that hold with the LALSuite at hand and stops the engine, its pool closed, for a model whose
     waveform depends on the azimuth in a way the two calls cannot see.  Oracle: a model broken by 1% at twice the azimuth."""
     event("s60", approx)
     be, closed = cupy_noloop.CupyNoLoop2DSkyBackend(), []
     be._event_cfg, be._meta = cpre._W_CFG, {"n_max_samples": 8192}
     be._pool = SimpleNamespace(call=lambda fn, arg: fn(arg), close=lambda: closed.append(1))
+    if _refused_here(approx):
+        with pytest.raises(ValueError, match="two waveform calls do not give"):
+            be._check_joint_azimuth()
+        assert closed == [1]
+        return
     res = lean.azimuth_check()
     print("%s: residual %.1e" % (approx, res))
     assert res < 2e-4
