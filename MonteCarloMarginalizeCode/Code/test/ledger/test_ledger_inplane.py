@@ -384,6 +384,9 @@ def test_frozen_needs_a_tested_shape_and_coverage():
     assert inplane.frozen(after + [dict(ok, k_hat_all=0.9)])
     for bad in (dict(cover=0.5), dict(k_hat_own=0.8), dict(beta=0.5)):
         assert not inplane.frozen(after + [dict(ok, **bad)])
+    assert inplane.frozen(done + [ok, heavy])                                 # passed twice on their own rows
+    for before in (dict(ok, k_hat_own=0.8), dict(ok, stage="broad")):
+        assert not inplane.frozen(done + [before, heavy])
     untested = dict(ok)
     del untested["k_hat_own"]
     assert not inplane.frozen(done + [untested])

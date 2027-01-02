@@ -121,7 +121,9 @@ therefore needs three evaluated shaped versions and, besides the tail index of t
 rows, that no known row would hold 25% of a round of `frozen_per_stream` draws under the new
 proposal. The climb's and fill's rows count in that check, except those with sigma above 0.5. Once a learning version
 has followed a closed round (`max_refits`), the pooled tail index is not asked for: the many rows of the closed
-round can set it whatever is fitted next. The fit adds a component at up to twelve rows that
+round can set it whatever is fitted next. Nor is it asked for when two shaped versions in a row pass on their own
+rows: a few heavy rows of early versions can hold it above the limit for good. On 16 finished runs this changes no
+freeze; two runs over seven numbers, unfrozen at versions 14 and 15, would have frozen at 12 and 15. The fit adds a component at up to twelve rows that
 come near the limit.
 
 **Cost.** Use it for signals that fail without it. The two versions take up to 8864 rows, the fill's fits take

@@ -663,11 +663,16 @@ def frozen(history):
     its own density, the pooled weights have no heavy tail, and no known row would hold a large share of a
     round of the new proposal.  The many rows of a closed round (controller.refit_due) can set the
     pooled tail whatever is fitted next.  Once a learning version has followed such a round, its own rows decide.
-    Straight after the round the own tail is that of the closed proposal, and the pooled one is asked for."""
+    Straight after the round the own tail is that of the closed proposal, and the pooled one is asked for.
+    A few heavy rows of early versions can also hold the pooled tail up for good: two versions in a row that pass
+    on their own rows decide as well."""
     last = history[-1]
     closed = any(h.get("frozen") for h in history[:-2]) and not history[-2].get("frozen")
     if sum(h.get("stage") == "shaped" for h in history[:-1]) < MIN_SHAPED:
         return False
+    before = history[-2]
+    twice = (before.get("stage") == "shaped" and not before.get("frozen")
+             and before.get("k_hat_own", np.inf) < adapt.K_FREEZE)
     return bool(last.get("stage") == "shaped" and "k_hat_own" in last
-                and last["k_hat_own"] < adapt.K_FREEZE and (closed or last["k_hat_all"] < adapt.K_FREEZE)
+                and last["k_hat_own"] < adapt.K_FREEZE and (closed or twice or last["k_hat_all"] < adapt.K_FREEZE)
                 and last["beta"] == 1.0 and last["cover"] < COVER_MAX)
