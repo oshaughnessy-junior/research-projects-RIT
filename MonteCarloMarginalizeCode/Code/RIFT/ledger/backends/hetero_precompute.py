@@ -21,11 +21,16 @@ Conventions are RIFT's: two-sided arrays packed [-N/2 df, ..., (N/2-1) df], inne
 
 Arrival times.  RIFT's epoch places each waveform's amplitude peak at t = 0 to the nearest
 sample.  Here a row made from summary data keeps the reference's epoch, so its Q(t) can sit a whole number of
-samples from RIFT's: 0 to 4 for rows near the best ones, more than 20 far away.  An integral over
-time does not depend on that where the time grid resolves the peak.  On the default 1/srate grid
+samples from RIFT's.  In synthetic signals of 50 to 700 solar masses the median offset was 6 to 18 ms for
+IMRPhenomD, whose own time origin is not at its peak, with one row in ten above 22 to 56 ms; for
+IMRPhenomXAS it was mostly under 1 ms.  For IMRPhenomD rows above about 200 solar masses it can exceed
+75 ms, the default half-window, and it reached 290 ms at 640.  The peak then leaves the integration window
+and ln L can be wrong by tens of nat or more; no check here sees that.  Within the window an integral over
+time does not depend on the offset where the time grid resolves the peak.  On the default 1/srate grid
 Simpson's weights alternate by a factor of two, and an odd offset moves ln L by up to ln 2 when the
 peak is narrower than a sample; use time_quadrature "peak-local" or "bandlimited".  Kept geocentre
-times move by the offset.
+times move by the offset.  For the XAS tidal models the offset has a fraction of a sample, and the (2, 2)
+phase differs by a constant that changes with mass, which is a shift of phiref.
 
 Tides.  Rows give lambda1 and lambda2 as columns nine and ten.  A tidal model ends in a taper at
 the merger frequency, which falls as the deformability rises, so the reference is the tidal model
@@ -46,7 +51,8 @@ hetero_n_refs).  With ``--resident-hetero-ref-row version`` or ``--resident-hete
 aligned references from earlier versions via farthest-first traversal in standardized
 (mc, eta, chi_eff, delta_chi_a) coordinates (``version_reference``, ``version_references``,
 ``AlignedSummaryBank``).  Version 1 and any row exceeding MAX_NODE_ERROR or ReferenceSupportError
-fall back to RIFT's own aligned precompute.
+fall back to RIFT's own aligned precompute.  In every mode so does a row above MAX_LEAK_ERROR: one
+whose ratio would multiply what the time tapers moved within the reference (``HeteroEvent.leak_error``).
 Measurements: RIFT_roboto_paper analyses/alvey_speedups_20261219.
 """
 import hashlib
@@ -71,6 +77,10 @@ DEFAULT_DELTA_LNL = 15.0
 # Relative half-density linear interpolation residual above which an error-gated row falls back
 # to RIFT's own aligned precompute (matches hetero_modes_precompute.MAX_NODE_ERROR).
 MAX_NODE_ERROR = 0.003
+# Limit on leak_error, in every mode.  The tapers near fmin alone give 0.0002 to 0.003.  A reference whose
+# inspiral from fmin barely fits before the event, or does not fit, gives 0.005 to 0.2: its start is cut off.
+# An error e moves ln L by about e times the SNR, 0.25 nat at SNR 50; rows near the limit reached 0.5 there.
+MAX_LEAK_ERROR = 0.005
 
 
 def phase_bin_edges(fmin, fmax, n_bins, n_dense=200000):
@@ -233,6 +243,13 @@ class HeteroEvent(object):
             self.U3[det] = self._pair_sums(h0, h0, w)
             self.V3[det] = self._pair_sums(h0c, h0, w)
         n1 = b.n_nodes // 2
+        # the (2, -2) reference and the weights at positive frequencies, for leak_error
+        up = slice(b.starts[n1 - 1], None)
+        self._k_up = b.k[up] - self.N // 2
+        self._h0_up = h0[(2, -2)].data.data[b.k[up]].copy() if (2, -2) in h0 else None
+        self._w_up = {det: 2 * self.deltaF * lsu.ComplexIP(P.fmin, fMax, self.fNyq, self.deltaF, psd_dict[det],
+                                                           False, False, 0.0).weights2side[b.k[up]]
+                      for det in self.detectors}
         f1 = self.f_nodes[n1:]
         bin_width = b.k_hi[n1 - 1:] - b.k_lo[n1 - 1:]
         self._bin_interp_mask = (bin_width > 1).astype(np.float64)
@@ -379,6 +396,63 @@ class HeteroEvent(object):
                 return float("inf")
             worst = max(worst, math.sqrt(max(0.0, num) / den))
         return worst if saw_power else float("inf")
+
+    def _leak_sums(self, gen):
+        """Per detector, bin sums of |h0 - clean|^2 and |clean|^2, clean being the reference before the tapers.
+
+        RIFT's reference is the sequence ``gen`` gives, times a constant and delayed, plus what the time
+        tapers moved between frequencies, and it is cut at the model's last frequency.  The delay is a
+        whole number of samples but for the XAS tidal models.  The sums have the form of U3, for a ratio
+        linear within each bin.
+        """
+        b, k, h0 = self.bins, self._k_up, self._h0_up
+        seq = gen(self.P_ref, k * self.deltaF)
+        w = sum(self._w_up.values())
+        x = np.zeros(self.N, dtype=complex)
+        x[k] = h0 * np.conj(seq) * w
+        n = int(np.argmax(np.abs(np.fft.ifft(x))))
+        clean = seq * np.exp(-2j * np.pi * ((k * n) % self.N) / self.N)
+        for _ in range(3):                      # the rest of the delay, from the phase left over
+            y = h0 * np.conj(clean) * w
+            y = y * np.conj(np.sum(y))
+            a, phase = np.abs(y), np.angle(y)
+            q = k - np.sum(a * k) / np.sum(a)
+            clean = clean * np.exp(1j * q * np.sum(a * q * phase) / np.sum(a * q * q))
+        clean = clean * (np.sum(np.conj(clean) * h0 * w) / np.sum(np.abs(clean) ** 2 * w))
+        first = b.n_nodes // 2 - 1
+        starts, u = b.starts[first:] - b.starts[first], b.u[b.starts[first]:]
+        out = {}
+        for det, w in self._w_up.items():
+            out[det] = [[np.add.reduceat(np.abs(y) ** 2 * w * c, starts) for c in ((1 - u) ** 2, 2 * u * (1 - u), u ** 2)]
+                        for y in (h0 - clean, clean)]
+        return out
+
+    def leak_error(self, rho, generator=None):
+        """Worst-detector relative norm of the reference's taper leakage after multiplication by ``rho``.
+
+        The tapers move some of the reference's power to frequencies where it has little or none of its
+        own.  ``rho`` multiplies that by the trial's amplitude over the reference's, which is huge above
+        the last frequency of a reference heavier than the trial.  Returns ``inf`` if the sums overflow.
+        """
+        gen = generator or lal_sequence_22
+        if getattr(self, "_leak_gen", None) is not gen:
+            self._leak, self._leak_gen = self._leak_sums(gen), gen
+            own = self.leak_error(np.ones(self.bins.n_nodes // 2), gen)
+            if not own <= MAX_LEAK_ERROR:
+                print("[heterodyne] the reference's own taper leakage is %.1e, above %g: rows near it take RIFT's "
+                      "own precompute, which is slower.  If its inspiral from fmin does not fit in the segment, or "
+                      "barely fits, raise fmin or use a longer segment.  If its band ends at Nyquist, try a lower fmax."
+                      % (own, MAX_LEAK_ERROR), flush=True)
+        a, c = rho[:-1], rho[1:]
+        worst = 0.0
+        with np.errstate(over="ignore", invalid="ignore"):
+            terms = (np.abs(a) ** 2, np.real(np.conj(a) * c), np.abs(c) ** 2)
+            for moved, clean in self._leak.values():
+                num, den = [sum(np.sum(x * y) for x, y in zip(s, terms)) for s in (moved, clean)]
+                if not (math.isfinite(num) and math.isfinite(den) and den > 0.0):
+                    return float("inf")
+                worst = max(worst, math.sqrt(max(0.0, num) / den))
+        return worst
 
     def ratios_from_sequence(self, P, generator=None):
         """Ratio at the nodes from a waveform evaluated at the node frequencies only.
@@ -529,7 +603,8 @@ class AlignedSummaryBank(object):
 
     Each reference has standardized (mc, eta, chi_eff, delta_chi_a) coordinates.  For a trial
     row, references are ranked by Euclidean distance (deterministic tie-break by reference index)
-    and tried in order until one covers the trial's frequency support and passes MAX_NODE_ERROR.
+    and tried in order until one covers the trial's frequency support and passes MAX_NODE_ERROR
+    and MAX_LEAK_ERROR.
     The trial waveform sequence at the positive node frequencies is evaluated once and reused
     across bank members sharing those nodes.
     """
@@ -600,7 +675,7 @@ class AlignedSummaryBank(object):
         return order
 
     def evaluate_row(self, row, P, generator=None, max_node_error=MAX_NODE_ERROR):
-        """Try ranked references against ReferenceSupportError and ``max_node_error``.
+        """Try ranked references against ReferenceSupportError, ``max_node_error`` and MAX_LEAK_ERROR.
 
         Returns ``((rholms, U, V), ev, ref_idx, err)`` on success, or ``(None, None, None, best_err)``
         if no bank member passes.
@@ -633,7 +708,7 @@ class AlignedSummaryBank(object):
                 err = ev.node_error(rho)
                 if math.isfinite(err) and (best_err is None or err < best_err):
                     best_err = err
-                if math.isfinite(err) and err <= max_node_error:
+                if math.isfinite(err) and err <= max_node_error and ev.leak_error(rho, gen) <= MAX_LEAK_ERROR:
                     r, rc = ev._pack_ratio_modes(rho)
                     arrays = ev.evaluate(r, rc)
                     self.hits[idx] += 1
@@ -646,11 +721,11 @@ class AlignedSummaryBank(object):
                 except (ArithmeticError, LookupError, RuntimeError, ValueError):
                     self._broken.add(idx)
                     continue
-                n1 = ev.bins.n_nodes // 2
-                err = ev.node_error(r[(2, -2)][n1:])
+                rho = r[(2, -2)][ev.bins.n_nodes // 2:]
+                err = ev.node_error(rho)
                 if math.isfinite(err) and (best_err is None or err < best_err):
                     best_err = err
-                if math.isfinite(err) and err <= max_node_error:
+                if math.isfinite(err) and err <= max_node_error and ev.leak_error(rho, gen) <= MAX_LEAK_ERROR:
                     arrays = ev.evaluate(r, rc)
                     self.hits[idx] += 1
                     return arrays, ev, idx, err
@@ -825,7 +900,8 @@ def verify_references(rows, per_version, n_refs=N_REFS_DEFAULT):
 # (packed, t_pre) with packed[det] = (q_t, u, v, epoch, lms), or ({"_error": str}, t_pre).
 #
 # In fixed-ref mode (hetero_ref_row = 8 floats, no hetero_n_refs / hetero_ref_rows), behavior
-# and returned keys are unchanged for backward compatibility.  In per-version / bank mode
+# and returned keys are unchanged for backward compatibility, but for rows above MAX_LEAK_ERROR.
+# In per-version / bank mode
 # (hetero_ref_row == "version" or hetero_n_refs set), packed["_route"] is "heterodyne" or
 # "stock", and packed["_hetero_ref_idx"] records the bank member on the "heterodyne" route.
 
@@ -980,6 +1056,9 @@ def worker(args):
             P = cp_._make_waveform_params(_aligned(row), cfg, cp_._W_DT, cp_._W_DF)
             try:
                 r, rc = ev.ratios_from_sequence(P)
+                leak = ev.leak_error(r[(2, -2)][ev.bins.n_nodes // 2:])
+                if not leak <= MAX_LEAK_ERROR:
+                    raise ReferenceSupportError("taper leakage in the reference: %.1e of the row" % leak)
             except ReferenceSupportError:
                 # the reference cannot represent this row: RIFT's own precompute, same aligned row
                 packed, _ = cp_._worker_precompute_row((_aligned(row), overrides))
@@ -1005,7 +1084,7 @@ def worker(args):
                 r, rc = ev.ratios_from_sequence(P)
                 rho = r[(2, -2)][ev.bins.n_nodes // 2:]
                 err = ev.node_error(rho)
-                if math.isfinite(err) and err <= MAX_NODE_ERROR:
+                if math.isfinite(err) and err <= MAX_NODE_ERROR and ev.leak_error(rho) <= MAX_LEAK_ERROR:
                     res = ev.evaluate(r, rc)
             except (ReferenceSupportError, ArithmeticError, LookupError, RuntimeError, ValueError) as exc:
                 print("[heterodyne] %s: %s; this row takes stock" % (type(exc).__name__, str(exc)[:200]), flush=True)

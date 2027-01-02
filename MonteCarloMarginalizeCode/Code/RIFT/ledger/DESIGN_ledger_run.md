@@ -425,7 +425,9 @@ RIFT's precompute (RIFT_roboto_paper `analyses/alvey_speedups_20261219`).
 `rift-run` accepts only the approximants whose rows were compared with RIFT's
 (`HETERO_APPROX`, any case). A row made from summary data keeps the reference's epoch, while RIFT places every
 waveform's peak at t = 0 to the nearest sample. A row can therefore arrive a whole number
-of samples from RIFT's, which moves kept geocentre times by the same amount. Use
+of samples from RIFT's, which moves kept geocentre times by the same amount. For IMRPhenomD rows above
+about 200 solar masses the offset can exceed the integration window (75 ms by default), and ln L can then
+be wrong by tens of nat or more. No check sees that; use IMRPhenomXAS there. Use
 `--resident-time-quadrature peak-local` or `bandlimited` with the heterodyne: under the
 default an odd offset can change a row by up to ln 2 when the peak is narrower than a
 sample, and `rift-run` warns.
@@ -433,9 +435,21 @@ sample, and `rift-run` warns.
 Tidal priors are supported for IMRPhenomD_NRTidalv2. A tidal waveform is tapered to zero
 at its merger frequency, which falls as the deformability rises, so the reference is the
 same model at zero deformability and the ratio carries the tidal phase, amplitude and
-taper. The reference point keeps its eight numbers. Rows with power above the reference's
-last frequency use RIFT's own precompute.
+taper. The reference point keeps its eight numbers. Rows with power above the last frequency of
+the reference's node waveform use RIFT's own precompute. IMRPhenomD's has no last frequency.
 `rift-run` refuses a tidal prior with any other approximant.
+
+In every mode a row also takes RIFT's own precompute when the reference's leakage exceeds 0.005 of it
+(`MAX_LEAK_ERROR`). The time tapers move some of the reference's power to other frequencies, including
+those where RIFT's full-grid waveform is zero (above 0.2/M for IMRPhenomD, 156 Hz at 260 solar masses).
+The ratio of a lighter row is huge there. Before this limit an
+IMRPhenomD reference of 260 solar masses passed a row of 150 that was off by 400 to 1700 nat. The
+estimate looks at the reference only, not at leakage in the row's own waveform. A reference can exceed
+the limit by itself, and rows near it then take the slow route although the fast one was accurate. The
+worker prints a warning. One cause is an inspiral from `fmin` that does not fit in the segment before
+the event, or barely fits (1.48+1.27 solar masses from 20 Hz lasts about 165 s, too long for 128 s): raise
+`fmin` or use a longer segment. Another is much power at Nyquist: lower `--fmax`. An IMRPhenomD reference
+so heavy that 0.2/M is close to `fmin` also does this.
 
 With `--resident-hetero-ref-row version` or `--resident-hetero-n-refs K` (opt-in, 1 to 16;
 omitting `--resident-hetero-ref-row` when `--resident-hetero-n-refs` is given implies
@@ -447,7 +461,7 @@ traversal in standardized chirp mass, symmetric mass ratio, effective aligned sp
 exchange-symmetric antisymmetric spin `(m1 - m2)(s1z - s2z) / (2 M)`). Version 1 has no
 earlier reference and runs on RIFT's own aligned precompute (`stock`). Each trial row in
 later versions ranks the bank in those coordinates, evaluates its node-frequency waveform
-sequence once, and accepts the first reference passing both frequency support and
+sequence once, and accepts the first reference passing frequency support, `MAX_LEAK_ERROR` and
 `MAX_NODE_ERROR` (PSD-weighted half-density linear interpolation residual); rows failing
 every bank member fall back to `stock`. Each row records `precompute` (`heterodyne` or
 `stock`) and `hetero_ref`; `rift-run verify` checks the references.
@@ -487,7 +501,7 @@ passed rows of GW200220_061928 (4 s, 20 Hz) that were off by up to 1.14 nat
 pass all three, and none is off by more than 0.1 nat. 28 are off by more than 0.05 nat. 26 of those are among
 the 184 pairs whose reference is at least three times heavier than the row, 25 on GW200224 (SNR 20), where a
 reference of 349 solar masses moved its rows by +0.08 nat. The third limit costs 2 in 13854 rows of a best-row
-reference (`leakfix` beside it). The aligned-spin `heterodyne` route has no leakage limit.
+reference (`leakfix` beside it).
 
 Limits of heterodyne-modes:
 
