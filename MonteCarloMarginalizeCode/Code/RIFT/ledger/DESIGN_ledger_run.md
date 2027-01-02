@@ -121,9 +121,12 @@ therefore needs three evaluated shaped versions and, besides the tail index of t
 rows, that no known row would hold 25% of a round of `frozen_per_stream` draws under the new
 proposal. The climb's and fill's rows count in that check, except those with sigma above 0.5. Once a learning version
 has followed a closed round (`max_refits`), the pooled tail index is not asked for: the many rows of the closed
-round can set it whatever is fitted next. Nor is it asked for when two shaped versions in a row pass on their own
-rows: a few heavy rows of early versions can hold it above the limit for good. On 16 finished runs this changes no
-freeze; two runs over seven numbers, unfrozen at versions 14 and 15, would have frozen at 12 and 15. The fit adds a component at up to twelve rows that
+round can set it whatever is fitted next. With `--set inplane_freeze=own-twice` it is not asked
+for either once two shaped versions in a row pass on their own rows: a few heavy rows of early versions can hold it
+above the limit for many versions. On 16 finished runs over eight numbers that changes no freeze. Three runs over
+seven numbers at SNR 60, frozen at 19, 16 and 16, would have frozen at 15, 12 and 12, one of them on a proposal whose
+next rows gave 0.73. That one, rerun with the setting, froze at 12 and certified at ln Z 1739.246 ± 0.021 (1739.22 pooled).
+The certificate's own checks are the same under either rule. The fit adds a component at up to twelve rows that
 come near the limit.
 
 **Cost.** Use it for signals that fail without it. The two versions take up to 8864 rows, the fill's fits take
@@ -634,7 +637,7 @@ draws over the same number of azimuths.
 | scatter of one row / its own sigma | 0.013 / 0.012 | 0.018 / 0.015 |
 
 Those rows held the sky at its true position. At SNR 36 the means differ by 2.3 standard errors; a longer run at 32 fixed
-azimuths gave 614.737 ± 0.002, within 1.4 of the rows. With a sampled sky the check was at SNR 9 only. No GPU has run these rows.
+azimuths gave 614.737 ± 0.002, within 1.4 of the rows. With a sampled sky the check was at SNR 9 only.
 
 The property depends on the model. In a test outside this repository it failed for SEOBNRv5PHM with antisymmetric
 modes. So each engine start compares a third waveform, turned by 1 radian, with its prediction for two
@@ -691,7 +694,22 @@ error that their sigma leaves out.
 | Gaussian, whole run, 7 numbers | -6.279 ± 0.019 | -6.297 ± 0.009 |
 | its frozen proposal, 64000 new draws | -6.300 ± 0.003 | -6.297 ± 0.009 |
 
-No run has used the block with the engine yet.
+**Measured** at CIT (RTX PRO 4000, 4096 Hz, 16384 draws a row), three seeds each: a synthetic signal of SNR 60 (MSA angles)
+and GW241011 (SpinTaylor angles). Efficiency and the undersampled posterior are of the frozen proposals, or for SNR 60 of
+all from version 10, under the pooled rows of two to four runs of the same design.
+
+| | SNR 60, 7 numbers | 8 numbers | GW241011, 7 numbers | 8 numbers |
+|---|---|---|---|---|
+| Certified ln Z | 1739.247, 1739.218, 1739.232 (each ± 0.02) | 1739.22 (pooled) | 587.435, 587.432, 587.440 (± 0.025) | 587.415 (pooled) |
+| Efficiency | 0.13 to 0.19 | 0.02 to 0.09 | 0.35, 0.36 | 0.18, 0.19 |
+| Undersampled more than 300 times | 0 to 0.13% | 0.25 to 1.9% | 0 | 0 to 0.01% |
+| Wall time, s | 8500 to 13000 | 6800 (one run) | 7600 to 12500 | 4300 to 6300 |
+
+The rows of the learning versions dominate the wall time, and each needs two waveforms; the block does not save time yet.
+The one-dimensional posteriors of GW241011 agree between the blocks.
+A fill of 4 batches instead of 16 certified in the three runs that have ended, with the same ln Z. It saved 14 and 18% of the time on GW241011 and
+nothing at SNR 60, at a lower efficiency (0.27 and 0.29 against 0.31 and 0.37), so the fill is unchanged.
+With lalsimulation 6.2.0 the engine refuses XPNR and XO4a at its start check (13% residual); 7.0.1 passes.
 
 **Time rule.** Use `--resident-time-quadrature peak-local` for loud signals. On the SNR 60 signal at 2048 Hz, whose peak
 lies on a sample, Simpson's rule reads ln Z 0.9 higher than `peak-local` and `bandlimited`. Averaging over the azimuth

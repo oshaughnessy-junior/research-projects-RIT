@@ -48,12 +48,17 @@ DEFAULTS = dict(seed=20261119, n_streams=4, learn_per_stream=375, learn_min_per_
                 max_frozen_per_stream=2000, min_extension=64, extension_margin=1.1, extension_factor=1.5,
                 lnl_offset=0.0, n_max_samples=400000, max_failed_fraction=0.002, max_failed_fraction_learn=0.2,
                 freeze_check="psi", block_a_coords="mc", tidal_block="prior", eccentric_block="prior",
-                min_bin_n_eff=10.0, extrinsic_required=False, inplane_block="prior", climb_after=4, max_refits=0)
+                min_bin_n_eff=10.0, extrinsic_required=False, inplane_block="prior", climb_after=4, max_refits=0,
+                inplane_freeze="pooled")
 # freeze_check: "psi" freezes on the tail index of p Lhat / psi over every learning row (adapt.frozen).
 # "own" also requires the newest learning version's own rows to pass against that version's density,
 # an out-of-sample test of the proposal the fits have converged to.  A run made before the setting
 # existed reads as "psi".
 FREEZE_CHECKS = ("psi", "own")
+# inplane_freeze, of a run that learns the in-plane spins: "pooled" also asks for the tail index of the pooled weights;
+# "own-twice" freezes without it when two versions in a row pass on their own rows (inplane.frozen).  A run made before
+# the setting existed reads as "pooled".
+INPLANE_FREEZES = ("pooled", "own-twice")
 # block_a_coords: the coordinates the block-A mixture is fitted and drawn in, "mc" (mc, delta, s1z,
 # s2z) or "mu" (mu1, delta, mu2, s2z: ledger.mu_coords, for low-mass binaries).  A run made before
 # the setting existed reads as "mc".
@@ -188,6 +193,8 @@ def configure(box, grid_header=None, **overrides):
     cfg.update({k: _coerce_cfg(DEFAULTS[k], v) for k, v in overrides.items()})
     if cfg["freeze_check"] not in FREEZE_CHECKS:
         raise ValueError("freeze_check must be one of %s, got %r" % (FREEZE_CHECKS, cfg["freeze_check"]))
+    if cfg["inplane_freeze"] not in INPLANE_FREEZES:
+        raise ValueError("inplane_freeze must be one of %s, got %r" % (INPLANE_FREEZES, cfg["inplane_freeze"]))
     if cfg["block_a_coords"] not in BLOCK_A_COORDS:
         raise ValueError("block_a_coords must be one of %s, got %r" % (BLOCK_A_COORDS, cfg["block_a_coords"]))
     if cfg["min_extension"] < 1:
@@ -204,6 +211,8 @@ def configure(box, grid_header=None, **overrides):
             and cfg["climb_after"] + 6 + REFIT_ROOM > cfg["max_learn_versions"]):
         raise ValueError("max_refits needs max_learn_versions of at least %d with climb_after=%d, got %d"
                          % (cfg["climb_after"] + 6 + REFIT_ROOM, cfg["climb_after"], cfg["max_learn_versions"]))
+    if cfg["inplane_freeze"] != "pooled" and not full_box.learns_inplane:
+        raise ValueError("inplane_freeze needs an inplane_block that is learned")
     if full_box.no_azimuth and cfg["extrinsic_required"]:
         raise ValueError("inplane_block 'adaptive-azimuth' keeps no extrinsic draws, so extrinsic_required cannot be met")
     learn_min = cfg["learn_min_per_stream"]
@@ -590,7 +599,7 @@ def fit_inplane(run, hist):
 def is_frozen(run, history):
     if run.box.learns_inplane:
         from . import inplane
-        return inplane.frozen(history)
+        return inplane.frozen(history, run.cfg.get("inplane_freeze", "pooled"))
     return adapt.frozen(history)
 
 

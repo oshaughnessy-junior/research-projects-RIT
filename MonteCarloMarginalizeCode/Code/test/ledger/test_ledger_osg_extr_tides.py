@@ -213,6 +213,8 @@ def test_review_regressions_pilot_10col_nsbh_bundle_and_refusals(tmp_path):
         rundir.resolve_ledger_run_args("--resident-sky-proposal none", add_extrinsic=True)
     with pytest.raises(SystemExit, match="requires a value"):
         rundir.resolve_ledger_run_args("--resident-backend", add_extrinsic=True)
+    with pytest.raises(SystemExit, match="joint-azimuth"):
+        rundir.resolve_ledger_run_args("--resident-joint-azimuth integrated", add_extrinsic=True)
 
 
 def test_pseudo_pipe_basic_iteration_ledger_with_extrinsic_and_osg(tmp_path):

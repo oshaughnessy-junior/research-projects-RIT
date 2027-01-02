@@ -30,7 +30,7 @@ FORMAT = "ledger-compare-1"
 FREE = {"seed", "n_streams", "learn_per_stream", "learn_min_per_stream", "frozen_per_stream", "max_learn_versions",
         "target_n_eff", "lnz_tol", "k_max", "chi2_max", "max_frozen_per_stream", "min_extension", "extension_margin",
         "extension_factor", "lnl_offset", "max_failed_fraction", "max_failed_fraction_learn", "freeze_check",
-        "block_a_coords", "min_bin_n_eff", "extrinsic_required", "climb_after", "max_refits",
+        "block_a_coords", "min_bin_n_eff", "extrinsic_required", "climb_after", "max_refits", "inplane_freeze",
         "n_max_samples", "final_of", "refit_of"}
 # engine settings that change how a row's integral is drawn and not its value; any other difference is refused
 ENGINE_FREE = {"protocol_version", "sky_proposal", "sky_components", "sky_refit", "pilot_draws", "pilot_points",

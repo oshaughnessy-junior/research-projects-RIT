@@ -384,9 +384,10 @@ def test_frozen_needs_a_tested_shape_and_coverage():
     assert inplane.frozen(after + [dict(ok, k_hat_all=0.9)])
     for bad in (dict(cover=0.5), dict(k_hat_own=0.8), dict(beta=0.5)):
         assert not inplane.frozen(after + [dict(ok, **bad)])
-    assert inplane.frozen(done + [ok, heavy])                                 # passed twice on their own rows
-    for before in (dict(ok, k_hat_own=0.8), dict(ok, stage="broad")):
-        assert not inplane.frozen(done + [before, heavy])
+    assert inplane.frozen(done + [ok, heavy], "own-twice") and not inplane.frozen(done + [ok, heavy])
+    for before in (dict(ok, k_hat_own=0.8), dict(ok, stage="broad"), dict(ok, frozen=True)):   # a closed round is no pass
+        assert not inplane.frozen(done + [before, heavy], "own-twice")
+    assert not inplane.frozen(done + [ok, dict(heavy, k_hat_own=0.8)], "own-twice")
     untested = dict(ok)
     del untested["k_hat_own"]
     assert not inplane.frozen(done + [untested])
@@ -407,6 +408,10 @@ def test_configuration():
         with pytest.raises(ValueError, match="written by other code"):
             type(plan).from_json(old, box)
     assert controller.configure(box, inplane_block="adaptive", climb_after=6)["climb_after"] == 6
+    assert controller.configure(box, inplane_block="adaptive", inplane_freeze="own-twice")["inplane_freeze"] == "own-twice"
+    for bad in (dict(inplane_block="adaptive", inplane_freeze="x"), dict(inplane_freeze="own-twice")):
+        with pytest.raises(ValueError, match="inplane_freeze"):
+            controller.configure(box, **bad)
     for kw in (dict(spin_prior="aligned-uniform"), dict(lambda1_range=(0, 100)), dict(ecc_range=(0.0, 0.2))):
         with pytest.raises(ValueError, match="inplane_block"):
             controller.configure(Box(**BOX, **kw), inplane_block="adaptive")
