@@ -456,8 +456,8 @@ every bank member fall back to `stock`. Each row records `precompute` (`heterody
 for precessing IMRPhenomXPHM with l_max up to 4. An inertial mode has no smooth ratio to a
 reference, because precession mixes the coprecessing modes. Each inertial mode is written as
 a sum over coprecessing reference modes with smooth coefficients, held at
-`--resident-hetero-n-bins` + 1 nodes (default 257) and joined by a cubic spline. Two error
-estimates come with every row, and a row over either limit takes the `lean` precompute. So
+`--resident-hetero-n-bins` + 1 nodes (default 257) and joined by a cubic spline. Three error
+estimates come with every row, and a row over any limit takes the `lean` precompute. So
 does a row with mass ratio above 0.99: LAL's precession angles can swing there within 1 Hz,
 between two nodes.
 
@@ -471,12 +471,23 @@ versions' top-likelihood rows (starting with the best row as medoid 0 and adding
 greedy farthest-first traversal in standardized chirp mass, symmetric mass ratio, effective aligned
 spin and effective precession spin). Each trial row ranks the bank by distance in those coordinates
 and tries references in order (reusing the trial's node-frequency modes across references), falling
-back to `lean` only if no reference passes both error limits. Each row records
+back to `lean` only if no reference passes the error limits. Each row records
 its route (`precompute`: `modes` or `lean`) and the key of its reference (`hetero_ref`).
 `rift-run status` counts the routes by version, and `rift-run verify` checks the references.
-At the current limits 91% to 97% of the frozen version's rows took the fast path in six
+With the first two limits 91% to 97% of the frozen version's rows took the fast path in six
 events; in a blind test of 12 events two had 69% and 72% (RIFT_roboto_paper
 `analyses/ledger_speed_20261221/prechet`).
+
+The three estimates cover the spline (0.003), the difference between the row's time tapers and the
+reference's (0.002), and leakage in the reference (0.005). The tapers move some of a mode's power from
+fmin to higher frequencies. A reference whose signal ends just above fmin has little else there, and
+a lighter row multiplies it by a large ratio. Before the third limit a reference of 1177 solar masses
+passed rows of GW200220_061928 (4 s, 20 Hz) that were off by up to 1.14 nat
+(RIFT_roboto_paper `analyses/ledger_speed_20261221/multiref`). On 25 public events, 3767 pairs of row and reference
+pass all three, and none is off by more than 0.1 nat. 28 are off by more than 0.05 nat. 26 of those are among
+the 184 pairs whose reference is at least three times heavier than the row, 25 on GW200224 (SNR 20), where a
+reference of 349 solar masses moved its rows by +0.08 nat. The third limit costs 2 in 13854 rows of a best-row
+reference (`leakfix` beside it). The aligned-spin `heterodyne` route has no leakage limit.
 
 Limits of heterodyne-modes:
 
@@ -485,6 +496,11 @@ Limits of heterodyne-modes:
   rows err by up to 0.045 nat, and at fmin 15 Hz a version's mean row by +0.011. An atypical
   reference moved a whole version by -0.027 nat on GW200220; the best-row references a run
   picks stayed within 0.016.
+- The leakage estimate looks at the reference only. A row whose own signal ends near fmin leaks too, and
+  a lighter reference does not show it: in a synthetic 4 s event a row of 930 solar masses, 90 nat below
+  the peak, was off by 0.8 nat. The error grows with SNR, and rows that share a reference share its sign.
+- Rows made before the leakage limit are kept on a resume or a refit, and `verify` does not recompute
+  them. `rift-run replay` does; there a row that the limit sends elsewhere shows up as a difference.
 - The fast route does not use LAL's multibanding, which RIFT's modes do. At ordinary
   settings the modes agree to 3.5e-4. At fmin 40 Hz, fref 100 Hz, q = 0.05, total mass 266
   to 273 Msun and a negative aligned primary spin, row averages differ by about 0.1 nat and

@@ -164,7 +164,7 @@ CORE_UNITS=(
   "$C/test/ledger/test_hetero_modes_multiref.py 9 0"
   # -- the heterodyned row precompute for precessing IMRPhenomXPHM (hetero_modes_precompute.py), and
   # the per-version reference it uses.  CPU, no frames.  23 s on SPORC.
-  "$C/test/ledger/test_hetero_modes_precompute.py 17 0"
+  "$C/test/ledger/test_hetero_modes_precompute.py 21 0"
   # -- heterodyned row precompute (RIFT/ledger/backends/hetero_precompute.py) against RIFT's own
   # worker on an 8 s synthetic signal held in memory.  CPU, no frames.  14 s on SPORC.
   "$C/test/ledger/test_hetero_precompute.py 22 0"
