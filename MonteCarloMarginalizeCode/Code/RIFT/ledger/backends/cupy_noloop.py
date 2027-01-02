@@ -666,8 +666,8 @@ class CupyNoLoop2DSkyBackend(ResidentBackend):
         self._R_net = None
         if self._sky_proposal_mode == "ring-bank":
             validate_ring_bank(self._meta)
-            if len(self._detectors) != 2 or self._phase_marginalization or int(self._event_cfg["l_max"]) > 4:
-                raise ValueError("ring-bank requires two detectors, explicit phase and l_max <= 4")
+            if not self._detectors or self._phase_marginalization or int(self._event_cfg["l_max"]) > 4:
+                raise ValueError("ring-bank requires detectors, explicit phase and l_max <= 4")
         if self._sky_proposal_mode in ("network-2d", "ring-bank") and len(self._detectors) >= 2:
             loc1 = np.asarray(lalsim.DetectorPrefixToLALDetector(self._detectors[0]).location, dtype=np.float64)
             loc2 = np.asarray(lalsim.DetectorPrefixToLALDetector(self._detectors[1]).location, dtype=np.float64)
@@ -675,9 +675,6 @@ class CupyNoLoop2DSkyBackend(ResidentBackend):
                 self._R_net = build_network_frame(loc1, loc2)
             except ValueError:
                 self._R_net = None
-
-        if self._sky_proposal_mode == "ring-bank" and self._R_net is None:
-            raise ValueError("ring-bank requires a nonzero detector baseline")
 
         # Spawn CPU precompute workers BEFORE touching CuPy / CUDA.
         n_workers = self._meta.get("precompute_workers")

@@ -1,4 +1,4 @@
-"""Experimental two-detector proposal for the tiled CuPy resident.
+"""Experimental detector-network proposal for the tiled CuPy resident.
 
 Only the terminal draws enter the importance estimate. All point-specific
 state, including the device upload, lives for one call of integrate().
@@ -8,9 +8,9 @@ from time import monotonic
 import numpy as np
 from scipy.stats import truncnorm, vonmises
 from RIFT.likelihood.helicity_angles import JointAngles
-from RIFT.likelihood.vectorized_lal_tools import ComputeDetAMResponse
+from RIFT.likelihood.vectorized_lal_tools import ComputeDetAMResponse, TimeDelayFromEarthCenter
 from RIFT.likelihood.SphericalHarmonics_gpu import SphericalHarmonicsVectorized
-from ._sky_proposal import network_to_equatorial
+from ._sky_proposal import build_network_frame, network_to_equatorial
 
 SIZE = 64
 TAU = 2 * np.pi
@@ -77,22 +77,50 @@ def waveform_angles(c, phi, frame):
     return np.arccos(np.clip(z, -1., 1.)), np.arctan2(y, x) % TAU
 
 
+def timing_order(dets, sites, strength):
+    """Rank distinct baselines by timing leverage. Names break ties reproducibly."""
+    from itertools import combinations
+
+    indices = sorted(range(len(dets)), key=lambda i: dets[i])
+    pairs = []
+    for i, j in combinations(indices, 2):
+        length = np.linalg.norm(sites[i].location - sites[j].location)
+        if length >= 1.:
+            a, b = strength[i], strength[j]
+            weight = a*b/(a+b) if a+b > 0 else 0.
+            pairs.append((length**2 * weight, length, i, j))
+    if not pairs:
+        return sorted(indices, key=lambda i: -strength[i]), False
+    _, _, i, j = max(pairs, key=lambda pair: pair[:2])
+    return [i, j] + [k for k in indices if k not in (i, j)], True
+
+
+def delayed_q(q, indices, epoch_delta, dt, displacement, ra, dec, gmst):
+    """Linear Q interpolation for the pilot only, retaining the actual time support."""
+    delay = TimeDelayFromEarthCenter(displacement, ra, dec, gmst, xpy=np)
+    x = indices[:, None] + (epoch_delta + delay.reshape(len(indices), -1))/dt
+    valid = (x >= 0) & (x <= len(q)-1)
+    x = np.clip(x, 0, len(q)-1)
+    lo = x.astype(int)
+    frac = (x-lo)[..., None]
+    return q[lo]*(1-frac) + q[np.minimum(lo+1, len(q)-1)]*frac, valid
+
+
 def bank(backend, pk, seed, frame=None):
-    """Use the local peak in each IFO to propose arrival-time pairs."""
+    """Use one baseline to label directions. Profile all detectors at a common time."""
     import lalsimulation as ls
     from lal import C_SI
 
     rng = np.random.default_rng(seed)
     dets = backend._detectors
-    if len(dets) != 2:
-        raise ValueError("need one baseline")
+    if not dets:
+        raise ValueError("ring-bank requires a detector")
     sites = [ls.DetectorPrefixToLALDetector(d) for d in dets]
-    travel = np.linalg.norm(sites[0].location - sites[1].location) / C_SI
     dt = backend._q_delta_t or backend._deltaT
     ci, phi = np.meshgrid(np.arange(1, 16, 2) / 16, (np.arange(16) + rng.random()) * TAU / 16)
     ci, phi = ci.ravel(), phi.ravel()
     incl, phase = waveform_angles(np.r_[-ci, ci], np.tile(phi, 2), frame)
-    rows, times, power = [], [], []
+    rows, times, power, strength = [], [], [], []
     for d in dets:
         q, u, v, t, lm = pk[d]
         lm = list(map(tuple, lm))
@@ -101,53 +129,86 @@ def bank(backend, pk, seed, frame=None):
         idx = [lm.index((2, m)) for m in (-2, 2)]
         power.append(np.sum(abs(q[:, idx]) ** 2, axis=1))
         j = int(np.argmax(power[-1]))
+        norm = np.diag(u).real[idx].sum()
+        strength.append(float(power[-1][j]/norm) if norm > 0 else 0.)
         y = SphericalHarmonicsVectorized(np.asarray(lm), incl, -phase, xpy=np, l_max=4)
         times.append((t, j))
         rows.append((q, u, v, y))
-    (t, i), (s, j) = times
+    order, distinct = timing_order(dets, sites, strength)
+    sites, rows, times, power = ([seq[k] for k in order] for seq in (sites, rows, times, power))
+    t, i = times[0]
+    if distinct:
+        s, j = times[1]
+        rotation = build_network_frame(sites[0].location, sites[1].location)
+        travel = np.linalg.norm(sites[0].location - sites[1].location) / C_SI
+        a, b, mu, recovered = time_pairs(i, j, t-s, dt, travel, power[0], power[1])
+        anchors = (a, b)
+    else:
+        # No timing annulus. Cover the full sphere at the strongest site's peak.
+        rotation = np.eye(3)
+        mu = (np.arange(32) + .5)/16 - 1.
+        anchors = (np.full(len(mu), i),)
+        recovered = False
+    az = (np.arange(32) + rng.random()) * TAU / 32
+    ct, az = np.broadcast_arrays(mu[:, None], az)
+    ra, dec = network_to_equatorial(np.arccos(ct.ravel()), az.ravel(), rotation, backend._gmst)
+    terms = []
+    valid = np.ones(ct.shape, dtype=bool)
+    for k, (site, (q, u, v, y)) in enumerate(zip(sites, rows)):
+        f = ComputeDetAMResponse(site.response, ra, dec, np.zeros_like(ra), backend._gmst, xpy=np)
+        if k < len(anchors):
+            data = q[anchors[k]]
+        else:
+            data, inside = delayed_q(q, anchors[0], t-times[k][0], dt,
+                                     site.location-sites[0].location, ra, dec, backend._gmst)
+            valid &= inside
+        terms.append((f, y, data, u, v))
+    centers = reduce_bank(terms, ct, az, ci, phi, backend._cp, valid)[0]
+    pair = [dets[k] for k in order[:2]] if distinct else []
+    return centers, recovered, rotation, pair
+
+
+def time_pairs(i, j, delta, dt, travel, left, right):
     # Probe early and late samples in each detector. Never tune the offsets to an anchor.
     shifts = np.unique(np.rint(np.linspace(-0.0025, 0.0025, 11) / dt).astype(int))
     da, db = np.meshgrid(shifts, shifts)
 
     def neighbors(i, j):
         a, b = i + da.ravel(), j + db.ravel()
-        mu = ((t - s) + (a - b) * dt) / travel
-        valid = (abs(mu) <= 1) & (a >= 0) & (b >= 0) & (a < len(rows[0][0])) & (b < len(rows[1][0]))
+        mu = (delta + (a - b) * dt) / travel
+        valid = (abs(mu) <= 1) & (a >= 0) & (b >= 0) & (a < len(left)) & (b < len(right))
         return a, b, mu, valid
 
     a, b, mu, valid = neighbors(i, j)
     recovered = not valid.any()
     if recovered:
-        a, b, mu, valid = neighbors(*coincident(*power, t - s, dt, travel))
-    az = (np.arange(32) + rng.random()) * TAU / 32
-    ct, az = np.broadcast_arrays(mu[valid, None], az)
-    ra, dec = network_to_equatorial(np.arccos(ct.ravel()), az.ravel(), backend._R_net, backend._gmst)
-    terms = []
-    for site, (q, u, v, y), indices in zip(sites, rows, (a, b)):
-        f = ComputeDetAMResponse(site.response, ra, dec, np.zeros_like(ra), backend._gmst, xpy=np)
-        data = q[indices[valid]]
-        terms.append((f, y, data, u, v))
-    return reduce_bank(terms, ct, az, ci, phi, backend._cp)[0], recovered
+        a, b, mu, valid = neighbors(*coincident(left, right, delta, dt, travel))
+    return a[valid], b[valid], mu[valid], recovered
 
 
-def reduce_bank(terms, ct, az, ci, phi, xp):
+def reduce_bank(terms, ct, az, ci, phi, xp, valid=None):
     """Contract each Q row once per orientation, broadcasting across azimuths.
 
     Layout is sign, sector, time pair, azimuth within sector, orientation.
     Only the winning index, complex amplitude and score per sector leave the GPU.
     """
     n = len(ci)
-    if ct.shape != az.shape or ct.shape[1] != 32 or len(terms) != 2:
-        raise ValueError("expected 32 azimuths per time pair and two detectors")
+    if ct.shape != az.shape or ct.shape[1] != 32 or not terms:
+        raise ValueError("expected 32 azimuths per time pair and at least one detector")
     z = h = k = 0.0
     for response, y, q, u, v in terms:
         f = xp.asarray(response).reshape(-1, 32, 1)
         y, q, u, v = (xp.asarray(a, dtype=xp.complex128) for a in (y, q, u, v))
-        z += f.conj() * (q @ y.conj().T)[:, None, :]
+        # Anchor rows broadcast over azimuth. Other sites have a different
+        # arrival time at every azimuth, but the same orientation grid.
+        proj = (q.reshape(-1, q.shape[-1]) @ y.conj().T).reshape(len(ct), -1, 2*n)
+        z += f.conj() * proj
         h += abs(f) ** 2 * xp.sum(y.conj() * (y @ u.T), axis=1).real
         k += f**2 * xp.sum(y * (y @ v.T), axis=1)
     det = h * h - abs(k) ** 2
     good = (h > 0) & (det > 1.0e-10 * h * h)
+    if valid is not None:
+        good &= xp.asarray(valid)[..., None]
     amp = 2 * (h * z - k.conj() * z.conj()) / xp.where(good, det, 1.0)
     score = xp.where(good, 0.5 * (amp.conj() * z).real, -xp.inf)
     block = score.reshape(-1, 16, 2, 2, n).transpose(3, 1, 0, 2, 4).reshape(2, 16, -1)
@@ -158,9 +219,18 @@ def reduce_bank(terms, ct, az, ci, phi, xp):
     scale = amp.reshape(-1, 2 * n)[ix, col]
     best = score.reshape(-1, 2 * n)[ix, col]
     result = xp.stack((ix, c, scale.real, scale.imag, best))
-    ix, c, re, im, best = result if xp is np else xp.asnumpy(result)
-    if not np.isfinite(best).all():
-        raise ValueError("singular sector")
+    result = result if xp is np else xp.asnumpy(result)
+    best = result[4]
+    # A short third Q series may clip whole sectors. Seed those searches
+    # from valid sectors instead of evaluating an out-of-range sample.
+    for sign in range(2):
+        missing = ~np.isfinite(best[sign])
+        if missing.any():
+            available = np.flatnonzero(~missing)
+            if not len(available):
+                raise ValueError("singular sector or no common network timing support")
+            result[:, sign, missing] = result[:, sign, np.resize(available, missing.sum())]
+    ix, c, re, im, best = result
     ix, c = ix.astype(int), c.astype(int)
     scale = re + 1j * im
     x = np.stack([ct.ravel()[ix], az.ravel()[ix], ci[c], phi[c], (-0.5 * np.angle(scale)) % np.pi], axis=-1)
@@ -314,7 +384,7 @@ def integrate(backend, pk, seed, n, frame=None):
     if n < 2 or n % 2:
         raise ValueError("ring-bank needs an even number of fresh draws >= 2")
     start = monotonic()
-    initial, recovered = bank(backend, pk, seed, frame)
+    initial, recovered, rotation, pair = bank(backend, pk, seed, frame)
     profile_time = monotonic() - start
     cp = backend._cp
     uploaded = backend._upload_packed_once(pk)
@@ -325,7 +395,7 @@ def integrate(backend, pk, seed, n, frame=None):
 
     def score(ct, az, ci, phi, psi, native=False):
         nonlocal t_like
-        ra, dec = network_to_equatorial(np.arccos(ct), az, backend._R_net, backend._gmst)
+        ra, dec = network_to_equatorial(np.arccos(ct), az, rotation, backend._gmst)
         inc, phase = waveform_angles(ci, phi, frame)
         args = ra, dec, phase, inc, psi
         out = []
@@ -377,6 +447,7 @@ def integrate(backend, pk, seed, n, frame=None):
     total = summarize(all_w, n)
     diag = dict(
         branches=sides,
+        timing_pair=pair,
         coincident_fallback=recovered,
         profile_s=profile_time,
         search_s=search_time,
