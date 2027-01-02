@@ -57,13 +57,94 @@ no eccentricity draw falls outside support, `p(e) / q(e) <= 1 / w_prior` everywh
 carries the exact `ln p(e) - ln q(e)` term; `ln_psi` and `own_tail` include each version's eccentricity
 density. Draws are deterministic and index-addressable via exact inverse CDF (no SVD).
 
+### Closing a frozen round: `max_refits` (default 0)
+
+One heavy draw can put a frozen round out of reach of its target: the proposal draws a region too
+rarely, and that row then holds a large share of the weight. With `--set max_refits=N` the run closes
+such a round and fits a new proposal on all its rows. The new version freezes by the usual rule (with `inplane_block` "adaptive", see there), or
+learning goes on until one does. `max_learn_versions` counts every version, and a run that reaches it
+without a new freeze ends with no certificate. A round is therefore closed only if three versions are
+left; set the limit to 20 with `max_refits=2`. The next frozen round makes
+its own draws, and only the last round enters the estimate.
+
+A round is closed when it reaches `max_frozen_per_stream` with a check failing, or when its forecast
+lies beyond twice that limit. The rule does not ask why. A target that is out of reach for a healthy
+proposal also closes rounds, so raise `max_frozen_per_stream` first.
+
+The certificate lists the closed rounds in `abandoned`: ln Z, n_eff, checks, and `lnZ_gap_sigma`, the
+certified ln Z minus theirs over the combined error. No check uses it. A round certifies more easily
+when it has drawn nothing from a region its proposal undersamples. Its ln Z is then low and the
+posterior underweights that region. Refits do not make this bias larger, but they turn failed runs
+into certified ones that carry it. The interval in the certificate's `reading` was calibrated on
+single rounds.
+
+### Loud precessing signals: `inplane_block` "adaptive" (experimental, opt-in)
+
+Drawing the in-plane spins from the prior caps the frozen round's efficiency when the data
+constrain them. The posterior can also have a narrow ridge at large in-plane spin, which rare
+single draws then hit with a large weight. With `--set inplane_block=adaptive` the four Cartesian
+in-plane components join block A, and the run learns in three stages (`inplane.py`):
+
+| Versions | Proposal |
+|---|---|
+| 1 to `climb_after` (4) | as above, with the in-plane spins from the prior |
+| a `climb` version | no density. CMA-ES climbs of ln L, 12 points a generation, 12 generations, from 6 starts: the best row, then the best row away from every start so far |
+| a `fill` version (kind `climb` in the files) | no density. 16 batches of 500 rows. Before each, ln L is fitted to all rows so far. The batch takes candidates whose fitted ln L is within 12 of the largest, each in turn the one farthest from every row with ln L less than 22 below the largest, and from every point that failed or did not converge. Candidates are differences of good rows added to a good row, so they follow a ridge past its evaluated part |
+| later versions | 20% the block-A mixture times the in-plane prior, 30% a mixture fitted to a particle cloud of a fit to ln L, 20% one that leaves the secondary's in-plane spin at its prior, 15% one fitted to the cloud while still warm, 15% components where ln L is largest; Student-t throughout |
+
+The plan of these two grows one generation or batch at a time, and its `ln_pq` is -inf. A row takes at
+most 1/16 of `n_max_samples` draws (at least 16384), and `replay` leaves these rows out. `verify` does not
+draw them again: it refits from the recorded plans.
+
+**Sky proposal and noise.** Run with `--resident-sky-refit version`. The engine then fits a version's sky
+proposal at the first 8 rows of its plan; by default it keeps the first version's, and the next two
+sentences do not apply. The climb's plan begins with its starts, and the fill's with 8 of the best rows,
+apart from each other. With 8 points of one poor climb there, one GW241011 seed got the wrong time-delay
+rings, and most of its rows near the peak had about one effective sample. Climbs rank rows by
+ln L - 2 sigma. The fits and the coverage check leave out climb and fill rows with sigma above 0.5; the
+fit's record gives their number and their largest ln L - 2 sigma (`climb_rows_noisy`, `lnL_noisy`), and the
+number it used (`search_rows`). The fill also leaves out such rows of the broad versions: one that reads
+high would set the level for all others.
+
+**Why a fill.** The fit reads ln L about 10 too low where it has no rows. The proposal then avoids that
+region, and the certificate cannot tell. GW241011 has a second maximum of ln L, as high as the first,
+at another mass ratio, secondary spin size and azimuth of both spins. Climbs end at a peak: of six seeds
+with 33 climbs each, held on a grid in the secondary's spin, one left no rows there and 6% of the
+posterior undersampled more than 300 times. Their dense ends also made the fit worse elsewhere.
+
+The climb is the transverse-spin seed climb of `util_TransverseSeedClimb.py`, with ledger rows as its
+objective. Its rows train the ln L fit and never enter ψ, a weight or the estimate. The fit (three
+small networks) only shapes a normalized density, so its errors cost efficiency.
+
+A proposal that misses a region reports a good n_eff, because no draw lands there. The freeze
+therefore needs three evaluated shaped versions and, besides the tail index of the pooled weights and of the newest version's own
+rows, that no known row would hold 25% of a round of `frozen_per_stream` draws under the new
+proposal. The climb's and fill's rows count in that check, except those with sigma above 0.5. Once a learning version
+has followed a closed round (`max_refits`), the pooled tail index is not asked for: the many rows of the closed
+round can set it whatever is fitted next. The fit adds a component at up to twelve rows that
+come near the limit.
+
+**Cost.** Use it for signals that fail without it. The two versions take up to 8864 rows, the fill's fits take
+about three minutes of one core, and three shaped versions follow before a freeze.
+
+**Limits.** A region without rows is missed without any sign in the certificate. Compare ln Z between
+seeds. In a test with two separate peaks, made with the long climb that the fill replaced, the second was found in every run when it held 8% or 34% of
+the posterior, and in about half when it held 1%. A single tail draw can still fail a round;
+`--set max_refits=2 --set max_learn_versions=20` lets the run start a new
+one that has learned from it (above), and `rift-run final --refit-from` does so afterwards. `freeze_check` has no
+effect here: the freeze always tests the newest version's own rows. The mixture weights and
+thresholds were set on one synthetic event. For precessing priors
+without tides or eccentricity only. Each shaped fit takes one to three minutes of one core.
+Use `block_a_coords=mu` with it. `verify` refits the networks, so it needs the same
+scikit-learn version as well as the same CPU model, and lists a fit made with another as not compared.
+
 | Stage | Rule |
 |---|---|
 | Version 1 | block A and block B from the prior |
 | Learning version | `learn_per_stream` draws on each of `n_streams` streams from the current proposal; with `learn_min_per_stream > 0`, 1-indexed learning version `v` draws `min(learn_per_stream, learn_min_per_stream * 2**(v - 1))` per stream and `psi` weights earlier versions by their draw counts |
 | Next proposal | tempered weights against the mean density of all earlier versions (weighted by draw counts when versions differ); a Gaussian mixture of at most four components plus a Student-t (`adapt.py`), plus `EccentricProposal` when `eccentric_block` is "adaptive" |
 | Freeze | the temper reaches 1 on two consecutive fits and the tail index is below 0.7; with `freeze_check` "own", also the tail index of the newest learning version's own rows against that version's density, an out-of-sample check |
-| Frozen round | draws from the frozen proposal only; no row of it enters a fit |
+| Frozen round | draws from the frozen proposal only; no row of it enters a fit, unless the round is closed (`max_refits`) |
 | Stop | n_eff, ln Z error, tail index and stream agreement all pass (`estimator.py`) |
 | Extension | more draws from the measured efficiency, at most `extension_factor` times the round's size per step |
 
@@ -71,8 +152,8 @@ Every draw of the frozen round counts in the estimate. A draw outside the prior
 support, or one whose evaluation failed, has weight zero. Four streams give four
 independent estimates; their chi-squared about the common mean is one of the checks.
 
-A run that cannot freeze by `max_learn_versions` ends with no certificate. A run that
-reaches `max_frozen_per_stream` with a check failing writes a certificate whose
+A run that cannot freeze by `max_learn_versions` ends with no certificate. A run whose last
+round reaches `max_frozen_per_stream` with a check failing writes a certificate whose
 `certified` field is false. Both exit 4, with no looser rule.
 
 The weights are used raw, and a heavy tail makes ln Z read low: n draws from weights of
@@ -389,8 +470,8 @@ every bank member fall back to `stock`. Each row records `precompute` (`heterody
 for precessing IMRPhenomXPHM with l_max up to 4. An inertial mode has no smooth ratio to a
 reference, because precession mixes the coprecessing modes. Each inertial mode is written as
 a sum over coprecessing reference modes with smooth coefficients, held at
-`--resident-hetero-n-bins` + 1 nodes (default 257) and joined by a cubic spline. Two error
-estimates come with every row, and a row over either limit takes the `lean` precompute. So
+`--resident-hetero-n-bins` + 1 nodes (default 257) and joined by a cubic spline. Three error
+estimates come with every row, and a row over any limit takes the `lean` precompute. So
 does a row with mass ratio above 0.99: LAL's precession angles can swing there within 1 Hz,
 between two nodes.
 
@@ -404,12 +485,23 @@ versions' top-likelihood rows (starting with the best row as medoid 0 and adding
 greedy farthest-first traversal in standardized chirp mass, symmetric mass ratio, effective aligned
 spin and effective precession spin). Each trial row ranks the bank by distance in those coordinates
 and tries references in order (reusing the trial's node-frequency modes across references), falling
-back to `lean` only if no reference passes both error limits. Each row records
+back to `lean` only if no reference passes the error limits. Each row records
 its route (`precompute`: `modes` or `lean`) and the key of its reference (`hetero_ref`).
 `rift-run status` counts the routes by version, and `rift-run verify` checks the references.
-At the current limits 91% to 97% of the frozen version's rows took the fast path in six
+With the first two limits 91% to 97% of the frozen version's rows took the fast path in six
 events; in a blind test of 12 events two had 69% and 72% (RIFT_roboto_paper
 `analyses/ledger_speed_20261221/prechet`).
+
+The three estimates cover the spline (0.003), the difference between the row's time tapers and the
+reference's (0.002), and leakage in the reference (0.005). The tapers move some of a mode's power from
+fmin to higher frequencies. A reference whose signal ends just above fmin has little else there, and
+a lighter row multiplies it by a large ratio. Before the third limit a reference of 1177 solar masses
+passed rows of GW200220_061928 (4 s, 20 Hz) that were off by up to 1.14 nat
+(RIFT_roboto_paper `analyses/ledger_speed_20261221/multiref`). On 25 public events, 3767 pairs of row and reference
+pass all three, and none is off by more than 0.1 nat. 28 are off by more than 0.05 nat. 26 of those are among
+the 184 pairs whose reference is at least three times heavier than the row, 25 on GW200224 (SNR 20), where a
+reference of 349 solar masses moved its rows by +0.08 nat. The third limit costs 2 in 13854 rows of a best-row
+reference (`leakfix` beside it). The aligned-spin `heterodyne` route has no leakage limit.
 
 Limits of heterodyne-modes:
 
@@ -418,6 +510,11 @@ Limits of heterodyne-modes:
   rows err by up to 0.045 nat, and at fmin 15 Hz a version's mean row by +0.011. An atypical
   reference moved a whole version by -0.027 nat on GW200220; the best-row references a run
   picks stayed within 0.016.
+- The leakage estimate looks at the reference only. A row whose own signal ends near fmin leaks too, and
+  a lighter reference does not show it: in a synthetic 4 s event a row of 930 solar masses, 90 nat below
+  the peak, was off by 0.8 nat. The error grows with SNR, and rows that share a reference share its sign.
+- Rows made before the leakage limit are kept on a resume or a refit, and `verify` does not recompute
+  them. `rift-run replay` does; there a row that the limit sends elsewhere shows up as a difference.
 - The fast route does not use LAL's multibanding, which RIFT's modes do. At ordinary
   settings the modes agree to 3.5e-4. At fmin 40 Hz, fref 100 Hz, q = 0.05, total mass 266
   to 273 Msun and a negative aligned primary spin, row averages differ by about 0.1 nat and

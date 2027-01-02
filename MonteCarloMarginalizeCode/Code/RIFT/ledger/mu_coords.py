@@ -77,6 +77,30 @@ def from_u(u):
     return np.array([mc, d, s1z, s2z])
 
 
+def from_u_rows(u, mc_lo, mc_hi):
+    """from_u for many rows at once, for preimages with mc in [mc_lo, mc_hi]; nan elsewhere."""
+    mu1, d, mu2, s2z = np.atleast_2d(np.asarray(u, dtype=float)).T
+    out = np.full((len(d), 4), np.nan)
+    ok = (d >= 0.0) & (d < 1.0) & np.isfinite(mu1) & np.isfinite(mu2) & np.isfinite(s2z)
+    if not ok.any():
+        return out
+    mu1, d, mu2, s2z = mu1[ok], d[ok], mu2[ok], s2z[ok]
+    q, eta = _q_eta(d)
+    target = mu1 - (tools.U[0, 2] / tools.U[1, 2]) * mu2
+    lo, hi = np.full(len(d), np.log(mc_lo)), np.full(len(d), np.log(mc_hi))
+    with np.errstate(all="ignore"):
+        inside = (tools._cancel_psi3(np.exp(lo), eta) >= target) & (target >= tools._cancel_psi3(np.exp(hi), eta))
+        for _ in range(48):
+            mid = 0.5 * (lo + hi)
+            up = tools._cancel_psi3(np.exp(mid), eta) >= target
+            lo, hi = np.where(up, mid, lo), np.where(up, hi, mid)
+        mc = np.exp(0.5 * (lo + hi))
+        at0 = tools.Mcqchi1chi2Tomu1mu2mu3(mc, q, 0.0, s2z)[1]         # mu2 is linear in s1z
+        s1z = (mu2 - at0) / (tools.Mcqchi1chi2Tomu1mu2mu3(mc, q, 1.0, s2z)[1] - at0)
+    out[ok] = np.where((inside & np.isfinite(s1z))[:, None], np.column_stack([mc, d, s1z, s2z]), np.nan)
+    return out
+
+
 def ln_jacobian(a):
     """ln |d(mu1, mu2) / d(mc, s1z)| at fixed delta and s2z, rows (mc, delta, s1z, s2z)."""
     a = np.atleast_2d(np.asarray(a, dtype=float))

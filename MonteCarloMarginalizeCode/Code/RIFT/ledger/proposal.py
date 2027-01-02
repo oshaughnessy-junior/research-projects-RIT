@@ -383,6 +383,11 @@ FITTED = {("mc", "prior"): BlockProposal, ("mu", "prior"): MuBlockProposal,     
 def proposal_from_json(d, box):
     if d["family"] == PriorProposal.family:
         return PriorProposal(box, d["seed"])
+    if box.inplane_block == "adaptive":
+        from . import inplane
+        for cls in (inplane.InplaneProposal, inplane.ClimbPlan, inplane.FillPlan):
+            if d["family"] == cls.family:
+                return cls.from_json(d, box)
     for cls in FITTED.values():
         if d["family"] == cls.family:
             if cls.dim != box.a_dim:

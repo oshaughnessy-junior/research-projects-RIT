@@ -48,7 +48,7 @@ DEFAULTS = dict(seed=20261119, n_streams=4, learn_per_stream=375, learn_min_per_
                 max_frozen_per_stream=2000, min_extension=64, extension_margin=1.1, extension_factor=1.5,
                 lnl_offset=0.0, n_max_samples=400000, max_failed_fraction=0.002, max_failed_fraction_learn=0.2,
                 freeze_check="psi", block_a_coords="mc", tidal_block="prior", eccentric_block="prior",
-                min_bin_n_eff=10.0, extrinsic_required=False)
+                min_bin_n_eff=10.0, extrinsic_required=False, inplane_block="prior", climb_after=4, max_refits=0)
 # freeze_check: "psi" freezes on the tail index of p Lhat / psi over every learning row (adapt.frozen).
 # "own" also requires the newest learning version's own rows to pass against that version's density,
 # an out-of-sample test of the proposal the fits have converged to.  A run made before the setting
@@ -64,6 +64,12 @@ BLOCK_A_COORDS = ("mc", "mu")
 # eccentric_block: "prior" draws eccentricity from the prior; "adaptive" fits a bounded 1-D defensive
 # proposal on [e_min, e_max] (in e for uniform, ln e for log_uniform) alongside block A.  It needs an
 # eccentric prior in which eccentricity varies.  A run made before the setting existed reads as "prior".
+# inplane_block: "prior" draws the in-plane spins from the prior; "adaptive" learns them with the rest, for loud
+# precessing signals: after `climb_after` learning versions two versions search ln L, and later
+# versions are shaped by a fit of ln L (inplane.py).  A run made before the setting existed reads as "prior".
+# max_refits: how many times a run may close a frozen round that cannot pass, learn from all its rows, and
+# start another with new draws once a version freezes again (refit_due).  Only the last round enters the
+# estimate; the certificate lists the others in `abandoned`.  A run made before the setting existed reads 0.
 # learn_min_per_stream: 0 disables early-wave ramping (every learning version draws learn_per_stream);
 # when > 0 (must be >= 16, < learn_per_stream, and learn_min_per_stream * n_streams >= n_fit), 1-indexed
 # learning version v draws min(learn_per_stream, learn_min_per_stream * 2**(v - 1)) rows per stream.
@@ -184,8 +190,18 @@ def configure(box, grid_header=None, **overrides):
         raise ValueError("block_a_coords must be one of %s, got %r" % (BLOCK_A_COORDS, cfg["block_a_coords"]))
     if cfg["min_extension"] < 1:
         raise ValueError("min_extension must be at least 1, or a frozen round may never grow")
+    if cfg["max_refits"] < 0:
+        raise ValueError("max_refits must be at least 0")
     full_box = Box.from_json(box.to_json(), tidal_block=cfg["tidal_block"],
-                             eccentric_block=cfg["eccentric_block"])  # raises where the setting does not fit the prior
+                             eccentric_block=cfg["eccentric_block"],
+                             inplane_block=cfg["inplane_block"])     # raises where the setting does not fit the prior
+    if cfg["inplane_block"] == "adaptive" and not 1 <= cfg["climb_after"] <= cfg["max_learn_versions"] - 6:
+        raise ValueError("climb_after must be at least 1 and leave six of the %d learning versions, got %r"
+                         % (cfg["max_learn_versions"], cfg["climb_after"]))
+    if (cfg["inplane_block"] == "adaptive" and cfg["max_refits"] > 0
+            and cfg["climb_after"] + 6 + REFIT_ROOM > cfg["max_learn_versions"]):
+        raise ValueError("max_refits needs max_learn_versions of at least %d with climb_after=%d, got %d"
+                         % (cfg["climb_after"] + 6 + REFIT_ROOM, cfg["climb_after"], cfg["max_learn_versions"]))
     learn_min = cfg["learn_min_per_stream"]
     if learn_min < 0:
         raise ValueError("learn_min_per_stream must be >= 0, got %r" % (learn_min,))
@@ -252,7 +268,8 @@ class Run:
             raise SystemExit("%s was edited after the run began; a run's configuration is fixed at its first "
                              "start, because its leases and its certificate both read it" % os.path.join(path, "config.json"))
         self.box = Box.from_json(self.cfg["box"], tidal_block=self.cfg.get("tidal_block", "prior"),
-                                 eccentric_block=self.cfg.get("eccentric_block", "prior"))
+                                 eccentric_block=self.cfg.get("eccentric_block", "prior"),
+                                 inplane_block=self.cfg.get("inplane_block", "prior"))
 
     def p(self, *parts):
         return os.path.join(self.path, *parts)
@@ -298,23 +315,28 @@ class Run:
             at = hi
         return files, at
 
+    def write_plan(self, version, lo, hi, pl):
+        """Record the draws [lo, hi) of every stream of a version.  Returns the file's name."""
+        lines = ["# RIFT ledger plan, version %d, indices [%d, %d) of %d streams"
+                 % (version, lo, hi, self.cfg["n_streams"]),
+                 "# " + " ".join(PLAN_LEAD + self.box.a_columns + tuple(self.box.grid_columns))]
+        for j in range(len(pl["ok"])):
+            vals = [pl["ln_pq"][j]] + list(pl["a"][j]) + list(pl["grid"][j])
+            lines.append("%d %d %d " % (pl["stream"][j], pl["index"][j], pl["ok"][j])
+                         + " ".join(repr(float(v)) for v in vals))
+        name = self.p("plans", "plan-v%02d-i%06d-i%06d.dat" % (version, lo, hi))
+        self.write(name, "\n".join(lines) + "\n")
+        self.write(name + ".sha256", sha256_file(name) + "\n")
+        return name
+
     def plan(self, version, prop=None, per_stream=None):
         """The recorded plan of a version.  With a proposal and a size, draws not yet
         planned are made and recorded first."""
         files, covered = self.plan_files(version)
         plan_cols = PLAN_LEAD + self.box.a_columns + tuple(self.box.grid_columns)
         if prop is not None and per_stream is not None and covered < per_stream:
-            pl = draw_plan(prop, self.box, self.cfg["n_streams"], covered, per_stream)
-            lines = ["# RIFT ledger plan, version %d, indices [%d, %d) of %d streams"
-                     % (version, covered, per_stream, self.cfg["n_streams"]), "# " + " ".join(plan_cols)]
-            for j in range(len(pl["ok"])):
-                vals = [pl["ln_pq"][j]] + list(pl["a"][j]) + list(pl["grid"][j])
-                lines.append("%d %d %d " % (pl["stream"][j], pl["index"][j], pl["ok"][j])
-                             + " ".join(repr(float(v)) for v in vals))
-            name = self.p("plans", "plan-v%02d-i%06d-i%06d.dat" % (version, covered, per_stream))
-            self.write(name, "\n".join(lines) + "\n")
-            self.write(name + ".sha256", sha256_file(name) + "\n")
-            files.append(name)
+            files.append(self.write_plan(version, covered, per_stream, draw_plan(
+                prop, self.box, self.cfg["n_streams"], covered, per_stream)))
         if not files:
             raise SystemExit("version %d has no plan" % version)
         parts = []
@@ -375,6 +397,11 @@ class Run:
                                  len(void), void[0][0], void[0][1]))
         return rows, stat
 
+    def sigma(self, rows, version, pl):
+        """The rows' error in ln L, aligned with a plan: nan where there is none."""
+        got = [rows.get((version, int(s), int(i)), {}).get("sigma") for s, i in zip(pl["stream"], pl["index"])]
+        return np.array([np.nan if x is None else x for x in got], dtype=float)
+
     def lnl(self, rows, version, pl):
         """ln L minus the offset, aligned with a plan: nan where missing, -inf where failed.
         A row with status OK must carry the point it evaluated, and that point must be
@@ -403,13 +430,15 @@ class Run:
         return "\n".join(self.cfg["grid_header"]) + "\n" + "".join(
             " ".join("%.18e" % v for v in [0.0, 0.0] + list(g)) + "\n" for g in grid_rows)
 
-    def write_leases(self, version, pl, missing, parts=1, defer=(), known_good=None, min_rows=1):
+    def write_leases(self, version, pl, missing, parts=1, defer=(), known_good=None, min_rows=1, n_max=None):
         """One lease per engine: the missing rows, split into `parts` contiguous pieces of at
         least `min_rows` rows.
         Keys in `defer` (version, stream, index) go last.  A lease that holds only such keys
         starts with plan row `known_good`, a key that already has a row: an engine that
         writes it again and then dies has shown that it works, so the death counts against
         the key it died on.  The repeated row is not used.
+
+        `n_max` replaces the run's `n_max_samples` for these rows.
 
         A lease name is never given two contents: its grid file is made with an exclusive
         create, so two ticks at once, which a shared filesystem cannot rule out, take
@@ -438,7 +467,7 @@ class Run:
                 f.flush()
                 os.fsync(f.fileno())
             self.write(self.p("leases", "lease-%s.json" % stem), canonical(dict(
-                version=version, seed=self.cfg["seed"], n_max_samples=self.cfg["n_max_samples"],
+                version=version, seed=self.cfg["seed"], n_max_samples=int(n_max or self.cfg["n_max_samples"]),
                 keys=[[int(pl["stream"][i]), int(pl["index"][i])] for i in j],
                 grid_sha256=hashlib.sha256(text.encode()).hexdigest())))
             out.append(dict(lease=self.p("leases", "lease-%s.dat" % stem), keys=self.p("leases", "lease-%s.json" % stem),
@@ -452,9 +481,13 @@ def load_history(run, arts, rows, head=None):
     hist = []
     for a in arts:
         prop = proposal_from_json(a["proposal"], run.box)
-        grow = head is not None and a["version"] == head["version"]
+        grow = head is not None and a["version"] == head["version"] and a["kind"] != "climb"
+        if head is not None and a["kind"] == "climb" and not run.plan_files(a["version"])[0]:
+            run.write_plan(a["version"], 0, prop.per_stream(run.cfg["n_streams"]), prop.rows(run.cfg["n_streams"], []))
         pl = run.plan(a["version"], prop if grow else None, head["per_stream"] if grow else None)
         hist.append(dict(prop=prop, plan=pl, lnl=run.lnl(rows, a["version"], pl), kind=a["kind"], fit=a["fit"]))
+        if run.box.inplane_block == "adaptive":
+            hist[-1]["sigma"] = run.sigma(rows, a["version"], pl)
     return hist
 
 
@@ -467,6 +500,8 @@ def fit_next(run, hist):
     order, which is by position except for keys deferred after an engine death; and draws outside
     the support in a range no lease reached are still counted.  Both shift the counts slightly
     when the source has missing rows."""
+    if run.box.inplane_block == "adaptive":
+        return fit_inplane(run, hist)
     adapt_ecc = run.box.eccentric_block == "adaptive"
     a, ln_pl, seen, ecc = [], [], [], []
     for h in hist:
@@ -495,6 +530,89 @@ def fit_next(run, hist):
     return prop, info
 
 
+def fit_inplane(run, hist):
+    """fit_next with inplane_block "adaptive": a climb and a fill after `climb_after` versions, before them a
+    broad version, after them a shaped one (inplane.py).  Only versions that are draws enter psi and the weights."""
+    from . import inplane
+    box, cfg, seed = run.box, run.cfg, run.cfg["seed"] + 1000 * len(hist)
+    a, lnl, learn, draws, props, noise, noisy, lost = [], [], [], [], [], [], [], []
+    for h in hist:
+        sel = h["plan"]["ok"] & np.isfinite(h["lnl"])
+        if h["kind"] == "climb":                              # a search picks out the highest noise
+            out = sel & (h["sigma"] > inplane.MAX_SIGMA)
+            noisy.append((h["lnl"] - inplane.NOISE * h["sigma"])[out])
+            sel &= ~out
+        lost.append(h["plan"]["a"][h["plan"]["ok"] & ~sel])
+        a.append(h["plan"]["a"][sel])
+        lnl.append(h["lnl"][sel])
+        noise.append(np.where(np.isnan(h["sigma"][sel]), 0.0, h["sigma"][sel]))
+        learn.append(np.full(int(sel.sum()), h["kind"] != "climb"))
+        if h["kind"] != "climb":
+            props.append(h["prop"])
+            draws.append(int((~h["plan"]["ok"]).sum() + (h["plan"]["ok"] & ~np.isnan(h["lnl"])).sum()))
+    last_a, last_l = a[-1], lnl[-1]
+    a, lnl, learn = np.vstack(a), np.concatenate(lnl), np.concatenate(learn)
+    # The engine fits its sky proposal between versions, at the best rows so far.  After the broad versions those
+    # may lie far below the peak, and rows near the peak then do not converge.  The climb
+    # supplies rows near the peak, for the fill's sky proposal and for the fit that it starts from.
+    if len(hist) in (cfg["climb_after"], cfg["climb_after"] + 1):
+        low = np.maximum(lnl - inplane.NOISE * np.concatenate(noise), -1e6)          # as the climbs rank rows
+        if len(hist) == cfg["climb_after"]:
+            return inplane.plan_climb(a, low, box, seed)
+        return inplane.plan_fill(a, lnl, np.concatenate(noise), box, seed, np.vstack(lost))
+    counts = draws if any(h["kind"] == "frozen" for h in hist) or int(cfg.get("learn_min_per_stream", 0)) > 0 else None
+    ln_psi = adapt.ln_psi(props, a[learn], counts)
+    coords = cfg.get("block_a_coords", "mc")
+    if len(hist) < cfg["climb_after"]:
+        broad, info = inplane.broad_fit(a, box.ln_prior_A(a) + lnl, ln_psi, props[-1].a, seed, coords)
+        return inplane.InplaneProposal(broad, box, seed=seed), dict(info, stage="broad")
+    prop, info = inplane.shaped_version(a, lnl, learn, ln_psi, sum(draws), props, box, seed, coords,
+                                        cfg["frozen_per_stream"] * cfg["n_streams"])
+    noisy = np.concatenate(noisy)
+    # rows that neither the fit nor the coverage check has seen
+    info.update(search_rows=int((~learn).sum()), climb_rows_noisy=len(noisy), lnL_noisy=float(noisy.max()) if np.isfinite(noisy).any() else None)
+    if (hist[-1]["fit"] or {}).get("stage") == "shaped":
+        info.update(adapt.own_tail(last_a, box.ln_prior_A(last_a) + last_l, hist[-1]["prop"]))
+    return prop, info
+
+
+def is_frozen(run, history):
+    if run.box.inplane_block == "adaptive":
+        from . import inplane
+        return inplane.frozen(history)
+    return adapt.frozen(history)
+
+
+REFIT_ROOM = 3          # versions that must be left under max_learn_versions for a round to be closed
+
+
+def publish_next(run, hist):
+    """Fit the version after `hist`, freeze it when the rule says so, publish it and point HEAD at it."""
+    cfg, v = run.cfg, len(hist) + 1
+    prop, info = fit_next(run, hist)
+    freeze = is_frozen(run, [h["fit"] for h in hist if h["fit"]] + [info])
+    info["frozen"] = bool(freeze)
+    info["fitted_on"] = cpu_model()
+    kind = "frozen" if freeze else "climb" if info.get("stage") == "climb" else "learn"
+    sha = run.publish(v, kind, prop, info)
+    run.set_head(state="FROZEN" if freeze else "LEARN", version=v, proposal_sha=sha,
+                 per_stream=cfg["frozen_per_stream"] if freeze else
+                 prop.per_stream(cfg["n_streams"]) if kind == "climb" else learn_size(cfg, v))
+    return kind, info
+
+
+def refit_due(run, hist, head, res):
+    """Whether the frozen round is to be closed and learned from.  One heavy draw can cut n_eff so far that the
+    forecast lies beyond twice the draw limit; at the limit itself any failing check will do."""
+    cfg = run.cfg
+    if res["stop"] or sum(h["kind"] == "frozen" for h in hist) > int(cfg.get("max_refits", 0)):
+        return False
+    if len(hist) + REFIT_ROOM > cfg["max_learn_versions"]:                 # learning could end with no round to certify
+        return False
+    need = head["per_stream"] + res["forecast_more"] / cfg["n_streams"]
+    return head["per_stream"] >= cfg["max_frozen_per_stream"] or need > 2.0 * cfg["max_frozen_per_stream"]
+
+
 def tick(run, engines=1, defer=(), busy=(), min_lease_rows=1, hold=False):
     """One tick.  Returns the next action: again, run (with leases), wait, done or failed.
     `defer` lists keys the transport wants at the end of their lease.  `busy` lists keys
@@ -514,7 +632,7 @@ def tick(run, engines=1, defer=(), busy=(), min_lease_rows=1, hold=False):
     v = len(arts)
     if head is None or head["version"] != v:        # the tick died between the artifact and HEAD
         kind = arts[-1]["kind"]
-        head = run.set_head(state="LEARN" if kind == "learn" else "FROZEN", version=v, proposal_sha=None,
+        head = run.set_head(state="FROZEN" if kind == "frozen" else "LEARN", version=v, proposal_sha=None,
                             per_stream=learn_size(cfg, v) if kind == "learn" else cfg["frozen_per_stream"])
     if head["state"] in STATES_OVER:
         return dict(action=head["state"].lower())
@@ -532,13 +650,25 @@ def tick(run, engines=1, defer=(), busy=(), min_lease_rows=1, hold=False):
             return dict(action="wait", ledger=stat, missing=int(missing.sum()))
         good = np.flatnonzero(cur["plan"]["ok"] & np.isfinite(cur["lnl"]))
         return dict(action="run", ledger=stat, leases=run.write_leases(
-            v, cur["plan"], todo, engines, defer, known_good=good[0] if len(good) else None, min_rows=min_lease_rows))
+            v, cur["plan"], todo, engines, defer, known_good=good[0] if len(good) else None, min_rows=min_lease_rows,
+            n_max=cur["prop"].n_max(cfg["n_max_samples"]) if cur["kind"] == "climb" else None))
     if hold:
         return dict(action="wait", ledger=stat, missing=0)
-    if cur["kind"] == "learn":
+    if cur["kind"] == "climb":
+        past = cur["prop"].past(cur["plan"], cur["lnl"], cur["sigma"], cfg["n_streams"])
+        tried, lost = int(cur["plan"]["ok"].sum()), int((cur["plan"]["ok"] & ~np.isfinite(cur["lnl"])).sum())
+        if cur["prop"].more(past) and not (tried >= 500 and lost > 0.9 * tried):           # that many fail: below
+            per = cur["prop"].per_stream(cfg["n_streams"])
+            run.write_plan(v, per * len(past), per * (len(past) + 1), cur["prop"].rows(cfg["n_streams"], past))
+            run.set_head(**dict(head, per_stream=per * (len(past) + 1)))
+            return dict(action="again", note="search generation %d, largest ln L %.2f"
+                        % (len(past) + 1, max(float(np.max(y)) for _, y in past)))
+    if cur["kind"] in ("learn", "climb"):
         good = int(np.isfinite(cur["lnl"]).sum())
         bad = int((cur["plan"]["ok"] & ~np.isfinite(cur["lnl"])).sum())
-        if bad > cfg["max_failed_fraction_learn"] * (good + bad):
+        # a climb looks for high ln L where waveforms fail most, and a failed row only ends that point's part in it
+        limit = 0.9 if cur["kind"] == "climb" else cfg["max_failed_fraction_learn"]
+        if bad > limit * (good + bad):
             # failed rows cost a learning version only efficiency, but this many say the engine or the box is wrong
             run.set_head(**dict(head, state="FAILED", reason="version %d: %d of %d evaluations failed" % (v, bad, good + bad)))
             return dict(action="failed")
@@ -549,14 +679,15 @@ def tick(run, engines=1, defer=(), busy=(), min_lease_rows=1, hold=False):
             run.set_head(**dict(head, state="FAILED", reason="%d evaluations are needed for a fit"
                                 % adapt.n_fit(run.box.a_dim)))
             return dict(action="failed")
-        prop, info = fit_next(run, hist)
-        is_frozen = adapt.frozen([h["fit"] for h in hist if h["fit"]] + [info])
-        info["frozen"] = bool(is_frozen)
-        info["fitted_on"] = cpu_model()
-        sha = run.publish(v + 1, "frozen" if is_frozen else "learn", prop, info)
-        run.set_head(state="FROZEN" if is_frozen else "LEARN", version=v + 1, proposal_sha=sha,
-                     per_stream=cfg["frozen_per_stream"] if is_frozen else learn_size(cfg, v + 1))
-        return dict(action="again", note="published version %d (%s)" % (v + 1, "frozen" if is_frozen else "learn"), fit=info)
+        if run.box.inplane_block == "adaptive" and len(hist) > cfg["climb_after"]:
+            from . import inplane
+            sure = sum(int((np.isfinite(h["lnl"]) & ~(h["sigma"] > inplane.MAX_SIGMA)).sum()) for h in hist)
+            if sure < adapt.n_fit(run.box.a_dim):
+                run.set_head(**dict(head, state="FAILED", reason="%d converged evaluations are needed for a fit of ln L, %d are"
+                                    % (adapt.n_fit(run.box.a_dim), sure)))
+                return dict(action="failed")
+        kind, info = publish_next(run, hist)
+        return dict(action="again", note="published version %d (%s)" % (v + 1, kind), fit=info)
     res = estimator.frozen_estimate(cfg, cur["plan"], cur["lnl"])
     allowed = cfg["max_failed_fraction"] * len(cur["plan"]["ok"])
     # A failed row is a property of its point, so more draws fail at the same rate: a count this far
@@ -571,6 +702,11 @@ def tick(run, engines=1, defer=(), busy=(), min_lease_rows=1, hold=False):
         lost = _extrinsic_records(run, v, cur["plan"], sel, _rows_of(rows, v, cur["plan"], sel))[1].get("error")
         if lost and coming:                         # a lease still open may be writing them
             return dict(action="wait", ledger=stat, missing=0)
+    if not hopeless and not lost and refit_due(run, hist, head, res):
+        # The next version freezes by the rule every version obeys; until one does, learning versions follow.
+        kind, info = publish_next(run, hist)
+        return dict(action="again", note="closed frozen round %d at %d per stream, n_eff %.0f; published version %d "
+                    "(%s)" % (v, head["per_stream"], res["estimate"]["n_eff"], v + 1, kind), fit=info)
     if res["stop"] or hopeless or lost or head["per_stream"] >= cfg["max_frozen_per_stream"]:
         res, tables = certificate(run, hist, rows, stat)
         for name, text in tables.items():
@@ -755,6 +891,8 @@ def make_final(parent, child, target_n_eff, overrides=None, engine_update=None, 
         raise FileExistsError("config.json exists in %s" % child)
     cfg = dict(prun.cfg)
     cfg.pop("refit_of", None)                        # a stage made from this one refits only if asked
+    if "max_refits" in cfg:
+        cfg["max_refits"] = 0
     n_eff, per = float(cert["estimate"]["n_eff"]), int(cert["per_stream"])
     if failed_run:
         if not target_n_eff >= cfg["target_n_eff"]:
@@ -832,7 +970,7 @@ def make_final(parent, child, target_n_eff, overrides=None, engine_update=None, 
         arts, (rows, _) = run.artifacts(), run.ledger()
         hist = load_history(run, arts, rows)
         prop, info = fit_next(run, hist)
-        info["frozen"] = bool(adapt.frozen([h["fit"] for h in hist if h["fit"]] + [info]))
+        info["frozen"] = bool(is_frozen(run, [h["fit"] for h in hist if h["fit"]] + [info]))
         info["fitted_on"] = cpu_model()
         v = len(arts) + 1
         sha = run.publish(v, "frozen", prop, info)
@@ -866,6 +1004,16 @@ def certificate(run, hist, rows, stat):
                         "ln L is a lower bound, and `collapsed` gives the share of the weight such rows carry.  "
                         "`engine_history` with more than one entry means the engine file changed during the run "
                         "and a start accepted the change as giving the same likelihood."))
+    if "max_refits" in cfg and any(h["kind"] == "frozen" for h in hist[:-1]):
+        res["abandoned"] = []
+        for n, h in enumerate(hist[:-1]):
+            if h["kind"] == "frozen":
+                old, new = estimator.frozen_estimate(cfg, h["plan"], h["lnl"]), res["estimate"]
+                res["abandoned"].append(dict(
+                    version=n + 1, draws=int(len(h["plan"]["ok"])), checks=old["checks"],
+                    lnZ_gap_sigma=float((new["lnZ"] - old["estimate"]["lnZ"])
+                                        / np.hypot(new["lnZ_err"], old["estimate"]["lnZ_err"])),
+                    **{k: old["estimate"][k] for k in ("lnZ", "lnZ_err", "n_eff", "k_hat")}))
     tables = product_tables(run, cur, rows, v, res)
     # A final stage promises the joint extrinsic posterior: without that table it is not certified.
     res["certified"] = bool(res["stop"] and (not cfg.get("extrinsic_required") or extrinsic.EXTRINSIC_TABLE in tables))
@@ -968,7 +1116,7 @@ def status(run):
     if os.path.exists(run.p("certificate.json")):
         c = json.load(open(run.p("certificate.json")))
         out["certificate"] = dict(estimate=c["estimate"], checks=c["checks"], group_chi2=c["group_chi2"],
-                                  certified=c["certified"])
+                                  certified=c["certified"], abandoned=len(c.get("abandoned", [])))
     return out
 
 
@@ -1045,6 +1193,14 @@ def _verify_inputs(run):
     return arts, rows, stat, load_history(run, arts, rows), cpu_model()
 
 
+def _sklearn_version():
+    try:
+        import sklearn
+        return sklearn.__version__
+    except ImportError:
+        return None
+
+
 def verify_fits(run, inputs=None):
     """The fits part of `verify`: one entry per fitted proposal."""
     arts, rows, stat, hist, here = inputs or _verify_inputs(run)
@@ -1053,11 +1209,14 @@ def verify_fits(run, inputs=None):
     for n in range(1, len(arts)):
         made = arts[n]["fit"].get("fitted_on")
         named = os.path.basename(files[n])[len("proposal-v00-"):-len(".json")] == sha256_file(files[n])[:16]
+        lib = arts[n]["fit"].get("sklearn")          # a shaped fit (inplane.py) trains scikit-learn networks
+        if lib is not None and lib != _sklearn_version():
+            made = "%s, scikit-learn %s" % (made, lib)
         if made is not None and made != here:
             fits.append(dict(version=n + 1, compared=False, same_bytes=None, fitted_on=made, name_is_hash=named))
             continue
         prop, info = fit_next(run, hist[:n])
-        info["frozen"] = bool(adapt.frozen([h["fit"] for h in hist[:n] if h["fit"]] + [info]))
+        info["frozen"] = bool(is_frozen(run, [h["fit"] for h in hist[:n] if h["fit"]] + [info]))
         if made is not None:
             info["fitted_on"] = made
         text = canonical(dict(version=n + 1, kind=arts[n]["kind"], proposal=prop.to_json(), fit=info))
@@ -1133,12 +1292,15 @@ def replay_lease(run, n):
     the last row kept before it, and a seeded random choice of the rest.  Rows go to replay/."""
     arts, (rows, _) = run.artifacts(), run.ledger()
     hist = load_history(run, arts, rows)
+    rows = {k: r for k, r in rows.items() if hist[k[0] - 1]["kind"] != "climb"}      # those had another n_max_samples
     want = []
     chaos = run.p("ctl", "chaos.jsonl")
     for rec in (json.loads(x) for x in open(chaos)) if os.path.exists(chaos) else []:
         if rec["kill"] != "engine":
             continue
         v = int(rec["lease"].split("-")[1][1:])
+        if hist[v - 1]["kind"] == "climb":
+            continue
         if rec["in_flight"]:
             want.append((v,) + tuple(rec["in_flight"]))
         shard = run.p("ledger", "shard-%s.jsonl" % rec["lease"][6:])
